@@ -31,8 +31,7 @@ CHALLENGE_SECONDS = 60.0
 MAX_OUTSTANDING_CHALLENGES = 64
 
 #: DP-6565. A session token unused for this long is forgotten, and a client
-#: holding it pairs again (the 401 ``unauthorized`` it then meets is the
-#: answer the Erevnaa.ai MCP already re-pairs on).
+#: holding it pairs again (the 401 ``unauthorized`` it then meets says so).
 SESSION_IDLE_SECONDS = 4 * 3600.0
 
 #: DP-6565. At most this many sessions are held; pairing beyond it forgets

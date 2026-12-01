@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 TOUCH_SHARE = 0.2
 
 #: Or the share of the smaller surface's *area* the touching triangles cover.
-#: MEASURED 2026-10-29 (1.1.7 MCP pass): two cubes imported as one skin
+#: MEASURED 2026-10-29 (1.1.7 packaged check): two cubes imported as one skin
 #: surface each touch on one face of six -- 2 of 12 triangles, under
 #: TOUCH_SHARE -- and were not paired, though Split interfaces cuts them.
 #: An edge-only contact covers next to no area, so the ring stays out.
