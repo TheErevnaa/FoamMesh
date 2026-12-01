@@ -616,8 +616,18 @@ def with_unit_pins(overrides, *, unlock: bool, unit=None, scaling=None) -> dict:
     return mapping
 
 
+#: DP-6580. What the ledger says of an unlocked target unit: the model stays
+#: in metres while meshing (mirrored in ``runner_v1.UNIT_HELD_NOTE``).
+UNIT_HELD_NOTE = ('the model is meshed in metres, so every size applies as '
+                  'given; the files written for you are scaled to %(unit)s')
+
+
 def metres_per_unit(overrides, startup=None) -> float | None:
-    """Metres in one unit of the model the pins make; ``None`` when unknown."""
+    """Metres in one unit of the files the pins ask for; ``None`` when unknown.
+
+    DP-6580. Gmsh meshes the model in metres whatever the pins say; this is
+    the unit the user's own files are written in.
+    """
     unit = str(unit_pin_rows(overrides, startup)[0]['value']).strip().upper()
     return UNIT_METRES.get(unit)
 

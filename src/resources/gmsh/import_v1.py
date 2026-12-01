@@ -32,6 +32,8 @@ import os
 KINDS = {
     '.step': 'cad', '.stp': 'cad', '.iges': 'cad', '.igs': 'cad',
     '.brep': 'cad', '.xao': 'cad',
+    # DP-6550: Gmsh's other BREP extensions (read with format 'brep')
+    '.brp': 'cad', '.rle': 'cad',
     '.geo': 'geo', '.geo_unrolled': 'geo',
     '.stl': 'tessellation', '.obj': 'tessellation', '.ply': 'tessellation',
     '.ply2': 'tessellation', '.off': 'tessellation',
@@ -42,6 +44,9 @@ REFUSED = {
     '.inp': 'this Gmsh build (4.15.2) writes Abaqus INP but has no reader for '
             'it, so the file would be handed to the .geo parser and fail',
 }
+#: DP-6550. BREP under each extension Gmsh gives it; it carries no unit.
+BREP_ALIASES = ('.brp', '.rle')
+BREP_EXTENSIONS = ('.brep',) + BREP_ALIASES
 DEFAULT_UNIT = 'MM'    # Open CASCADE's own default; '' means this
 UNITS = ('', 'UM', 'MM', 'CM', 'M', 'KM', 'FT')
 
@@ -178,16 +183,21 @@ def open_file(gmsh, path: str, mode: str = 'open', *, unit: str = '',
         # BREP carries no unit, so the option is left alone for it.
         if extension(path) in ('.iges', '.igs'):
             prime_unit(gmsh)
-        if extension(path) != '.brep':
+        if extension(path) not in BREP_EXTENSIONS:
             set_target_unit(gmsh, unit or DEFAULT_UNIT)
         gmsh.option.setNumber('Geometry.OCCScaling', scaling)
         applied = {'unit': gmsh.option.getString('Geometry.OCCTargetUnit'),
                    'scaling': gmsh.option.getNumber('Geometry.OCCScaling')}
         try:
-            created = gmsh.model.occ.importShapes(path)
+            if extension(path) in BREP_ALIASES:
+                # DP-6550: the Gmsh API's ``format`` argument names the
+                # reader when the extension is not one importShapes knows
+                created = gmsh.model.occ.importShapes(path, format='brep')
+            else:
+                created = gmsh.model.occ.importShapes(path)
         finally:
             gmsh.option.setNumber('Geometry.OCCScaling', 1.0)
-            if extension(path) != '.brep':
+            if extension(path) not in BREP_EXTENSIONS:
                 set_target_unit(gmsh, DEFAULT_UNIT)
         gmsh.model.occ.synchronize()
     else:

@@ -98,7 +98,9 @@ class MeshExporter:
         self._overrides = overrides
 
     def unit_scaling(self) -> float:
-        """Metres in one unit of the model, from the unit pins (1 when locked)."""
+        """Metres in one unit of the user's files, from the unit pins (1 when
+        locked). DP-6580: the session's model is in metres whatever the pins
+        say; this is the unit the files written for the user are in."""
         try:
             stored = dict(self._overrides() or {}) if self._overrides else {}
         except Exception:                                    # noqa: BLE001
@@ -198,11 +200,17 @@ class MeshExporter:
                                 'another name or allow overwriting')
         path.parent.mkdir(parents=True, exist_ok=True)
         scale_note = ''
-        if (item.id == 'su2' and 'Mesh.ScalingFactor' not in write_options
-                and self.unit_scaling() != 1.0):
-            write_options['Mesh.ScalingFactor'] = self.unit_scaling()
-            scale_note = (f'the model is not in metres (unit pins): the file '
-                          f'is scaled by {self.unit_scaling():g} to metres')
+        metres = self.unit_scaling()
+        if (metres != 1.0 and item.id != 'su2'
+                and item.kind != writers.GEOMETRY):
+            # DP-6580. The model is meshed in metres; the unit pins ask for
+            # the user's files in another unit, so the file is scaled to it.
+            # The SU2 file stays in metres, the unit SU2 reads.
+            own = float(write_options.get('Mesh.ScalingFactor', 1.0) or 1.0)
+            write_options['Mesh.ScalingFactor'] = own / metres
+            scale_note = (f'the unit pins ask for files in units of '
+                          f'{metres:g} m: the file is scaled by '
+                          f'{1.0 / metres:g} from the metres it was meshed in')
         try:
             answer = self._session_write(
                 path, write_options, item, outputs, chosen)
@@ -315,9 +323,8 @@ class MeshExporter:
         path = directory / ('session' + publish.PUBLISHER_COPY_SUFFIX)
         options = dict(self.PUBLISHER_COPY)
         options['Mesh.SaveAll'] = 0.0 if facts.physical_groups else 1.0
-        scale = self.unit_scaling()
-        if scale != 1.0:
-            options['Mesh.ScalingFactor'] = scale
+        # DP-6580: the session's model is in metres, the unit OpenFOAM reads,
+        # so the copy is written as meshed.
         self._session_write(path, options, writers.writer('msh'), (path,),
                             chosen)
         if not path.is_file() or not path.stat().st_size:

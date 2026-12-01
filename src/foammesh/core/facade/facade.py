@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 from foammesh.core.project import Event, Source
 
@@ -15,8 +16,8 @@ from .commands import Actor, ActorKind, Command, CommandSource
 from .domain_operations import DomainOperations, TaskLockedError
 from foammesh.support.simple_db.simple_db import ConcurrentEditError
 
-from .errors import (AuthorizationRequiredError, CaseNotFoundError, OperationNotFoundError,
-                     PlanStaleError, RevisionConflictError, UndoNotAllowedError,
+from .errors import (CaseNotFoundError, OperationNotFoundError,
+                     RevisionConflictError, UndoNotAllowedError,
                      ValidationFailedError)
 from .field_adapters import build_entity_adapters, coerce_for_apply, read_value, values_equal
 from .field_metadata import (MESH_FINGERPRINT, MESH_STAGE_ENGINE_STAGES, earliest_stage,
@@ -26,7 +27,6 @@ from .operations import OperationKind, build_operation_registry
 from .presentation import PresentationOperations, PresentationState
 from .results import OperationResult
 from .session import CaseSession
-from .plans import PlanState, PlanStore
 from .vertical_slice import VerticalSliceOperations
 from .surface_intent_api import (pop_intent_fields, read_only_operation,
                                  screen_cfd_type, screen_pair_coupling)
@@ -164,10 +164,21 @@ _SUPPLEMENTARY_PATH_TASKS = {
 #: few leaves map to the one stage that reads them. An empty tuple is a leaf
 #: the mesh does not consume: a geometry's name is its patch name, which a
 #: rename changes on the mesh too, without a new mesh.
+#:
+#: DP-6539. The top-level ``surfaceRelations`` (Plan 49 SR1) and the legacy
+#: ``interfacePairs`` lists are no page's fields either, and both meshers read
+#: them: snappy cuts the faceZones, baffles and cellZones of a relation at
+#: Castellation (the stage fingerprint carries ``surfaceRelations``), and the
+#: Gmsh job carries the interface pairs and lowers the periodic relations into
+#: its periodic section. Each locks under that consumer; on Gmsh the Periodic
+#: step first, as the Periodic page's own pairs do, else the geometry step
+#: (as the regions fall back to it when the volume page was left alone).
 _ITEM_LOCKS = {
     'snappy': {
         'roots': {'geometry': ('snappy.domain_regions',),
-                  'region': ('snappy.domain_regions',)},
+                  'region': ('snappy.domain_regions',),
+                  'surfaceRelations': ('snappy.castellation',),
+                  'interfacePairs': ('snappy.castellation',)},
         'leaves': {'geometry': {'name': (),
                                 'castellationGroup': ('snappy.castellation',),
                                 'layerGroup': ('snappy.layers',),
@@ -175,7 +186,11 @@ _ITEM_LOCKS = {
     },
     'gmsh': {
         'roots': {'geometry': ('gmsh.describe_geometry',),
-                  'region': ('gmsh.volume_controls', 'gmsh.describe_geometry')},
+                  'region': ('gmsh.volume_controls', 'gmsh.describe_geometry'),
+                  'surfaceRelations': ('gmsh.periodic',
+                                       'gmsh.describe_geometry'),
+                  'interfacePairs': ('gmsh.periodic',
+                                     'gmsh.describe_geometry')},
         'leaves': {'geometry': {'name': ()}},
     },
 }
@@ -595,7 +610,7 @@ def _source(source: CommandSource) -> Source:
         CommandSource.GUI: Source.GUI,
         CommandSource.REST: Source.API,
         CommandSource.CLI: Source.CLI,
-        CommandSource.AUTOMATION: Source.AGENT,
+        CommandSource.AUTOMATION: Source.AUTOMATION,
         CommandSource.SYSTEM: Source.SYSTEM,
     }[source]
 
@@ -618,6 +633,31 @@ def _stamp_change_set(session, before: int, value) -> None:
     payload = getattr(value, 'payload', None)
     if added and isinstance(payload, dict) and not payload.get('change_set_id'):
         payload['change_set_id'] = added[-1]['change_set_id']
+
+
+#: Packages that may extend the facade when they are installed beside the app
+#: (DP-6579). A FoamMesh build ships none of them: each is looked for by name
+#: and used only when it can be imported, and it must offer
+#: ``install(facade)``. What an extension may add is limited to the seams the
+#: facade publishes: ``command_guards``, ``change_listeners``,
+#: ``route_mounts``, its own operations and an entry in ``extensions``.
+OPTIONAL_EXTENSIONS = ('foammesh.core.automation.facade_extension',)
+
+
+def optional_installers() -> tuple[Callable, ...]:
+    """The ``install`` of every optional extension that is present."""
+    import importlib
+    found = []
+    for name in OPTIONAL_EXTENSIONS:
+        try:
+            module = importlib.import_module(name)
+        except ModuleNotFoundError as error:
+            # Absent is fine; a present extension that fails to import is not.
+            if error.name and (name == error.name or name.startswith(error.name + '.')):
+                continue
+            raise
+        found.append(module.install)
+    return tuple(found)
 
 
 class FoamMeshFacade:
@@ -658,12 +698,28 @@ class FoamMeshFacade:
     def bypasses_queue(self, operation: str) -> bool:
         return self.operation_kind(operation) is OperationKind.QUERY
 
+    #: DP-6579. Empty unless an optional extension is installed (``__init__``
+    #: gives each facade its own lists).
+    extensions: Mapping[str, object] = MappingProxyType({})
+    command_guards: Sequence[Callable] = ()
+    change_listeners: Sequence[Callable] = ()
+    route_mounts: Sequence[Callable] = ()
+
     def __init__(self, *, application_session: ApplicationSession | None = None,
-                 capabilities=None):
+                 capabilities=None, extensions=None):
         self.application = application_session or ApplicationSession()
         self._cases: dict[str, CaseSession] = {}
         self._operations: dict[str, Callable] = {}
-        self.plans = PlanStore()
+        # DP-6579. The seams an optional extension plugs into (see
+        # ``OPTIONAL_EXTENSIONS``). A guard is ``guard(session, command)`` and
+        # may refuse a case command by raising; a listener is
+        # ``listener(session, command, result)`` after a case command
+        # succeeds; a route mount is ``mount(app, routes)``, called by the
+        # local API while it builds its routes.
+        self.extensions: dict[str, object] = {}
+        self.command_guards: list[Callable] = []
+        self.change_listeners: list[Callable] = []
+        self.route_mounts: list[Callable] = []
         self.slice_operations = VerticalSliceOperations()
         self.domain = DomainOperations(capabilities=capabilities)
         self.presentation_ops = PresentationOperations()
@@ -681,7 +737,6 @@ class FoamMeshFacade:
         self.register('configuration.commit_working_copy', self._commit_working_copy)
         self.register('history.undo', self._undo)
         self.register('history.redo', self._redo)
-        self.register('history.revert_plan', self._revert_plan)
         self.register('history.revert_change_set', self._revert_change_set)
         self.register('artifact.report.generate', self.slice_operations.generate_report)
         self.register('job.test.start', self.slice_operations.start_job)
@@ -695,6 +750,10 @@ class FoamMeshFacade:
         self.register('geometry.edit', self._make_collection_patch('geometry.items'))
         self.register('geometry.delete', self._make_collection_remove('geometry.items'))
         self.domain.register_all(self.register)
+        # ``extensions=None``: whatever optional extension is present;
+        # ``extensions=()``: none, as in a build that ships without them.
+        for install in (optional_installers() if extensions is None else extensions):
+            install(self)
 
     def hold_while_opening(self):
         """Hold the transport's case routes while a case is being opened.
@@ -942,24 +1001,6 @@ class FoamMeshFacade:
         """Close and detach a case (close_project)."""
         self.detach(case_id, save=save)
 
-    def validate_plan(self, case_id: str, commands: list[dict]) -> dict:
-        required = set()
-        for item in commands:
-            descriptor = self.operations.get(item.get('operation', ''))
-            if descriptor is not None:
-                required.update(descriptor.capabilities)
-        return self.plans.validate(
-            self.case(case_id), commands, field_paths=FIELD_STORAGE,
-            operation_registry=self.operations,
-            capability_digest=self._capability_digest(required)).public()
-
-    def _capability_digest(self, names) -> str:
-        import hashlib
-        import json
-        snapshot = self.describe_capabilities(sorted(names))['capabilities'] if names else []
-        return hashlib.sha256(json.dumps(
-            snapshot, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
-
     def describe_fields(self) -> dict:
         return {'fields': [descriptor.to_dict()
                            for descriptor in self.fields.descriptors()],
@@ -1010,51 +1051,6 @@ class FoamMeshFacade:
                     }},
             }},
         }
-
-    def confirm_plan(self, case_id: str, plan_id: str, digest: str, *,
-                     confirmed_by: str, ttl_seconds: int = 300) -> dict:
-        plan = self.plans.get(plan_id)
-        return self.plans.confirm(
-            self.case(case_id), plan_id, digest, confirmed_by=confirmed_by,
-            ttl_seconds=ttl_seconds,
-            capability_digest=self._capability_digest(plan.required_capabilities))
-
-    async def execute_plan(self, case_id: str, plan_id: str, token: str, *,
-                           actor_id: str = 'external-agent') -> dict:
-        session = self.case(case_id)
-        authorization = {'plan_id': plan_id, 'token': token}
-        pending = self.plans.get(plan_id)
-        plan = self.plans.authorize_command(
-            session, authorization,
-            capability_digest=self._capability_digest(pending.required_capabilities))
-        plan.state = PlanState.EXECUTING
-        session._emit('plan.executing', plan_id=plan_id)
-        results = []
-        transaction_id = None
-        try:
-            for index, item in enumerate(plan.commands):
-                command = Command(
-                    item['operation'], case_id, item.get('parameters') or {},
-                    Actor(actor_id, ActorKind.AGENT), CommandSource.AUTOMATION,
-                    expected_revision=session.authored_revision,
-                    idempotency_key=f'{plan_id}:{index}', authorization=authorization,
-                    correlation_id=plan_id)
-                result = (await self.execute(command)).to_dict()
-                transaction_id = result['payload'].get('transaction_id') or transaction_id
-                results.append(result)
-        except Exception:
-            plan.state = PlanState.FAILED
-            session._emit('plan.failed', plan_id=plan_id)
-            raise
-        self.plans.mark_succeeded(session, plan, transaction_id=transaction_id)
-        await session.flush_events()
-        return {'plan': plan.public(), 'results': results}
-
-    def plan(self, plan_id: str) -> dict:
-        return self.plans.get(plan_id).public()
-
-    def cancel_plan(self, case_id: str, plan_id: str) -> dict:
-        return self.plans.cancel(self.case(case_id), plan_id)
 
     def field(self, case_id: str, field_id: str) -> dict:
         """A field descriptor plus the case's current value (GET .../fields/{id})."""
@@ -1137,29 +1133,9 @@ class FoamMeshFacade:
 
     async def _execute_case(self, command: Command) -> OperationResult:
         session = self.case(command.case_id)
-        # §4.4/§6.5: every agent mutation must carry authorization from a
-        # confirmed plan. Reads are unrestricted; any state-changing operation
-        # (per the operation registry impact) requires a live authorized plan.
-        # ``history.*`` operations (undo/redo/revert) enforce their own §6.8
-        # authority and are handled inside their handler, not here.
-        from .confirmation import requires_authorization
-        if (command.actor.kind is ActorKind.AGENT
-                and not command.operation.startswith('history.')
-                and requires_authorization(self.operations, command.operation)):
-            if not command.authorization:
-                raise AuthorizationRequiredError('agent mutation requires a confirmed plan')
-            pending = self.plans.get((command.authorization or {}).get('plan_id', ''))
-            plan = self.plans.authorize_command(
-                session, command.authorization,
-                capability_digest=self._capability_digest(pending.required_capabilities))
-            if plan.state not in (PlanState.AUTHORIZED, PlanState.EXECUTING):
-                raise AuthorizationRequiredError('plan is not executable')
-            if not any(command.operation == item['operation']
-                       and command.parameters == (item.get('parameters') or {})
-                       for item in plan.commands):
-                raise AuthorizationRequiredError(
-                    'operation parameters are not in the authorized plan',
-                    details={'operation': command.operation})
+        # DP-6579. An optional extension may refuse a command before it runs.
+        for check in self.command_guards:
+            check(session, command)
         fingerprint = command.fingerprint()
         replay = session.get_idempotent(command.idempotency_key, fingerprint)
         if replay is not None:
@@ -1221,9 +1197,8 @@ class FoamMeshFacade:
                 with session.monitor.measure(
                         'owner_loop_slice',
                         context=f'{command.operation} (bookkeeping)'):
-                    if command.is_human_gui_command and value.changed_fields:
-                        self.plans.supersede_for_human_edit(
-                            session, actor_id=command.actor.id, command_id=command.command_id)
+                    for listener in self.change_listeners:
+                        listener(session, command, value)
                     session.remember_idempotent(command.idempotency_key, fingerprint, value)
                 await session.flush_events()
                 # Rebuild the immutable snapshot DTO off-loop while the
@@ -1269,9 +1244,8 @@ class FoamMeshFacade:
                     value.close()
                 raise RuntimeError(f'{command.operation} requires the async execute() path')
             _stamp_change_set(session, change_sets, value)
-            if command.is_human_gui_command and value.changed_fields:
-                self.plans.supersede_for_human_edit(
-                    session, actor_id=command.actor.id, command_id=command.command_id)
+            for listener in self.change_listeners:
+                listener(session, command, value)
             return value
         finally:
             session.clear_event_context()
@@ -2128,33 +2102,4 @@ class FoamMeshFacade:
         transactions = self._revert_latest(session, command, change_set_id)
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={'reverted_change_set': change_set_id,
-                                        'transaction_ids': [t.tx_id for t in transactions]})
-
-    def _revert_plan(self, session: CaseSession, command: Command) -> OperationResult:
-        """`revert_plan(plan_id)`: safe reversion of an executed agent plan."""
-        plan_id = command.parameters.get('plan_id')
-        if not isinstance(plan_id, str) or not plan_id:
-            raise ValidationFailedError('plan_id is required')
-        plan = self.plans.get(plan_id or '')
-        if plan.case_id != session.case_id:
-            raise ValidationFailedError('plan does not belong to this case')
-        if plan.state is not PlanState.SUCCEEDED:
-            raise UndoNotAllowedError('only a succeeded plan can be reverted', details={
-                'plan_id': plan_id, 'state': plan.state.value})
-        latest = session.latest_change_set()
-        if (plan.applied_revision != session.authored_revision
-                or latest is None
-                or latest.get('change_set_id') != plan_id):
-            raise PlanStaleError('plan is no longer the latest reversible change', details={
-                'plan_id': plan_id,
-                'plan_revision': plan.applied_revision,
-                'current_revision': session.authored_revision,
-            })
-        transactions = self._revert_latest(session, command, plan_id)
-        self.plans.mark_reverted(
-            session, plan,
-            transaction_id=transactions[0].tx_id if transactions else None)
-        return OperationResult('accepted', command.operation, session.revisions,
-                               payload={'reverted': bool(transactions),
-                                        'reverted_plan': plan_id,
                                         'transaction_ids': [t.tx_id for t in transactions]})

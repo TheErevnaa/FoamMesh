@@ -895,6 +895,13 @@ class SnappyMeshingEngine:
         self.prepare_stage_input_mesh(case, definition.stage)
         if definition.snappy_flags is not None:
             castellation, snap, layers = definition.snappy_flags
+            # DP-6542. The all-in-one stage (``snappyHexMesh``) carries the
+            # Layers phase with the others; while the user has skipped Layers
+            # it grows none, as Run to end does (DP-591), so the SKIPPED
+            # ``snappy.layers`` never stands over a layered mesh. Running the
+            # Layers stage itself is the user asking for it, and still grows.
+            if layers and (castellation or snap) and self.layers_skipped(case):
+                layers = False
             builder.regenerate_stage(
                 case, definition.stage,
                 castellation=castellation, snap=snap, layers=layers)

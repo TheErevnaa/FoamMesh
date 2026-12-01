@@ -548,10 +548,15 @@ def seed_point(prepared_geometry):
     """The fluid seed the prepared revision recorded, in metres, or ``None``.
 
     Plan 30 WP-06a/b. The runner reads ``seedPoint`` to decide which shell of
-    a tessellated import is the domain; the seed itself has been recorded on
-    every prepared revision all along (from the region point the user placed,
-    or from the import's own fluid-seed diagnosis) and simply never reached
-    the job, so the runner fell back to alternating roles by nesting depth.
+    a tessellated import is the domain.
+
+    DP-6540. This is the *fallback* only (:func:`current_seed_point` reads
+    the Region page first). The revision's seed is frozen when it is
+    prepared: the automatic preparation records the first region's point,
+    the window's Prepare records none, and a region added or moved later
+    never reaches it until the geometry itself changes. So it is not "the
+    user's point"; it is what the revision saw, or the import's own
+    fluid-seed diagnosis.
     """
     manifest = prepared_manifest(prepared_geometry)
     values = manifest.get('fluid_seed')
@@ -562,6 +567,69 @@ def seed_point(prepared_geometry):
     except (TypeError, ValueError):
         return None
     return seed if len(seed) == 3 else None
+
+
+#: DP-6540. ``build_job``'s default: write the prepared revision's seed.
+PREPARED_SEED = object()
+
+
+def current_seed_point(db, prepared_geometry, *, farfield: bool = False):
+    """The job's ``seedPoint``: the Region page's point as it is now.
+
+    DP-6540. snappy reads every current region point each time it writes
+    its dictionary (``CaseBuilder._fluid_seeds``); the Gmsh job read the
+    seed frozen on the prepared revision, so after moving the region onto an
+    inner shell snappy followed and Gmsh meshed the old (or the
+    depth-alternation) shell. The runner takes one seed, the point whose
+    innermost enclosing shell is meshed as fluid, so the rule is the one
+    snappy applies to a single region: the first fluid region in Region page
+    order (a row with no type is a fluid), else the first region. With no
+    readable region the prepared revision's seed is the fallback.
+
+    With a generated farfield (``farfield``) there is no seed (``None``,
+    nesting decides). The seed is matched against the *imported* shells
+    (``shell_topology.apply_roles``), and the farfield is not one of them:
+    on CAD it is cut after the import and the seed is not read at all, and
+    on a tessellated import the runner builds none. The region point of an
+    external flow is outside the body, so it would name no shell and the
+    runner would refuse the run ("outside every shell"); the prepared seed
+    is no better, as the automatic preparation records the same point.
+    """
+    if farfield:
+        return None
+    getter = getattr(db, 'getElements', None)
+    regions = {}
+    if getter is not None:
+        try:
+            regions = dict(getter('region') or {})
+        except Exception:  # noqa: BLE001 - a case without the list
+            regions = {}
+
+    def order(key):
+        text = str(key)
+        return (0, int(text), '') if text.isdigit() else (1, 0, text)
+
+    readable = []
+    for key in sorted(regions, key=order):
+        region = regions[key]
+        try:
+            point = [float(value) for value in region.vector('point')]
+        except Exception:  # noqa: BLE001 - an unreadable point seeds nothing
+            continue
+        if len(point) != 3:
+            continue
+        try:
+            kind = region.value('type')
+        except Exception:  # noqa: BLE001 - a row without a type is a fluid
+            kind = None
+        kind = str(getattr(kind, 'value', kind) or 'fluid').lower()
+        readable.append((kind, point))
+    for kind, point in readable:
+        if kind == 'fluid':
+            return point
+    if readable:
+        return readable[0][1]
+    return seed_point(prepared_geometry)
 
 
 def typed_solid_regions(db) -> set:
@@ -1180,8 +1248,14 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
               prepared_geometry=None, run_id: str = '',
               profile=None, surface_output=None,
               region_names: dict | None = None, solid_regions=(),
-              interface_pairs=(), execution: dict | None = None) -> dict:
+              interface_pairs=(), execution: dict | None = None,
+              seed=PREPARED_SEED) -> dict:
     """Assemble the immutable job the runner consumes.
+
+    DP-6540. ``seed`` is the job's ``seedPoint`` as the callers read it off
+    the live Region page (:func:`current_seed_point`); ``None`` writes no
+    seed (the runner then infers the roles from nesting). Left out, the
+    prepared revision's recorded seed is written, as before.
 
     Paths are written in the runtime's own namespace when a WSL profile is
     given, so the runner never has to translate anything itself.
@@ -1237,7 +1311,9 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
         # WP-06a's shell topology, wired: the seed decides which shell is the
         # domain and a declared role overrides what nesting would infer.
         # Absent means "infer", which is what every job carried until now.
-        'seedPoint': seed_point(prepared_geometry),
+        'seedPoint': (seed_point(prepared_geometry)
+                      if seed is PREPARED_SEED
+                      else (list(seed) if seed is not None else None)),
         'shellRoles': shell_roles(prepared_geometry, solid_regions),
         # DP-548. Every enabled interface pair the user authored, so the
         # result can say what became of each one.
@@ -1388,6 +1464,11 @@ def check_job(db, intent, prepared_geometry, geometry,
         intent.layers.patch_mode)
     if refusal:
         raise ExecutionError(refusal)
+    refusal = generated_farfield_refusal(
+        getattr(getattr(intent, 'farfield', None), 'enabled', False),
+        getattr(getattr(intent, 'farfield', None), 'shape', 'box'), geometry)
+    if refusal:
+        raise ExecutionError(refusal)
     # Plan 42 SG22 Q2. A pair was authored before the engine was chosen with
     # an intent; if Gmsh cannot honour it, the run is refused here with the
     # reason rather than meshed as the other coupling.
@@ -1530,7 +1611,10 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
         region_names=region_display_names(db),
         solid_regions=typed_solid_regions(db),
         interface_pairs=job_interface_pairs(db, intent),
-        execution=_execution_record(db, intent.parallel.threads))
+        execution=_execution_record(db, intent.parallel.threads),
+        # DP-6540. The region point as it is now, not as it was prepared.
+        seed=current_seed_point(db, prepared_geometry,
+                                farfield=intent.farfield.enabled))
     # Plan 48 GM5 (DP-4165). What the window's Geometry builder made, so a
     # batch run rebuilds it on the runner's `geometry` stage.
     steps = geometry_build_steps(case_path)
@@ -1625,7 +1709,10 @@ def session_job(db, bbox, case_path, *, prepared_geometry=None,
         region_names=region_display_names(db),
         solid_regions=typed_solid_regions(db),
         interface_pairs=job_interface_pairs(db, intent),
-        execution=_execution_record(db, intent.parallel.threads))
+        execution=_execution_record(db, intent.parallel.threads),
+        # DP-6540. The region point as it is now, not as it was prepared.
+        seed=current_seed_point(db, prepared_geometry,
+                                farfield=intent.farfield.enabled))
     return with_build_roles(job, case_path)
 
 
@@ -2177,6 +2264,35 @@ def sources_are_tessellated(paths) -> bool:
     """True when the job's sources are surface meshes, as the runner reads it."""
     names = [str(item).lower() for item in paths or ()]
     return any(name.endswith(TESSELLATED_SUFFIXES) for name in names)
+
+
+def generated_farfield_refusal(enabled, shape, geometry) -> str:
+    """Why a generated farfield cannot be built for these sources, or ``''``.
+
+    DP-6578. The farfield is cut out of the imported solids by the CAD
+    kernel, and a surface mesh (STL, OBJ, PLY) has no solid to cut. The
+    runner then built no farfield, said so in a warning, and meshed the
+    inside of the body as the fluid -- the wrong domain for the external
+    flow the farfield was ticked for. ``mesh.engine.select`` already refused
+    choosing Gmsh for such a case (SG22b), but not the other orders: Gmsh
+    chosen first and the farfield ticked, or the surface imported, after.
+    The run refuses it here, before WSL starts, on the same rule and in the
+    same words (``farfield_spec.support``, decision D5).
+    """
+    if not enabled or not sources_are_tessellated(geometry):
+        return ''
+    from foammesh.core.mesh import farfield_spec
+
+    spec = farfield_spec.FarfieldSpec.from_values(
+        {'enabled': True, 'shape': str(shape or 'box')})
+    answer = farfield_spec.support(spec, 'gmsh', farfield_spec.TESSELLATED)
+    if answer.supported:
+        return ''
+    reason = answer.reason
+    return (f'{reason[:1].upper()}{reason[1:]}. The run is refused rather '
+            'than meshing the inside of the body instead of the flow around '
+            'it: switch the farfield off on Geometry, or choose '
+            'snappyHexMesh, which takes either.')
 
 
 def importer_option_rows(intent: dict, *, tessellated: bool = False

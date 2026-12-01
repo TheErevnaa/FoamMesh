@@ -19,7 +19,7 @@ Command line::
 
 ``--api-discovery`` and ``--api-allow-root`` mean nothing without
 ``--api-attach``. With no ``--api-discovery`` the file is
-``~/.foammesh/local-api.json``. A file left behind by a process that died
+``~/.FoamMesh/local-api.json``. A file left behind by a process that died
 names that process's pid and a token nobody serves any more, and the next
 start overwrites it.
 """

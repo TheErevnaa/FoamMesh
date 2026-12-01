@@ -54,14 +54,27 @@ FORMATS = (
     Format('.igs', 'IGES', 'cad', 'carries its unit'),
     Format('.brep', 'Open CASCADE BREP', 'cad',
            'carries no unit: the scale factor is the only handle'),
+    # DP-6550. Gmsh 4.15.2 takes ``.brp`` and ``.rle`` as BREP too
+    # (``OpenFile.cpp`` MergeFile: ``.brep``, ``.rle``, ``.brp`` all go to
+    # ``readOCCBREP``; its file dialog lists ``*.{brep,rle,brp}``). The
+    # session reads them with ``importShapes(format='brep')``. From the Gmsh
+    # source, not measured on the installed build.
+    Format('.brp', 'Open CASCADE BREP', 'cad',
+           'read as .brep; carries no unit: the scale factor is the only '
+           'handle'),
+    Format('.rle', 'Open CASCADE BREP', 'cad',
+           'read as .brep; carries no unit: the scale factor is the only '
+           'handle'),
     Format('.xao', 'XAO', 'cad', 'keeps its groups as physical groups'),
     Format('.stl', 'STL', 'tessellation'),
     Format('.obj', 'Wavefront OBJ', 'tessellation'),
     Format('.ply', 'PLY', 'tessellation'),
     Format('.ply2', 'PLY2', 'tessellation'),
     Format('.off', 'OFF', 'tessellation'),
+    # DP-6550: Gmsh's own reader takes every MSH version (Plan 48 GM10
+    # tested the MSH 1 and 3 reads), not only 2.2 and 4.x.
     Format('.msh', 'Gmsh mesh (any version)', 'mesh',
-           'versions 2.2, 4.0 and 4.1; keeps physical groups'),
+           'versions 1, 2.2, 3, 4.0 and 4.1; keeps physical groups'),
     Format('.med', 'MED', 'mesh', 'keeps its groups'),
     Format('.cgns', 'CGNS', 'mesh', 'keeps its zones as groups'),
     Format('.unv', 'I-DEAS UNV', 'mesh'),

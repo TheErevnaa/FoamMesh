@@ -400,7 +400,9 @@ class ChildControlPanel(QGroupBox):
         self._floor_numeric_columns()
         # DP-559. Re-fit the headings whenever the width they share changes.
         self.table.viewport().installEventFilter(self)
-        self.table.itemSelectionChanged.connect(self._load_selected)
+        # DP-6575. Not `_load_selected` itself: a row clicked, or a refresh
+        # re-selecting, under an open editor must not load into its form.
+        self.table.itemSelectionChanged.connect(self._selectionChanged)
         # DP-1193. Delete / Backspace on the table is the Remove button.
         self.table.installEventFilter(self)
         layout.addWidget(self.table)
@@ -791,13 +793,15 @@ class ChildControlPanel(QGroupBox):
 
     def _inlineFinished(self, result) -> None:
         accepted = self._inlineAccepted
+        target = self.editTarget()
         self._closeInline()
         if result == QDialog.DialogCode.Accepted and accepted is not None:
-            accepted()
+            self._finishEdit(target, accepted)
 
     def _closeInline(self) -> None:
         dialog, self._inlineDialog = self._inlineDialog, None
         self._inlineAccepted = None
+        self._editTarget = None                           # DP-6575
         if dialog is not None:
             try:
                 dialog.finished.disconnect(self._inlineFinished)
@@ -886,6 +890,7 @@ class ChildControlPanel(QGroupBox):
         # otherwise still be showing rotation rows over a coincident one.
         dialog.applyRelevance()
         self.refreshScopeChips()
+        self._openingTarget = ('add', None)               # DP-6575
         self._run_editor(dialog, self.add_child)
 
     def refreshScopeChips(self) -> None:
@@ -905,7 +910,8 @@ class ChildControlPanel(QGroupBox):
         return descriptor.default
 
     def open_edit_dialog(self, *_args) -> None:
-        if self.selected_key() is None:
+        key = self.selected_key()
+        if key is None:
             return
         self.clearNotice()
         self.refreshChoices()
@@ -913,7 +919,57 @@ class ChildControlPanel(QGroupBox):
         dialog = self.editor_dialog()
         dialog.applyRelevance()
         self.refreshScopeChips()
+        self._openingTarget = ('edit', key)               # DP-6575
         self._run_editor(dialog, self.apply_selected)
+
+    # -- DP-6575: the open editor keeps its row ------------------------------ #
+
+    def editTarget(self):
+        """What the open editor writes: ``('add', None)``, ``('edit', key)``,
+        or ``None`` with no editor of this panel's own open.
+
+        DP-6575. A refresh (any applied transaction re-reads the page) and a
+        click on another row used to load that row's stored values into the
+        open form, so OK created a duplicate of the stored row, or wrote the
+        typed edit over the row clicked, or the typed edit reverted.
+        """
+        return getattr(self, '_editTarget', None)
+
+    def _selectionChanged(self) -> None:
+        """A row selected: load it, unless an editor is open (DP-6575)."""
+        if self.editTarget() is not None:
+            return
+        self._load_selected()
+
+    def _finishEdit(self, target, accepted) -> None:
+        """Run *accepted* (OK) for the row the editor was opened on."""
+        self._finishingTarget = target
+        try:
+            accepted()
+        finally:
+            self._finishingTarget = None
+
+    def _editedKey(self):
+        """The row an Edit's OK writes: the one the editor opened on (not the
+        row selected now), else the selection (a headless commit)."""
+        target = getattr(self, '_finishingTarget', None) or self.editTarget()
+        if target is not None and target[0] == 'edit':
+            return target[1]
+        return self.selected_key()
+
+    def _rowKeys(self) -> list:
+        return [row.get('__key__', index)
+                for index, row in enumerate(self._rows)]
+
+    def _editedRowGone(self) -> bool:
+        target = getattr(self, '_finishingTarget', None) or self.editTarget()
+        return (target is not None and target[0] == 'edit'
+                and target[1] not in self._rowKeys())
+
+    def _sayEditedRowGone(self) -> None:
+        self._tell(self.tr('Row removed'), self.tr(
+            'The row this form edits was removed elsewhere; OK does not '
+            'write it. Cancel, or Add it again.'))
 
     def _run_editor(self, dialog, accepted) -> None:
         """Show the editor, and call *accepted* if it closes on OK.
@@ -926,13 +982,28 @@ class ChildControlPanel(QGroupBox):
         while `exec()` runs. Such a panel overrides this to show the same
         dialog without blocking and to call *accepted* when OK is pressed.
         """
+        # DP-6575. What this editor writes, fixed while it is open: an Add, or
+        # the row it was opened on. A form reopened from its own OK (a refused
+        # value, Plan 41 GN18) keeps the row it was finishing.
+        target = (getattr(self, '_openingTarget', None)
+                  or getattr(self, '_finishingTarget', None)
+                  or ('edit', self.selected_key()))
+        self._openingTarget = None
         if self._inline:
             self._run_inline(dialog, accepted)
+            self._editTarget = target
             return
+        self._editTarget = target
+
+        def finished(result) -> None:
+            if self._editTarget is target:
+                self._editTarget = None
+            if result == QDialog.DialogCode.Accepted:
+                self._finishEdit(target, accepted)
+
         # Plan 50 IP19 (DP-6360). Still modal, but opened without a nested
         # event loop: *accepted* runs when the dialog closes on OK.
-        openDialog(dialog, lambda result: accepted()
-                   if result == QDialog.DialogCode.Accepted else None)
+        openDialog(dialog, finished)
 
     # -- data -------------------------------------------------------------- #
 
@@ -989,6 +1060,10 @@ class ChildControlPanel(QGroupBox):
             self.table.selectRow(keys.index(selected))
         elif self._rows and not self.table.selectedItems():
             self.table.selectRow(0)
+        # DP-6575. The re-selection above does not reach an open form
+        # (`_selectionChanged`); a row it edits that is gone is said.
+        if self._inline and self._editedRowGone():
+            self._sayEditedRowGone()
 
     def _scope_fields(self) -> tuple:
         return tuple(key for key in self._descriptors
@@ -1433,8 +1508,12 @@ class ChildControlPanel(QGroupBox):
                 f'{self.collection_id}.create', {'fields': values}))
 
     def apply_selected(self) -> None:
-        key = self.selected_key()
+        # DP-6575. The row the editor was opened on, not the one selected now.
+        key = self._editedKey()
         if key is None:
+            return
+        if self._editedRowGone():
+            self._sayEditedRowGone()
             return
         if self._refuseWhileLocked():
             return

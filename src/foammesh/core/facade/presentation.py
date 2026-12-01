@@ -61,6 +61,23 @@ WORST_MODES = ('range', 'count', 'limit')
 #: operation catalogue (operations.py lists a presentation op with only its
 #: name until it reads this; see requests/pa1.md).
 PRESENTATION_SUMMARIES = {
+    # DP-6553. The toolbar's Origin axes button (it starts unchecked).
+    'presentation.view.origin_axes': (
+        'The toolbar Origin axes button: visible true or false shows or hides '
+        'the axes at the origin; send nothing to flip it. Answers axis, as '
+        'overlays.axis of the snapshot reads it back from the button.'),
+    # DP-6554. Align is the toolbar's snap, not a preset.
+    'presentation.view.align_axis': (
+        "The toolbar Align: with no axis, snap the view to the nearest "
+        'principal axis and up vector, as the button does (aligned_axis is '
+        'null); axis x, y, z, -x, -y, -z or iso turns to that preset '
+        'instead.'),
+    # DP-6555. What the snapshot reads back from the window.
+    'presentation.measurement': (
+        'The Measure tool: start and end [x, y, z] measure between two '
+        'points, nothing clears it. Answers distance in scene metres with '
+        'unit m, and display {value, unit, text}: the length as the readout '
+        'shows it in the display unit.'),
     'presentation.preview_notice': (
         'The viewport preview notice (the line saying the picture is not the '
         'whole mesh): send nothing to read it (shown, text, patches, actions); '
@@ -175,8 +192,10 @@ class PresentationState:
     roll_degrees: float = 0.0
     rotation_center: tuple[float, float, float] | None = None
     fit_requested: int = 0
+    #: DP-6553. ``axis`` is the toolbar's Origin axes button, which starts
+    #: unchecked; the window's refresh reads all three back.
     overlays: dict = field(default_factory=lambda: {
-        'axis': True, 'cube_axis': False, 'ruler': False})
+        'axis': False, 'cube_axis': False, 'ruler': False})
     selection: tuple[str, ...] = ()
     visibility: dict = field(default_factory=dict)
     colors: dict = field(default_factory=dict)
@@ -243,6 +262,8 @@ class PresentationOperations:
             'presentation.view.fit': self._fit,
             'presentation.view.axis': self._axis,
             'presentation.view.cube_axis': self._toggle('cube_axis'),
+            # DP-6553. The Origin axes button (overlays['axis']).
+            'presentation.view.origin_axes': self._toggle('axis'),
             'presentation.view.ruler': self._toggle('ruler'),
             'presentation.view.perspective': self._perspective,
             'presentation.view.align_axis': self._align_axis,
@@ -320,7 +341,12 @@ class PresentationOperations:
 
     @staticmethod
     def _align_axis(state: PresentationState, parameters: dict) -> dict:
-        axis = parameters.get('axis', 'x')
+        # DP-6554. With no axis this is the toolbar's Align: the window snaps
+        # the view to the nearest principal axis (``aligned_axis`` None); an
+        # axis given turns to that preset, as before.
+        axis = parameters.get('axis')
+        if axis is None:
+            return {'aligned_axis': None}
         if axis not in STANDARD_AXES:
             raise ValidationFailedError('unknown camera axis', details={'axis': axis})
         state.camera_axis = axis
@@ -449,7 +475,10 @@ class PresentationOperations:
             if not (isinstance(point, (list, tuple)) and len(point) == 3):
                 raise ValidationFailedError('measurement start/end must be [x, y, z]')
         distance = sum((float(a) - float(b)) ** 2 for a, b in zip(start, end)) ** 0.5
-        state.measurement = {'start': list(start), 'end': list(end), 'distance': distance}
+        # DP-6555. The distance is in scene metres, and says so; the window
+        # adds the display unit's figure when it reads the measure back.
+        state.measurement = {'start': list(start), 'end': list(end),
+                             'distance': distance, 'unit': 'm'}
         return {'measurement': state.measurement}
 
     # -- DP-2750..2761: the rest of the viewport ---------------------------- #

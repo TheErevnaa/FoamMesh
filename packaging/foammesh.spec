@@ -214,8 +214,8 @@ if sys.platform == 'darwin':
         info_plist={
             'CFBundleDisplayName': 'FoamMesh',
             'CFBundleName': 'FoamMesh',
-            'CFBundleShortVersionString': '1.1.9',
-            'CFBundleVersion': '1.1.9',
+            'CFBundleShortVersionString': '1.1.10',
+            'CFBundleVersion': '1.1.10',
             'NSHighResolutionCapable': True,
         },
     )

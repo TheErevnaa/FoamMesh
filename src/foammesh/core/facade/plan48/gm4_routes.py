@@ -94,7 +94,10 @@ OPERATIONS = (
                                'check_mesh': {'type': 'boolean'}}},
         summary='Write the open Gmsh session mesh in a format, as the Export '
                 'page does: the options as given, a chosen conversion, the '
-                'result read back.'),
+                'result read back. Passes the surface-intent check and the '
+                'export authorisation first. OpenFOAM cases and SU2 files are '
+                'refused here: case.export.authored and case.export.su2 write '
+                'them.'),
 )
 
 
@@ -133,12 +136,36 @@ def _controller(session):
     return controller_for_case_session(session)
 
 
+def _overrides_text(session) -> str:
+    controller = _controller(session)
+    return controller._overrides() if controller._overrides else ''
+
+
 def _stored_options(session) -> dict:
+    """The project's own stored options (what lock/unlock writes back)."""
     from foammesh.core.gmsh import option_catalogue as catalogue
     try:
-        controller = _controller(session)
-        text = controller._overrides() if controller._overrides else ''
-        return catalogue.overrides_from_text(text)
+        return catalogue.overrides_from_text(_overrides_text(session))
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+def startup_options() -> dict:
+    """DP-6546. The start-up defaults (``{}`` when they cannot be read)."""
+    from foammesh.core.gmsh import option_catalogue as catalogue
+    try:
+        return catalogue.startup_defaults()
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+def _effective_options(session) -> dict:
+    """DP-6546. The options the mesh was made with: the project's over the
+    start-up defaults, as ``session_generate.stored_overrides`` gives the
+    run. A start-up ``Geometry.OCCTargetUnit`` scales the written file."""
+    from foammesh.core.gmsh import session_generate
+    try:
+        return session_generate.stored_overrides(_overrides_text(session))
     except Exception:                                        # noqa: BLE001
         return {}
 
@@ -240,15 +267,21 @@ def _unit_pins(session, command) -> OperationResult:
     writers = _writers()
     params = command.parameters
     stored = _stored_options(session)
+    startup = startup_options()
+    # DP-6546. A pin the start-up defaults set reads as theirs, and
+    # unlocking keeps the value shown (not FoamMesh's own).
+    rows = writers.unit_pin_rows(stored, startup)
     payload = {
-        'rows': writers.unit_pin_rows(stored),
-        'metres_per_unit': writers.metres_per_unit(stored),
+        'rows': rows,
+        'metres_per_unit': writers.metres_per_unit(stored, startup),
         'field': catalogue.OVERRIDES_FIELD,
     }
+    unit, scaling = params.get('unit'), params.get('scaling')
     try:
         unlocked = writers.with_unit_pins(
-            stored, unlock=True, unit=params.get('unit'),
-            scaling=params.get('scaling'))
+            stored, unlock=True,
+            unit=rows[0]['value'] if unit is None else unit,
+            scaling=rows[1]['value'] if scaling is None else scaling)
     except catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from error
     payload['unlock_patch'] = {
@@ -271,15 +304,79 @@ def _publisher_copy(session, command) -> OperationResult:
     })
 
 
+#: DP-6559. The writers whose files a solver is handed with FoamMesh's own
+#: checks: an OpenFOAM case carries ``constant/foammesh_handoff.json`` and an
+#: SU2 file the SU2 marker checks, and both are judged for the target solver.
+#: They are written by the shared Export form (``case.export.authored``,
+#: ``case.export.su2``) and only there, so each format has one place it is
+#: written from; ``gmsh.export.write`` refuses them and says where.
+FORM_ONLY_WRITERS = {
+    'openfoam': ('case.export.authored', 'an OpenFOAM case'),
+    'su2': ('case.export.su2', 'an SU2 file'),
+}
+
+
+def form_only_refusal(writer_id: str) -> str:
+    """Why *writer_id* is not written here, or ``''`` (DP-6559)."""
+    found = FORM_ONLY_WRITERS.get(str(writer_id))
+    if found is None:
+        return ''
+    _operation, what = found
+    return (f'{what[0].upper()}{what[1:]} is written by the Export form above, '
+            f'from the accepted run, where the qualification, the surface '
+            f'intent check and the hand-off to the solver are made; this '
+            f'section writes the other formats.')
+
+
+_GATES = None
+
+
+def _gates():
+    """The facade's own export gates (Plan 23 section 8.6, Plan 49 SR7).
+
+    DP-6559. The same ``DomainOperations`` methods every ``case.export.*``
+    handler calls, so a Gmsh write is authorised and intent-checked exactly
+    as they are, not by a copy of the rules.
+    """
+    global _GATES
+    if _GATES is None:
+        from foammesh.core.facade.domain_operations import DomainOperations
+        _GATES = DomainOperations()
+    return _GATES
+
+
+def authorize_export(session, command, target: str | None = 'native') -> dict:
+    """DP-6559. The surface-intent gate, then the export authorisation.
+
+    Called before anything is written. Returns the qualification stamp the
+    result carries. *target* is what the intent is judged for (``native``:
+    a file carrying the mesh's named groups and no solver coupling); ``None``
+    skips the intent gate, for a file that is not the case's mesh (a CVT
+    surface).
+    """
+    gates = _gates()
+    if target is not None:
+        gates._export_intent_gate(session, target)
+    return gates._require_export_authorization(session, command)
+
+
 async def _write(session, command) -> OperationResult:
     from foammesh.core.gmsh.export_service import ExportRefused, MeshExporter
     params = command.parameters
     writers = _writers()
     item = _writer(params['writer'])
+    refused = form_only_refusal(item.id)
+    if refused:
+        operation, _what = FORM_ONLY_WRITERS[item.id]
+        raise ValidationFailedError(refused, details={
+            'error': 'written_by_the_export_form', 'writer': item.id,
+            'operation': operation})
+    # DP-6559. Authorised and intent-checked before the destination exists.
+    qualification = authorize_export(session, command, 'native')
     controller = _controller(session)
     exporter = MeshExporter(
         lambda: controller.session,
-        overrides=lambda: _stored_options(session))
+        overrides=lambda: _effective_options(session))   # DP-6546
     options = dict(params.get('options') or {})
     convert = list(params.get('convert') or ())
     destination = str(Path(str(params['path'])).expanduser().resolve())
@@ -297,7 +394,12 @@ async def _write(session, command) -> OperationResult:
         raise PreconditionFailedError(str(error)) from error
     except writers.catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from error
-    return _result(session, command, outcome.to_dict())
+    payload = dict(outcome.to_dict())
+    if not payload.get('problems'):
+        from foammesh.core.facade.domain_operations import DomainOperations
+        DomainOperations._record_export_intent(session, 'native', destination)
+    payload['qualification'] = qualification
+    return _result(session, command, payload)
 
 
 def handlers() -> dict:

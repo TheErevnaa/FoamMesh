@@ -37,8 +37,8 @@ PANEL_TITLE = 'Remesh surface (CVT)'
 
 #: Said when Gmsh is the official wheel (it has no CVTRemesh).
 NO_BUILD = ("Remesh surface (CVT) needs FoamMesh's own Gmsh build, which has "
-            "Revoropt. Set it up from the Preparation page (\"Set up "
-            "FoamMesh's Gmsh\") and restart the Gmsh session.")
+            "Revoropt. Set it up from Settings > Set up FoamMesh's "
+            "Gmsh... and restart the Gmsh session.")
 
 
 class CvtRefusal(RuntimeError):

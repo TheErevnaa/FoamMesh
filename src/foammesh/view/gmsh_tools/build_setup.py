@@ -134,7 +134,10 @@ def run_dialog(window):
                 found = function()
                 if not found.get('message'):
                     found = status()
-            except ValueError as error:
+            except Exception as error:                # noqa: BLE001
+                # DP-6577: any failure (an OSError reading the profile or
+                # the bundle, not only a ValueError) must still answer, or
+                # the dialog stays on "Working..." with both buttons off.
                 found = {'state': 'failed', 'message': str(error)}
             bridge.said.emit(found)
         setup.setEnabled(False)

@@ -964,11 +964,6 @@ class GapRefinementMode(Enum):
     MIXED = 'mixed'
 
 
-class BufferLayerPointSmoothingMethod(Enum):
-    LAPLACIAN = 'laplacian'
-    GETME = 'geometricElementTransform'
-
-
 class MeshShrinker(Enum):
     # ``medialAxisMeshMover`` is the only class registered in the OpenFOAM 13
     # externalDisplacementMeshMover selection table, so it is the only value

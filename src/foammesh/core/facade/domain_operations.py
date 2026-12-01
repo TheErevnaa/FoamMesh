@@ -343,8 +343,22 @@ def _job_periodic_pairs(record) -> list:
     pairs = ((job.get('intent') or {}).get('periodic') or {}).get('pairs') or []
     names = job.get('surfaceNames') or {}
     scopes = job.get('scopeSurfaces') or {}
+    # DP-6547. ``scopeSurfaces`` indices count per source file while
+    # ``surfaceNames`` is keyed by global tag, so on a two-file case both
+    # sides of a pair were named after the first file. The runner names
+    # surfaces through the identity maps (``scopeEntities`` ->
+    # ``entityNames``), so the sides are named the same way; the index route
+    # is kept only for a job written without those maps.
+    identities = (job.get('scopeEntities') or {}).get('surfaces') or {}
+    entity_names = (job.get('entityNames') or {}).get('surfaces') or {}
 
     def solver_name(token):
+        if identities and entity_names:
+            for identity in identities.get(str(token)) or ():
+                label = entity_names.get(identity)
+                if label:
+                    return str(label)
+            return token
         indices = scopes.get(token) or []
         for index in indices:
             label = names.get(str(int(index) + 1))
@@ -1239,8 +1253,10 @@ class DomainOperations:
     })
 
     #: Plan 37 UF5. The exports whose provenance is recorded, so an unlock
-    #: can say which of them describe the mesh it discards.
+    #: can say which of them describe the mesh it discards. DP-6561:
+    #: ``case.export.authored`` is the Export page's OpenFOAM route.
     _PROVENANCE_EXPORTS = frozenset({
+        'case.export.authored',
         'case.export.native', 'case.export.vtk', 'case.export.cgns',
         'case.export.gmsh', 'case.export.su2', 'case.export.med',
         'case.export.unv', 'case.export.fluent',
@@ -1861,7 +1877,7 @@ class DomainOperations:
         data.setValue('mesh/targetSolver', TargetSolver(token))
         source_map = {
             'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
-            'automation': Source.AGENT, 'system': Source.SYSTEM,
+            'automation': Source.AUTOMATION, 'system': Source.SYSTEM,
         }
         transaction = session.state.commit(
             data, action='select target solver',
@@ -1982,7 +1998,7 @@ class DomainOperations:
         data.setValue(tolerance_source.PROJECT_TOLERANCE_KEY, str(value))
         source_map = {
             'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
-            'automation': Source.AGENT, 'system': Source.SYSTEM,
+            'automation': Source.AUTOMATION, 'system': Source.SYSTEM,
         }
         transaction = session.state.commit(
             data, action='set qualification tolerance',
@@ -6346,7 +6362,7 @@ runTimeModifiable true;
                 'engine switch requires retained-artifact confirmation',
                 details=preview.to_dict())
         source_map = {'gui': 'GUI', 'rest': 'API', 'cli': 'CLI',
-                      'automation': 'AGENT', 'system': 'SYSTEM'}
+                      'automation': 'AUTOMATION', 'system': 'SYSTEM'}
         from foammesh.core.project import Source
         _preview, transaction = service.apply(
             session.state, engine_id, probe=probe, retained_artifacts=retained,
@@ -6803,7 +6819,7 @@ runTimeModifiable true;
                                      *, target: str, reason: str):
         from foammesh.core.project import Source, Transaction
         source_map = {'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
-                      'automation': Source.AGENT, 'system': Source.SYSTEM}
+                      'automation': Source.AUTOMATION, 'system': Source.SYSTEM}
         tx = session.state.log.append(Transaction(
             action=command.operation, source=source_map[command.source.value],
             target=target, reason=reason))
@@ -7384,7 +7400,7 @@ runTimeModifiable true;
 
         source_map = {
             'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
-            'automation': Source.AGENT, 'system': Source.SYSTEM,
+            'automation': Source.AUTOMATION, 'system': Source.SYSTEM,
         }
         data = session.state.checkout()
         data.setValue('geometryPreparation/decision', decision)
@@ -9010,6 +9026,7 @@ runTimeModifiable true;
             raise ValidationFailedError(
                 f'geometry preparation failed: {error}') from error
         self._default_walls_group(session, prepared)
+        self._default_layers_group(session, prepared)
         if getattr(engine, 'dictionaries_carry_surface_intent', False):
             # Plan 49 (DP-6051). The surface intent is judged by the one
             # capability table before the case builder meets it, so its
@@ -9191,6 +9208,8 @@ runTimeModifiable true;
         token.check()
         feature_payload = None
         seed_warnings: list[str] = []
+        if definition.stage in {'layers', 'snappyHexMesh'}:
+            self._default_layers_group(session)
         if definition.stage in {'castellation', 'snappyHexMesh'}:
             self._default_walls_group(session)
             seed_warnings = await self._snappy_seed_gate(
@@ -11310,14 +11329,53 @@ runTimeModifiable true;
         DP-2856. The run writes one log of its own (``run.log`` in its run
         directory) with every stage's output, and answers with a job id --
         the run's id -- whose log the local API reads, as a Gmsh run does.
+
+        DP-6541. The run holds the case's cancel token, as a Gmsh Run to end
+        (DP-5743) and a snappy stage run (DP-6505) do: most of a run is spent
+        where no job is running (preparing the dictionaries, the seed gate,
+        the run directory, between two nodes), and a Cancel there answered
+        ``cancelled: 0`` while every stage still ran. The token is checked
+        after each preparation step and before each node, and honoured until
+        the finished mesh is published.
         """
+        from datetime import datetime, timezone
+
+        from foammesh.core.jobs import pipeline_cancel
         from foammesh.core.jobs.run_log import RunLog
+
         run_log = RunLog()
+        token = pipeline_cancel.start(session.case_path)
+        started = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
         try:
-            return await self._snappy_pipeline(session, command, run_log)
+            return await self._snappy_pipeline(session, command, run_log,
+                                               token)
+        except pipeline_cancel.PipelineCancelled:
+            return self._snappy_run_cancelled_early(session, command, run_log,
+                                                    started)
         finally:
+            pipeline_cancel.finish(token)
             # DP-6481. Closing waits for the queued lines to reach the disk.
             await asyncio.to_thread(run_log.close)
+
+    def _snappy_run_cancelled_early(self, session: CaseSession,
+                                    command: Command, run_log,
+                                    started_at: str) -> OperationResult:
+        """DP-6541. A Cancel that came before the run opened its record.
+
+        No node had run, so the case mesh is the one the case had; the
+        answer has the shape a cancelled node's has, so the window says
+        "cancelled" rather than "failed".
+        """
+        from foammesh.core.run_result import failure_payload
+
+        reason = 'the run was cancelled before it finished'
+        payload = {**self._snappy_run_job(None, run_log, started_at,
+                                          status='cancelled', error=reason),
+                   **failure_payload(task='snappy.castellation',
+                                     reason=reason, log=''),
+                   'details': '', 'cancelled': True}
+        return OperationResult('failed', command.operation, session.revisions,
+                               payload=payload)
 
     def _snappy_run_job(self, record, run_log, started_at: str, *,
                         status: str, returncode=None, error=None) -> dict:
@@ -11336,8 +11394,11 @@ runTimeModifiable true;
         return {'job_id': job_id, 'job': job}
 
     async def _snappy_pipeline(self, session: CaseSession, command: Command,
-                               run_log) -> OperationResult:
+                               run_log, token=None) -> OperationResult:
         session.require_writable()
+        if token is None:
+            from foammesh.core.jobs.pipeline_cancel import PipelineToken
+            token = PipelineToken(session.case_path)
         from foammesh.core.engine import resolve_engine
         from foammesh.core.execution import (
             ResourceMode, ResourcePolicy, ResourceRequest,
@@ -11346,6 +11407,7 @@ runTimeModifiable true;
         from foammesh.core.execution.resources import execution_record
         from foammesh.core.jobs import OperationSpec
         from foammesh.core.mesh import MeshLayout, MeshStateError, MeshStateStore
+        from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
         from foammesh.core.run_result import failure_payload
         for name in ('blockMeshDict', 'surfaceFeaturesDict',
                      'snappyHexMeshDict', 'controlDict'):
@@ -11358,6 +11420,7 @@ runTimeModifiable true;
         built_from = self._intent_digest_now(session)
         engine = resolve_engine(session.state.db)
         self._default_walls_group(session)
+        self._default_layers_group(session)
         try:
             manifest = engine.refresh_pipeline_config(
                 session.state.db, session.case_path)
@@ -11366,11 +11429,13 @@ runTimeModifiable true;
                 f'current Snappy dictionaries could not be generated: {error}'
             ) from error
         self._preflight_snappy_inputs(session, 'surfaceFeatures')
+        token.check()                                       # DP-6541
         # DP-851. The same seed gate the stage route asks, against the
         # blockMeshDict just rewritten above, before any node launches.
         had_region = self._has_region(session)
         seed_warnings = await self._snappy_seed_gate(
             session, allow_region_clash=self._allows_region_clash(command))
+        token.check()                                       # DP-6541
         # DP-2734. The gate adds a default fluid region to a case with none,
         # after the dictionaries above were written from the settings without
         # it; each stage then rewrote its dictionary from the settings with
@@ -11398,6 +11463,7 @@ runTimeModifiable true;
         # DP-1231. Nothing asked is Auto -- the WSL host's cores less one,
         # within its free RAM -- not one rank.
         await self._warm_meshing_host()
+        token.check()                                       # DP-6541
         try:
             auto_cpu, meshing_host = self._snappy_cpu(
                 session.case_path, configuration,
@@ -11436,6 +11502,7 @@ runTimeModifiable true;
                 ('decomposePar', 'reconstructPar', 'mpirun'))
         if hasattr(registry, 'utility'):
             await self._utilities_ready(required_utilities)
+            token.check()                                   # DP-6541
             capabilities = [
                 registry.utility(name) for name in required_utilities]
             missing = [
@@ -11501,6 +11568,7 @@ runTimeModifiable true;
         layers_skipped = bool(getattr(
             engine, 'layers_skipped', lambda _path: False)(session.case_path))
         await self._checkmesh_help_ready()
+        token.check()                                       # DP-6541
         # DP-1234. Every run is split into its stages, so each finished stage
         # is kept as it lands and a run stopped in Layers has lost Layers,
         # not the whole mesh. MEASURED in plans/evidence/plan23-wp7a-spike:
@@ -11559,6 +11627,7 @@ runTimeModifiable true;
             dag = resume_dag(dag, keeps_at[from_stage])
         else:
             self._clear_pipeline_resume(session.case_path)
+        token.check()                                       # DP-6541
         # Plan 30 F-15. Both engines leave the same record behind. Gmsh wrote
         # a run manifest for every run and snappy wrote none, so the Runs
         # surface could only ever show half a case's history -- which is why
@@ -11605,63 +11674,80 @@ runTimeModifiable true;
         keeps = self._pipeline_stage_keeps(dag.nodes)
         stage_snapshots = []
         for node in dag.nodes:
-            if node.node_id in getattr(engine, 'SPLIT_PHASES', ()):
-                # The three phases share a command line and differ only in the
-                # dictionary, so it has to be rewritten before each one.
-                engine.write_phase_dictionary(
-                    session.state.db, session.case_path, node.node_id)
-            utility, arguments = node.argv[0], node.argv[1:]
-            try:
-                launch = registry.command(utility, arguments, cwd=node.cwd)
-            except (FileNotFoundError, ValueError) as error:
-                raise CapabilityUnavailableError(
-                    unavailable_utility_text(
-                        utility, str(error), kind='pipeline utility'),
-                    details={'utility': utility,
-                             'reason': str(error)}) from error
-            # DP-1235. Every gather runs with the case root parked.
-            gathers = tuple(node.argv[:1]) == ('reconstructPar',)
-            parked = None
-            if gathers:
-                # DP-1441. A viewer read of the stage before is waited out.
-                async with self._readers_quiet(session):
-                    parked = self._park_root_for_gather(session.case_path)
-            run_log.write('==> {0}: {1}'.format(
-                node.node_id, ' '.join(str(part) for part in node.argv)))
-            try:
-                execution = await self._context(session).executor.execute(
-                    session, OperationSpec(
-                        operation=f'workflow.pipeline.{node.node_id}',
-                        argv=launch.argv, cwd=node.cwd,
-                        mutation=node.mutates_mesh,
-                        timeout=_stage_timeout(command.parameters,
-                                   MESHER_STAGE_TIMEOUT),
-                        max_output_bytes=10 * 1024 * 1024,
-                        recover_mesh=node.mutates_mesh,
-                        cleanup_argv=launch.cleanup_argv),
-                    on_line=on_line)
-            except BaseException:
+            # DP-6541. A Cancel that came between two nodes, or while the run
+            # directory was being made, stops the run before this node as one
+            # inside it would: what the run finished is kept, and it reports
+            # cancelled.
+            cancelled_here = token.cancelled
+            gather_problem = ''
+            if not cancelled_here:
+                if node.node_id in getattr(engine, 'SPLIT_PHASES', ()):
+                    # The three phases share a command line and differ only in the
+                    # dictionary, so it has to be rewritten before each one.
+                    engine.write_phase_dictionary(
+                        session.state.db, session.case_path, node.node_id)
+                utility, arguments = node.argv[0], node.argv[1:]
+                try:
+                    launch = registry.command(utility, arguments, cwd=node.cwd)
+                except (FileNotFoundError, ValueError) as error:
+                    raise CapabilityUnavailableError(
+                        unavailable_utility_text(
+                            utility, str(error), kind='pipeline utility'),
+                        details={'utility': utility,
+                                 'reason': str(error)}) from error
+                # DP-1235. Every gather runs with the case root parked.
+                gathers = tuple(node.argv[:1]) == ('reconstructPar',)
+                parked = None
                 if gathers:
-                    self._settle_gather(session.case_path, parked, False)
-                raise
-            gather_problem = (self._settle_gather(
-                session.case_path, parked, execution.succeeded)
-                if gathers else '')
-            executions.append(execution.to_payload())
-            limit_warning = await _cell_limit_warning(execution, session.state.db)
-            if limit_warning and limit_warning not in limit_warnings:
-                limit_warnings.append(limit_warning)
-            stage_job = executions[-1].get('job') or {}
-            run_log.write('<== {0}: {1} (job {2}, log {3})'.format(
-                node.node_id, stage_job.get('status'),
-                executions[-1].get('job_id'), stage_job.get('log_path')))
-            if node.node_id == 'checkMesh':
-                check_execution = execution
-            if (execution.succeeded
-                    and node.node_id in ('layers', 'snappyHexMesh')):
-                layers_payload = executions[-1]
-            if not execution.succeeded or gather_problem:
-                failure = execution.to_payload()
+                    # DP-1441. A viewer read of the stage before is waited out.
+                    async with self._readers_quiet(session):
+                        parked = self._park_root_for_gather(session.case_path)
+                run_log.write('==> {0}: {1}'.format(
+                    node.node_id, ' '.join(str(part) for part in node.argv)))
+                try:
+                    execution = await self._context(session).executor.execute(
+                        session, OperationSpec(
+                            operation=f'workflow.pipeline.{node.node_id}',
+                            argv=launch.argv, cwd=node.cwd,
+                            mutation=node.mutates_mesh,
+                            timeout=_stage_timeout(command.parameters,
+                                       MESHER_STAGE_TIMEOUT),
+                            max_output_bytes=10 * 1024 * 1024,
+                            recover_mesh=node.mutates_mesh,
+                            cleanup_argv=launch.cleanup_argv),
+                        on_line=on_line)
+                except BaseException:
+                    if gathers:
+                        self._settle_gather(session.case_path, parked, False)
+                    raise
+                gather_problem = (self._settle_gather(
+                    session.case_path, parked, execution.succeeded)
+                    if gathers else '')
+                executions.append(execution.to_payload())
+                limit_warning = await _cell_limit_warning(execution, session.state.db)
+                if limit_warning and limit_warning not in limit_warnings:
+                    limit_warnings.append(limit_warning)
+                stage_job = executions[-1].get('job') or {}
+                run_log.write('<== {0}: {1} (job {2}, log {3})'.format(
+                    node.node_id, stage_job.get('status'),
+                    executions[-1].get('job_id'), stage_job.get('log_path')))
+                if node.node_id == 'checkMesh':
+                    check_execution = execution
+                if (execution.succeeded
+                        and node.node_id in ('layers', 'snappyHexMesh')):
+                    layers_payload = executions[-1]
+                if (node is dag.nodes[-1] and execution.succeeded
+                        and not gather_problem):
+                    # DP-6541. The last node finished: from here the run
+                    # publishes the mesh, and a Cancel is answered
+                    # "committing" rather than half-honoured.
+                    try:
+                        token.commit()
+                    except PipelineCancelled:
+                        cancelled_here = True
+            if cancelled_here or not execution.succeeded or gather_problem:
+                failure = ({'job': {'status': 'cancelled'}} if cancelled_here
+                           else execution.to_payload())
                 job = failure.get('job') or {}
                 stopped = str(job.get('status') or '') == 'cancelled'
                 # DP-506. This read `error` and `log_path` off the execution
@@ -13656,6 +13742,49 @@ runTimeModifiable true;
                     else 'proposed: no surface refinement group was set'))
         return True
 
+    def _default_layers_group(self, session: CaseSession,
+                              prepared=None) -> bool:
+        """DP-6532. Make the case's default *Walls* layer group.
+
+        The snappy Layers page made it when it opened, so a case run over
+        the local API without opening it wrote an empty ``layers {}`` and
+        grew no layers. The rule is ``core/meshing/layers_default``; it is
+        made once (``addLayers/defaulted``), never over a group the person
+        made or removed, never while Layers is skipped (R185) and never
+        while it is locked. Returns whether anything was written.
+        """
+        from foammesh.core.engine import configured_engine_id, resolve_engine
+        from foammesh.core.meshing import layers_default
+        try:
+            if configured_engine_id(session.state.db) == 'unselected':
+                return False
+            engine = resolve_engine(session.state.db)
+            skipped = getattr(engine, 'layers_skipped', None)
+            if skipped is None or skipped(session.case_path):
+                return False
+            from .facade import _locked_tasks_of
+            locked = _locked_tasks_of(session)
+            if locked is not None and 'snappy.layers' in locked[2]:
+                return False
+            if prepared is None:
+                prepared = self._current_prepared(session)
+            plan = layers_default.plan_layers_group(
+                session.configuration(),
+                getattr(prepared, 'group_manifest', None))
+            if plan is None:
+                return False
+        except Exception:  # noqa: BLE001 - a default never blocks a run
+            return False
+        from foammesh.core.project import Source
+        data = session.state.checkout()
+        layers_default.apply_layers_group(data, plan)
+        session.state.commit(
+            data, action='default layer group', source=Source.SYSTEM,
+            target='addLayers/layers',
+            reason=('a layer group already exists' if not plan
+                    else 'proposed: no layer group was set'))
+        return True
+
     def _default_fluid_region(self, session: CaseSession) -> str | None:
         """UXA1 / U1: a footer-only snappy case gets a fluid region.
 
@@ -14596,7 +14725,7 @@ runTimeModifiable true;
         if done or created:
             source_map = {
                 'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
-                'automation': Source.AGENT, 'system': Source.SYSTEM}
+                'automation': Source.AUTOMATION, 'system': Source.SYSTEM}
             session.state.commit(
                 data, action='apply size field proposals',
                 source=source_map[command.source.value],

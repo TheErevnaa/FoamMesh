@@ -106,6 +106,26 @@ _VIEW_PRESETS = {
 }
 
 
+def _dot(a, b) -> float:
+    return sum(float(x) * float(y) for x, y in zip(a, b))
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _unitVector(v):
+    length = math.sqrt(_dot(v, v)) or 1.0
+    return tuple(float(x) / length for x in v)
+
+
+def _alongPlane(v, normal):
+    """``v`` with its part along ``normal`` (a unit vector) taken off."""
+    along = _dot(v, normal)
+    return tuple(float(x) - along * n for x, n in zip(v, normal))
+
+
 def _presetDirections(preset: str):
     try:
         return _VIEW_PRESETS[preset.lower()]
@@ -2316,6 +2336,40 @@ class RenderingWidget(QWidget):
         self.rememberView()
         self._renderer.GetActiveCamera().Roll(-float(degrees))
         self._widget.Render()
+
+    def cameraReading(self) -> dict:
+        """DP-6555. Where the camera looks, as the presets name it.
+
+        ``preset``: the axis view or ``isometric`` the line of sight lies
+        along, else None (an orbit took it off every preset).
+        ``roll_degrees``: the turn of the view up about the line of sight
+        from the preset's own up, the way `rollCameraBy` turns it, in
+        [0, 360); off a preset, the camera's own roll.
+        """
+        camera = self._renderer.GetActiveCamera()
+        sight = _unitVector(camera.GetDirectionOfProjection())
+        up = _unitVector(camera.GetViewUp())
+        for name, (orientation, presetUp) in _VIEW_PRESETS.items():
+            if _dot(_unitVector(orientation), sight) < 1.0 - 1e-6:
+                continue
+            reference = _unitVector(_alongPlane(presetUp, sight))
+            seen = _unitVector(_alongPlane(up, sight))
+            angle = math.degrees(math.atan2(
+                _dot(_cross(seen, reference), sight), _dot(reference, seen)))
+            return {'preset': name, 'roll_degrees': round(angle % 360.0, 6)
+                    % 360.0}
+        return {'preset': None,
+                'roll_degrees': (-float(camera.GetRoll())) % 360.0}
+
+    def measureReading(self):
+        """DP-6555. The Measure tool's two points and the length between
+        them (scene metres), or None when it holds no measurement."""
+        state = self._measureState
+        if len(state.points) != 2:
+            return None
+        return {'start': [float(v) for v in state.points[0]],
+                'end': [float(v) for v in state.points[1]],
+                'distance': float(state.distance())}
 
     def setViewPreset(self, preset: str):
         """Set one of the six axis views or a stable isometric view."""

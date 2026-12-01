@@ -146,6 +146,8 @@ class Field:
     help: str = ''
     #: UXB3c. A length in model units: the panel shows and takes the project
     #: display unit and hands the expression over scaled to model units.
+    #: DP-6549: on a TEXT field it is a list of lengths separated by commas
+    #: (fillet radii, chamfer distances), each converted the same way.
     length: bool = False
 
 
@@ -318,8 +320,8 @@ OPERATIONS = (
               'Points',
               (_f('geometry', 'Parametric geometry number', INTEGER, 1,
                   help='The number "Parametric geometry" gave.'),
-               _f('x', 'U (parameter on the geometry)'),
-               _f('y', 'V (parameter on the geometry)'),
+               _f('u', 'U (parameter on the geometry)'),
+               _f('v', 'V (parameter on the geometry)'),
                _f('size', 'Size at point (0 = none)', default=0.0,
                   optional=True, length=True)), 'G-02'),
     Operation('line', 'Line', 'Curves',
@@ -552,8 +554,9 @@ OPERATIONS = (
     Operation('fillet', 'Fillet edges of a volume', 'Shapes',
               (_f('volumes', 'Volumes', ENTITIES, (), dim=3),
                _f('curves', 'Edges to round', ENTITIES, (), dim=1),
+               # DP-6549: lengths, typed in the display unit like the rest
                _f('radii', 'Radius (one, or one per edge, with commas)',
-                  TEXT, '0.1'),
+                  TEXT, '0.1', length=True),
                _f('remove_volume', 'Remove the original volume', BOOLEAN,
                   True)), 'G-05'),
     Operation('chamfer', 'Chamfer edges of a volume', 'Shapes',
@@ -562,7 +565,7 @@ OPERATIONS = (
                _f('surfaces', 'A face next to each edge (same count)',
                   ENTITIES, (), dim=2),
                _f('distances', 'Distance (one, or one per edge, with commas)',
-                  TEXT, '0.1'),
+                  TEXT, '0.1', length=True),
                _f('remove_volume', 'Remove the original volume', BOOLEAN,
                   True)), 'G-05'),
     Operation('defeature', 'Defeature (remove faces)', 'Shapes',

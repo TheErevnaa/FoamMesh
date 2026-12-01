@@ -344,9 +344,11 @@ class MainWindow(QMainWindow):
         if callable(setRenderer):
             from foammesh.view.presentation_bridge import (
                 DesktopPresentationRenderer)
-            setRenderer(DesktopPresentationRenderer(
+            # DP-6556. Kept: a closing case resets what it remembers.
+            self._presentationRenderer = DesktopPresentationRenderer(
                 view=self._ui.renderingView, tool=self._renderingTool,
-                display=self._displayControl, ui=self._ui))
+                display=self._displayControl, ui=self._ui)
+            setRenderer(self._presentationRenderer)
         self._constructionTurn()
         self._outputTabs = OutputTabRegistry(self._ui.regionCTabHost)
         # Plan 26 WP3: the mesh viewport is no longer one of these tabs. It is
@@ -3402,12 +3404,16 @@ class MainWindow(QMainWindow):
         if callable(measure) and MainWindow._liveDeviationOffThread():
             # DP-2741: measured in a worker process; painted when it answers.
             self._liveDeviationPending = True
+            # DP-6551. Answers to this press only (the manager checks the
+            # data sets it measured).
+            ticket = MainWindow._nextDeviationTicket(self)
             task = asyncio.ensure_future(measure(
                 reference, unit=self._caseLengthUnit(),
                 tolerance=self._deviationTolerance(),
                 identity=self._patchIdentity()))
             task.add_done_callback(
-                lambda done: self._liveDeviationMeasured(done, source))
+                lambda done: self._liveDeviationMeasured(
+                    done, source, ticket))
             self.statusBar().showMessage(self.tr(
                 'Measuring the deviation from {0}…').format(source), 60000)
             return MainWindow.LIVE_DEVIATION_PENDING
@@ -3437,9 +3443,47 @@ class MainWindow(QMainWindow):
 
     def _cancelLiveDeviation(self) -> None:
         self._liveDeviationPending = False
+        # DP-6551. A measurement still running answers to an old ticket.
+        self._deviationTicket = getattr(self, '_deviationTicket', 0) + 1
         cancel = getattr(self._meshManager, 'cancelLiveDeviation', None)
         if callable(cancel):
             cancel()
+
+    def _nextDeviationTicket(self) -> int:
+        """DP-6551. The ticket a deviation measurement now starting answers
+        to; a cancel, a close or another press moves it on."""
+        self._deviationTicket = getattr(self, '_deviationTicket', 0) + 1
+        return self._deviationTicket
+
+    def _deviationMeshIdentity(self):
+        """DP-6551. What a deviation answer must still be on screen to be
+        painted: the mesh manager, the patch data sets it holds and the
+        native mesh file -- as the snappy live path checks its data sets
+        (``MeshManager.measureLiveDeviation``)."""
+        manager = getattr(self, '_meshManager', None)
+        if manager is None:
+            return None
+        infos = getattr(manager, '_actorInfos', {}) or {}
+        patches = tuple(
+            (name, infos[name].dataSet() if infos.get(name) is not None
+             else None)
+            for name in getattr(manager, '_patchIds', ()) or ())
+        native = getattr(manager, 'nativePath', None)
+        return (manager, patches, native() if callable(native) else None)
+
+    def _deviationAnswerIsCurrent(self, ticket, identity) -> bool:
+        """DP-6551. The answer is to the last press, on the mesh it measured."""
+        if ticket is not None and ticket != getattr(
+                self, '_deviationTicket', 0):
+            return False
+        if identity is None:
+            return True
+        now = MainWindow._deviationMeshIdentity(self)
+        return (now is not None and now[0] is identity[0]
+                and now[2] == identity[2]
+                and len(now[1]) == len(identity[1])
+                and all(a[0] == b[0] and a[1] is b[1]
+                        for a, b in zip(now[1], identity[1])))
 
     def _paintNativeDeviation(self, cad):
         """Plan 48 GM12 (DP-4366). Measure the Gmsh mesh file to its CAD file in
@@ -3456,18 +3500,34 @@ class MainWindow(QMainWindow):
             unit=self._caseLengthUnit())
         source = self.tr('the CAD file {0}').format(Path(cad).name)
         self._liveDeviationPending = True
+        # DP-6551. The answer is painted only for this press, on this mesh.
+        ticket = MainWindow._nextDeviationTicket(self)
+        identity = MainWindow._deviationMeshIdentity(self)
         task = asyncio.ensure_future(loop.run_in_executor(None, job))
         task.add_done_callback(
-            lambda done: self._nativeDeviationMeasured(done, source))
+            lambda done: self._nativeDeviationMeasured(
+                done, source, ticket, identity))
         self.statusBar().showMessage(self.tr(
             'Measuring the deviation from {0}…').format(source), 60000)
         return MainWindow.LIVE_DEVIATION_PENDING
 
-    def _nativeDeviationMeasured(self, task, source) -> None:
+    def _nativeDeviationMeasured(self, task, source, ticket=None,
+                                 identity=None) -> None:
         """Plan 48 GM12 (DP-4366). Draw ``surface_deviation`` in the shared
         panel: on the patches whose faces match the elements, and always as
-        the readout."""
+        the readout.
+
+        DP-6551. An answer to an older press, or measured on a mesh that is
+        no longer on screen (another case, a new run), paints nothing.
+        """
         if not getattr(self, '_liveDeviationPending', False):
+            return
+        if not MainWindow._deviationAnswerIsCurrent(self, ticket, identity):
+            if ticket is None or ticket == getattr(
+                    self, '_deviationTicket', 0):
+                self._liveDeviationPending = False
+                self._renderingTool.setInspectionActive('fidelity', False)
+                self._syncViewModeBox()
             return
         self._liveDeviationPending = False
         try:
@@ -3529,10 +3589,12 @@ class MainWindow(QMainWindow):
             universe=[(name, name in fields, '') for name in surfaces],
             ticked=set(fields), notice=readout.notice)
 
-    def _liveDeviationMeasured(self, task, source) -> None:
+    def _liveDeviationMeasured(self, task, source, ticket=None) -> None:
         """DP-2741. The worker answered: paint, as the press would have."""
         if not getattr(self, '_liveDeviationPending', False):
             return
+        if not MainWindow._deviationAnswerIsCurrent(self, ticket, None):
+            return                                   # DP-6551
         self._liveDeviationPending = False
         try:
             painted = task.result()
@@ -8356,6 +8418,9 @@ class MainWindow(QMainWindow):
         self._meshManager.cellCountChanged.connect(self._cellCountChanged)
         self._meshManager.volumeColourDropped.connect(
             self._volumeColourDropped)
+        # DP-6558. A Surfaces tick measured off the GUI thread was painted.
+        self._meshManager.deviationSurfaceMeasured.connect(
+            lambda _name: self._refreshDeviationReadout())
         # Plan 42 SG1. The mesh on screen is the context's provenance source.
         wire_mesh_provenance(app, self._meshManager)
         # DP-485. A job that rewrites the mesh waits for the viewport to
@@ -8485,6 +8550,12 @@ class MainWindow(QMainWindow):
         # rebuilds are held while the case's actors go and made once after.
         self._overlayRebuildHeld = True
         self._overlayRebuildPending = False
+        MainWindow._dropCaseDeviation(self)
+        # DP-6556. The last snapshot was the closing case's.
+        renderer = getattr(self, '_presentationRenderer', None)
+        forget = getattr(renderer, 'forgetCase', None)
+        if callable(forget):
+            forget()
         try:
             for manager in (getattr(self, '_geometryManager', None),
                             getattr(self, '_meshManager', None)):
@@ -8530,6 +8601,28 @@ class MainWindow(QMainWindow):
 
         self._cellCountChanged(0)
         self._updateMenuStates()
+
+    def _dropCaseDeviation(self) -> None:
+        """The deviation goes with the case that is closing.
+
+        DP-6551: a measurement still running is cancelled (its answer would
+        be painted on the next case). DP-6552: the panel, the legend and the
+        lit Deviation button are taken down now, not when the next case's
+        parts arrive. DP-6557: a tolerance typed for this case is not the
+        band of the next one.
+        """
+        self._cancelLiveDeviation()
+        manager = getattr(self, '_meshManager', None)
+        drop = getattr(manager, 'cancelDeviationSurfaces', None)
+        if callable(drop):
+            drop()
+        self._hideDeviationReadout()
+        self._fidelityPainted = False
+        self._deviationToleranceMm = None
+        tool = getattr(self, '_renderingTool', None)
+        if tool is not None:
+            tool.setInspectionActive('fidelity', False)
+        self._syncViewModeBox()
 
     def _cellCountChanged(self, visible: int, total: int = 0):
         """The cell readout, and *which mesh* it counts.

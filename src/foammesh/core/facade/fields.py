@@ -70,7 +70,6 @@ AREA_BY_PREFIX = {
     'snappyGeometry': 'meshing.geometry',
     'baseGrid': 'meshing.base_grid',
     'castellation': 'meshing.castellation',
-    'snap/bufferLayer': 'meshing.snap.buffer_layer',
     'snap': 'meshing.snap',
     'addLayers': 'meshing.layers',
     'meshQuality/relaxed': 'quality.thresholds.relaxed',

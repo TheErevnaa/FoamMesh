@@ -4,7 +4,7 @@
 """Transactions: the audit record of every project mutation.
 
 Each accepted change to the project state produces one ``Transaction`` with its
-source (gui/api/cli/agent), a human-readable action and reason, and a status.
+source (gui/api/cli/automation/system), a human-readable action and reason, and a status.
 The append-only ``TransactionLog`` is persisted with the project so the full
 history is explainable and reproducible.
 """
@@ -20,8 +20,16 @@ class Source(str, Enum):
     GUI = 'gui'
     API = 'api'
     CLI = 'cli'
-    AGENT = 'agent'
+    #: DP-6579. A change made by an in-process driver
+    #: (``CommandSource.AUTOMATION``); it was written ``'agent'`` before.
+    AUTOMATION = 'automation'
     SYSTEM = 'system'
+
+    @classmethod
+    def _missing_(cls, value):
+        # A log written before DP-6579 still opens: its old name for
+        # AUTOMATION reads as AUTOMATION.
+        return cls.AUTOMATION if value == 'agent' else None
 
 
 class TxStatus(str, Enum):

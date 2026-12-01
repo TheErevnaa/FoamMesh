@@ -254,8 +254,16 @@ def handlers() -> dict:
 
     async def export(session, command):
         p = command.parameters
+        run_id, path = _need(p, 'run_id'), _need(p, 'path')
+        # DP-6559. ENGINEERING (export_authorization): authorised before the
+        # file exists. A CVT surface is not the case's mesh, so the
+        # surface-intent gate, which judges that mesh, is not asked.
+        from foammesh.core.facade.plan48.gm4_routes import authorize_export
+        qualification = authorize_export(session, command, None)
         found = await _guard(cvt.export_surface)(
-            _controller(session), _need(p, 'run_id'), _need(p, 'path'))
+            _controller(session), run_id, path)
+        found = dict(found or {})
+        found['qualification'] = qualification
         return _result(session, command, found)
 
     return {'gmsh.cvt.catalogue': catalogue, 'gmsh.cvt.convert': convert,

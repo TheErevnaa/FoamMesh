@@ -66,6 +66,10 @@ class PresentationBridge:
 #: The facade's camera axes, as the viewport's presets name them.
 VIEW_PRESETS = {'x': '+x', 'y': '+y', 'z': '+z', '-x': '-x', '-y': '-y',
                 '-z': '-z', 'iso': 'isometric'}
+#: DP-6555. A preset the camera is on, as the facade names the axis; an
+#: orbit off every preset reads ``CUSTOM_AXIS``.
+AXIS_OF_PRESET = {preset: axis for axis, preset in VIEW_PRESETS.items()}
+CUSTOM_AXIS = 'custom'
 
 
 class DesktopPresentationRenderer:
@@ -96,6 +100,15 @@ class DesktopPresentationRenderer:
         #: Plan 48 AG. A Keep larger / smaller or a stage comparison the last
         #: op pressed, still being worked out.
         self._pendingSection = None
+        #: DP-6558. A Surfaces tick the last op made, still being measured:
+        #: (the answer to fill in, the deviation panel).
+        self._pendingDeviation = None
+
+    def forgetCase(self) -> None:
+        """DP-6556. The window's case closed: what this renderer remembers
+        of it (the last snapshot it wrote) is not the next case's."""
+        self._lastSnapshot = None
+        self._pendingDeviation = None
 
     async def settle(self) -> None:
         """DP-2741. Wait, without holding the event loop, for the files the
@@ -107,6 +120,21 @@ class DesktopPresentationRenderer:
             await asyncio.to_thread(thread.join)
         await self._settleRanking()
         await self._settleSection()
+        await self._settleDeviation()
+
+    async def _settleDeviation(self) -> None:
+        """DP-6558. A Surfaces tick is measured off the GUI thread; the op
+        answers with the panel once the patch is painted."""
+        pending = getattr(self, '_pendingDeviation', None)
+        self._pendingDeviation = None
+        if pending is None:
+            return
+        answer, panel = pending
+        manager = getattr(self.window(), '_meshManager', None)
+        settled = getattr(manager, 'deviationSurfacesSettled', None)
+        if callable(settled):
+            await settled()
+        answer.update(self._deviationPanelAnswer(panel))
 
     #: Plan 48 AG. The longest an op waits for Keep larger / smaller or a
     #: stage comparison to finish.
@@ -216,6 +244,10 @@ class DesktopPresentationRenderer:
         """Read the toolbar's toggles into ``state``; they may have been clicked."""
         state.overlays['cube_axis'] = bool(self._ui.cubeAxis.isChecked())
         state.overlays['ruler'] = bool(self._ui.ruler.isChecked())
+        # DP-6553. The Origin axes button, as the window shows it.
+        axis = getattr(self._ui, 'axis', None)
+        if axis is not None:
+            state.overlays['axis'] = bool(axis.isChecked())
         state.perspective = not self._ui.perspective.isChecked()
         self._refreshMore(state)
 
@@ -238,7 +270,15 @@ class DesktopPresentationRenderer:
         self._view.setViewPreset(VIEW_PRESETS[changed['camera_axis']])
 
     def _view_align_axis(self, changed):
+        # DP-6554. No axis: the toolbar's Align, snap to the nearest axis.
+        if changed.get('aligned_axis') is None:
+            self._view.alignCamera()
+            return
         self._view.setViewPreset(VIEW_PRESETS[changed['aligned_axis']])
+
+    def _view_origin_axes(self, changed):
+        """DP-6553. The toolbar's Origin axes button."""
+        self._ui.axis.setChecked(bool(changed['axis']))
 
     def _view_cube_axis(self, changed):
         self._ui.cubeAxis.setChecked(bool(changed['cube_axis']))
@@ -410,13 +450,69 @@ class DesktopPresentationRenderer:
                      self._readColours, self._readBackground,
                      self._readSection, self._readElements,
                      self._readNamedViews, self._readWorstCells,
-                     self._readSurfaceOpacity):
+                     self._readSurfaceOpacity,
+                     # DP-6555. Read back, not echoed from the API's writes.
+                     self._readParts, self._readCamera,
+                     self._readRotationCentre, self._readMeasurement):
             try:
                 read(state, tool)
             except (AttributeError, RuntimeError, TypeError, KeyError,
                     ValueError, IndexError):
                 logger.debug('presentation read-back skipped', exc_info=True)
         state.last_snapshot = self._lastSnapshot
+
+    def _readParts(self, state, _tool):
+        """DP-6555. Visibility, colour, opacity and Display mode of every
+        part as the Parts list holds it: a row hidden or recoloured by hand,
+        Isolate and Show all change it, not only the API."""
+        parts = self._display.partStates()
+        if not isinstance(parts, dict):
+            return
+        state.visibility = {key: row['visible'] for key, row in parts.items()}
+        state.colors = {key: row['color'] for key, row in parts.items()
+                        if row.get('color') is not None}
+        state.opacity = {key: row['opacity'] for key, row in parts.items()}
+        state.display_modes = {key: row['display_mode']
+                               for key, row in parts.items()
+                               if row.get('display_mode') is not None}
+
+    def _readCamera(self, state, _tool):
+        """DP-6555. The axis the camera looks along and its roll, from the
+        camera: an orbit after ``view.axis`` reads ``custom``."""
+        reading = self._view.cameraReading()
+        if not isinstance(reading, dict):
+            return
+        preset = reading.get('preset')
+        state.camera_axis = AXIS_OF_PRESET.get(preset, CUSTOM_AXIS)
+        state.roll_degrees = float(reading.get('roll_degrees', 0.0))
+
+    def _readRotationCentre(self, state, tool):
+        """DP-6555. The rotation-centre mode's point, or None when off."""
+        centre = tool.rotationCentre()
+        if centre is None:
+            state.rotation_center = None
+        elif isinstance(centre, (list, tuple)) and len(centre) == 3:
+            state.rotation_center = tuple(float(v) for v in centre)
+
+    def _readMeasurement(self, state, _tool):
+        """DP-6555. The Measure tool's line: metres, and the length in the
+        display unit as the readout writes it (Clear reads None)."""
+        reading = self._view.measureReading()
+        if reading is None:
+            if callable(getattr(type(self._view), 'measureReading', None)):
+                state.measurement = None
+            return
+        if not isinstance(reading, dict):
+            return
+        from foammesh.core import display_unit
+        from foammesh.rendering.measure import length_text
+        metres = float(reading['distance'])
+        state.measurement = {
+            'start': list(reading['start']), 'end': list(reading['end']),
+            'distance': metres, 'unit': 'm',
+            'display': {'value': float(display_unit.to_display(metres)),
+                        'unit': display_unit.current(),
+                        'text': length_text(metres)}}
 
     def _readNamedViews(self, state, tool):
         names = tool.namedViews()
@@ -818,11 +914,18 @@ class DesktopPresentationRenderer:
                 panel._scaleEdited()
         for name, ticked in surfaces.items():
             panel.surfaceCheck(name).setChecked(ticked)
-        return self._answer(deviation={
-            'tolerance_mm': panel.tolerance(),
-            'surfaces': {name: panel.surfaceCheck(name).isChecked()
-                         for name in panel.surfaceNames()},
-            **self._deviationState(panel)})
+        answer = self._deviationPanelAnswer(panel)
+        if surfaces:
+            # DP-6558. A tick is measured off the GUI thread: the answer is
+            # filled in again once it is painted (``settle``).
+            self._pendingDeviation = (answer, panel)
+        return self._answer(deviation=answer)
+
+    def _deviationPanelAnswer(self, panel) -> dict:
+        return {'tolerance_mm': panel.tolerance(),
+                'surfaces': {name: panel.surfaceCheck(name).isChecked()
+                             for name in panel.surfaceNames()},
+                **self._deviationState(panel)}
 
     @staticmethod
     def _deviationState(panel) -> dict:

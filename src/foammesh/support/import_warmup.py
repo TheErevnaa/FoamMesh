@@ -80,7 +80,6 @@ WARM_MODULES: tuple[str, ...] = (
     'foammesh.core.mesh.stage_strip',
     'foammesh.core.case.workflow',
     'foammesh.core.facade.mesh_presence',
-    'foammesh.core.facade.confirmation',
     'foammesh.core.mesh.exclude_points',
     'foammesh.core.mesh.snappy_farfield',
     'vtkmodules.vtkIOXML',

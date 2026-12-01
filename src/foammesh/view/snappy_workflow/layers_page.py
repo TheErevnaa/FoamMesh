@@ -110,6 +110,35 @@ def case_was_defaulted(client) -> bool:
     return bool(isinstance(layers, dict) and layers.get('defaulted'))
 
 
+#: DP-6533. The page field that says how the layer groups are sized.
+FIRST_LAYER_MODE_FIELD = 'meshing.layers.first_layer_mode'
+
+
+def first_layer_height_mode(client, live=None) -> bool:
+    """DP-6533. Whether every group is sized by the case's first-layer height.
+
+    *live* (the Layers page's own Layer sizing box) answers first, so a mode
+    chosen and not yet applied with Update counts. Without it the stored
+    value is read through ``field_values`` -- one value from the read-only
+    view, not ``client.configuration()``, a whole document build that took
+    5 s on the GUI thread after a 500-surface import (DP-6341) and ran on
+    every ``applyRelevance``.
+    """
+    mode = None
+    if live is not None:
+        try:
+            mode = live()
+        except Exception:                        # noqa: BLE001 - advisory only
+            mode = None
+    if mode is None:
+        try:
+            mode = (client.field_values((FIRST_LAYER_MODE_FIELD,)) or {}).get(
+                FIRST_LAYER_MODE_FIELD)
+        except Exception:                        # noqa: BLE001 - advisory only
+            return False
+    return str(getattr(mode, 'value', mode)) == 'first_layer_height'
+
+
 def remember_defaulted(client, then=None) -> None:
     """Record, once, that the case has had its say about layer groups.
 
@@ -136,6 +165,8 @@ class LayerGroupPanel(ChildControlPanel):
     """
 
     def __init__(self, facade_client, collection_id, title, **kwargs):
+        # DP-6533. The page's live Layer sizing value (None: read the case).
+        self._heightModeSource = kwargs.pop('height_mode_source', None)
         self.membership = LayerMembership(
             facade_client, selector=self._selectorValue)
         annotations = dict(kwargs.pop('annotations', None) or {})
@@ -149,6 +180,30 @@ class LayerGroupPanel(ChildControlPanel):
         editor = self.editor('patch_selector')
         if editor is not None:
             editor.valueChanged.connect(self.membership.syncSelector)
+
+    #: DP-6533. The group fields the case-wide first-layer height replaces
+    #: (``CaseBuilder._layer_entry``: every growing group gets the case's
+    #: height, ratio and count, ``relativeSizes false``). The group's own
+    #: count still freezes it at 0, so it stays. Hidden, never cleared
+    #: (Plan 43 LY13 D1), so switching back to relative sizing finds them.
+    HEIGHT_MODE_UNREAD = frozenset({
+        'thickness_model', 'relative_sizes', 'first_layer_thickness',
+        'final_layer_thickness', 'thickness', 'expansion_ratio',
+        'min_thickness'})
+
+    def unread_rows(self) -> frozenset:
+        out = set(ChildControlPanel.unread_rows(self))
+        if first_layer_height_mode(
+                self._client, getattr(self, '_heightModeSource', None)):
+            out |= self.HEIGHT_MODE_UNREAD
+        return frozenset(out)
+
+    def heightModeChanged(self) -> None:
+        """DP-6533. The Layer sizing mode is a relevance source: an open
+        group editor shows or hides the rows it replaces as it changes."""
+        dialog = getattr(self, '_dialog', None)
+        if dialog is not None:
+            dialog.applyRelevance()
 
     def _relativeSizesNote(self, metres: float) -> str:
         """Why the estimate cannot be entered, or ``''`` when it can.
@@ -367,6 +422,25 @@ class SnappyLayersPage(SnappyTaskPage):
     #: behalf would un-skip the step the user had just declined.
     NOT_ENABLED_STATES = ('skipped',)
 
+    def _liveFirstLayerMode(self):
+        """DP-6533. The Layer sizing box as it stands, applied or not; None
+        before the page's editors exist (the case is read instead)."""
+        editor = getattr(self, '_editors', {}).get(FIRST_LAYER_MODE_FIELD)
+        return None if editor is None else editor.value()
+
+    def _on_field_changed(self, field_id: str, value) -> None:
+        super()._on_field_changed(field_id, value)
+        if field_id == FIRST_LAYER_MODE_FIELD:                # DP-6533
+            self.panel.heightModeChanged()
+
+    def reload_values(self) -> None:
+        super().reload_values()
+        # DP-6533. A mode applied elsewhere (the local API, an undo) reaches
+        # an open group editor with the values.
+        panel = getattr(self, 'panel', None)
+        if panel is not None:
+            panel.heightModeChanged()
+
     def build_sections(self, layout) -> None:
         # C31-11. Built before the panel, because the panel wires it into the
         # editor form as it constructs the editors. DP-312: built with no
@@ -380,7 +454,8 @@ class SnappyLayersPage(SnappyTaskPage):
             self._client, 'meshing.layers.groups',
             self.tr('Surfaces receiving layers'),
             columns=self.COLUMNS, parent=self, stretch='group_name',
-            annotations={'patch_pattern': self.pattern_preview})
+            annotations={'patch_pattern': self.pattern_preview},
+            height_mode_source=self._liveFirstLayerMode)        # DP-6533
         # Offered before any editor reference is taken: re-offering a field's
         # choices rebuilds its editor and drops the cached dialog with it.
         self.panel.set_choices('layer_policy', [

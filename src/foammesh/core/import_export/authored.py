@@ -19,7 +19,8 @@ from resources import resource
 
 from foammesh.core.import_export import path_bytes, record_export_event
 from foammesh.core.import_export import couplings as couplings_module
-from foammesh.core.import_export.handoff import write_openfoam_handoff
+from foammesh.core.import_export.handoff import (
+    HandoffVerificationError, write_openfoam_handoff)
 from foammesh.core.import_export.region_zones import (
     CELL_ZONES, ORIGINAL_CELL_ZONES, RegionZoneError, decomposed_region_plan,
     prepare_region_zones, region_zones_dict, require_solid_zones,
@@ -226,6 +227,75 @@ def _requireEmptyDestination(destination) -> None:
         raise RuntimeError(
             f'export destination already exists: {destination}. '
             f'Choose a new folder name; nothing has been exported.')
+
+
+def _writeRegionCollapseDict(exported, region_name: str) -> None:
+    """DP-6562. ``collapseDict`` in ``system`` and in ``system/<region>``.
+
+    ``collapseEdges -region R`` reads its dictionary through the region mesh,
+    whose ``dbDir`` is the region name, so the file it opens is
+    ``system/R/collapseDict`` -- the same rule ``createZones -region`` follows
+    (``CreateZonesDict.setRegion``). The copy in ``system`` is kept beside it.
+    """
+    written = CollapseDict(exported).create()
+    source = Path(written.fullPath())
+    target = Path(exported.caseRoot()) / 'system' / region_name / 'collapseDict'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+
+
+def _removeExportedCase(destination, *, keep_folder: bool) -> None:
+    """DP-6564. Remove what a failed export wrote at *destination*.
+
+    The destination was empty or absent when the export began
+    (``_requireEmptyDestination``), so everything in it is this export's.
+    ``keep_folder`` leaves the (now empty) folder that was there before.
+    """
+    destination = Path(destination)
+    if destination.is_symlink() or not destination.exists():
+        return
+    if not destination.is_dir():
+        destination.unlink(missing_ok=True)
+        return
+    if keep_folder:
+        for item in destination.iterdir():
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(destination, ignore_errors=True)
+
+
+def _extrusionBoundaries(boundaries, options) -> list:
+    """The ``(region, source patch, exposed patch)`` triples of a 2-D export.
+
+    DP-6560. Checked before the export starts: with extrusion options at least
+    one triple of three names, each a non-empty string. Without options the
+    boundaries are not read, as before.
+    """
+    if options is None:
+        return list(boundaries or ())
+    if isinstance(boundaries, (str, bytes)) or not isinstance(
+            boundaries, (list, tuple)):
+        raise ValueError(
+            'a 2-D export needs boundaries: a list of [region, source patch, '
+            'exposed patch]; nothing has been exported.')
+    triples = []
+    for item in boundaries:
+        if (not isinstance(item, (list, tuple)) or len(item) != 3
+                or not all(isinstance(name, str) and name for name in item)):
+            raise ValueError(
+                f'a 2-D export boundary is [region, source patch, exposed '
+                f'patch], three names; got {item!r}. Nothing has been '
+                f'exported.')
+        triples.append(tuple(item))
+    if not triples:
+        raise ValueError(
+            'a 2-D export needs the boundary to extrude from: boundaries is '
+            'empty, so there is no patch to extrude; nothing has been '
+            'exported.')
+    return triples
 
 
 def _mesh_pieces(case_path) -> int:
@@ -787,6 +857,11 @@ class AuthoredExportService:
     async def run(self, session, destination: str | Path, *, boundaries=(),
                   options=None, on_line=None, on_progress=None) -> dict:
         destination = Path(destination)
+        # DP-6560. A 2-D export extrudes from the boundaries it is given;
+        # with options and no boundaries ``boundaries[0]`` raised IndexError
+        # after every OpenFOAM utility had run (HTTP 500 on the local API).
+        # Refused here, before anything is staged or launched.
+        boundaries = _extrusionBoundaries(boundaries, options)
         db = session.state.db
         case_root = _case_root(session.case_path)
         file_system = FileSystem(session.case_path, case_root=case_root)
@@ -852,110 +927,135 @@ class AuthoredExportService:
             progress('Copying Files')
             await self._stageMesh(file_system, parallel)
 
-        destination.mkdir(parents=True, exist_ok=True)
-        exported.createCase(resource.file('openfoam/case'))
-        if len(regions) > 1:
-            RegionProperties(exported.caseRoot(), db).build().write()
-            _writeRegionSolvers(exported.caseRoot(), regions)
-
-        progress('Exporting Files')
-        output_path = (self._regionMeshRoot(file_system, regions)
-                       if len(regions) > 1 and not parallel.isParallelOn()
-                       else file_system.timePath(self.OUTPUT_TIME))
-        if parallel.isParallelOn():
-            for index in range(parallel.np()):
-                processor = exported.processorPath(index, False)
-                processor.mkdir()
-                constant = processor / Directory.CONSTANT_DIRECTORY_NAME
-                if len(regions) > 1:
-                    # DP-5752. A parallel split leaves each processor's
-                    # region meshes in that processor's directory.
-                    root = self._regionMeshRoot(file_system, regions, index)
-                    constant.mkdir()
-                    for region in regions.values():
-                        shutil.move(root / region.value('name'), constant)
-                else:
-                    shutil.move(file_system.timePath(self.OUTPUT_TIME, index),
-                                constant)
-            # DP-229. ``reconstructPar`` reads ``system/decomposeParDict``
-            # from the case it is pointed at, and the exported case template
-            # (``src/resources/openfoam/case``) carries no such file, so the
-            # reconstruct step in the destination had nothing to read. It is
-            # written here from the layout this export is reproducing, before
-            # the utility is launched, and it adds no command of its own.
-            decomposition.write(
-                exported.caseRoot(), parallel.np(),
-                decomposition.DecompositionSettings.read(db))
-            progress('Reconstructing exported mesh')
-            await self._run(
-                session, 'reconstructPar',
-                ('-constant', '-noFields',
-                 *(('-allRegions',) if len(regions) > 1 else ()),
-                 '-case', str(exported.caseRoot())),
-                cwd=exported.caseRoot(), on_line=on_line)
-        elif len(regions) > 1:
-            for region in regions.values():
-                shutil.move(output_path / region.value('name'), exported.constantPath())
-        else:
-            shutil.move(output_path / Directory.POLY_MESH_DIRECTORY_NAME,
-                        exported.polyMeshPath())
-
-        # Plan 50 IP15 (DP-6424): a binary working case is converted, not
-        # copied, before any later step reads or rewrites the exported mesh.
-        await self._convertToAscii(session, exported, regions, progress,
-                                   on_line, parallel)
-
-        await self._createCellZones(
-            session, file_system, exported, zones, surfaces, regions,
-            progress, on_line)
-
-        # DP-5760/DP-5784. A hand-ticked interface is no longer joined into a
-        # cyclic pair; a mesh still holding one is refused.
-        _refuseLegacyInterfaces(exported, regions, db)
-        if couplings:
-            await self._coupleAfterSplit(
-                session, exported, regions, couplings, progress, on_line)
-
-        if options is not None:
-            progress('Extruding Mesh')
+        # DP-6564. What this export puts at the destination is removed if a
+        # step after it fails (createZones, createNonConformalCouples,
+        # reconstructPar, extrudeMesh, collapseEdges...): a partial case with
+        # no couples and no hand-off sidecar was imported by FoamFlow as an
+        # ordinary mesh, and a retry met "destination already exists". An
+        # empty folder that was there before is left there, empty. The
+        # hand-off check refusing (HandoffVerificationError) keeps the case
+        # and its sidecar on purpose, so the verdict can be read beside it.
+        existed = destination.exists()
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            exported.createCase(resource.file('openfoam/case'))
             if len(regions) > 1:
-                for region_name, first, second in boundaries:
-                    await exported.createRegionSystemDirectory(region_name)
-                    ExtrudeMeshDict(exported).build(first, second, options).write()
-                    await self._run(
-                        session, 'extrudeMesh',
-                        ('-region', region_name, '-dict',
-                         'system/extrudeMeshDict'),
-                        cwd=exported.caseRoot(), on_line=on_line)
-            else:
-                ExtrudeMeshDict(exported).build(
-                    boundaries[0][1], boundaries[0][2], options).write()
-                await self._run(
-                    session, 'extrudeMesh', cwd=exported.caseRoot(),
-                    on_line=on_line)
-                CollapseDict(exported).create()
-                # Same v13 contract as createPatch above: `collapseEdges
-                # -help` reports `-overwrite` as deprecated and in-place
-                # overwriting as the default.
-                await self._run(
-                    session, 'collapseEdges', (),
-                    cwd=exported.caseRoot(), on_line=on_line)
+                RegionProperties(exported.caseRoot(), db).build().write()
+                _writeRegionSolvers(exported.caseRoot(), regions)
 
-        # Only the staged time directory is ours to delete; when
-        # splitMeshRegions wrote into `constant` that is the source case's own
-        # directory, and the region meshes have already been moved out of it.
-        if output_path == file_system.timePath(self.OUTPUT_TIME):
-            rmtree(output_path)
-        rmtree(exported.polyMeshPath() / 'sets')
-        removeVoidBoundaries(exported.caseRoot())
-        # Plan 49 SR6. The hand-off sidecar and the final check, as a separate
-        # step after the export has finished: it reads what is on disk and
-        # changes none of it, writes constant/foammesh_handoff.json, and
-        # refuses (after writing it) an export that does not carry the
-        # authored roles and relations.
-        handoff = write_openfoam_handoff(
-            exported.caseRoot(), source_case=session.case_path, db=db,
-            couplings=couplings).summary()
+            progress('Exporting Files')
+            output_path = (self._regionMeshRoot(file_system, regions)
+                           if len(regions) > 1 and not parallel.isParallelOn()
+                           else file_system.timePath(self.OUTPUT_TIME))
+            if parallel.isParallelOn():
+                for index in range(parallel.np()):
+                    processor = exported.processorPath(index, False)
+                    processor.mkdir()
+                    constant = processor / Directory.CONSTANT_DIRECTORY_NAME
+                    if len(regions) > 1:
+                        # DP-5752. A parallel split leaves each processor's
+                        # region meshes in that processor's directory.
+                        root = self._regionMeshRoot(file_system, regions, index)
+                        constant.mkdir()
+                        for region in regions.values():
+                            shutil.move(root / region.value('name'), constant)
+                    else:
+                        shutil.move(file_system.timePath(self.OUTPUT_TIME, index),
+                                    constant)
+                # DP-229. ``reconstructPar`` reads ``system/decomposeParDict``
+                # from the case it is pointed at, and the exported case template
+                # (``src/resources/openfoam/case``) carries no such file, so the
+                # reconstruct step in the destination had nothing to read. It is
+                # written here from the layout this export is reproducing, before
+                # the utility is launched, and it adds no command of its own.
+                decomposition.write(
+                    exported.caseRoot(), parallel.np(),
+                    decomposition.DecompositionSettings.read(db))
+                progress('Reconstructing exported mesh')
+                await self._run(
+                    session, 'reconstructPar',
+                    ('-constant', '-noFields',
+                     *(('-allRegions',) if len(regions) > 1 else ()),
+                     '-case', str(exported.caseRoot())),
+                    cwd=exported.caseRoot(), on_line=on_line)
+            elif len(regions) > 1:
+                for region in regions.values():
+                    shutil.move(output_path / region.value('name'), exported.constantPath())
+            else:
+                shutil.move(output_path / Directory.POLY_MESH_DIRECTORY_NAME,
+                            exported.polyMeshPath())
+
+            # Plan 50 IP15 (DP-6424): a binary working case is converted, not
+            # copied, before any later step reads or rewrites the exported mesh.
+            await self._convertToAscii(session, exported, regions, progress,
+                                       on_line, parallel)
+
+            await self._createCellZones(
+                session, file_system, exported, zones, surfaces, regions,
+                progress, on_line)
+
+            # DP-5760/DP-5784. A hand-ticked interface is no longer joined into a
+            # cyclic pair; a mesh still holding one is refused.
+            _refuseLegacyInterfaces(exported, regions, db)
+            if couplings:
+                await self._coupleAfterSplit(
+                    session, exported, regions, couplings, progress, on_line)
+
+            if options is not None:
+                progress('Extruding Mesh')
+                if len(regions) > 1:
+                    for region_name, first, second in boundaries:
+                        await exported.createRegionSystemDirectory(region_name)
+                        ExtrudeMeshDict(exported).build(first, second, options).write()
+                        await self._run(
+                            session, 'extrudeMesh',
+                            ('-region', region_name, '-dict',
+                             'system/extrudeMeshDict'),
+                            cwd=exported.caseRoot(), on_line=on_line)
+                        # DP-6562. Each region is collapsed as the single
+                        # region is: a wedge touching the axis keeps
+                        # degenerate axis faces otherwise. Same v13 contract
+                        # (no ``-overwrite``); the dictionary is put where a
+                        # ``-region`` utility reads it, ``system/<region>``,
+                        # as createZones' is, and left in ``system`` too.
+                        _writeRegionCollapseDict(exported, region_name)
+                        await self._run(
+                            session, 'collapseEdges', ('-region', region_name),
+                            cwd=exported.caseRoot(), on_line=on_line)
+                else:
+                    ExtrudeMeshDict(exported).build(
+                        boundaries[0][1], boundaries[0][2], options).write()
+                    await self._run(
+                        session, 'extrudeMesh', cwd=exported.caseRoot(),
+                        on_line=on_line)
+                    CollapseDict(exported).create()
+                    # Same v13 contract as createPatch above: `collapseEdges
+                    # -help` reports `-overwrite` as deprecated and in-place
+                    # overwriting as the default.
+                    await self._run(
+                        session, 'collapseEdges', (),
+                        cwd=exported.caseRoot(), on_line=on_line)
+
+            # Only the staged time directory is ours to delete; when
+            # splitMeshRegions wrote into `constant` that is the source case's own
+            # directory, and the region meshes have already been moved out of it.
+            if output_path == file_system.timePath(self.OUTPUT_TIME):
+                rmtree(output_path)
+            rmtree(exported.polyMeshPath() / 'sets')
+            removeVoidBoundaries(exported.caseRoot())
+            # Plan 49 SR6. The hand-off sidecar and the final check, as a separate
+            # step after the export has finished: it reads what is on disk and
+            # changes none of it, writes constant/foammesh_handoff.json, and
+            # refuses (after writing it) an export that does not carry the
+            # authored roles and relations.
+            handoff = write_openfoam_handoff(
+                exported.caseRoot(), source_case=session.case_path, db=db,
+                couplings=couplings).summary()
+        except HandoffVerificationError:
+            raise
+        except BaseException:
+            _removeExportedCase(destination, keep_folder=existed)
+            raise
         entry = record_export_event(
             session.case_path, entry_id='openfoam', destination=destination,
             total_bytes=path_bytes(destination),

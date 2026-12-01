@@ -179,7 +179,8 @@ def handlers():
 
     def edit(session, command):
         from foammesh.core.facade.facade import (
-            _source, _with_surface_issues, refuse_locked_edit)
+            _publish_verdict_staleness, _source, _with_surface_issues,
+            refuse_locked_edit)
         session.require_writable()
         keys, surface_edit = api.edit_from_parameters(command.parameters)
         data = session.state.checkout()
@@ -190,13 +191,17 @@ def handlers():
             target='geometry.items/' + ','.join(keys),
             reason=f'actor={command.actor.id}')
         latest = session.latest_change_set()
+        changed = tuple(f'geometry.items/{key}' for key in found.affected)
+        # DP-6539. A surface's role is a mesh input on both engines: the
+        # verdict on screen describes a mesh made before it, as after any
+        # other settings edit that stales the mesh.
+        _publish_verdict_staleness(session, ('mesh', 'quality'), changed)
         result = _done(
             session, command,
             {'geometry_ids': keys, 'affected': list(found.affected),
              'transaction_id': transaction.tx_id,
              'change_set_id': latest['change_set_id'] if latest else None},
-            changed_fields=tuple(f'geometry.items/{key}'
-                                 for key in found.affected),
+            changed_fields=changed,
             invalidated_outputs=('mesh', 'quality'))
         return _with_surface_issues(session, result, list(found.affected))
 

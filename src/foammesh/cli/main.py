@@ -405,6 +405,18 @@ def _cmd_canonical(args) -> int:
     return _emit_operation(_execute(args.case, operations[args.canonical_action], parameters))
 
 
+def _is_loopback_host(host: str) -> bool:
+    """DP-6565. Whether *host* names only this PC (127.0.0.0/8, ::1, localhost)."""
+    import ipaddress
+    text = str(host or '').strip().strip('[]')
+    if text.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
 def _cmd_serve(args) -> int:
     try:
         import uvicorn
@@ -422,6 +434,18 @@ def _cmd_serve(args) -> int:
         print('serve needs at least one --allow-root DIR: cases are created and '
               'opened only inside those folders', file=sys.stderr)
         return 2
+    # DP-6565. The API speaks plain HTTP: on any address but loopback the
+    # discovery token and the session token cross the network readable. The
+    # window's own API is loopback-only; serve is too unless asked.
+    if not _is_loopback_host(args.host):
+        if not getattr(args, 'allow_remote', False):
+            print(f'serve listens on loopback only; {args.host!r} is not a '
+                  f'loopback address. Pass --allow-remote to listen there '
+                  f'(the tokens then travel in plain HTTP).', file=sys.stderr)
+            return 2
+        print(f'warning: serving on {args.host!r}, a non-loopback address; the '
+              f'API is plain HTTP and its tokens can be read on the network',
+              file=sys.stderr)
     from foammesh.api import create_app
     from foammesh.support.client_trust import ClientTrust
     # The token buys only the signed handshake (client_trust).
@@ -664,8 +688,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cf.set_defaults(func=_cmd_canonical)
 
     p_serve = sub.add_parser('serve', help='run the REST/WebSocket API')
-    p_serve.add_argument('--host', default='127.0.0.1')
+    p_serve.add_argument('--host', default='127.0.0.1',
+                         help='address to listen on; loopback only unless '
+                              '--allow-remote is given')
     p_serve.add_argument('--port', type=int, default=8000)
+    p_serve.add_argument('--allow-remote', action='store_true',
+                         help='listen on a non-loopback --host; the tokens then '
+                              'cross the network in plain HTTP')
     p_serve.add_argument('--token', help='bearer token every request must carry '
                          '(default: FOAMMESH_API_TOKEN)')
     p_serve.add_argument('--allow-root', action='append', default=[], metavar='DIR',

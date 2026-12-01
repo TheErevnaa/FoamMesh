@@ -16,6 +16,7 @@ from pathlib import Path
 import threading
 from typing import Callable
 
+from . import export_writers
 from . import generate_actions as actions
 from . import option_catalogue as catalogue
 from .session import GmshSession, claim_idle_session
@@ -62,6 +63,8 @@ class GenerateController:
         self._stage_digest = None
         self._stage_done: set = set()
         self._ledger_stage: list = []
+        #: DP-6545: the Netgen guard's lines of the last generate.
+        self._ledger_netgen: list = []
         self.stage_statistics: dict = {}
         #: DP-5710: the entity rows and geometry of the model just before the
         #: late stages were applied (the model a build and the batch run's
@@ -509,7 +512,8 @@ class GenerateController:
         apply (``execution.ledger_difference`` compares them).
         """
         return [*self._ledger_import, *self._ledger_page,
-                *self._ledger_overrides, *self._ledger_stage]
+                *self._ledger_overrides, *self._ledger_stage,
+                *self._ledger_netgen]
 
     def importer_rows(self, paths=None) -> tuple:
         from . import execution
@@ -529,7 +533,7 @@ class GenerateController:
     def _geometry_override_key(self) -> tuple:
         text = self._overrides() if self._overrides else ''
         try:
-            mapping = catalogue.overrides_from_text(text)
+            mapping = stored_overrides(text)
         except catalogue.OptionRefusal:
             return ()
         return tuple(sorted((str(k), repr(v)) for k, v in mapping.items()
@@ -748,7 +752,7 @@ class GenerateController:
 
         try:
             rows, warnings = catalogue.resolve_overrides(
-                catalogue.overrides_from_text(text))
+                stored_overrides(text))
         except catalogue.OptionRefusal as error:
             self.warnings.append(str(error))
             return ()
@@ -768,6 +772,16 @@ class GenerateController:
                     name.startswith('Geometry.') != bool(geometry)):
                 continue
             control = f'gmsh/options/{name}'
+            if name == export_writers.PIN_UNIT:
+                # DP-6580. The model stays in metres, as in the batch run
+                # (``GmshRun.hold_model_in_metres``): every size the page
+                # sends is in metres. The unit is the written files' unit.
+                effective = session.call('option.getString', name)
+                self._ledger_overrides.append(execution.ledger_entry(
+                    control, value, effective, matched=True,
+                    note=export_writers.UNIT_HELD_NOTE % {'unit': value}))
+                sent.append((name, storage, value))
+                continue
             try:
                 if storage == 'color':
                     session.call('option.setColor', name,
@@ -801,10 +815,12 @@ class GenerateController:
         :meth:`ensure_geometry`), the others apply now.
         """
         text = self._overrides() if self._overrides else ''
-        if text == self._overrides_key:
+        # DP-6546: a changed saved default re-sends too, as a changed text does
+        key = (text, _startup_key())
+        if key == self._overrides_key:
             return ()
         first = self._overrides_key is None
-        self._overrides_key = text
+        self._overrides_key = key
         sent = self._apply_override_rows(text, geometry=False)
         names = {name for name, _storage, _value in sent}
         if not first:
@@ -1042,13 +1058,18 @@ class GenerateController:
                 self.timeline.add(stage)
                 self._notify(stage)
                 return stage
-            stage = actions.run(self._session, action_id, values,
-                                timeline=self.timeline, timeout=timeout,
-                                limits=limits)
+            volume = action_id in ('generate3d', 'generate_all')
+            held = self._hold_netgen_off() if volume else None
+            try:
+                stage = actions.run(self._session, action_id, values,
+                                    timeline=self.timeline, timeout=timeout,
+                                    limits=limits)
+            finally:
+                self._give_netgen_back(held)
             if stage.ok and action_id in ('generate2d', 'generate3d',
                                           'generate_all'):
                 self._refuse_empty_bipartite_recombination(stage)
-            if stage.ok and action_id in ('generate3d', 'generate_all'):
+            if stage.ok and volume:
                 self._explicit_netgen_passes(timeout)
         self._notify(stage)
         return stage
@@ -1081,6 +1102,66 @@ class GenerateController:
         stage.ok, stage.error = False, self.BIPARTITE_EMPTY
         return True
 
+    #: DP-6545. The batch run's words (``stages/roles.py``
+    #: ``NETGEN_EMBEDDED_NOTE``), so both paths say the same thing.
+    NETGEN_EMBEDDED_NOTE = (
+        'the Netgen optimiser was not run: this model holds an internal face '
+        'or a blocking baffle embedded in a volume, and Gmsh 4.15.2 crashes '
+        "optimising such a volume with Netgen. Gmsh's own optimiser ran.")
+
+    def embeds_role_sheets(self) -> bool:
+        """DP-6545. Whether this project embeds an internal face or a baffle.
+
+        The batch run's ``RolesStage.embeds_role_sheets`` asks the job's
+        ``surfaceIntent``; the session's import embeds the same sheets
+        (``stages/geometry.py`` ``embed_role_sheets``) from the same
+        derivation, so the page intent is asked the same question.
+        """
+        return intent_embeds_role_sheets(self.page_intent())
+
+    def _netgen_warning(self) -> None:
+        if self.NETGEN_EMBEDDED_NOTE not in self.warnings:
+            self.warnings.append(self.NETGEN_EMBEDDED_NOTE)
+
+    def _hold_netgen_off(self):
+        """DP-6545 (DP-5881 for the session). ``Mesh.OptimizeNetgen`` off
+        for one volume pass of a model with an embedded sheet.
+
+        MEASURED for DP-5881 (Plan 49 SR5, Gmsh 4.15.2, WSL): the Netgen
+        optimiser segfaults on a volume with an embedded sheet, and in the
+        session that kills the resident process. The page and the Options
+        list may both have set the flag, so it is turned off here, just for
+        the call, and the value they set is given back afterwards (their
+        caches then stay true). Returns what was held, or ``None``.
+        """
+        from . import execution
+
+        self._ledger_netgen = []
+        if self._session is None or not self.embeds_role_sheets():
+            return None
+        try:
+            held = float(self._session.call(
+                'option.getNumber', 'Mesh.OptimizeNetgen'))
+        except Exception:                                # noqa: BLE001
+            return None
+        if not held:
+            return None
+        self._session.call('option.setNumber', 'Mesh.OptimizeNetgen', 0.0)
+        self._ledger_netgen.append(execution.ledger_entry(
+            'gmsh/optimization/netgen', 1, 0, applied=False,
+            note=self.NETGEN_EMBEDDED_NOTE))
+        self._netgen_warning()
+        return held
+
+    def _give_netgen_back(self, held) -> None:
+        if held is None or self._session is None:
+            return
+        try:
+            self._session.call('option.setNumber', 'Mesh.OptimizeNetgen',
+                               held)
+        except Exception:                                # noqa: BLE001
+            pass                # a session that died is rebuilt with its ops
+
     def _explicit_netgen_passes(self, timeout) -> int:
         """The explicit Netgen passes the batch run makes after the 3D pass.
 
@@ -1094,6 +1175,15 @@ class GenerateController:
         quality = self.page_intent().get('quality') or {}
         passes = int(quality.get('netgenPasses', 0) or 0)
         if passes < 1 or not bool(quality.get('optimize', True)):
+            return 0
+        if self.embeds_role_sheets():
+            # DP-6545 (Plan 49 SR5): the same segfault as
+            # ``Mesh.OptimizeNetgen``; the batch run skips them too.
+            from . import execution
+            self._ledger_netgen.append(execution.ledger_entry(
+                'gmsh/optimization/netgenPasses', passes, 0, applied=False,
+                note=self.NETGEN_EMBEDDED_NOTE))
+            self._netgen_warning()
             return 0
         done = 0
         for index in range(passes):
@@ -1576,6 +1666,46 @@ def geometry_paths_from_prepared(case_path) -> tuple:
 
 
 # -- Plan 48 GM3: reaching the page controls from a project ----------------- #
+
+def stored_overrides(text) -> dict:
+    """DP-6546 (finishes DP-2956). The Options-panel text of the project
+    over the start-up defaults (the start-up ``.opt`` file and the saved
+    defaults), exactly as the batch run derives them
+    (``plan_derivation.derive_option_overrides``): the project's own value
+    wins, a default fills only an option the project does not mention.
+
+    Raises :class:`option_catalogue.OptionRefusal` for a bad text or an
+    unreadable start-up file, as ``overrides_from_text`` does.
+    """
+    return catalogue.with_startup_defaults(catalogue.overrides_from_text(text))
+
+
+def _startup_key() -> tuple:
+    """DP-6546. The start-up defaults as a cache key (they can be saved
+    again while a project is open)."""
+    try:
+        return tuple(sorted((str(k), repr(v)) for k, v in
+                            catalogue.startup_defaults().items()))
+    except Exception as error:                           # noqa: BLE001
+        return (('refused', str(error)),)
+
+
+#: DP-6545. The roles ``stages/roles.py`` embeds in a volume.
+EMBEDDED_ROLES = ('internalFace', 'blockingBaffle')
+
+
+def intent_embeds_role_sheets(intent) -> bool:
+    """DP-6545. ``RolesStage.embeds_role_sheets`` of the batch run, asked of
+    a job intent: a valid surface whose role is an internal face or a
+    blocking baffle."""
+    block = (intent or {}).get('surfaceIntent')         if isinstance(intent, dict) else None
+    if not isinstance(block, dict):
+        return False
+    return any(isinstance(surface, dict)
+               and surface.get('role') in EMBEDDED_ROLES
+               and surface.get('state', 'valid') == 'valid'
+               for surface in block.get('surfaces') or ())
+
 
 def page_intent_reader(case_session, *, profile=None) -> Callable[[], dict]:
     """A callable giving the job intent (as a dict) of an open project.

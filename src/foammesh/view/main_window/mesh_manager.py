@@ -358,6 +358,9 @@ class MeshManager(ActorManager):
     volumeCutBusy = Signal(bool)
     #: Plan 39 VI16. The volume's exterior colour was taken off (a cut began).
     volumeColourDropped = Signal()
+    #: DP-6558. A Surfaces tick measured off the GUI thread has been painted
+    #: (the patch's actor id); the window follows with the legend and panel.
+    deviationSurfaceMeasured = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -1793,6 +1796,13 @@ class MeshManager(ActorManager):
         """
         self._load_generation += 1
         self._loader = None
+        # DP-6552. The deviation colouring belongs to the closing case: a
+        # readout kept here kept the deviation panel up through `_clear`.
+        # DP-6551/6558. Nor does a measurement still running outlive it.
+        self.cancelLiveDeviation()
+        self.cancelDeviationSurfaces()
+        self._deviation = None
+        self._deviationState = None
         # Plan 50 IP1. The camera outlives the scene; its watch does not.
         self._clearBaseGrid()
         super().dispose()
@@ -2461,6 +2471,7 @@ class MeshManager(ActorManager):
         if state is None or name not in [row[0] for row in state['universe']]:
             return False
         shown = set(state['ticked'])
+        measuring = self._surfaceMeasures()
         if ticked:
             shown.add(name)
             if name not in state['fields']:
@@ -2468,6 +2479,12 @@ class MeshManager(ActorManager):
                 info = self._actorInfos.get(name)
                 if prepared is None or info is None or info.dataSet() is None:
                     return False
+                if name in measuring:
+                    return True
+                if self._measureSurfaceOffThread(name, prepared,
+                                                 info.dataSet(), state):
+                    # DP-6558. Painted when the worker answers.
+                    return True
                 distances, _p = live_distance.measure_surfaces_mm(
                     prepared, {name: info.dataSet()}, state.get('unit'))
                 values = distances[name]
@@ -2475,6 +2492,10 @@ class MeshManager(ActorManager):
                     np.arange(values.size, dtype=np.int64), values)
         else:
             shown.discard(name)
+            # DP-6558. An untick takes back a measurement still running.
+            task = measuring.pop(name, None)
+            if task is not None:
+                task.cancel()
         self._paintDeviation(
             state['fields'], state['starts'], state['source'],
             signed=state['signed'], tolerance=state['tolerance'],
@@ -2483,6 +2504,113 @@ class MeshManager(ActorManager):
             state={key: state[key] for key in ('prepared', 'unit', 'live')
                    if key in state}, keep_empty=True)
         return True
+
+    def _surfaceMeasures(self) -> dict:
+        """DP-6558. ``actor id -> task`` of the Surfaces ticks still measuring."""
+        measuring = getattr(self, '_surfaceMeasuring', None)
+        if measuring is None:
+            measuring = self._surfaceMeasuring = {}
+        return measuring
+
+    def _measureSurfaceOffThread(self, name, prepared, surface, state) -> bool:
+        """DP-6558. Measure one ticked patch in a worker process.
+
+        ``measure_surfaces_mm`` holds the GIL through
+        ``vtkImplicitPolyDataDistance`` (DP-2741's measurement), so a large
+        patch froze the window for as long as it took. The patch's face
+        centres go to the ``quality.live_deviation`` worker, as the first
+        press does; the answer is painted only onto the same colouring
+        (``_deviationState``) and the same patch data it was asked for.
+        False (measure here, as before) without an event loop to paint on,
+        or for a reference or patch the worker cannot be handed.
+        """
+        from foammesh.core.quality.geometry_fidelity import live_worker
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        arrays = live_worker.polys_arrays(getattr(prepared, 'polydata', None))
+        centres = live_worker.face_centres(surface)
+        if arrays is None or centres is None:
+            return False
+        task = asyncio.ensure_future(self._measureSurface(
+            name, arrays, centres, state.get('unit')))
+        self._surfaceMeasures()[name] = task
+        task.add_done_callback(functools.partial(
+            self._surfaceMeasured, name, state, surface))
+        return True
+
+    async def _measureSurface(self, name, arrays, centres, unit):
+        """DP-6558. The worker's distances (mm) for ``name``, or ``None``."""
+        from foammesh.core.jobs import local_worker
+        from foammesh.core.quality.geometry_fidelity import live_worker
+
+        names, outcome = await live_worker.measure(
+            arrays, {name: centres}, unit, group=self.LIVE_DEVIATION_GROUP)
+        if not outcome.ok:
+            if outcome.status != local_worker.CANCELLED:
+                logger.warning('deviation surface worker %s: %s (%s)',
+                               outcome.status, outcome.reason,
+                               outcome.message)
+            return None
+        distances, _prepared = live_worker.read_answer(
+            outcome.payload or {}, names, unit)
+        return distances.get(name)
+
+    def _surfaceMeasured(self, name, state, surface, task) -> None:
+        """DP-6558. Paint a Surfaces tick the worker measured, unless the
+        colouring or the patch changed meanwhile (a stale answer)."""
+        measuring = self._surfaceMeasures()
+        if measuring.get(name) is not task:
+            return                    # unticked, or dropped with the mesh
+        del measuring[name]
+        if task.cancelled():
+            return
+        try:
+            values = task.result()
+        except Exception:                                    # noqa: BLE001
+            logger.exception('the deviation surface measurement failed')
+            values = None
+        info = self._actorInfos.get(name)
+        if (getattr(self, '_deviationState', None) is not state
+                or info is None or info.dataSet() is not surface):
+            return
+        if values is not None:
+            values = np.asarray(values, dtype=np.float64)
+            state['fields'][name] = (np.arange(values.size, dtype=np.int64),
+                                     values)
+        shown = set(state['ticked'])
+        if values is not None:
+            shown.add(name)
+        self._paintDeviation(
+            state['fields'], state['starts'], state['source'],
+            signed=state['signed'], tolerance=state['tolerance'],
+            scale=state.get('scale_user'), universe=state['universe'],
+            ticked=shown, notice=state['notice'],
+            state={key: state[key] for key in ('prepared', 'unit', 'live')
+                   if key in state}, keep_empty=True)
+        self.deviationSurfaceMeasured.emit(name)
+
+    async def deviationSurfacesSettled(self) -> None:
+        """DP-6558. Wait for the Surfaces ticks still being measured (the
+        local API answers ``presentation.deviation.settings`` after them)."""
+        while True:
+            pending = [task for task in self._surfaceMeasures().values()
+                       if not task.done()]
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
+            # The done callbacks paint before the caller reads.
+            await asyncio.sleep(0)
+
+    def cancelDeviationSurfaces(self) -> None:
+        """DP-6558. Drop every Surfaces tick still measuring."""
+        measuring = self._surfaceMeasures()
+        tasks = list(measuring.values())
+        measuring.clear()
+        for task in tasks:
+            task.cancel()
 
     def _boundaryPatches(self) -> dict:
         """``actor id -> BoundaryPatch`` of every patch on screen.

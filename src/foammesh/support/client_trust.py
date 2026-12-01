@@ -26,6 +26,23 @@ TRUSTED_CLIENT_KEYS = {
 
 CHALLENGE_SECONDS = 60.0
 
+#: DP-6565. At most this many challenges wait for an answer at once; a client
+#: that asks for more before answering any is refused until some expire.
+MAX_OUTSTANDING_CHALLENGES = 64
+
+#: DP-6565. A session token unused for this long is forgotten, and a client
+#: holding it pairs again (the 401 ``unauthorized`` it then meets is the
+#: answer the Erevnaa.ai MCP already re-pairs on).
+SESSION_IDLE_SECONDS = 4 * 3600.0
+
+#: DP-6565. At most this many sessions are held; pairing beyond it forgets
+#: the one used least recently.
+MAX_SESSIONS = 32
+
+
+class TooManyChallenges(RuntimeError):
+    """More challenges wait for an answer than :data:`MAX_OUTSTANDING_CHALLENGES`."""
+
 
 def signed_message(challenge: str) -> bytes:
     """What the client signs for ``challenge``."""
@@ -39,7 +56,8 @@ class ClientTrust:
     keys: dict[str, str]
     clock: object = time.monotonic
     _challenges: dict[str, float] = field(default_factory=dict)
-    _sessions: set[str] = field(default_factory=set)
+    #: Session token -> when it was last used (DP-6565).
+    _sessions: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def erevnaa(cls) -> 'ClientTrust':
@@ -49,6 +67,11 @@ class ClientTrust:
         now = self.clock()
         # Forget the ones nobody answered.
         self._challenges = {c: t for c, t in self._challenges.items() if t > now}
+        if len(self._challenges) >= MAX_OUTSTANDING_CHALLENGES:
+            raise TooManyChallenges(
+                f'{len(self._challenges)} handshake challenges are waiting for '
+                f'an answer; answer one, or ask again within '
+                f'{CHALLENGE_SECONDS:.0f} s when they have expired')
         value = secrets.token_urlsafe(32)
         self._challenges[value] = now + CHALLENGE_SECONDS
         return {'challenge': value, 'expires_in': CHALLENGE_SECONDS,
@@ -74,9 +97,35 @@ class ClientTrust:
         except (InvalidSignature, ValueError, TypeError):
             return None
         session = secrets.token_urlsafe(32)
-        self._sessions.add(session)
+        now = self.clock()
+        self._forget_idle(now)
+        while len(self._sessions) >= MAX_SESSIONS:
+            oldest = min(self._sessions, key=self._sessions.get)
+            del self._sessions[oldest]
+        self._sessions[session] = now
         return session
 
+    def _forget_idle(self, now: float) -> None:
+        self._sessions = {held: used for held, used in self._sessions.items()
+                          if now - used < SESSION_IDLE_SECONDS}
+
     def session_valid(self, session: str | None) -> bool:
-        return session is not None and any(
-            secrets.compare_digest(session, held) for held in self._sessions)
+        """Whether *session* is a live session token; a use keeps it alive."""
+        if session is None:
+            return False
+        now = self.clock()
+        self._forget_idle(now)
+        for held in self._sessions:
+            if secrets.compare_digest(session, held):
+                self._sessions[held] = now
+                return True
+        return False
+
+    def revoke(self, session: str | None = None) -> None:
+        """Forget *session*, or every session when none is named (DP-6565)."""
+        if session is None:
+            self._sessions.clear()
+            return
+        for held in list(self._sessions):
+            if secrets.compare_digest(str(session), held):
+                del self._sessions[held]

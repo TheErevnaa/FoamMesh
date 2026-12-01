@@ -5144,13 +5144,6 @@ class CaseBuilder:
                             for axis in range(3)])
 
     def snappy_hex_mesh_dict(self, *, castellation=True, snap=True, layers=True) -> str:
-        buffer_layer_enabled = not bool(
-            self._v('snap/bufferLayer/disabled', True))
-        if buffer_layer_enabled:
-            raise ValueError(
-                'the legacy castellatedBufferLayer snap mode is not available '
-                'in OpenFOAM Foundation 13; use boundary layers or disable the '
-                'Snap buffer-layer control')
         local_cells, global_cells = self._cell_limits()
         castellated = {
             'maxLocalCells': local_cells,

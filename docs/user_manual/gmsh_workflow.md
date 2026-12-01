@@ -26,8 +26,13 @@ Two reference pages are generated from the program's own tables:
 ## Before you start
 
 Both methods need the qualified **OpenFOAM Foundation 13** WSL runtime. Gmsh
-runs inside the same distribution, so there is nothing separate to install
-beyond Gmsh itself:
+runs inside the same distribution. FoamMesh ships its own Gmsh 4.15.2 build
+(with Revoropt, which **Remesh surface (CVT)** needs): choose
+**Settings > Set up FoamMesh's Gmsh...** and it is copied into that
+distribution and used from then on. The same dialog shows which Gmsh is in
+use and can switch the build off again.
+
+The official Gmsh wheel also works, without CVT remeshing:
 
 ```bash
 wsl -d OpenFOAM13Runtime -u root -- pip3 install gmsh

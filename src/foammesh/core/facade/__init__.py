@@ -17,7 +17,6 @@ from .fields import REGISTRY as FIELD_REGISTRY, FieldDescriptor, FieldRegistry, 
 from .instrumentation import OwnerLoopMonitor
 from .desktop_host import DesktopHost
 from .operations import ExecutionMode, OperationDescriptor, OperationRegistry, build_operation_registry
-from .plans import PlanState, PlanStore
 from .policy import ConfirmationClass, ImpactClass
 from .results import OperationResult, RevisionSnapshot
 from .session import CaseSession, probe_locking
@@ -30,8 +29,8 @@ __all__ = [
     'FIELD_STORAGE', 'FacadeError', 'FieldClaimLease', 'FieldClaimRegistry', 'FieldDescriptor',
     'FieldRegistry', 'FieldType', 'ImpactClass', 'IdempotencyConflictError',
     'InteractionBusyError', 'FoamMeshFacade', 'ExecutionMode', 'OperationDescriptor', 'OperationNotFoundError',
-    'OperationRegistry', 'OperationResult', 'OwnerLoopMonitor', 'PlanStaleError', 'PlanState',
-    'PlanStore', 'PreconditionFailedError', 'PresentationFailedError', 'PresentationOperations', 'PresentationState',
+    'OperationRegistry', 'OperationResult', 'OwnerLoopMonitor', 'PlanStaleError',
+    'PreconditionFailedError', 'PresentationFailedError', 'PresentationOperations', 'PresentationState',
     'PresentationUnavailableError', 'ReadOnlySessionError', 'RevisionConflictError',
     'RevisionSnapshot', 'SecurityPolicyError', 'UndoNotAllowedError', 'ValidationFailedError',
     'build_entity_adapters', 'build_field_registry', 'build_operation_registry', 'probe_locking',

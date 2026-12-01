@@ -760,6 +760,16 @@ class ActorInfo(QObject):
     #: actor's own opacity (the model's surfaces do; markers and the mesh do not).
     ROUTE_OPACITY = False
 
+    def opacity(self) -> float:
+        """DP-6555. The part's own opacity (the Parts list's, the API's)."""
+        own = self._properties.opacity if self._properties is not None else None
+        return 1.0 if own is None else float(own)
+
+    def displayMode(self):
+        """DP-6555. The part's Display mode (a `DisplayMode`), or None."""
+        return (self._properties.displayMode
+                if self._properties is not None else None)
+
     def effectiveOpacity(self) -> float:
         """What the prop is drawn with: its own opacity times the route's."""
         own = self._properties.opacity if self._properties is not None else None

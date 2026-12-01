@@ -32,7 +32,7 @@ millionth of its diagonal so a seed is never exactly on a wall, and Ctrl snaps
 the moving coordinates to the step (one base-grid cell). The arrow keys and
 Page Up / Page Down nudge the seed by one step (Shift: ten, Alt: a tenth).
 
-Plan 36 RP4 adds BaramMesh's depth cue, made to follow the camera: on each of
+Plan 36 RP4 adds the upstream mesher's depth cue, made to follow the camera: on each of
 the three walls of the box behind the model the seed casts a small cross-hair,
 with a dotted line dropped to it, in the colour of the axis normal to that
 wall. A lone point in 3-D has no depth; three shadows on known walls do. The
@@ -1220,7 +1220,7 @@ class SeedGizmo(QObject):
                            for index in range(3))
         target = self._onPlane(target, start)
         if shift:
-            # BaramMesh's behaviour: only the axis most along the motion.
+            # The upstream mesher's behaviour: only the axis most along the motion.
             delta = _sub(target, start)
             axis = max(range(3), key=lambda index: abs(delta[index]))
             target = tuple(target[index] if index == axis else start[index]

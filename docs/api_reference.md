@@ -59,11 +59,8 @@ Geometry, meshing, QA, transforms, repairs, import, and export all use the
 operation execution endpoint. Parameter and capability metadata comes from
 `/api/v1/operations`.
 
-### Plans and presentation
+### Presentation
 
-- `POST /api/v1/cases/{case_id}/operations/{operation_id}:plan`
-- `POST /api/v1/cases/{case_id}/plans:validate`
-- `POST /api/v1/cases/{case_id}/plans/{plan_id}:confirm|execute|cancel`
 - `GET /api/v1/cases/{case_id}/presentation/snapshot`
 - `POST /api/v1/cases/{case_id}/presentation/operations/{operation_id}:execute`
 

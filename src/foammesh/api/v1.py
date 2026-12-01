@@ -2,7 +2,7 @@
 
 Every route drives the shared :class:`FoamMeshFacade` (§8). The same app backs
 the desktop loopback transport (attached to the foreground session) and the
-headless ``foammesh serve`` host, so REST/CLI/agent and the GUI all execute the
+headless ``foammesh serve`` host, so REST/CLI clients and the GUI all execute the
 identical facade commands against one persistent case session — a REST mutation
 updates the open desktop case without reopening it.
 
@@ -117,8 +117,27 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             raise SecurityPolicyError('case is outside the configured roots')
         return session
 
+    def _object_parameters(parameters, where='parameters'):
+        """DP-6560. ``parameters`` is a JSON object or left out.
+
+        A string or an array reached the handler as it was, and the first
+        ``.get`` on it raised ``AttributeError``: HTTP 500 with no code
+        (MEASURED: ``case.save`` with ``"oops"``, ``configuration.patch``
+        with ``["x"]``). It is the caller's input, so it is refused here,
+        before any operation runs, as every other bad input is.
+        """
+        if parameters is None:
+            return {}
+        if not isinstance(parameters, dict):
+            raise ValidationFailedError(
+                f'{where} must be a JSON object', details={
+                    'error': 'parameters_not_an_object',
+                    'received': type(parameters).__name__})
+        return parameters
+
     def rest_command(operation, case_id, parameters, *, scope='case', body=None):
         body = body or {}
+        parameters = _object_parameters(parameters)
         return Command(
             operation=operation, case_id=case_id, parameters=parameters or {}, scope=scope,
             actor=Actor(actor_id, ActorKind.API_CLIENT), source=CommandSource.REST,
@@ -154,14 +173,16 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def _event_stream(websocket):
         case_id = websocket.path_params['case_id']
         params = websocket.query_params
-        query_token = params.get('token')
         try:
             cursor = int(params.get('after_sequence', 0))
         except (TypeError, ValueError):
             cursor = 0
         if client_trust is not None or bearer_token is not None:
-            ok = (_granted(_bearer(websocket.headers.get('authorization')))
-                  or (query_token is not None and _granted(query_token)))
+            # DP-6565. Only the ``Authorization: Bearer`` header opens the
+            # stream. A token in the ``?token=`` query is not read: URLs are
+            # logged (proxies, access logs, crash reports), headers are not.
+            # No client of this API used the query (checked 2026-11-30).
+            ok = _granted(_bearer(websocket.headers.get('authorization')))
             if not ok:
                 await websocket.close(code=4401)
                 return
@@ -193,7 +214,13 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     async def handshake_challenge(_auth=Depends(authenticate_pairing)):
         if client_trust is None:
             return {'required': False}
-        return {'required': True, **client_trust.challenge()}
+        from foammesh.support.client_trust import TooManyChallenges
+        try:
+            return {'required': True, **client_trust.challenge()}
+        except TooManyChallenges as busy:
+            # DP-6565: outstanding challenges are capped.
+            raise HTTPException(status_code=429, detail={
+                'code': 'too_many_challenges', 'message': str(busy)}) from None
 
     @app.post('/api/v1/handshake')
     async def handshake_answer(body: dict, _auth=Depends(authenticate_pairing)):
@@ -346,42 +373,17 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         return {'events': await asyncio.to_thread(
             session.events_after, after_sequence, limit=limit)}
 
-    # ---- plans ----------------------------------------------------------- #
+    # ---- optional extensions (DP-6579) -------------------------------- #
+    # Routes an optional package adds to the facade it extends. A FoamMesh
+    # build ships none (``foammesh.core.facade.facade.OPTIONAL_EXTENSIONS``).
 
-    @app.post('/api/v1/cases/{case_id}/operations/{operation_id}:plan')
-    async def plan_operation(case_id: str, operation_id: str, body: dict,
-                             _auth=Depends(authenticate)):
-        guard(case_id)
-        commands = body.get('commands') or [
-            {'operation': operation_id, 'parameters': body.get('parameters') or {}}]
-        return facade.validate_plan(case_id, commands)
-
-    @app.post('/api/v1/cases/{case_id}/plans:validate')
-    async def validate_plan(case_id: str, body: dict, _auth=Depends(authenticate)):
-        guard(case_id)
-        return facade.validate_plan(case_id, body.get('commands') or [])
-
-    @app.get('/api/v1/cases/{case_id}/plans/{plan_id}')
-    async def get_plan(case_id: str, plan_id: str, _auth=Depends(authenticate)):
-        guard(case_id)
-        return facade.plan(plan_id)
-
-    @app.post('/api/v1/cases/{case_id}/plans/{plan_id}:confirm')
-    async def confirm_plan(case_id: str, plan_id: str, body: dict, _auth=Depends(authenticate)):
-        guard(case_id)
-        return facade.confirm_plan(case_id, plan_id, body.get('digest', ''),
-                                   confirmed_by=body.get('confirmed_by') or actor_id,
-                                   ttl_seconds=body.get('ttl_seconds', 300))
-
-    @app.post('/api/v1/cases/{case_id}/plans/{plan_id}:execute')
-    async def execute_plan(case_id: str, plan_id: str, body: dict, _auth=Depends(authenticate)):
-        guard(case_id)
-        return await facade.execute_plan(case_id, plan_id, body.get('token', ''), actor_id=actor_id)
-
-    @app.post('/api/v1/cases/{case_id}/plans/{plan_id}:cancel')
-    async def cancel_plan(case_id: str, plan_id: str, _auth=Depends(authenticate)):
-        guard(case_id)
-        return facade.cancel_plan(case_id, plan_id)
+    route_mounts = tuple(getattr(facade, 'route_mounts', ()))
+    if route_mounts:
+        from types import SimpleNamespace
+        routes = SimpleNamespace(guard=guard, authenticate=authenticate,
+                                 actor_id=actor_id, object_parameters=_object_parameters)
+        for mount in route_mounts:
+            mount(app, routes)
 
     # ---- jobs ------------------------------------------------------------ #
 

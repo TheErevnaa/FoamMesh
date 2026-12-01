@@ -750,6 +750,22 @@ class DisplayControl(QObject):
         API names them."""
         return [str(key) for key in self._items]
 
+    def partStates(self) -> dict:
+        """DP-6555. ``id -> {visible, color, opacity, display_mode}`` of
+        every part, as the Parts list and the view hold it now (a row hidden
+        or recoloured by hand, Isolate and Show all included)."""
+        modes = {mode: name for name, mode in self._PLAN_DISPLAY_MODES.items()}
+        states = {}
+        for key, item in self._items.items():
+            info = item.actorInfo()
+            colour = info.color()
+            states[str(key)] = {
+                'visible': bool(item.isActorVisible()),
+                'color': QColor(colour).name() if colour is not None else None,
+                'opacity': float(info.opacity()),
+                'display_mode': modes.get(info.displayMode())}
+        return states
+
     def setPartColour(self, key, colour) -> None:
         """Colour one part, swatch included, as its row's colour pick does."""
         self._items[key].setActorColor(colour)

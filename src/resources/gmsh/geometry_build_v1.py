@@ -1737,10 +1737,11 @@ def _geo_parametric_geometry(gmsh, p):
 
 
 def _geo_point_on_geometry(gmsh, p):
-    geometry, x, y = _need(p, 'geometry', 'x', 'y')
+    # DP-6526. The parameters are named u and v, as DP-5558 announced.
+    geometry, u, v = _need(p, 'geometry', 'u', 'v')
     try:
         tag = gmsh.model.geo.addPointOnGeometry(
-            int(geometry), float(x), float(y), 0.0,
+            int(geometry), float(u), float(v), 0.0,
             float(p.get('size') or 0.0), _tag(p))
     except Exception:                                    # noqa: BLE001
         tag = 0

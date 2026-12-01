@@ -73,14 +73,18 @@ def register_builtin_entries() -> tuple:
            'Reset the view to the box around the visible entities '
            '(Alt+Shift+1)', 'View', 910)
     if build_setup.ACTION_ID not in known:
+        # DP-6576: a machine-level setup step, not a Gmsh-route tool: it
+        # registers engine-neutral so Settings shows it with no case, on
+        # snappy and before a method is chosen (gmsh_workflow.md "Before you
+        # start"; runtime.WHEEL_NOTICE sends people here).
         made.append(registry.register_action(
             build_setup.ACTION_ID, "Set up FoamMesh's Gmsh...",
-            _unbound(build_setup.ACTION_ID),
+            _unbound(build_setup.ACTION_ID), engine=registry.ENGINE_ANY,
             tooltip="Copy FoamMesh's own Gmsh 4.15.2 build into the OpenFOAM "
                     '13 runtime and use it (Revoropt, CVTRemesh)'))
         made.append(registry.register_menu_item(
             build_setup.MENU_ID, 'Settings', build_setup.ACTION_ID,
-            order=900))
+            engine=registry.ENGINE_ANY, order=900))
     return tuple(made)
 
 

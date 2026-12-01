@@ -144,6 +144,31 @@ class OperationRegistry:
         return paths
 
 
+# DP-6563. The parameters of the operations that write a file, written down.
+# Inference reads only a handler's own body, so every export published ``{}``
+# (its destination is read in ``_destination``) or listed the in-process
+# callables ``on_line``/``on_progress`` a GUI passes and no client can send.
+
+def _destination_schema(description: str, *, required=True, **extra) -> dict:
+    schema = {'type': 'object', 'properties': {
+        'destination': {'type': 'string', 'description': description},
+        **extra}}
+    if required:
+        schema['required'] = ['destination']
+    return schema
+
+
+_OVERWRITE = {'type': 'boolean', 'default': False,
+              'description': 'replace an existing export of the same kind '
+                             '(it is restored if the new export fails)'}
+_NO_OVERWRITE = 'an existing destination is refused; nothing is overwritten'
+
+
+def _dataset_export_schema(what: str, suffix: str) -> dict:
+    return _destination_schema(
+        f'the {what} file to write ({suffix}); {_NO_OVERWRITE}')
+
+
 def _collection_operations(collection_ids) -> list[OperationDescriptor]:
     descriptors = []
     for collection_id in collection_ids:
@@ -174,9 +199,14 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
         OperationDescriptor('case.classify', 'Classify a case', 'case', ImpactClass.READ),
         OperationDescriptor('case.save', 'Save the case', 'case', ImpactClass.FILE_PRODUCING),
         OperationDescriptor('case.copy', 'Copy the case', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('case-copy',)),
+                            artifact_contract=('case-copy',),
+                            parameters_schema=_destination_schema(
+                                'the folder the copy is made in',
+                                carry_history={'type': 'boolean', 'default': False})),
         OperationDescriptor('case.archive', 'Archive the case', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('archive',)),
+                            artifact_contract=('archive',),
+                            parameters_schema=_destination_schema(
+                                'the archive to write; ends with .zip')),
         OperationDescriptor('case.clean.preview', 'Preview a clean', 'case', ImpactClass.READ),
         OperationDescriptor('case.clean', 'Clean the case', 'case', ImpactClass.DESTRUCTIVE,
                             recovery='none'),
@@ -571,14 +601,23 @@ def _mesh_operations() -> list[OperationDescriptor]:
                             ImpactClass.READ),
         OperationDescriptor('mesh.canonical.export.openfoam', 'Export canonical OpenFOAM mesh',
                             'case', ImpactClass.MESH_MUTATION, recovery='restore_point',
-                            artifact_contract=('polyMesh',)),
+                            artifact_contract=('polyMesh',),
+                            parameters_schema=_destination_schema(
+                                'the polyMesh folder inside the case '
+                                '(default constant/polyMesh)', required=False,
+                                artifact_id={'type': 'string'})),
         OperationDescriptor('quality.canonical', 'Evaluate canonical mesh quality', 'case',
                             ImpactClass.FILE_PRODUCING,
                             artifact_contract=('canonical-quality',)),
         OperationDescriptor('quality.canonical.failed_set.export',
                             'Export canonical failed set', 'case',
                             ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('canonical-failed-set',)),
+                            artifact_contract=('canonical-failed-set',),
+                            parameters_schema=dict(_destination_schema(
+                                'the file the failed cells are written to',
+                                artifact_id={'type': 'string'},
+                                metric={'type': 'string'}),
+                                required=['metric', 'destination'])),
         OperationDescriptor('mesh.canonical.selection_capabilities',
                             'Canonical selection capabilities', 'case', ImpactClass.READ),
         OperationDescriptor('mesh.check', 'Check mesh quality', 'case', ImpactClass.EXPENSIVE_JOB,
@@ -690,7 +729,10 @@ def _mesh_operations() -> list[OperationDescriptor]:
         OperationDescriptor('quality.compare', 'Compare quality reports', 'case',
                             ImpactClass.READ),
         OperationDescriptor('quality.report.export', 'Export quality report', 'case',
-                            ImpactClass.FILE_PRODUCING, artifact_contract=('quality-report',)),
+                            ImpactClass.FILE_PRODUCING, artifact_contract=('quality-report',),
+                            parameters_schema=_destination_schema(
+                                'the report to write; ends with .json or .csv; '
+                                + _NO_OVERWRITE)),
         # Plan 23 §8.6. FILE_PRODUCING because the waiver *is* the artifact:
         # an immutable record of an engineering acceptance decision, and the
         # only route to WAIVED.
@@ -742,6 +784,41 @@ def _mesh_operations() -> list[OperationDescriptor]:
     ]
 
 
+#: DP-6566. What ``case.export.native`` does, said exactly.
+NATIVE_EXPORT_SUMMARY = (
+    "A raw copy: the case's 0, constant and system folders (and case.foam) "
+    'are copied byte for byte into a new folder. No region split, no '
+    'couples, no hand-off sidecar (constant/foammesh_handoff.json) and no '
+    'ASCII conversion (a binary mesh is refused); an existing destination '
+    'is refused and there is no overwrite. FoamFlow treats the copy as an '
+    'ordinary OpenFOAM mesh. The Export page writes OpenFOAM with '
+    'case.export.authored.')
+
+#: DP-6563. ``case.export.authored`` as a client can send it.
+_AUTHORED_EXPORT_SCHEMA = {
+    'type': 'object', 'required': ['destination'],
+    'properties': {
+        'destination': {'type': 'string',
+                        'description': 'the case folder to create; an existing '
+                                       'one is refused unless overwrite'},
+        'overwrite': _OVERWRITE,
+        'options': {
+            'type': 'object', 'required': ['model'],
+            'description': '2-D extrusion; leave out for a 3-D mesh',
+            'properties': {
+                'model': {'type': 'string'},
+                'thickness': {'type': 'number'},
+                'point': {'type': 'array', 'items': {'type': 'number'}},
+                'axis': {'type': 'array', 'items': {'type': 'number'}},
+                'angle': {'type': 'number'}}},
+        'boundaries': {
+            'type': 'array',
+            'description': 'with options, at least one '
+                           '[region, source patch, exposed patch]',
+            'items': {'type': 'array', 'minItems': 3, 'maxItems': 3,
+                      'items': {'type': 'string'}}}}}
+
+
 def _import_export_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('mesh.import.native', 'Import a native mesh', 'case',
@@ -760,36 +837,58 @@ def _import_export_operations() -> list[OperationDescriptor]:
         OperationDescriptor('case.export.entries',
                             'List export formats for this case', 'case',
                             ImpactClass.READ),
+        # DP-6566. API only: no GUI control uses it (the Export page's
+        # OpenFOAM is ``case.export.authored``). Its summary says what it is.
         OperationDescriptor('case.export.native', 'Export native case', 'case',
-                            ImpactClass.FILE_PRODUCING, artifact_contract=('export',)),
+                            ImpactClass.FILE_PRODUCING, artifact_contract=('export',),
+                            summary=NATIVE_EXPORT_SUMMARY,
+                            parameters_schema=_destination_schema(
+                                'the folder to create; ' + _NO_OVERWRITE)),
         OperationDescriptor('case.export.vtk', 'Export VTK', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_dataset_export_schema('VTK', '.vtu')),
         OperationDescriptor('case.export.cgns', 'Export CGNS', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_dataset_export_schema('CGNS', '.cgns')),
         OperationDescriptor('case.export.gmsh', 'Export Gmsh', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_dataset_export_schema('Gmsh', '.msh')),
         OperationDescriptor('case.export.su2', 'Export SU2', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_destination_schema(
+                                'the SU2 file to write (.su2)', overwrite=_OVERWRITE)),
         # Plan 31 FC-F. Written by converting the accepted Gmsh run's own
         # mesh, so they produce a file at a destination exactly as the other
         # single-file writers do.
         OperationDescriptor('case.export.med', 'Export MED', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_dataset_export_schema('MED', '.med')),
         OperationDescriptor('case.export.unv', 'Export UNV', 'case', ImpactClass.FILE_PRODUCING,
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_dataset_export_schema('UNV', '.unv')),
+        # Writes fluentMesh inside the case; it reads no parameter.
         OperationDescriptor('case.export.fluent', 'Export Fluent', 'case', ImpactClass.FILE_PRODUCING,
-                            capabilities=('foamMeshToFluent',), artifact_contract=('export',)),
+                            capabilities=('foamMeshToFluent',), artifact_contract=('export',),
+                            parameters_schema={'type': 'object', 'properties': {}}),
         OperationDescriptor('case.export.format_convert', 'Convert case format', 'case',
                             ImpactClass.FILE_PRODUCING,
                             capabilities=('foamFormatConvert',),
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema={'type': 'object', 'required': ['write_format'],
+                                               'properties': {
+                                'write_format': {'type': 'string',
+                                                 'enum': ['ascii', 'binary']},
+                                'compression': {'type': 'boolean', 'default': False},
+                                'commit_settings': {'type': 'boolean',
+                                                    'default': False}}}),
         OperationDescriptor('case.export.authored', 'Export authored OpenFOAM mesh', 'case',
                             ImpactClass.FILE_PRODUCING,
                             capabilities=('splitMeshRegions', 'createZones',
                                           'createPatch', 'extrudeMesh',
                                           'collapseEdges', 'reconstructPar',
                                           'mpirun'),
-                            artifact_contract=('export',)),
+                            artifact_contract=('export',),
+                            parameters_schema=_AUTHORED_EXPORT_SCHEMA),
     ]
 
 
@@ -834,9 +933,6 @@ def build_operation_registry(field_json_schema: dict, collection_ids,
             'history.revert_change_set', 'Revert the latest change set', 'case',
             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
             summary='Revert only the latest reversible authored change set.'),
-        OperationDescriptor(
-            'history.revert_plan', 'Revert an executed plan', 'case',
-            ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo'),
         OperationDescriptor(
             'artifact.report.generate', 'Generate a report artifact', 'case',
             ImpactClass.FILE_PRODUCING, artifact_contract=('report',),

@@ -19,6 +19,13 @@ earlier run is removed so it can never stand in for a newer ``mesh.msh``.
 ``export.unitPins`` is recorded beside the outputs together with what Gmsh
 held for the two pins when the mesh was written, so the run says which unit
 its numbers are in.
+
+DP-6580. The model is always meshed in metres (``GmshRun.hold_model_in_metres``
+keeps ``Geometry.OCCTargetUnit`` at ``M``), so every size FoamMesh sends
+applies as given. An unlocked target unit is the unit of the user's ``.msh``:
+that one file is written with ``Mesh.ScalingFactor`` = model units per metre.
+Everything a solver reads (the publisher's copy, the ``.su2``) is written as
+meshed, in metres.
 """
 from __future__ import annotations
 
@@ -59,43 +66,55 @@ UNIT_METRES = {'M': 1.0, 'MM': 1e-3, 'CM': 1e-2, 'DM': 1e-1, 'KM': 1e3,
                'MI': 1609.344}
 
 
-def _scale_to_metres(export):
-    """Metres per model unit when the user unlocked a non-metre pin, else None.
+def _file_unit_scale(export):
+    """Model units per metre for the user's ``.msh``, or None in metres.
 
-    DP-4111. A model imported in millimetres is meshed in millimetres; the
-    files OpenFOAM and SU2 read are in metres, so they are written with
-    ``Mesh.ScalingFactor`` = metres per unit (the Export page does the same
-    for its own writes). The user's chosen ``.msh`` is never scaled.
+    DP-6580. The model is meshed in metres; an unlocked target unit other
+    than ``M`` (DP-4111) asks for the user's file in that unit, so it is
+    written with ``Mesh.ScalingFactor`` = 1 / metres per unit (1000 for
+    ``MM``). The import scaling is a real change of size, applied to the
+    model at import, and is not repeated here.
     """
     pins = export.get('unitPins')
     if not isinstance(pins, dict):
         return None
-    factor = UNIT_METRES.get(str(pins.get('targetUnit', '')).strip().upper())
-    if factor is None or factor == 1.0:
+    metres = UNIT_METRES.get(str(pins.get('targetUnit', '')).strip().upper())
+    if metres is None or metres == 1.0:
         return None
-    scaling = pins.get('scaling')
-    try:
-        factor *= float(scaling) if scaling else 1.0
-    except (TypeError, ValueError):
-        pass
-    return factor if factor != 1.0 else None
+    return 1.0 / metres
 
 
-def _write_scaled(run, export, write):
-    """Call *write* with ``Mesh.ScalingFactor`` at the metre factor."""
-    factor = _scale_to_metres(export)
-    if factor is None or (str(export.get('meshFormat', '')) != 'su2'
-                          and not _user_options(export)):
+def _write_scaled(run, export, write, factor=None):
+    """Call *write* with ``Mesh.ScalingFactor`` multiplied by *factor*.
+
+    DP-6580. The solver files are written with no factor of their own (the
+    model is in metres); the user's ``.msh`` is written at the file unit.
+    """
+    if factor is None:
         write()
         return
     option = run.gmsh.option
     before = option.getNumber('Mesh.ScalingFactor')
-    option.setNumber('Mesh.ScalingFactor', factor)
+    option.setNumber('Mesh.ScalingFactor',
+                     (before if before > 0 else 1.0) * factor)
     try:
         write()
     finally:
         option.setNumber('Mesh.ScalingFactor', before)
-    run.statistics['unitScaling'] = {'metresPerUnit': factor}
+    run.statistics['unitScaling'] = {
+        'fileUnit': str((export.get('unitPins') or {}).get('targetUnit', '')),
+        'unitsPerMetre': factor}
+
+
+def _user_msh_needs_own_file(export) -> bool:
+    """DP-6543, DP-6580. A model whose user ``.msh`` is not in metres.
+
+    The polyMesh publisher and the SU2 writer read metres. The user's
+    ``.msh`` is in the unit they pinned, so it cannot also be the file the
+    publisher reads: the run writes the hidden copy in metres and then the
+    user's file at the file unit.
+    """
+    return _file_unit_scale(export) is not None
 
 
 def install(run, **_context):
@@ -103,37 +122,38 @@ def install(run, **_context):
     original = run.write_outputs
     export = run.intent.get('export') or {}
     chosen = _user_options(export)
+    scaled_copy = _user_msh_needs_own_file(export)
 
     def write_outputs():
         outputs = dict(run.job['output'])
         msh = outputs.get('msh')
         if not msh:
-            _write_scaled(run, export, original)
+            original()
             _record_pins(run, export)
             return
         copy = publisher_path(msh)
-        if not chosen:
+        if not chosen and not scaled_copy:
             _remove(copy)
-            _write_scaled(run, export, original)
+            original()
             _record_pins(run, export)
             return
-        # 1. everything else, and the publisher's copy, as the runner writes it
+        # 1. everything else, and the publisher's copy, in metres as meshed
         run.job['output'] = dict(outputs, msh=copy)
         try:
-            _write_scaled(run, export, original)
+            original()
         finally:
             run.job['output'] = outputs
         written = run.statistics.setdefault('outputs', {})
         written['publisher_msh'] = dict(
             written.pop('msh', {}) or {'path': copy}, hidden=True)
         # 2. the user's file, as chosen
-        written['msh'] = _write_user_msh(run, msh, chosen)
+        written['msh'] = _write_user_msh(run, msh, chosen, export)
         _record_pins(run, export)
 
     run.write_outputs = write_outputs
 
 
-def _write_user_msh(run, msh, chosen) -> dict:
+def _write_user_msh(run, msh, chosen, export=None) -> dict:
     refusal = run.refuse_unsafe_write(msh) \
         if hasattr(run, 'refuse_unsafe_write') else ''
     if refusal:
@@ -145,7 +165,8 @@ def _write_user_msh(run, msh, chosen) -> dict:
     option.setNumber('Mesh.Format', AUTO_FORMAT_CODE)
     try:
         os.makedirs(os.path.dirname(str(msh)) or '.', exist_ok=True)
-        run.gmsh.write(str(msh))
+        _write_scaled(run, export or {}, lambda: run.gmsh.write(str(msh)),
+                      _file_unit_scale(export or {}))
     except Exception as error:                               # noqa: BLE001
         run.warnings.append(f'msh export failed: {error}')
         return {'path': str(msh), 'error': str(error)[:300]}

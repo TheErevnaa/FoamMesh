@@ -9,8 +9,13 @@ import json
 
 
 class ActorKind(str, Enum):
+    """Who sent a command: a person at the window, or a program.
+
+    DP-6579. There is no kind for agents: a program driving FoamMesh is an
+    ``API_CLIENT`` (or ``CLI``) whatever it is, and an in-process driver says
+    so with ``CommandSource.AUTOMATION``.
+    """
     HUMAN = 'human'
-    AGENT = 'agent'
     API_CLIENT = 'api_client'
     CLI = 'cli'
     SYSTEM = 'system'

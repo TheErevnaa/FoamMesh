@@ -46,10 +46,43 @@ from foammesh.core.gmsh import layer_preview
 from foammesh.core.gmsh import session_entities as entities
 from foammesh.view.combo_items import set_item_enabled
 from foammesh.view.workflow_controls.length_box import (
-    LengthExpressionEdit, length_expression_cell,
+    LengthExpressionEdit, LengthListEdit, format_model_units,
+    length_expression_cell,
 )
 
 _FILTER = {0: 'Points', 1: 'Curves', 2: 'Surfaces', 3: 'Volumes'}
+
+
+def _length_words(value) -> list:
+    """The items of a stored length list (``'0.1, 0.2'``, a list or one
+    number), split the way the builder's ``_floats`` splits them."""
+    if value is None or value == '':
+        return []
+    if isinstance(value, (int, float)):
+        return [value]
+    if isinstance(value, str):
+        return [word for word in value.replace(';', ',').replace(' ', ',')
+                .split(',') if word]
+    return list(value)
+
+
+def _set_length_list(widget, value) -> None:
+    """DP-6549. Show a model-unit length list in the display unit; a list
+    that is not all numbers is shown as it is, for the builder to refuse."""
+    try:
+        widget.setModelValues([float(word) for word in _length_words(value)])
+    except (TypeError, ValueError):
+        widget.setText('' if value is None else str(value))
+
+
+def _length_list_model_text(widget) -> str:
+    """DP-6549. The typed list in model units, comma-separated; a text that
+    is not all numbers goes as typed, and the builder says what is wrong."""
+    try:
+        values = widget.modelValues()
+    except ValueError:
+        return widget.text()
+    return ', '.join(format_model_units(v) for v in values)
 
 
 class _Bridge(QObject):
@@ -616,6 +649,13 @@ class GmshGeometryBuildPanel(QWidget):
                 widget = QComboBox(self)
                 widget.addItems(list(spec.choices))
                 widget.setCurrentText(str(spec.default))
+            elif spec.kind == gb.TEXT and spec.length:
+                # DP-6549: a list of lengths (fillet radii, chamfer
+                # distances), each typed in the display unit
+                widget = LengthListEdit(self)
+                _set_length_list(widget, spec.default)
+                if spec.help:
+                    widget.setToolTip(spec.help)
             else:
                 # UXB3c: a length is typed in the project display unit;
                 # values() hands the operation model units.
@@ -651,6 +691,8 @@ class GmshGeometryBuildPanel(QWidget):
                 out[name] = widget.currentText()
             elif isinstance(widget, LengthExpressionEdit):
                 out[name] = widget.modelText()
+            elif isinstance(widget, LengthListEdit):
+                out[name] = _length_list_model_text(widget)
             else:
                 out[name] = widget.text()
         if self.operationId() in gb.LAYER_TABLE_OPS \
@@ -668,6 +710,8 @@ class GmshGeometryBuildPanel(QWidget):
             widget.setCurrentText(str(value))
         elif isinstance(widget, LengthExpressionEdit):
             widget.setModelText(str(value))
+        elif isinstance(widget, LengthListEdit):
+            _set_length_list(widget, value)
         else:
             widget.setText(str(value))
 

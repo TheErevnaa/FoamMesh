@@ -817,6 +817,12 @@ RESTORE_NEUTRAL = (('Geometry.OCCScaling', 1.0),
                    ('Geometry.OCCMakeSolids', 0.0),
                    ('Geometry.OCCAutoFix', 0.0))
 
+#: DP-6580. The target-unit pin, held at metres while meshing (see
+#: ``GmshRun.hold_model_in_metres``); mirrors ``export_writers.PIN_UNIT``.
+UNIT_PIN = 'Geometry.OCCTargetUnit'
+UNIT_HELD_NOTE = ('the model is meshed in metres, so every size applies as '
+                  'given; the files written for you are scaled to %(unit)s')
+
 #: Geometry options the import may have set, put back after a restore so the
 #: stages after it read what the first run's did.
 CHECKPOINT_OPTIONS = (
@@ -1093,6 +1099,9 @@ class GmshRun(StageRun):
             storage = row.get('storage', 'number')
             value = row.get('value')
             control = f'gmsh/options/{name}'
+            if name == UNIT_PIN:
+                self.hold_model_in_metres(control, value)
+                continue
             try:
                 if storage == 'string':
                     effective = self.set_string(name, value, control=control)
@@ -1107,6 +1116,23 @@ class GmshRun(StageRun):
                     f'option {name} could not be set to {value!r}: {error}')
                 self.ledger.record(control, value, None, applied=False,
                                    note=str(error))
+
+
+    def hold_model_in_metres(self, control, unit):
+        """DP-6580. An unlocked target unit sets the unit of the files the
+        user gets, not the unit Gmsh meshes in.
+
+        Every length FoamMesh hands Gmsh (sizes, size fields, layers, the
+        farfield, tolerances, seed points) is in metres. Importing the model
+        in millimetres made each of them a thousandth of what was asked: the
+        0.02 m page size meshed a 300 mm elbow at 0.02 mm and ran for hours.
+        So the model stays in metres and the unit is applied when the user's
+        files are written (``runner_parts.export``).
+        """
+        effective = self.gmsh.option.getString(UNIT_PIN)
+        self.ledger.record(
+            control, unit, effective, matched=True,
+            note=UNIT_HELD_NOTE % {'unit': unit})
 
 
     # -- stages ------------------------------------------------------------ #
@@ -1689,8 +1715,11 @@ class GmshRun(StageRun):
         decided, is refused by name in :mod:`shell_topology`.
 
         Two job keys steer the roles, both optional, and ``build_job`` writes
-        both on every job: the seed from the prepared revision's recorded
-        fluid seed, the roles from the geometries that declare one. Absent or
+        both on every job: the seed from the current Region page point (the
+        prepared revision's recorded fluid seed when no region is set), or
+        none when a generated farfield is on, since that farfield is not one
+        of the imported shells; the roles from the geometries that declare
+        one. Absent or
         empty means "infer", which is what a case that has said nothing gets:
 
         ``seedPoint``
@@ -2669,11 +2698,33 @@ class GmshRun(StageRun):
         would silently discard whichever went first.
         """
         if self.anisotropic_fields:
-            # The derivation refuses a metric beside isotropic sizes.
+            # The derivation refuses a metric beside the user's isotropic
+            # size fields and surface sizes. DP-6548: the volume controls'
+            # Constant sizes and the automatic size field still reach
+            # `background_fields`, and returning with the metric alone
+            # dropped them without a word -- after `apply_automatic_field`
+            # had already held the three outvoting options at 0. They are
+            # combined with the metric through MinAniso, as the session's
+            # `_compose_background` does, so both paths mesh one model alike.
+            # (Gmsh 4.15.2 `MinAnisoField` takes an isotropic field's size
+            # as the metric 1/h^2 -- from its source, not measured here.)
+            sources = list(self.anisotropic_fields) + [
+                tag for tag in self.background_fields
+                if tag not in self.anisotropic_fields]
+            if self.background_fields and getattr(
+                    self, 'automatic_field', None):
+                sizefield_consumer_v1.hold(self.gmsh,
+                                           self.automatic_field['held'])
             chosen = native_fields_v1.set_background(
-                self.gmsh, self.anisotropic_fields, anisotropic=True)
+                self.gmsh, sources, anisotropic=True)
+            note = f'field {chosen}'
+            if len(sources) > len(self.anisotropic_fields):
+                note += (f' (MinAniso of '
+                         f'{count_text(len(sources), "field")})')
             self.ledger.record('gmsh/nativeFields/background', 'metric',
-                               'metric', note=f'field {chosen}')
+                               'metric', note=note)
+            self.statistics['backgroundField'] = {
+                'sources': len(sources), 'metric': True}
             return
         if not self.background_fields:
             return
@@ -6083,42 +6134,72 @@ class GmshRun(StageRun):
         # mesh -- so there is nothing to trade away by pinning it off.
         self.set_number('Mesh.SaveAll', 0)
         self.set_number('Mesh.Binary', 0)
-        for key, destination in outputs.items():
-            path = Path(destination)
-            refusal = self.refuse_unsafe_write(path)
-            if refusal:
-                written[key] = {'path': str(path), 'error': refusal}
-                self.warnings.append(f'{key} export refused: {refusal}')
-                continue
-            # A second-order mesh survives only in Gmsh's own SU2 writer, so
-            # that one file is written by format code rather than by extension.
-            su2 = mesh_format == 'su2' and path.suffix.lower() == '.su2'
-            self.gmsh.option.setNumber(
-                'Mesh.Format', SU2_FORMAT_CODE if su2 else AUTO_FORMAT_CODE)
-            path.parent.mkdir(parents=True, exist_ok=True)
+        # DP-6544. The user's ``.msh`` choices (``Mesh.SaveParametric``,
+        # ``Mesh.PartitionSplitMeshFiles``) arrive with the stored Options
+        # overrides, applied globally before ``generate()``. MSH 2 then writes
+        # ``$ParametricNodes`` (which the publisher's ``$Nodes`` reader cannot
+        # take) or one file per partition. Every ``.msh`` written here is the
+        # publisher's (the hidden copy, or ``mesh.msh`` when there is none),
+        # so both are pinned off for it, as the session's ``PUBLISHER_COPY``
+        # does, and the user's values are put back afterwards for the user's
+        # own ``.msh`` (``runner_parts/export.py`` sets them again anyway).
+        held = {}
+        for name in self.PUBLISHER_MSH_PINS:
             try:
-                self.gmsh.write(str(path))
-            except Exception as error:
-                written[key] = {'path': str(path), 'error': str(error)[:300]}
-                self.warnings.append(f'{key} export failed: {error}')
-                continue
-            if su2:
-                fmt = 'su2'
-            elif path.suffix.lower() == '.msh':
-                fmt = f'msh{msh_version:g}'
-            else:
-                fmt = path.suffix.lower().lstrip('.')
-            row = {'path': str(path), 'bytes': path.stat().st_size,
-                   'format': fmt}
-            identity = self.verify_written(path)
-            if identity:
-                row['identity'] = identity
-                if identity.get('matched') is False:
-                    self.warnings.append(
-                        f'{key} export does not read back as the mesh that '
-                        f'was made: {identity.get("difference", "")}')
-            written[key] = row
+                held[name] = self.gmsh.option.getNumber(name)
+            except Exception:                                # noqa: BLE001
+                pass
+        try:
+            for key, destination in outputs.items():
+                path = Path(destination)
+                refusal = self.refuse_unsafe_write(path)
+                if refusal:
+                    written[key] = {'path': str(path), 'error': refusal}
+                    self.warnings.append(f'{key} export refused: {refusal}')
+                    continue
+                # A second-order mesh survives only in Gmsh's own SU2 writer,
+                # so that one file is written by format code rather than by
+                # extension.
+                su2 = mesh_format == 'su2' and path.suffix.lower() == '.su2'
+                self.gmsh.option.setNumber(
+                    'Mesh.Format',
+                    SU2_FORMAT_CODE if su2 else AUTO_FORMAT_CODE)
+                if path.suffix.lower() == '.msh':
+                    for name in self.PUBLISHER_MSH_PINS:
+                        self.gmsh.option.setNumber(name, 0)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    self.gmsh.write(str(path))
+                except Exception as error:
+                    written[key] = {'path': str(path),
+                                    'error': str(error)[:300]}
+                    self.warnings.append(f'{key} export failed: {error}')
+                    continue
+                if su2:
+                    fmt = 'su2'
+                elif path.suffix.lower() == '.msh':
+                    fmt = f'msh{msh_version:g}'
+                else:
+                    fmt = path.suffix.lower().lstrip('.')
+                row = {'path': str(path), 'bytes': path.stat().st_size,
+                       'format': fmt}
+                identity = self.verify_written(path)
+                if identity:
+                    row['identity'] = identity
+                    if identity.get('matched') is False:
+                        self.warnings.append(
+                            f'{key} export does not read back as the mesh '
+                            f'that was made: '
+                            f'{identity.get("difference", "")}')
+                written[key] = row
+        finally:
+            for name, value in held.items():
+                self.gmsh.option.setNumber(name, value)
         self.statistics['outputs'] = written
+
+    #: DP-6544. Off for every ``.msh`` the publisher reads.
+    PUBLISHER_MSH_PINS = ('Mesh.SaveParametric',
+                          'Mesh.PartitionSplitMeshFiles')
 
     #: Suffixes this build writes *and* reads, so a written file can be
     #: compared with the mesh that produced it instead of merely weighed.

@@ -31,6 +31,8 @@ from foammesh.core.gmsh import option_catalogue as catalogue
 from foammesh.core.gmsh.option_catalogue import (
     OVERRIDES_FIELD, overrides_from_text, overrides_to_text)
 from foammesh.core.gmsh.export_service import ExportRefused, MeshExporter
+from foammesh.core.facade.plan48.gm4_routes import (
+    FORM_ONLY_WRITERS, form_only_refusal, startup_options)
 from foammesh.view.combo_items import item_enabled, set_item_enabled
 from foammesh.view.theming.metrics import apply_form_metrics
 from widgets import async_dialog
@@ -46,9 +48,16 @@ MSH_VERSIONS = tuple((name, number) for number, name in writers.MSH_VERSIONS)
 #: accepted run's mesh as MSH 2.2 for the solvers; the user's own ``.msh`` (any
 #: version, binary or not) is this panel's.
 FORM_FORMATS = frozenset({'openfoam', 'su2', 'vtk', 'cgns', 'med', 'unv'})
+#: DP-6559. OpenFOAM cases and SU2 files are written by the shared form only,
+#: from either source: there they pass the qualification, the surface-intent
+#: check and get their hand-off (``gmsh.export.write`` refuses them); see
+#: ``FORM_ONLY_WRITERS``.
 SOURCE_RUN, SOURCE_MODEL = 'run', 'model'
 
 NO_MESH = 'Generate a mesh on the Generate page first; there is nothing to write yet.'
+#: DP-6559. The write goes through the case's facade, so it is checked and
+#: recorded as every other export is; without a case there is none.
+NO_CASE = 'Open a case first; a mesh is written through the open case.'
 #: DP-1448. The tooltip of a format while no mesh is open in the session.
 NO_SESSION_MESH = ('No mesh is open in the Gmsh session, so no format can be '
                    'written from this section yet.')
@@ -71,7 +80,6 @@ class GmshWriterPanel(QWidget):
     #: The option rows were rebuilt for another writer (DP-154: the page
     #: puts their labels back in its one column).
     formsChanged = Signal()
-    _done = Signal(object)
     _runMeshLoaded = Signal(object)
 
     def __init__(self, controller_getter, parent=None, *, default_folder=None,
@@ -132,7 +140,8 @@ class GmshWriterPanel(QWidget):
         self._source.setAccessibleDescription(self.tr(
             'Where the mesh comes from: the accepted run, written by the '
             'form above for its formats, or the model open in the Gmsh '
-            'session, written by this section in every format.'))
+            'session, written by this section in every format but OpenFOAM '
+            'and SU2, which the form above writes.'))
         self._source.addItem(self.tr('Accepted run'), SOURCE_RUN)
         self._source.addItem(self.tr('Open model'), SOURCE_MODEL)
         self._source.setCurrentIndex(1)
@@ -221,7 +230,6 @@ class GmshWriterPanel(QWidget):
         self._write.clicked.connect(self.writeNow)
         self._saveOptions.clicked.connect(self._chooseOptionsFile)
         self._restore.clicked.connect(self.restoreDefaults)
-        self._done.connect(self._finished)
         self._runMeshLoaded.connect(self._runMeshFinished)
         self._formatChanged()
 
@@ -268,6 +276,8 @@ class GmshWriterPanel(QWidget):
         self._format.clear()
         for item in writers.WRITERS:
             if self.source() == SOURCE_RUN and item.id in FORM_FORMATS:
+                continue
+            if item.id in FORM_ONLY_WRITERS:    # DP-6559
                 continue
             self._format.addItem(item.label, item.id)
         index = self._format.findData(keep) if keep else -1
@@ -322,7 +332,7 @@ class GmshWriterPanel(QWidget):
         if controller is None:
             return None
         return MeshExporter(lambda: controller.session, profile=self._profile,
-                            overrides=self._pins.stored)
+                            overrides=self._pins.effective)   # DP-6546
 
     def pins(self):
         """The unit pins box (Plan 48 GM4, D2)."""
@@ -696,12 +706,26 @@ class GmshWriterPanel(QWidget):
     # -- the write ----------------------------------------------------------- #
 
     def writeNow(self) -> None:
-        """Write on a worker thread; the answer arrives on ``written``/``failed``."""
+        """Write through the facade; the answer arrives on ``written``/``failed``.
+
+        DP-6559. The write is ``gmsh.export.write`` on the case's facade
+        client, not ``MeshExporter`` called here: so it passes the same
+        surface-intent check and export authorisation as every export, is
+        journaled with a command event, and runs off the GUI thread in the
+        facade's worker (the window does not freeze meanwhile).
+        """
         if self._busy:
             return
-        exporter = self.exporter()
-        if exporter is None:
+        if self._client is None:
+            self._fail(self.tr(NO_CASE))
+            return
+        if self.exporter() is None:
             self._fail(self.tr(NO_MESH))
+            return
+        writer_id = self.writerId()
+        refused = form_only_refusal(writer_id)
+        if refused:
+            self._fail(refused)
             return
         destination = self._path.text().strip()
         if not destination:
@@ -710,9 +734,12 @@ class GmshWriterPanel(QWidget):
         # DP-1457: WSL Gmsh needs an absolute Windows path; a destination
         # typed relative to the working folder is made absolute here.
         destination = str(Path(destination).expanduser().resolve())
-        writer_id, options = self.writerId(), dict(self._values)
+        parameters = {'writer': writer_id, 'path': destination,
+                      'options': dict(self._values),
+                      'overwrite': bool(self._overwrite.isChecked())}
         convert = self.convert()
-        overwrite = self._overwrite.isChecked()
+        if convert:
+            parameters['convert'] = list(convert)
         self._busy = True
         self._write.setEnabled(False)
         self._result.setText(self.tr('Writing…'))
@@ -721,17 +748,19 @@ class GmshWriterPanel(QWidget):
             beginSessionAction)
         self._handle = beginSessionAction(
             self._controller_getter(), self.tr('Write %s') % writer_id)
+        from foammesh.view import facade_client
+        facade_client.submit(self._client, 'gmsh.export.write', parameters,
+                             then=self._answered)
 
-        def work():
-            try:
-                extra = {'convert': convert} if convert else {}
-                outcome = exporter.write(writer_id, destination, options,
-                                         overwrite=overwrite, **extra)
-                self._done.emit(outcome)
-            except Exception as error:                       # noqa: BLE001
-                self._done.emit(error)
-
-        threading.Thread(target=work, name='gmsh-export', daemon=True).start()
+    def _answered(self, result) -> None:
+        """The facade's answer to the write, as ``_finished`` reads it."""
+        if getattr(result, 'status', '') == 'failed':
+            self._finished(RuntimeError(
+                str(getattr(result, 'message', '') or
+                    self.tr('The write was refused.'))))
+            return
+        payload = dict(getattr(result, 'payload', None) or {})
+        self._finished(_Written(payload))
 
     def _finished(self, outcome) -> None:
         self._busy = False
@@ -766,6 +795,22 @@ class GmshWriterPanel(QWidget):
         self.failed.emit(sentence)
 
 
+class _Written:
+    """A facade write's payload, read as ``ExportResult`` is (DP-6559)."""
+
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def to_dict(self) -> dict:
+        data = {'path': '', 'bytes': 0, 'files': [], 'problems': [],
+                'verified': False, 'notes': []}
+        data.update(self._payload)
+        return data
+
+    def __str__(self) -> str:
+        return str(self._payload.get('path', ''))
+
+
 def _client_of(run_mesh):
     """The Export page's facade client, through the run-mesh host it gave."""
     if run_mesh is None:
@@ -783,6 +828,10 @@ class UnitPinsBox(QWidget):
     and can be unlocked: unlocking stores the two options in the project's
     Gmsh options (the Options list shows them like any other) and they read
     *set by you* until locked again, which removes them.
+
+    DP-6580. An unlocked target unit is the unit of the files written for
+    the user. Gmsh still meshes in metres, so every size applies as given;
+    the OpenFOAM and SU2 files stay in metres.
     """
 
     changed = Signal()
@@ -850,6 +899,18 @@ class UnitPinsBox(QWidget):
         except Exception:                                    # noqa: BLE001
             return {}
 
+    def startup(self) -> dict:
+        """DP-6546. The start-up defaults (``{}`` when unreadable)."""
+        return startup_options()
+
+    def effective(self) -> dict:
+        """DP-6546. The project's options over the start-up defaults, as the
+        mesh run applies them: the scaling a written file gets."""
+        try:
+            return catalogue.with_startup_defaults(self.stored())
+        except Exception:                                    # noqa: BLE001
+            return self.stored()
+
     def _store(self, mapping: dict) -> bool:
         if self._client is None:
             return False
@@ -870,14 +931,14 @@ class UnitPinsBox(QWidget):
         self.reload()
 
     def rows(self) -> list:
-        return writers.unit_pin_rows(self.stored())
+        return writers.unit_pin_rows(self.stored(), self.startup())
 
     def unlocked(self) -> bool:
         return any(row['unlocked'] for row in self.rows())
 
     def reload(self) -> None:
         stored = self.stored()
-        rows = writers.unit_pin_rows(stored)
+        rows = writers.unit_pin_rows(stored, self.startup())
         unit, scale = rows[0], rows[1]
         unlocked = unit['unlocked'] or scale['unlocked']
         for edit, row in ((self._unit, unit), (self._scale, scale)):
@@ -893,12 +954,14 @@ class UnitPinsBox(QWidget):
         self._toggle.setToolTip(
             '' if self._client is not None else self.tr(
                 'Open a project to change the import units.'))
-        factor = writers.metres_per_unit(stored)
+        factor = writers.metres_per_unit(stored, self.startup())
         if factor == 1.0:
             note = self.tr('The model is in metres.')
         elif factor:
-            note = self.tr('One model unit is %g m; the SU2 file is scaled '
-                           'to metres on writing.') % factor
+            note = self.tr('Gmsh meshes in metres, so sizes apply as given. '
+                           'The files written for you are in units of %g m; '
+                           'the OpenFOAM and SU2 files stay in metres.'
+                           ) % factor
         else:
             note = self.tr('The target unit is not one FoamMesh knows; files '
                            'are written in the model unit.')
@@ -909,9 +972,12 @@ class UnitPinsBox(QWidget):
 
     def unlock(self, unit=None, scaling=None) -> bool:
         """Store both pins (their current values, or the ones given)."""
+        rows = self.rows()       # DP-6546: the shown values, start-up ones too
         try:
             mapping = writers.with_unit_pins(
-                self.stored(), unlock=True, unit=unit, scaling=scaling)
+                self.stored(), unlock=True,
+                unit=rows[0]['value'] if unit is None else unit,
+                scaling=rows[1]['value'] if scaling is None else scaling)
         except catalogue.OptionRefusal as error:
             self._note.setText(str(error))
             return False
