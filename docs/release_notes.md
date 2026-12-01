@@ -1,5 +1,51 @@
 # FoamMesh Release Notes
 
+## 1.1.10 — 2026-12-01
+
+- **Gmsh and the import-unit pin.** Unlocking the Export page's target unit
+  (for example to MM) no longer makes Gmsh mesh the model in that unit while
+  the page sizes stay in metres. That made a mesh about 1000 times finer than
+  asked, and a run that never finished or could not be published. Gmsh now
+  always meshes in metres. The pin sets the unit of your own files: your
+  `.msh` and the files you write from the Export page are scaled to it, and
+  the OpenFOAM and SU2 files stay in metres. A batch run for OpenFOAM with a
+  millimetre pin now publishes a polyMesh in metres, and the hidden copy it
+  is built from is never parametric or split into partitions.
+- **Gmsh with a generated farfield on an STL.** A surface import (STL, OBJ,
+  PLY) has no solid to cut a farfield from, so a Gmsh run with the generated
+  farfield ticked is refused before it starts, with what to change, instead
+  of meshing the inside of the body.
+- **Gmsh.** The domain seed follows the region point you placed. The
+  step-by-step session uses your saved Options defaults and start-up `.opt`
+  file, and skips the Netgen optimiser on models with embedded internal
+  faces, as the batch run does. Cyclic sides are named correctly on a case
+  with two geometry files. An anisotropic metric keeps the volume target
+  sizes and the automatic size field. Fillet radii and chamfer distances
+  follow the display unit. `.brp` and `.rle` files open as BREP. The Gmsh
+  setup step is in the Settings menu on every route, and its dialog answers
+  every failure instead of staying on "Working...".
+- **snappyHexMesh layers.** A run that never opened the Layers page still
+  grows the default wall layers. With the first-layer-height mode, the group
+  editor hides the sizing that mode replaces. Running the snappyHexMesh stage
+  alone grows no layers while Layers is skipped. Cancel stops a Run to end
+  between its jobs.
+- **Locked mesh.** Surface relations and interface pairs are locked with the
+  published mesh, like the rest of the geometry.
+- **Viewport.** The deviation view belongs to its case: closing a case or
+  meshing again clears it, a tolerance typed for one case does not carry to
+  the next, and ticking a deviation surface no longer blocks the window. The
+  origin axes and Align behave like their toolbar buttons, and the view
+  snapshot reports what the window shows.
+- **OpenFOAM export.** A 2-D multi-region export collapses each region's axis
+  edges. A failed export removes what it wrote. After an unlock the Export
+  page's OpenFOAM export is listed and flagged stale like the others.
+- **Local API.** `foammesh serve` refuses a non-loopback `--host` unless
+  `--allow-remote` is given. Sessions expire after 4 hours idle, outstanding
+  handshake challenges are capped, and the event WebSocket takes the token
+  only in the `Authorization` header. Parameters that are not an object
+  answer 400. Gmsh export writes pass the same checks as the window's. The
+  plan routes are removed.
+
 ## 1.1.9 — 2026-11-17
 
 - **Updated runtime.** FoamMesh now runs on Python 3.14 with Qt 6.11
