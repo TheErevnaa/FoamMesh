@@ -32,7 +32,7 @@ Optional extras:
 ```bash
 pip install "pythonocc-core>=7.7"   # STEP/IGES/BREP CAD import
 pip install "gmsh>=4.11"            # Gmsh meshing engine
-pip install "fastapi>=0.110" "uvicorn>=0.27" "websockets>=12"   # API facade
+pip install "fastapi>=0.110" "uvicorn>=0.27" "websockets>=12" "cryptography>=42"   # API facade
 ```
 
 ## OpenFOAM

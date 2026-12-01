@@ -5,7 +5,7 @@
 `surfaceFeatures`, `snappyHexMesh`, `checkMesh` and `Gmsh` — import geometry,
 build a mesh, check its quality, and export it for your OpenFOAM case.
 
-> **Version 1.0.0**
+> **Version 1.1.10**
 
 ## Features
 
@@ -21,7 +21,9 @@ build a mesh, check its quality, and export it for your OpenFOAM case.
 - Python 3.11 or newer
 - An OpenFOAM installation — **not bundled**. FoamMesh generates dictionaries
   and drives the OpenFOAM utilities it finds; install OpenFOAM separately.
-- Gmsh, if you want the Gmsh engine — also not bundled.
+- For the Gmsh engine: FoamMesh ships its own Gmsh 4.15.2 build and copies it
+  into the OpenFOAM runtime from **Settings > Set up FoamMesh's Gmsh...**; the
+  official `gmsh` package works too, without CVT surface remeshing.
 
 ## Running from source
 
