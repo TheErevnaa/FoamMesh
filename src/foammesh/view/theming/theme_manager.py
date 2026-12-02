@@ -22,7 +22,7 @@ from .tokens import ThemeTokens, load_theme_tokens
 #: Plan 44 MF0. The partials of the global style sheet, in cascade order. The
 #: order is part of the contract: a later partial may override an earlier one.
 QSS_PARTIALS = ('core', 'forms', 'views', 'chrome', 'ribbon', 'menus', 'sheet',
-                'console', 'footer', 'dialogs', 'viewport')
+                'console', 'footer', 'dialogs', 'viewport', 'titlebar')
 
 
 def template_text(theme_directory: Path | None = None) -> str:

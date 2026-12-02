@@ -1,7 +1,10 @@
 """Plan 44 MF12: the colour scale popover under the legend's scale button.
 
 A 250 px top-level popup (mockup ``.scalepop``, ``M:310``): ``background.raised``,
-radius 5, the ``menu`` shadow of :mod:`foammesh.view.theming.elevation`. It
+radius 6 (DP-6588: the one corner of everything over the view; it was 5), the
+``menu`` shadow of :mod:`foammesh.view.theming.elevation`. Where translucency
+cannot be trusted the popover is an opaque window: it then fills its
+rectangle square and ``smooth_corners`` cuts and blends the same corner. It
 holds the one-column :class:`ColourScalePanel` under a small caps header, so a
 choice repaints the model and the legend at once, and in the deviation mode
 the legend's tolerance and scale-to boxes appear in its Range section (the
@@ -24,6 +27,11 @@ from foammesh.view.theming.fonts import caps_font
 from foammesh.view.theming.metrics import FORM_MARGIN, GAP
 
 WIDTH = 250
+#: DP-6588. The drawn corner of the translucent popover, the same 6 px as
+#: every panel over the view.
+RADIUS = 6
+#: The popover's ground.
+FILL = 'background.raised'
 #: Pixels between the legend and the popover.
 #: Pixels kept between the popover and the screen's edge.
 SCREEN_MARGIN = 8
@@ -51,6 +59,29 @@ class ScalePopover(QWidget):
         self._ring = elevation.elevate(self, 'menu', paint_panel=False)
         left, top, right, bottom = self._margins()
         self.setFixedWidth(WIDTH + left + right)
+        self._corners = None
+        if self._ring.mode != 'window':
+            # DP-6588. An opaque popup has no alpha at its corners: the one
+            # corner routine cuts them, blended with the view behind it.
+            from foammesh.view.theming import smooth_corners
+            self._corners = smooth_corners.smooth(
+                self, fill=self._fill, view=self._viewBehind)
+
+    def _fill(self):
+        return ink(FILL, '#262a31')
+
+    def _viewBehind(self):
+        """The 3D view the popover opens over (the legend's parent)."""
+        legend = self._legend
+        try:
+            return legend.parentWidget() if legend is not None else None
+        except RuntimeError:                       # the legend is gone
+            return None
+
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle (opaque mode), or None
+        while the popover is translucent and draws its own 6 px corner."""
+        return self._corners
 
     # -- shape --------------------------------------------------------------- #
 
@@ -64,10 +95,16 @@ class ScalePopover(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        if getattr(self, '_corners', None) is not None:
+            # Opaque: square, all in the fill; the mask and the corner
+            # patches make the 6 px outline (no edge line, DP-6587).
+            painter.fillRect(self.rect(), self._fill())
+            return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(ink('background.raised', '#262a31'))
+        painter.setBrush(self._fill())
         painter.setPen(ink('border.default', '#3a3f48'))
-        painter.drawRoundedRect(self.panelRect().adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
+        painter.drawRoundedRect(self.panelRect().adjusted(0.5, 0.5, -0.5, -0.5),
+                                RADIUS, RADIUS)
 
     # -- opening and closing -------------------------------------------------- #
 

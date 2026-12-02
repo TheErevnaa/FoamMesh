@@ -1,0 +1,32 @@
+
+/* -- the title bar (user decision 2026-12-02) ------------------------------ */
+
+/* One 32 px row on chrome ground: icon, the 24 px menu bar centred in it,
+   the window title, and the minimise / maximise / close buttons. The
+   buttons draw their own glyphs (title_bar.py); these rules give them the
+   colours, so light and dark both follow the theme. */
+QWidget#titleBar {
+    background: {{background.chrome}};
+}
+QWidget#titleBar QMenuBar {
+    background: transparent;
+}
+QWidget#titleBarTitle {
+    color: {{foreground.secondary}};
+    font-size: 12px;
+}
+QAbstractButton#titleBarMinimise, QAbstractButton#titleBarMaximise {
+    qproperty-glyphColor: {{foreground.strong}};
+    qproperty-glyphActiveColor: {{foreground.strong}};
+    qproperty-hoverBackground: {{border.default}};
+    qproperty-pressedBackground: {{background.control}};
+}
+/* Close lights red with a white glyph, as on every desktop. The theme has
+   no window-close token; step.attention.bar is the strong red both themes
+   carry (#d9534f). */
+QAbstractButton#titleBarClose {
+    qproperty-glyphColor: {{foreground.strong}};
+    qproperty-glyphActiveColor: {{accent.text}};
+    qproperty-hoverBackground: {{step.attention.bar}};
+    qproperty-pressedBackground: {{lock.warn.border}};
+}

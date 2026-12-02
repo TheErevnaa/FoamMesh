@@ -25,9 +25,8 @@ Plan 45 PINQ. The column never changes parent on a pin or an unpin. It lives
 in the sheet's frame, a native child of the dock manager (the one widget
 above both the viewport and the settings dock); the dock holds an empty slot
 that takes the sheet's width beside the viewport. Floating, the frame floats
-over the viewport with its rounded corners, edge lines and grip; pinned, it
-lies flat over the slot, square, without the lines or the grip, in the dock's
-own background. A change of parent re-polishes every widget under the one that
+over the viewport with its rounded corners and grip; pinned, it lies flat
+over the slot, square, without the grip, in the dock's own background. A change of parent re-polishes every widget under the one that
 moved (Qt's ``inheritStyle`` runs whenever an application style sheet is set;
 it has no "same style" shortcut): MEASURED 150-170 ms of the 0.40-0.46 s a pin
 took live, with the 4,372 widgets of the column.
@@ -36,19 +35,18 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field
-from functools import reduce
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QFont, QFontMetrics, QPainter, QPainterPath,
-    QPen, QPolygonF, QRegion)
+    QPen)
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QMenu, QSizePolicy, QStackedWidget, QToolButton,
     QVBoxLayout, QWidget)
+from shiboken6 import isValid
 
 from foammesh.settings.app_settings import SHEET_MAXIMUM, SHEET_MINIMUM
-from foammesh.view.theming import motion
-from foammesh.view.theming.metrics import RADIUS_FLOAT, RADIUS_SHEET
+from foammesh.view.theming import motion, smooth_corners
 from .dock_layout import OUTLINE_DOCK, SETTINGS_DOCK, VIEWPORT_DOCK
 from .sheet_header import SheetHeader
 from widgets.async_dialog import popupMenu
@@ -171,94 +169,90 @@ def _token(name: str, fallback: str) -> str:
 def _elevate(widget: QWidget, level: str) -> str:
     """Give ``widget`` its elevation (Plan 44 MF1) and say which kind it got.
 
-    ``'ring'`` is the painted shadow ring, ``'lines'`` the section 3 stand-in
-    (a 1 px dark outer line and a 1 px light inner highlight). The sheet and
-    the pill are native windows over the native GL viewport: a ring is a plain
-    sibling that the GL window covers and a native sibling cannot blend, so
-    ``probe_translucency`` answers False for their host and the stand-in is
-    what shows. That is the decided outcome (section 3, Q10), not a gap.
+    ``'ring'`` is the painted shadow ring, ``'none'`` (``elevation.FLAT``) no
+    shadow at all. The sheet and the pill are native windows over the native
+    GL viewport: a ring is a plain sibling that the GL window covers and a
+    native sibling cannot blend, so ``probe_translucency`` answers False for
+    their host and nothing is drawn. DP-6587 (user decision 2026-12-02): the
+    line-pair stand-in that used to be drawn there is gone.
     """
     from foammesh.view.theming.elevation import elevate
     return elevate(widget, level).mode
 
 
-def _rounded_region(width: int, height: int, radii: tuple[float, float, float, float]
-                    ) -> QRegion:
-    """A region of ``width`` x ``height`` with the given corner radii
-    (top-left, top-right, bottom-right, bottom-left): the mask of a native
-    window, which cannot be translucent."""
-    tl, tr, br, bl = (int(round(r)) for r in radii)
-
-    def inset(radius: int, row: int) -> int:
-        # Columns a quarter circle of ``radius`` leaves clear on the row
-        # ``row`` rows from the edge (pixel centre row + .5). The polygon this
-        # replaces rounded its arc points and measured 9, 8, 7 and 6 px for a
-        # radius of 7 on its four corners (Plan 44 CHR1, S1).
-        if radius <= 0 or row >= radius:
-            return 0
-        dy = radius - row - 0.5
-        return int(round(radius - max(0.0, radius * radius - dy * dy) ** 0.5))
-
-    path = QPainterPath()
-    edge = max(tl, tr, br, bl)
-    y = 0
-    while y < height:
-        if edge <= y < height - edge:
-            # the straight middle is one rectangle; rows must not overlap
-            # (overlapping subpaths cancel in a fill polygon)
-            path.addRect(QRectF(0, y, width, height - edge - y))
-            y = height - edge
+def find_view(root: QWidget | None) -> QWidget | None:
+    """DP-6588. The 3D view (``renderingView``, the widget answering a VTK
+    ``renderer()``) at or under ``root``: the sheet's frame is a child of the
+    dock manager and the tab a child of the viewport's host, so neither has
+    the view as an ancestor and the corner fringe has to be told where it is.
+    """
+    if root is None or not isValid(root):
+        return None
+    named = root.findChild(QWidget, 'renderingView')
+    if named is not None:
+        return named
+    for widget in (root, *root.findChildren(QWidget)):
+        if not callable(getattr(type(widget), 'renderer', None)):
             continue
-        left = max(inset(tl, y), inset(bl, height - 1 - y))
-        right = max(inset(tr, y), inset(br, height - 1 - y))
-        path.addRect(QRectF(left, y, width - left - right, 1))
-        y += 1
-    # one polygon per row rectangle, joined (whole pixels, so exact)
-    return reduce(QRegion.united,
-                  (QRegion(polygon.toPolygon()) for polygon in path.toFillPolygons()))
+        try:
+            renderer = widget.renderer()
+        except Exception:                                   # noqa: BLE001
+            renderer = None
+        if renderer is not None and hasattr(renderer, 'GetViewport'):
+            return widget
+    return None
+
+
+def view_finder(root):
+    """``find_view(root)`` as a function the corner fringe calls at each
+    paint, remembered while the view it found lives (DP-6588); ``root`` is a
+    widget or a function answering one."""
+    found: list = []
+
+    def find() -> QWidget | None:
+        if found and isValid(found[0]):
+            return found[0]
+        view = find_view(root() if callable(root) else root)
+        found[:] = [view] if view is not None else []
+        return view
+    return find
 
 
 class SheetFrame(QFrame):
-    """The floating sheet: a native window with radius-7 corners.
+    """The floating sheet: a native window with the one smooth 6 px corner.
 
     The viewport is a native GL window and a native sibling is always drawn
     over a plain one, so the frame has to be native too. A native window
-    cannot be translucent, so the corners are a mask and the shadow is the
-    ``elevation.elevate`` stand-in (a dark outer line and a light inner
-    highlight; see ``_elevate``).
+    cannot be translucent, so there is no shadow (see ``_elevate``) and the
+    corners are ``smooth_corners``' mask and fringe (DP-6588): the style sheet
+    fills the whole rectangle in ``background.surface``, with no border and no
+    border-radius (DP-6587), and the fringe blends that fill with the
+    viewport's background. Pinned, the frame lies flat over the dock's slot
+    and its four corners are square.
     """
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, view=None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._radius = RADIUS_SHEET
         # Native first (this makes the host native too), so the elevation
         # probe sees the surface it is dressing.
         self.winId()
         self._elevation = _elevate(self, 'sheet')
+        self.corners = smooth_corners.smooth(
+            self, fill='background.surface', view=view)
 
     def radius(self) -> int:
-        return self._radius
+        """The corner radius now: ``smooth_corners.RADIUS`` floating, 0
+        pinned."""
+        return self.corners.radii()[0]
 
     def set_radius(self, radius: int) -> None:
-        self._radius = int(radius)
-        self._remask()
+        self.corners.set_radii(int(radius))
 
     def elevation_mode(self) -> str:
-        """``'ring'`` or ``'lines'`` (the section 3 stand-in, see ``_elevate``)."""
+        """``'ring'`` or ``'none'`` (no shadow, see ``_elevate``)."""
         return self._elevation
-
-    def _remask(self) -> None:
-        r = self._radius
-        if r <= 0 or self.width() <= 2 * r or self.height() <= 2 * r:
-            self.clearMask()
-        else:
-            self.setMask(_rounded_region(self.width(), self.height(), (r, r, r, r)))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._remask()
 
 
 class SheetGrip(QWidget):
@@ -303,12 +297,11 @@ class SheetGrip(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        # No resting line on the sheet's edge (user decision 2026-12-02,
+        # DP-6587; measured live it was a 1 px grey column down the sheet's
+        # inner edge). The grip shows as the accent wash under the pointer.
         if self._hover or self._down:
             painter.fillRect(self.rect(), self.wash_colour())
-        color = QColor(self.palette().color(self.foregroundRole()))
-        color.setAlpha(70)
-        x = 0 if self._side == 'right' else self.width() - 1
-        painter.fillRect(x, 0, 1, self.height(), color)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -340,14 +333,15 @@ class SheetTab(QWidget):
     """The minimised sheet: a short blue pill at the edge, ``> N. Title``
     upright (reading downwards), 26 px wide.
 
-    A native window like the sheet (it sits over the GL view); its free-side
-    corners are rounded by a mask and the border is not drawn on the side
-    that meets the edge.
+    A native window like the sheet (it sits over the GL view); its two
+    free-side corners are ``smooth_corners``' 6 px corner (DP-6588), the two
+    against the viewport's edge are square, and the border is not drawn on
+    the side that meets the edge.
     """
 
     clicked = Signal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, view=None) -> None:
         super().__init__(parent)
         self.setObjectName('settingsSheetTab')
         self.setAccessibleName('Open the settings sheet')
@@ -360,6 +354,10 @@ class SheetTab(QWidget):
         self._side = 'left'
         self.winId()
         _elevate(self, 'chip')
+        # DP-6588. The fringe is blended from the border colour: the
+        # outermost ring of the tab is its 1 px border (see ``paintEvent``).
+        self.corners = smooth_corners.smooth(
+            self, radii=self.mask_radii(), fill=self.border_colour, view=view)
 
     def text(self) -> str:
         return self._text
@@ -370,7 +368,7 @@ class SheetTab(QWidget):
     def set_side(self, side: str) -> None:
         if side != self._side:
             self._side = side
-            self._remask()
+            self.corners.set_radii(self.mask_radii())
             self.update()
 
     def set_text(self, text: str) -> None:
@@ -392,46 +390,71 @@ class SheetTab(QWidget):
         """The text's length plus 28 px of padding (the mockup's ``14px 6px``)."""
         return QFontMetrics(self._font()).horizontalAdvance(self.label()) + TAB_PADDING
 
-    def _remask(self) -> None:
-        r = RADIUS_FLOAT
-        if self.height() <= 2 * r:
-            self.clearMask()
-            return
-        radii = (0, r, r, 0) if self._side == 'left' else (r, 0, 0, r)
-        self.setMask(_rounded_region(self.width(), self.height(), radii))
+    def mask_radii(self) -> tuple[int, int, int, int]:
+        """The tab's corner radii (top-left, top-right, bottom-right,
+        bottom-left): ``smooth_corners.RADIUS`` on the two free corners,
+        square on the side against the viewport's edge (DP-6588)."""
+        r = smooth_corners.RADIUS
+        return (0, r, r, 0) if self._side == 'left' else (r, 0, 0, r)
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._remask()
+    def border_colour(self) -> QColor:
+        return QColor(_token('tab.pill.border', '#3f6fb8'))
+
+    def outline_path(self) -> QPainterPath:
+        """The centre line of the 1 px border: along the top, the free side
+        and the bottom, half a pixel in, its corners on radius ``RADIUS -
+        0.5`` so the line's outer edge is the mask's own circle (DP-6588)."""
+        w, h = float(self.width()), float(self.height())
+        tl, tr, br, bl = (min(r, int(min(w, h)) // 2) for r in self.mask_radii())
+        path = QPainterPath()
+        if self._side == 'left':
+            # open on the left: top edge, right side, bottom edge
+            path.moveTo(0, 0.5)
+            path.lineTo(w - tr, 0.5)
+            if tr:
+                path.arcTo(QRectF(w - 2 * tr + 0.5, 0.5, 2 * tr - 1, 2 * tr - 1),
+                           90, -90)
+            path.lineTo(w - 0.5, h - br)
+            if br:
+                path.arcTo(QRectF(w - 2 * br + 0.5, h - 2 * br + 0.5,
+                                  2 * br - 1, 2 * br - 1), 0, -90)
+            path.lineTo(0, h - 0.5)
+        else:
+            path.moveTo(w, 0.5)
+            path.lineTo(tl, 0.5)
+            if tl:
+                path.arcTo(QRectF(0.5, 0.5, 2 * tl - 1, 2 * tl - 1), 90, 90)
+            path.lineTo(0.5, h - bl)
+            if bl:
+                path.arcTo(QRectF(0.5, h - 2 * bl + 0.5, 2 * bl - 1, 2 * bl - 1),
+                           180, 90)
+            path.lineTo(w, h - 0.5)
+        return path
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         fill = QColor(_token('tab.pill.bg', '#1e3152'))
-        border = QColor(_token('tab.pill.border', '#3f6fb8'))
+        # DP-6588. The fill covers the whole rectangle and ``smooth_corners``
+        # cuts and blends the two free corners. The 1 px border is kept: the
+        # pill's fill alone is close to the dark viewport's ground and the
+        # line names its outline there. It follows the smooth outline: on the
+        # straight edges it is the outermost pixel row and column (crisp, no
+        # anti-aliasing needed), round the corners an anti-aliased arc whose
+        # outer edge is the mask's circle, and the corner fringe is blended
+        # from the border colour (the fill handed to ``smooth``), so the
+        # outermost ring is border colour all the way round, with no step
+        # and no dark dot. No line on the side against the viewport's edge.
         painter.fillRect(self.rect(), fill)
-        painter.setPen(QPen(border, 1))
         w, h = self.width(), self.height()
-        r = RADIUS_FLOAT
-        # The border runs along the top, the bottom and the free side only.
-        if self._side == 'left':
-            path = QPainterPath()
-            path.moveTo(0, 0.5)
-            path.lineTo(w - r - 0.5, 0.5)
-            path.arcTo(QRectF(w - 2 * r - 0.5, 0.5, 2 * r, 2 * r), 90, -90)
-            path.lineTo(w - 0.5, h - r - 0.5)
-            path.arcTo(QRectF(w - 2 * r - 0.5, h - 2 * r - 0.5, 2 * r, 2 * r), 0, -90)
-            path.lineTo(0, h - 0.5)
-        else:
-            path = QPainterPath()
-            path.moveTo(w, 0.5)
-            path.lineTo(r + 0.5, 0.5)
-            path.arcTo(QRectF(0.5, 0.5, 2 * r, 2 * r), 90, 90)
-            path.lineTo(0.5, h - r - 0.5)
-            path.arcTo(QRectF(0.5, h - 2 * r - 0.5, 2 * r, 2 * r), 180, 90)
-            path.lineTo(w, h - 0.5)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(self.border_colour(), 1.0)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
+        painter.drawPath(self.outline_path())
+        painter.restore()
         painter.setPen(QColor(_token('accent.text', '#ffffff')))
         painter.setFont(self._font())
         painter.save()
@@ -509,7 +532,10 @@ class SettingsSheet(QObject):
         # Plan 45 PINQ. A child of the dock manager, not of the viewport's
         # host: from there it can lie over the viewport (floating) and over
         # the settings dock's slot (pinned) without the column ever moving.
-        self._frame = SheetFrame(layout.manager)
+        # DP-6588. Neither the frame nor the tab sits under the 3D view, so
+        # the corner fringe is told where it is (found under the host).
+        view = view_finder(lambda: self._host)
+        self._frame = SheetFrame(layout.manager, view=view)
         self._frame.setObjectName('settingsSheet')
         self._frame.setAccessibleName('Settings sheet')
         self._frame.setProperty('floating', True)
@@ -520,8 +546,9 @@ class SettingsSheet(QObject):
         self._holder = QWidget(self._frame)
         self._holder.setObjectName('settingsSheetHolder')
         self._holder_box = QVBoxLayout(self._holder)
-        # 7 px under the footer, so no child reaches a rounded corner.
-        self._holder_box.setContentsMargins(0, 0, 0, RADIUS_SHEET)
+        # A corner's height under the footer, so no child reaches a rounded
+        # corner (DP-6588: ``smooth_corners.RADIUS``).
+        self._holder_box.setContentsMargins(0, 0, 0, smooth_corners.RADIUS)
         # Plan 45 I. The dock holds a plain slot for the whole life of the
         # sheet, and the page column moves between the slot and the floating
         # holder. Taking the column out of the dock and into it again went
@@ -537,7 +564,7 @@ class SettingsSheet(QObject):
         self._grip = SheetGrip(self._frame)
         self._grip.dragged.connect(self._grip_dragged)
         self._grip.menuRequested.connect(self._popup_menu)
-        self._tab = SheetTab(host)
+        self._tab = SheetTab(host, view=view)
         self._tab.clicked.connect(lambda: self.set_minimised(False))
         self._frame.hide()
         self._tab.hide()
@@ -734,7 +761,7 @@ class SettingsSheet(QObject):
         return self._host.mapTo(self._layout.manager, QPoint(0, 0))
 
     def _set_flat(self, flat: bool) -> None:
-        """Plan 45 PINQ. The pinned look (square, no edge lines, no grip, the
+        """Plan 45 PINQ. The pinned look (square, no grip, the
         dock's background) or the floating one. Only the frame itself is
         re-polished; nothing under it changes parent."""
         flat = bool(flat)
@@ -747,11 +774,12 @@ class SettingsSheet(QObject):
         self._slide_in = (not flat and frame.isVisible()
                           and motion.motion_enabled())
         self._restyle_frame(flat)
-        frame.set_radius(0 if flat else RADIUS_SHEET)
+        # DP-6588. Floating, the one smooth 6 px corner on all four;
+        # pinned, flat over the slot and square.
+        frame.set_radius(0 if flat else smooth_corners.RADIUS)
         self._grip.setVisible(not flat)
-        self._holder_box.setContentsMargins(0, 0, 0, 0 if flat else RADIUS_SHEET)
-        for lines in frame.findChildren(QWidget, 'foammeshElevationLines'):
-            lines.setVisible(not flat)
+        self._holder_box.setContentsMargins(
+            0, 0, 0, 0 if flat else smooth_corners.RADIUS)
 
     def _restyle_frame(self, flat: bool) -> None:
         """The frame's own rule (``foammeshPinned`` in sheet.qss.tmpl); the

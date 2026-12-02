@@ -8,7 +8,7 @@ tab's own inspector. It owns no state: every value is read from the
 so the card and the tab column always show the same limit, the same cells
 and the same toggles, and no tool exists only in one of them.
 
-The card paints itself (background, border, the ``.qbtn`` buttons) from the
+The card paints itself (its plate, the ``.qbtn`` buttons) from the
 theme tokens, with the pre-blended fallbacks of Plan 44 section 3, so it
 needs no style sheet and nothing from the theming package beyond tokens.
 """
@@ -26,7 +26,6 @@ CARD_WIDTH = 250
 #: Distance from the left edge of the clear area, and from the top of the view.
 CARD_LEFT = 16
 CARD_TOP = 56
-CARD_RADIUS = 6
 BUTTON_RADIUS = 3
 
 #: theme token -> pre-blended dark fallback (Plan 44 section 3), used when no
@@ -34,7 +33,7 @@ BUTTON_RADIUS = 3
 #: define, so the light theme paints a light card (Plan 44 MF24 item 7).
 _FALLBACKS = {
     'overlay.legend': '#191c22',        # the card plate
-    'border.legend': '#363b44',         # the card frame
+    'border.legend': '#363b44',         # the card frame (not drawn: DP-6587)
     'foreground.legend': '#c9ced6',     # values
     'foreground.sub': '#8b919a',        # title and metric captions
     'foreground.strong': '#e6e8eb',     # a lit or hovered button's words
@@ -130,6 +129,11 @@ class InspectorCard(QFrame):
         self.setFixedWidth(CARD_WIDTH)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self.setAutoFillBackground(False)
+        # DP-6588. The one corner of every panel over the view: 6 px, cut and
+        # blended with the view's background by smooth_corners.
+        from foammesh.view.theming import smooth_corners
+        self._corners = smooth_corners.smooth(
+            self, fill=lambda: _token('overlay.legend'))
 
         column = QVBoxLayout(self)
         column.setContentsMargins(FORM_MARGIN, FORM_MARGIN, FORM_MARGIN, FORM_MARGIN)
@@ -310,6 +314,10 @@ class InspectorCard(QFrame):
             y = max(clear.top(), clear.bottom() + 1 - height)
         return QRect(QPoint(x, y), QSize(CARD_WIDTH, height))
 
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle that rounds the card."""
+        return self._corners
+
     def place(self) -> None:
         if self.parentWidget() is None:
             return
@@ -325,12 +333,10 @@ class InspectorCard(QFrame):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(_token('border.legend'), 1))
-        painter.setBrush(_token('overlay.legend'))
-        painter.drawRoundedRect(
-            QRect(0, 0, self.width() - 1, self.height() - 1),
-            CARD_RADIUS, CARD_RADIUS)
+        # DP-6587 / DP-6588: no edge line, and the card fills its whole
+        # rectangle square in its plate colour; smooth_corners cuts and
+        # blends the one 6 px corner (set up in __init__).
+        painter.fillRect(self.rect(), _token('overlay.legend'))
         muted = _token('foreground.sub')
         ink = _token('foreground.legend')
         for label in (self._title, self._metric):

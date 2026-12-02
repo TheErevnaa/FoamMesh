@@ -26,6 +26,23 @@ from foammesh.view.theming.metrics import (
     BAR_INSET_H, BAR_INSET_V, GAP_TIGHT, MARGIN_TIGHT)
 from foammesh.view.theming.status_colors import style_floating_panel, style_progress_strip
 
+
+#: DP-6588. The ground ``style_floating_panel`` fills a panel with (the
+#: ``edge`` kind of ``status_colors.OVERLAY_KINDS``).
+FLOATING_FILL = 'overlay.edge'
+
+
+def _float(widget: QWidget, radius=None) -> None:
+    """A panel over the view: the floating look, then the one 6 px corner,
+    cut and blended by ``smooth_corners`` (DP-6588). The corner never comes
+    from the sheet's radius."""
+    from foammesh.view.theming import smooth_corners
+    if radius is None:
+        style_floating_panel(widget)
+    else:
+        style_floating_panel(widget, radius=radius)
+    smooth_corners.smooth(widget, fill=FLOATING_FILL)
+
 STRIP_HEIGHT = 30
 #: Plan 39 VI14d. How long after a task starts or ends the strip is redrawn.
 DEFER_STRIP_MS = 4
@@ -139,7 +156,7 @@ class CameraPresetBar(QFrame):
         super().__init__(parent)
         self.setObjectName('cameraPresetBar')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        style_floating_panel(self, radius=6)
+        _float(self, radius=6)
         self.setAccessibleName(self.tr('Viewport tools'))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(MARGIN_TIGHT, MARGIN_TIGHT, MARGIN_TIGHT, MARGIN_TIGHT)
@@ -199,7 +216,7 @@ class HoverTip(QFrame):
         self.setObjectName('hoverReadout')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        style_floating_panel(self)
+        _float(self)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(BAR_INSET_H, BAR_INSET_V, BAR_INSET_H, BAR_INSET_V)
         self._label = QLabel()
@@ -238,7 +255,7 @@ class MeasureReadout(QFrame):
         super().__init__(parent)
         self.setObjectName('measureReadout')
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        style_floating_panel(self)
+        _float(self)
         self.setAccessibleName(self.tr('Measure readout'))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(BAR_INSET_H, BAR_INSET_V, BAR_INSET_H, BAR_INSET_V)

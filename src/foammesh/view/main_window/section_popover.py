@@ -26,12 +26,12 @@ from PySide6.QtWidgets import (
     QWidget)
 
 from foammesh.view.main_window.tool_edges import (
-    round_native_corners, set_pin_look)
+    set_pin_look)
 from foammesh.view.theming.fonts import caps_font
 from foammesh.view.theming.metrics import (
     FORM_MARGIN, GAP_TIGHT, MARGIN_TIGHT)
 from foammesh.view.theming.status_colors import (
-    OVERLAY_KINDS, style_overlay_panel)
+    style_overlay_panel)
 
 #: The popover's width: the panel's widest row reads whole in it at
 #: 1280 x 800 (and it never grows past the clear area).
@@ -73,10 +73,10 @@ class SectionPopover(QFrame):
         self.setAutoFillBackground(True)
         title = self.tr('Section')
         self.setAccessibleName(title)
+        # A native window over the GL view (Plan 45 P16): the one 6 px
+        # corner, cut and blended by ``smooth_corners`` (DP-6588), put on by
+        # ``style_overlay_panel``.
         style_overlay_panel(self, 'popover')
-        # A native window over the GL view: cut to the sheet's radius
-        # (Plan 45 P16).
-        round_native_corners(self, OVERLAY_KINDS['popover'][2])
 
         column = QVBoxLayout(self)
         column.setContentsMargins(FORM_MARGIN, MARGIN_TIGHT, FORM_MARGIN,

@@ -88,20 +88,27 @@ def hide_menu_indicator(button) -> None:
 # site, kept here byte for byte so the look did not change when they moved.
 
 
-#: Plan 44 MF1. kind -> (ground token, ground fallback, border token, radius).
-#: The fallbacks are the pre-MF0 palette() roles, so a build without the new
-#: tokens looks as it did before; with them, every kind takes its overlay.* ground.
+#: Plan 44 MF1. kind -> (ground token, rule token, radius). The rule token is
+#: no longer drawn (DP-6587). DP-6588 (user decision 2026-12-02): every panel
+#: over the 3D view has the one corner, ``smooth_corners.RADIUS`` (6 px); the
+#: popover's 5 px and the legend chip's 5 px are gone. The third field stays
+#: for readers that index it and is that one radius for every kind.
+from .smooth_corners import RADIUS as PANEL_RADIUS  # noqa: E402
+
 OVERLAY_KINDS = {
-    'edge': ('overlay.edge', 'border.default', 6),
-    'legend': ('overlay.legend', 'border.legend', 6),
-    'card': ('overlay.card', 'border.default', 6),
-    'chip': ('overlay.legend', 'border.legend', 6),
-    'popover': ('overlay.popover', 'border.default', 5),
-    'parts': ('overlay.parts', 'border.default', 6),
+    'edge': ('overlay.edge', 'border.default', PANEL_RADIUS),
+    'legend': ('overlay.legend', 'border.legend', PANEL_RADIUS),
+    'card': ('overlay.card', 'border.default', PANEL_RADIUS),
+    'chip': ('overlay.legend', 'border.legend', PANEL_RADIUS),
+    'popover': ('overlay.popover', 'border.default', PANEL_RADIUS),
+    'parts': ('overlay.parts', 'border.default', PANEL_RADIUS),
 }
 
-_overlay_panels: list = []        # weakrefs to (widget, kind, radius) styled so far
+_overlay_panels: list = []        # (weakref to widget, kind) styled so far
 _theme_hooked = False
+
+#: ``radii`` left out: keep what the panel's corners already are.
+_KEEP = object()
 
 
 def _live_token(name):
@@ -109,19 +116,38 @@ def _live_token(name):
     return token(name, None)
 
 
-def _overlay_sheet(name: str, kind: str, radius) -> str:
-    ground_token, border_token, kind_radius = OVERLAY_KINDS[kind]
+def _rounds_itself(widget) -> bool:
+    """A top-level translucent window (a popup the window manager blends):
+    its style sheet's anti-aliased radius blends against real transparency,
+    so it keeps that radius and is not masked."""
+    try:
+        from PySide6.QtCore import Qt
+        return bool(widget.isWindow() and widget.testAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground))
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _overlay_sheet(name: str, kind: str, radius: int | None = 0) -> str:
+    ground_token = OVERLAY_KINDS[kind][0]
+    radius = 0 if radius is None else int(radius)
     ground = _live_token(ground_token) or 'palette(window)'
-    border = _live_token(border_token) or 'palette(mid)'
-    radius = kind_radius if radius is None else radius
     text = _live_token('foreground.legend')
     glyph = _live_token('foreground.secondary')
     tile = _live_token('selection.background')
     # The active tile's words: foreground.legend on the selection is 4.13:1
     # in dark (Plan 44 MF24 item 8); foreground.strong reads in both themes.
     tile_text = _live_token('foreground.strong') or text or glyph
+    # No edge line (user decision 2026-12-02, DP-6587). Measured in the dark
+    # theme: the 1 px rule round the two viewport toolbars, lighter than
+    # their ground and smoothed at the corners, read as a pale haze. The
+    # border keeps its 1 px of room, in the panel's own ground colour, so
+    # nothing inside moves and the outline follows the theme.
+    # DP-6588: the panel fills its whole rectangle square in its ground;
+    # ``smooth_corners`` cuts and blends the corners (radius 0 here). Only a
+    # translucent top-level window keeps the sheet's own radius.
     sheet = ('#%s { background: %s; border: 1px solid %s; border-radius: %dpx; }'
-             % (name, ground, border, radius))
+             % (name, ground, ground, radius))
     if text:
         sheet += ' #%s QLabel { color: %s; background: transparent; }' % (name, text)
     if glyph and tile:
@@ -135,38 +161,83 @@ def _overlay_sheet(name: str, kind: str, radius) -> str:
     return sheet
 
 
-def style_overlay_panel(widget, kind: str = 'edge', radius: int | None = None) -> None:
+def _sheet_for(widget, kind: str) -> str:
+    radius = PANEL_RADIUS if _rounds_itself(widget) else 0
+    return _overlay_sheet(widget.objectName(), kind, radius)
+
+
+def overlay_ground_token(kind: str) -> str:
+    """The token a panel of *kind* fills its rectangle with: the ``fill``
+    to pass to ``smooth_corners.smooth`` for it."""
+    return OVERLAY_KINDS[kind][0]
+
+
+def style_overlay_panel(widget, kind: str = 'edge', radius: int | None = None,
+                        *, radii=_KEEP, smooth: bool = True) -> None:
     """A panel over the viewport in one of the six overlay looks.
 
     ``kind`` is ``edge | legend | card | chip | popover | parts``; the ground
-    comes from the ``overlay.*`` tokens, the rule from ``border.default`` or
-    ``border.legend``, the radius is 6 (popover 5). The rule is keyed on the
-    widget's own object name, so set that first. The sheet is rewritten when
-    the theme changes.
+    comes from the ``overlay.*`` tokens. The rule is keyed on the widget's
+    own object name, so set that first. The sheet is rewritten when the
+    theme changes.
+
+    DP-6588 (user decision 2026-12-02): one corner for every panel over the
+    3D view. The sheet fills the whole rectangle square (``border-radius:
+    0``, the 1 px border in the ground colour) and, with ``smooth`` (the
+    default), this also calls ``smooth_corners.smooth(widget, fill=<the
+    kind's ground token>)``: the 6 px mask and the blended corner patches.
+    ``radius`` is accepted for old callers and ignored: there is one radius.
+    ``radii`` (``None``, an int or (tl, tr, br, bl), 0 = square) sets the
+    corners; left out, a panel already smoothed keeps its corners (a docked
+    or pinned corner stays square across a restyle) and a new one gets 6 on
+    all four. ``smooth=False`` leaves the corners to the caller (and takes
+    off a handle already on the widget). A top-level translucent window is
+    never masked: its sheet keeps the 6 px anti-aliased radius instead.
     """
     if kind not in OVERLAY_KINDS:
         raise ValueError(f'unknown overlay kind: {kind}')
     import weakref
 
-    widget.setStyleSheet(_overlay_sheet(widget.objectName(), kind, radius))
+    widget.setStyleSheet(_sheet_for(widget, kind))
     _overlay_panels[:] = [r for r in _overlay_panels if r[0]() is not None
                           and r[0]() is not widget]
-    _overlay_panels.append((weakref.ref(widget), kind, radius))
+    _overlay_panels.append((weakref.ref(widget), kind))
     _hook_theme_changes()
+    _smooth_panel(widget, kind, radii, smooth)
+
+
+def _smooth_panel(widget, kind: str, radii, smooth: bool) -> None:
+    from . import smooth_corners
+    handle = smooth_corners.handle_of(widget)
+    if handle is not None and not handle.alive():
+        handle = None
+    if not smooth or _rounds_itself(widget):
+        if handle is not None:
+            handle.remove()
+        return
+    fill = overlay_ground_token(kind)
+    if handle is None:
+        smooth_corners.smooth(widget, radii=None if radii is _KEEP else radii,
+                              fill=fill)
+        return
+    if radii is not _KEEP:
+        handle.set_radii(radii)
+    handle.set_fill(fill)
 
 
 def restyle_overlay_panels() -> int:
-    """Re-read the tokens for every overlay panel styled so far."""
+    """Re-read the tokens for every overlay panel styled so far (the
+    corners follow the theme by themselves: ``smooth_corners.refresh_all``)."""
     live = []
-    for ref, kind, radius in _overlay_panels:
+    for ref, kind in _overlay_panels:
         widget = ref()
         if widget is None:
             continue
         try:
-            widget.setStyleSheet(_overlay_sheet(widget.objectName(), kind, radius))
+            widget.setStyleSheet(_sheet_for(widget, kind))
         except RuntimeError:                                # C++ side already gone
             continue
-        live.append((ref, kind, radius))
+        live.append((ref, kind))
     _overlay_panels[:] = live
     return len(live)
 
@@ -185,13 +256,14 @@ def _hook_theme_changes() -> None:
         pass
 
 
-def style_floating_panel(widget, radius: int | None = None) -> None:
+def style_floating_panel(widget, radius: int | None = None, *, radii=_KEEP,
+                         smooth: bool = True) -> None:
     """A panel over the viewport. Plan 44 MF1: an alias of
     ``style_overlay_panel(widget, 'edge')``, so every existing caller (VI15's
     camera presets, hover and measure readouts, UXE2's tool rail, the tool
-    edges, the notice strip) takes the new look with no edit. ``radius``
-    overrides the kind's 6 px."""
-    style_overlay_panel(widget, 'edge', radius)
+    edges, the notice strip) takes the new look with no edit. ``radius`` is
+    ignored (DP-6588: one radius); ``radii`` and ``smooth`` as there."""
+    style_overlay_panel(widget, 'edge', radius, radii=radii, smooth=smooth)
 
 
 def style_tool_edge_nub(widget) -> None:

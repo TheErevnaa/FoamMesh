@@ -575,6 +575,9 @@ class MeshQualityTab(QWidget):
             self._build_columns(grid, with_table=(mode == 'B'))
         for widget, was_hidden in hidden.items():
             widget.setVisible(not was_hidden)
+        # DP-6584. Only C puts the tab widget in a layout. In A and B it was
+        # left a shown, unmanaged 100 x 30 child at the tab's top-left.
+        self._tabs.setVisible(mode == 'C')
         self._body.setCurrentWidget(page)
         self._cards_area.setVisible(mode == 'A' and self._cards_wanted())
         self._claim_body_space()

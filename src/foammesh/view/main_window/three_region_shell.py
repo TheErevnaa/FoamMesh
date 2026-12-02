@@ -8,9 +8,10 @@ in Region C.  No page or rendering widget is cloned.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QPainter
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QRegion
 from PySide6.QtWidgets import (
     QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QSplitter, QTabWidget, QToolButton, QVBoxLayout,
@@ -18,8 +19,6 @@ from PySide6.QtWidgets import (
 )
 
 from foammesh.view.theming.metrics import GAP, apply_bar_metrics
-
-from foammesh.view.theming.elevation import level_margins, paint_ring
 
 from .output_tabs import CONSOLE_HEADER_HEIGHT, ConsoleHeader
 from .verdict_strip import VerdictStrip
@@ -808,30 +807,111 @@ class _CollapseWhenEmpty(QObject):
 #: Plan 45 P13. How much of the console splitter's handle stays over the view:
 #: a thin grip against the card. The rest of the 8 px handle is masked away,
 #: where a solid colour read as a white bar across the light theme.
+#: DP-6587. The grip is the card's own top rows: the card's width, the card's
+#: header colour; folded, there is no grip.
 CONSOLE_GRIP_PX = 3
+
+#: Object name of the widgets that paint the console's corner fringe.
+CONSOLE_CORNER_PATCH = 'consoleCornerPatch'
+
+
+@lru_cache(maxsize=None)
+def _corner_cut(radius: int, corner: int) -> QRegion:
+    """``smooth_corners.corner_cut``, once per radius and corner: the mask is
+    rebuilt on every step of a grip drag (DP-6588)."""
+    from foammesh.view.theming import smooth_corners
+    return smooth_corners.corner_cut(radius, corner)
+
+
+def console_bottom_gap() -> int:
+    """DP-6588 (user decision 2026-12-02). The gap under the console card:
+    the floating settings sheet's ``INSET``, so the two bottom edges are on
+    one line and the viewport shows under the card's rounded bottom
+    corners."""
+    from .settings_sheet import INSET
+    return INSET
+
+
+class _ConsoleCornerPatch(QWidget):
+    """Paints the part of one console corner's fringe that lies over its
+    parent (the splitter's handle, for the grip rows, or the card); never
+    takes input (DP-6588)."""
+
+    def __init__(self, parent: QWidget, owner: '_ClearOverView',
+                 corner: int) -> None:
+        super().__init__(parent)
+        self.setObjectName(CONSOLE_CORNER_PATCH)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._owner = owner
+        self.corner = corner
+        #: The widget it paints over (the handle or the card).
+        self.host = parent
+        #: The corner's r x r square in this patch's own coordinates.
+        self.square = QRect()
+
+    def paintEvent(self, _event) -> None:
+        self._owner.paint_patch(self)
 
 
 class _ClearOverView(QObject):
     """DP-2707. Cut the console splitter's window down to what it draws.
 
     MF6 lays the splitter over the whole viewport and calls it transparent,
-    but the 3D view is a native GL window and the card's ring is native too,
-    which makes the splitter a native window stacked above the view. Windows
-    does not see through a sibling window: the view drew its frame into a
-    window nobody could see, so the viewport stayed black, and the chips and
-    the rail drawn over it left trails. A mask on the splitter removes the
-    clear part from its window region, so only the handle and the card band
-    stay over the view.
+    but the 3D view is a native GL window, which makes the splitter a native
+    window stacked above the view. Windows does not see through a sibling
+    window: the view drew its frame into a window nobody could see, so the
+    viewport stayed black, and the chips and the rail drawn over it left
+    trails. A mask on the splitter removes the clear part from its window
+    region, so only the handle's grip and the card stay over the view.
+
+    DP-6587. MEASURED live: the 3 px grip kept above the open card was a
+    light-grey strip (RGB 217,220,225, the rule colour) and read as a second
+    edge above the white card. The grip spans the card's full width in the
+    card's header colour (the style sheet), so the grip and the card are one
+    shape. Folded, the band is held at one height and cannot be dragged, so
+    no grip is kept.
+
+    DP-6588 (user decisions 2026-12-02). The console has the one corner of
+    every panel over the view: ``smooth_corners.RADIUS`` on all four corners,
+    open and folded, cut by ``smooth_corners.corner_cut`` (the shape's top is
+    the grip's top row when there is a grip, else the card's) and its fringe
+    painted by ``smooth_corners.paint_corner`` as the viewport's background
+    blended with the colour the console paints at that corner. The card
+    stops ``console_bottom_gap()`` px above the bottom of the view (the
+    splitter's bottom contents margin): the mask gives that strip to the
+    view, so the view is seen and takes the mouse there. Beside a sheet
+    pinned at the left (``foammeshFlushLeft``) the card abuts the sheet along
+    its whole left edge, so both left corners, top and bottom, are square.
     """
 
     def __init__(self, splitter: QWidget, spacer: QWidget,
-                 card: QWidget | None = None) -> None:
+                 card: QWidget | None = None,
+                 radius: int | None = None) -> None:
         super().__init__(splitter)
+        from foammesh.view.theming import smooth_corners
         self._splitter, self._spacer, self._card = splitter, spacer, card
+        self._radius = int(smooth_corners.RADIUS if radius is None else radius)
         for watched in (splitter, spacer) + ((card,) if card else ()):
             watched.installEventFilter(self)
         splitter.splitterMoved.connect(lambda *_: (self.sync(), self.sync_later()))
         self._pending = False
+        self._syncing = False
+        self._uncovered: QRegion | None = None    # given back since last pass
+        #: (id(host), corner) -> _ConsoleCornerPatch
+        self._patches: dict = {}
+        self._watchedHandle = None
+        self._shape = QRect()                      # splitter coordinates
+        self._radii = (0, 0, 0, 0)
+        try:
+            from foammesh.app import app
+            manager = getattr(app, 'themeManager', None)
+            if manager is not None and hasattr(manager, 'themeChanged'):
+                manager.themeChanged.connect(self._repaint_patches)
+        except Exception:                       # noqa: BLE001 - no app (tools)
+            pass
         self.sync()
 
     def sync_later(self) -> None:
@@ -841,7 +921,9 @@ class _ClearOverView(QObject):
         has placed its handle and children, so a sync run from it masks the
         previous layout: after the console folded, or the window shrank, the
         mask kept a strip above the chip -- the splitter's unpainted window,
-        black over the GL view. One deferred pass reads the settled layout.
+        black over the GL view. One deferred pass reads the settled layout,
+        and repaints again what the mask gave back since the last pass: the
+        widgets under it may only now have reached their place.
         """
         if self._pending:
             return
@@ -851,135 +933,302 @@ class _ClearOverView(QObject):
             self._pending = False
             try:
                 self.sync()
+                uncovered, self._uncovered = self._uncovered, None
+                if uncovered is not None:
+                    self._repaint_uncovered(uncovered)
             except RuntimeError:                  # the splitter was deleted
                 pass
         QTimer.singleShot(0, self, run)
 
-    def sync(self) -> None:
-        from PySide6.QtGui import QRegion
-        splitter, spacer = self._splitter, self._spacer
-        region = QRegion(splitter.rect())
-        if spacer.isVisibleTo(splitter):
-            region = region.subtracted(QRegion(spacer.geometry()))
+    def corner_radii(self) -> tuple[int, int, int, int]:
+        """The card's corner radii (top-left, top-right, bottom-right,
+        bottom-left), 0 for a square corner, before clamping to its size."""
         card = self._card
-        if card is not None and card.isVisibleTo(splitter):
-            # The band and the handle are transparent outside the card, and
-            # transparent over a GL window is black: keep the card's columns.
-            left = card.mapTo(splitter, QPoint(0, 0)).x()
-            region = region.intersected(QRegion(QRect(
-                left, 0, card.width(), splitter.height())))
-        # Plan 45 P13. Of the handle keep only a thin grip (its edge against
-        # the card); the rest of its band is cut away, since a solid handle
-        # read as a white bar and a transparent one is black over the GL view.
-        handle = splitter.handle(1) if splitter.count() > 1 else None
-        if handle is not None and handle.isVisibleTo(splitter):
-            band = handle.geometry()
-            grip = QRect(band.left(), band.bottom() + 1 - CONSOLE_GRIP_PX,
-                         band.width(), CONSOLE_GRIP_PX)
-            if card is not None and card.isVisibleTo(splitter):
-                grip = grip.intersected(QRect(left, 0, card.width(),
-                                              splitter.height()))
-            region = region.subtracted(QRegion(band)).united(QRegion(grip))
-        if card is not None and not card.isVisibleTo(splitter):
-            # Plan 45 H. No card, nothing to take a press: the splitter is
-            # no longer transparent for the mouse, so it must not cover the
-            # view with an empty band either.
-            region = region.subtracted(region)
-        if region.isEmpty():
-            # An empty mask means "no mask" to Qt; keep one pixel instead.
-            region = QRegion(QRect(0, 0, 1, 1))
-        if splitter.mask() != region:
-            splitter.setMask(region)
+        r = self._radius
+        if card is None or r <= 0:
+            return (0, 0, 0, 0)
+        flush = bool(card.property('foammeshFlushLeft'))
+        left = 0 if flush else r
+        return (left, r, r, left)
+
+    def shape(self) -> QRect:
+        """The console's outline in splitter coordinates: the card and, open,
+        the grip above it (empty while the card is hidden)."""
+        return QRect(self._shape)
+
+    def radii(self) -> tuple[int, int, int, int]:
+        """The radii the last sync cut (clamped to the shape)."""
+        return self._radii
+
+    def folded(self) -> bool:
+        """The band is held at one height (the folded console): there is
+        nothing to drag, so no grip is kept above the card."""
+        splitter = self._splitter
+        if splitter.count() < 2:
+            return False
+        band = splitter.widget(splitter.count() - 1)
+        return band is not None and band.minimumHeight() == band.maximumHeight()
+
+    def sync(self) -> None:
+        # Placing the corner patches must not run a sync inside a sync.
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            from foammesh.view.theming import smooth_corners as sc
+            splitter, spacer = self._splitter, self._spacer
+            region = QRegion(splitter.rect())
+            if spacer.isVisibleTo(splitter):
+                region = region.subtracted(QRegion(spacer.geometry()))
+            card = self._card
+            shown = card is not None and card.isVisibleTo(splitter)
+            if shown:
+                # The band and the handle are transparent outside the card,
+                # and transparent over a GL window is black: keep the card's
+                # columns, down to the card's bottom (DP-6588: the gap under
+                # it is the view's).
+                origin = card.mapTo(splitter, QPoint(0, 0))
+                left = origin.x()
+                region = region.intersected(QRegion(QRect(
+                    left, 0, card.width(), origin.y() + card.height())))
+            # Plan 45 P13. Of the handle keep only a thin grip (its edge
+            # against the card); the rest of its band is cut away, since a
+            # solid handle read as a white bar and a transparent one is black
+            # over the GL view.
+            handle = splitter.handle(1) if splitter.count() > 1 else None
+            grip = QRect()
+            if handle is not None and handle.isVisibleTo(splitter):
+                band = handle.geometry()
+                region = region.subtracted(QRegion(band))
+                if not self.folded():
+                    grip = QRect(band.left(),
+                                 band.bottom() + 1 - CONSOLE_GRIP_PX,
+                                 band.width(), CONSOLE_GRIP_PX)
+                    if shown:
+                        # DP-6587. The card's full width: the grip is the
+                        # card's own top rows.
+                        grip = grip.intersected(QRect(
+                            left, 0, card.width(), splitter.height()))
+                    region = region.united(QRegion(grip))
+            self._watch_handle(handle)
+            shape = QRect()
+            radii = (0, 0, 0, 0)
+            if shown:
+                top = grip.top() if not grip.isEmpty() else origin.y()
+                shape = QRect(left, top, card.width(),
+                              origin.y() + card.height() - top)
+                radii = sc.clamp_radii(shape.width(), shape.height(),
+                                       self.corner_radii())
+                for corner, r in enumerate(radii):
+                    if r > 0:
+                        square = sc.corner_rect(shape.width(), shape.height(),
+                                                r, corner)
+                        cut = _corner_cut(r, corner).translated(
+                            shape.left() + square.left(),
+                            shape.top() + square.top())
+                        region = region.subtracted(cut)
+            self._shape, self._radii = shape, radii
+            if card is not None and not shown:
+                # Plan 45 H. No card, nothing to take a press: the splitter
+                # is no longer transparent for the mouse, so it must not
+                # cover the view with an empty band either.
+                region = region.subtracted(region)
+            if region.isEmpty():
+                # An empty mask means "no mask" to Qt; keep one pixel.
+                region = QRegion(QRect(0, 0, 1, 1))
+            old = splitter.mask()
+            if old != region:
+                splitter.setMask(region)
+                if not old.isEmpty():
+                    exposed = region.subtracted(old)
+                    if not exposed.isEmpty():
+                        self._uncovered = (
+                            exposed if self._uncovered is None
+                            else self._uncovered.united(exposed))
+                        self._repaint_uncovered(exposed)
+            self._place_patches(handle if not grip.isEmpty() else None)
+        finally:
+            self._syncing = False
+
+    # -- the corner fringe (DP-6588) --------------------------------------- #
+
+    def _watch_handle(self, handle) -> None:
+        """The grip's hover colour is the accent: its fringe follows it."""
+        if handle is self._watchedHandle:
+            return
+        old = self._watchedHandle
+        if old is not None:
+            try:
+                old.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self._watchedHandle = handle
+        if handle is not None:
+            handle.installEventFilter(self)
+
+    def patches(self) -> list:
+        """The live corner patches."""
+        from shiboken6 import isValid
+        return [p for p in self._patches.values() if isValid(p)]
+
+    def _place_patches(self, grip_host) -> None:
+        """One patch per corner per widget its square lies over: the card,
+        and for the top corners of the open console the handle (grip rows)."""
+        from shiboken6 import isValid
+        from foammesh.view.theming import smooth_corners as sc
+        wanted = {}
+        shape, card = self._shape, self._card
+        if not shape.isEmpty():
+            for corner, r in enumerate(self._radii):
+                if r <= 0:
+                    continue
+                local = sc.corner_rect(shape.width(), shape.height(), r, corner)
+                square = local.translated(shape.topLeft())   # splitter coords
+                for host in (grip_host, card):
+                    if host is None or not isValid(host):
+                        continue
+                    host_rect = QRect(host.mapTo(self._splitter, QPoint(0, 0)),
+                                      host.size())
+                    part = square.intersected(host_rect)
+                    if part.isEmpty():
+                        continue
+                    wanted[(id(host), corner)] = (host, part, square, host_rect)
+        for key, patch in list(self._patches.items()):
+            if key not in wanted or not isValid(patch):
+                if isValid(patch):
+                    patch.hide()
+                    patch.setParent(None)
+                    patch.deleteLater()
+                del self._patches[key]
+        for key, (host, part, square, host_rect) in wanted.items():
+            patch = self._patches.get(key)
+            if patch is None:
+                patch = _ConsoleCornerPatch(host, self, key[1])
+                self._patches[key] = patch
+            geometry = part.translated(-host_rect.topLeft())
+            patch.square = square.translated(-part.topLeft())
+            if patch.geometry() != geometry:
+                patch.setGeometry(geometry)
+            if patch.isHidden():
+                patch.show()
+            patch.raise_()
+            patch.update()
+
+    def _repaint_patches(self, *_args) -> None:
+        for patch in self.patches():
+            patch.update()
+
+    def corner_fill(self, patch: QWidget):
+        """The colour the console paints under ``patch``'s corner: the grip's
+        (``background.surface``; the accent under the pointer), the header's
+        (``background.surface``) at the card's top, and at its bottom the
+        log's (``background.field``) open or the folded chip's
+        (``background.surface``)."""
+        from PySide6.QtGui import QColor
+        from foammesh.view.theming import smooth_corners as sc
+        from foammesh.view.theming.icons import theme_colour
+        host = patch.host
+        if host is not self._card:
+            hot = host.underMouse() or bool(host.property('foammeshPressed'))
+            token = 'accent.default' if hot else 'background.surface'
+        elif patch.corner in (sc.TOP_LEFT, sc.TOP_RIGHT):
+            token = 'background.surface'
+        else:
+            token = 'background.surface' if self.folded() else 'background.field'
+        return QColor(theme_colour(token))
+
+    def view(self):
+        """The 3D view under the splitter (inside a sibling of it)."""
+        finder = getattr(self, '_viewFinder', None)
+        if finder is None:
+            from .settings_sheet import view_finder
+            splitter = self._splitter
+            finder = self._viewFinder = view_finder(splitter.parentWidget)
+        return finder()
+
+    def paint_patch(self, patch: _ConsoleCornerPatch) -> None:
+        from PySide6.QtGui import QPainter
+        from foammesh.view.theming import smooth_corners as sc
+        view = self.view()
+        if view is not None:
+            origin = view.mapFromGlobal(patch.mapToGlobal(QPoint(0, 0)))
+        else:
+            origin = patch.mapTo(patch.window(), QPoint(0, 0))
+        sample = sc.viewport_sampler(view)
+        ox, oy = origin.x(), origin.y()
+        painter = QPainter(patch)
+        try:
+            sc.paint_corner(painter, patch.square, patch.corner,
+                            self.corner_fill(patch),
+                            lambda x, y: sample(ox + x, oy + y))
+        finally:
+            painter.end()
+
+    def _repaint_uncovered(self, exposed: QRegion) -> None:
+        """DP-6581. Repaint the widgets under pixels the mask gave back.
+
+        MEASURED live (console opened, then the Mesh quality tab shown in the
+        same event-loop turn, the band growing to 343 px): a 5 px black band
+        stayed across the card where the handle's cut-out had been before the
+        band grew. The splitter is the only native window there; the label
+        under the band healed on its own ``update()`` or a tab switch, but not
+        on ``splitter.update(strip)``, since the opaque ancestors of the label
+        are subtracted from the splitter's dirty region. So every visible
+        widget whose rectangle meets ``exposed`` (splitter coordinates) is
+        updated itself. Runs on every drag step: subtrees that miss
+        ``exposed`` are not entered. ``sync_later`` runs it again on the
+        settled layout, since a mask can grow before the card is laid out.
+        """
+        def walk(parent: QWidget, offset: QPoint) -> None:
+            for child in parent.children():
+                if (not isinstance(child, QWidget) or child.isWindow()
+                        or child.isHidden()):
+                    continue
+                rect = child.geometry().translated(offset)
+                if not exposed.intersects(rect):
+                    continue
+                child.update()
+                walk(child, rect.topLeft())
+
+        walk(self._splitter, QPoint(0, 0))
 
     def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize,
-                            QEvent.Type.Show, QEvent.Type.Hide,
-                            QEvent.Type.ShowToParent,
-                            QEvent.Type.HideToParent,
-                            QEvent.Type.LayoutRequest):
+        kind = event.type()
+        if watched is not None and watched is self._watchedHandle:
+            if kind in (QEvent.Type.Enter, QEvent.Type.Leave,
+                        QEvent.Type.MouseButtonPress,
+                        QEvent.Type.MouseButtonRelease):
+                if kind == QEvent.Type.MouseButtonPress:
+                    watched.setProperty('foammeshPressed', True)
+                elif kind == QEvent.Type.MouseButtonRelease:
+                    watched.setProperty('foammeshPressed', False)
+                self._repaint_patches()
+            return False
+        if kind in (QEvent.Type.Move, QEvent.Type.Resize,
+                    QEvent.Type.Show, QEvent.Type.Hide,
+                    QEvent.Type.ShowToParent,
+                    QEvent.Type.HideToParent,
+                    QEvent.Type.LayoutRequest) or (
+                # ``foammeshFlushLeft`` squares the card's left corners.
+                kind == QEvent.Type.DynamicPropertyChange
+                and watched is self._card):
             self.sync()
             self.sync_later()
         return False
 
 
-class _CardRing(QWidget):
-    """The console card's shadow ring (``elevation.paint_ring``, level 'card').
+def _elevate_card(card: QWidget) -> None:
+    """Raise the console card off the viewport (Plan 44 section 3).
 
-    ``elevation.elevate`` puts its ring in the card's parent, and the card's
-    parent is the output band, which is exactly the card's size, so that ring
-    would be clipped to nothing. This overlay is a child of the host instead,
-    stacked between the viewport and the splitter that carries the card, and
-    follows the card as the splitter moves it.
+    DP-6583. The card no longer has a shadow ring. The ring was a native
+    window that ``stackUnder`` could not put below the splitter carrying the
+    card, and since DP-2707 its mask was the card's own rectangle, where it
+    painted nothing (its shadow lay wholly outside the mask): a native window
+    over the card that drew nothing of its own. The 5 px black band seen
+    across the card is in the splitter's own window, where the mask grew over
+    pixels nobody repainted; that is fixed in ``_ClearOverView``.
     """
-
-    def __init__(self, host: QWidget, card: QWidget, band: QWidget,
-                 splitter: QWidget) -> None:
-        super().__init__(host)
-        self._host, self._card, self._band = host, card, band
-        self._splitter = splitter
-        self.setObjectName('consoleCardRing')
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
-        self._margins = level_margins('card')
-        for watched in (host, card, band):
-            watched.installEventFilter(self)
-        self.sync()
-
-    def sync(self) -> None:
-        card = self._card
-        left, top, right, bottom = self._margins
-        origin = card.mapTo(self._host, QPoint(0, 0))
-        rect = QRect(origin, card.size()).adjusted(-left, -top, right, bottom)
-        visible = card.isVisible()
-        mask = (left, top, card.width(), card.height())
-        self.stackUnder(self._splitter)
-        # Plan 45 PINQ. Every move, resize and layout request of the host,
-        # the card and the band came here, and each re-set the ring's native
-        # window -- its mask and place -- whether or not either had changed
-        # (MEASURED: eight window-region calls in one pin).
-        key = (rect, visible, mask)
-        if (key == self._synced and self.geometry() == rect
-                and self.isVisible() == visible):
-            return
-        self._synced = key
-        self.setGeometry(rect)
-        self.setVisible(visible)
-        # DP-2707. The ring is a native window over the GL view, where its
-        # translucent shadow paints black; only the card's own rect is kept.
-        from PySide6.QtGui import QRegion
-        self.setMask(QRegion(QRect(*mask)))
-
-    _synced = None
-
-    def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize,
-                            QEvent.Type.Show, QEvent.Type.Hide,
-                            QEvent.Type.LayoutRequest):
-            self.sync()
-        return False
-
-    def nativeEvent(self, event_type, message):
-        # Plan 45 H. ``stackUnder`` does not restack native windows, so the
-        # ring's window sat over the splitter's and took every press on the
-        # card (MEASURED: Details, "--" and the folded chip all landed on
-        # consoleCardRingWindow). Windows now passes the press underneath.
-        from foammesh.view.theming.elevation import pass_hit_test
-        # (QWidget's own nativeEvent answers "not handled" to everything.)
-        return pass_hit_test(event_type, message) or (False, 0)
-
-    def paintEvent(self, _event) -> None:
-        left, top, right, bottom = self._margins
-        panel = QRectF(self.rect()).adjusted(left, top, -right, -bottom)
-        painter = QPainter(self)
-        paint_ring(painter, 'card', panel, self.devicePixelRatioF())
-        painter.end()
-
-
-def _elevate_card(card: QWidget, band: QWidget, splitter: QWidget) -> _CardRing:
-    """Raise the console card off the viewport (Plan 44 section 3)."""
-    ring = _CardRing(splitter.parentWidget(), card, band, splitter)
     card.setProperty('foammeshElevation', 'card')
-    return ring
 
 
 def install_three_region_shell(ui) -> ThreeRegionShell:
@@ -1181,6 +1430,10 @@ def install_three_region_shell(ui) -> ThreeRegionShell:
     region_c_splitter = QSplitter(Qt.Orientation.Vertical, region_c_host)
     region_c_splitter.setObjectName('regionCSplitter')
     region_c_splitter.setChildrenCollapsible(False)
+    # DP-6588 (user decision 2026-12-02). The card is rounded on all four
+    # corners and stops the floating sheet's inset above the view's bottom,
+    # on the sheet's bottom line; the mask gives that strip to the view.
+    region_c_splitter.setContentsMargins(0, 0, 0, console_bottom_gap())
     viewport.setParent(region_c_host)
     if hasattr(viewport, 'setTitle'):
         viewport.setTitle('')
@@ -1234,8 +1487,7 @@ def install_three_region_shell(ui) -> ThreeRegionShell:
     region_c_splitter.addWidget(output_band)
     region_c_splitter._foammeshClearMask = _ClearOverView(
         region_c_splitter, clear_spacer, console_card)
-    ui.consoleCardRing = _elevate_card(
-        console_card, output_band, region_c_splitter)
+    _elevate_card(console_card)
     # The 3D view takes roughly three quarters of the height; the band is a
     # reading surface, not the subject.
     region_c_splitter.setStretchFactor(0, 3)

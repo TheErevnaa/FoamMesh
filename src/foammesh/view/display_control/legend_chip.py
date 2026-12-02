@@ -10,15 +10,15 @@ needs a stylesheet of its own.
 * :class:`LegendChip` is the ``#lchip``: a swatch, a label and a drop arrow.
   The legend folds to it, and the Patches mode shows nothing else.
 * :class:`Segment` is the 3-way segment (and the Smooth / Banded pair).
-* :func:`rounded_mask` is the mask a native window needs for round corners
-  (it cannot be translucent; MF5's remedy for the sheet).
+
+The legend's round corners are not cut here: DP-6588 gives every panel over
+the view one routine, :mod:`foammesh.view.theming.smooth_corners`.
 """
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen,
-    QRegion)
+    QColor, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QHBoxLayout, QPushButton, QSizePolicy,
     QWidget)
@@ -47,18 +47,12 @@ def text_on(ground: QColor) -> QColor:
     return QColor('#ffffff') if luma < 150 else QColor('#101216')
 
 
-def rounded_mask(width: int, height: int, radius: float) -> QRegion:
-    """A region of ``width`` x ``height`` with round corners."""
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(0, 0, width, height), radius, radius)
-    return QRegion(path.toFillPolygon().toPolygon())
-
-
 class LegendChip(QAbstractButton):
     """``#lchip``: swatch, label and arrow on one 22 px row.
 
-    The frame round it (1 px border, radius 5, the legend's ground) belongs to
-    the legend, which becomes this chip; the chip paints the content only.
+    The frame round it (the legend's ground, the one 6 px corner of
+    DP-6588) belongs to the legend, which becomes this chip; the chip paints
+    the content only.
     """
 
     HEIGHT = 22

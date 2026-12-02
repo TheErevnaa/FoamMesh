@@ -2,24 +2,31 @@
  * Plan 44 MF6. The console card and its one 28 px header row.
  *
  * Card: a floating panel over the viewport's bottom edge -- field background,
- * 1 px border with no bottom edge, radius 6 6 0 0. Header: 28 px, surface
- * background, 1 px rule underneath. Tabs are pills; the filter chips, the
+ * no border, the one 6 px corner on all four corners (DP-6588), cut by the
+ * splitter's mask and smoothed by `smooth_corners`, INSET px above the view's
+ * bottom. Header:
+ * 28 px, surface background, 1 px rule underneath. Tabs are pills; the filter chips, the
  * verdict, the size read-out and the minimise chip sit on the same row.
  *
- * Every colour is a token. The shadow ring is painted by the shell's
- * `_CardRing` overlay with `elevation.paint_ring` (Plan 44 MF1).
+ * Every colour is a token. The card has no painted shadow ring: over the
+ * native GL view the ring's window drew nothing inside its mask (DP-6583).
+ * The shell's mask on the console splitter (`_ClearOverView`) cuts the
+ * corners; the fringe colours it blends are the fills below (header and grip
+ * background.surface, log background.field), so change both together.
  */
 
+/* DP-6587/DP-6588. No border, no border-radius: the splitter's 1-bit mask
+   cuts the four corners (`_ClearOverView`; the top ones on the grip's top
+   row while the console is open), every pixel it keeps is painted in the
+   card's own colours, and `smooth_corners.paint_corner` blends the fringe
+   with the view. A rounded, anti-aliased border left corner pixels
+   half-blended with the unpainted (black) native window. The sheet pinned
+   at the left squares both left corners (``foammeshFlushLeft``); the mask
+   reads that property. */
 QFrame#consoleCard {
     background: {{background.field}};
-    border: 1px solid {{border.default}};
-    border-bottom: none;
-    border-top-left-radius: {{radius.float}}px;
-    border-top-right-radius: {{radius.float}}px;
-}
-/* The sheet is pinned at the left: the card's top-left corner is flush. */
-QFrame#consoleCard[foammeshFlushLeft="true"] {
-    border-top-left-radius: 0;
+    border: none;
+    border-radius: 0px;
 }
 
 /* -- the header row ------------------------------------------------------- */
@@ -28,8 +35,6 @@ QFrame#consoleHeader {
     background: {{background.surface}};
     border: none;
     border-bottom: 1px solid {{border.rule}};
-    border-top-left-radius: 5px;
-    border-top-right-radius: 5px;
 }
 QTabWidget#regionCTabHost::pane {
     border: none;
@@ -80,8 +85,6 @@ QFrame#consoleHeaderChip {
 }
 QFrame#consoleHeaderChip {
     background: {{background.surface}};
-    border-top-left-radius: 5px;
-    border-top-right-radius: 5px;
 }
 QFrame#consoleHeaderRule { background: {{border.rule}}; border: none; }
 
@@ -170,8 +173,10 @@ QSplitter#regionCSplitter::handle:vertical {
        so the handle must be opaque -- but only its bottom 3 px (the grip,
        next to the card) survive the splitter's mask. The rest of the 8 px
        handle is cut away, so no white bar crosses the window in the light
-       theme. The grip wears the quiet rule colour, not the field colour. */
-    background: {{border.rule}};
+       theme. DP-6587: the grip wears the card's header colour, so it reads
+       as the card's own top rows; in the rule colour it was a light-grey
+       strip (MEASURED 217,220,225 over the white card) that read as an edge. */
+    background: {{background.surface}};
     border: none;
     margin: 0;
 }

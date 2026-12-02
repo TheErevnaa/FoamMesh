@@ -83,23 +83,36 @@ def band_width(choice: int | None, available: int) -> int:
     return min(max(int(choice), WIDTH_MIN), available) if available else 0
 
 
+def console_side_gap() -> int:
+    """The clear strip kept on each side of the console card (user decision
+    2026-12-02, DP-6588): ``clear_area.OVERLAY_INSET``, the strip the parts
+    chip and every other overlay keep beside the sheet and the view's edge,
+    so the card never touches the sheet, its tab or the view's edge and all
+    four of its rounded corners show."""
+    from .clear_area import OVERLAY_INSET
+    return OVERLAY_INSET
+
+
 def console_margins(side: str | None, inset: int, choice: int | None,
-                    available: int) -> tuple[int, int]:
+                    available: int, gap: int = 0) -> tuple[int, int]:
     """``(left, right)`` margins of the console inside a band ``available`` px
     wide whose ``side`` edge is covered by a sheet ``inset`` px wide.
 
     The console is drawn in the clear area (``available - inset``), as wide as
     ``choice`` allows. Sheet on the left: it starts at the sheet's edge and is
     narrowed from the right. Sheet on the right (or none): it starts at the
-    left and ends at the sheet's edge, or short of it."""
+    left and ends at the sheet's edge, or short of it. ``gap`` px are kept
+    clear on both sides of the console, beside the sheet and beside the
+    band's own edge alike."""
     available = max(int(available), 0)
     inset = min(max(int(inset), 0), available) if side in ('left', 'right') else 0
-    clear = available - inset
+    gap = max(int(gap), 0)
+    clear = max(available - inset - 2 * gap, 0)
     drawn = band_width(choice, clear)
     spare = max(clear - drawn, 0)
     if side == 'left':
-        return (inset, spare)
-    return (0, inset + spare)
+        return (inset + gap, gap + spare)
+    return (gap, gap + inset + spare)
 
 
 @dataclass
@@ -377,7 +390,8 @@ class ConsoleBandController(OutputBandController):
 
     def available_width(self) -> int:
         """The clear width: the splitter's, less what the sheet covers."""
-        return max(self._splitter.width() - self.sheet_inset()[1], 0)
+        return max(self._splitter.width() - self.sheet_inset()[1]
+                   - 2 * console_side_gap(), 0)
 
     def set_width(self, width: int | None) -> None:
         """A preset, a dragged width, or ``None`` for the right edge."""
@@ -397,7 +411,8 @@ class ConsoleBandController(OutputBandController):
             return
         total = self._band.width()
         side, inset = self.sheet_inset()
-        left, right = console_margins(side, inset, self._console.width, total)
+        left, right = console_margins(side, inset, self._console.width, total,
+                                      console_side_gap())
         drawn = max(total - left - right, 0)
         margins = layout.contentsMargins()
         moved = (margins.left(), margins.right()) != (left, right)
@@ -405,7 +420,9 @@ class ConsoleBandController(OutputBandController):
             layout.setContentsMargins(left, margins.top(), right,
                                       margins.bottom())
         self._edge = (left, right)
-        self._set_flush_left(side is None and self._pinned_left())
+        # DP-6588 (user decision 2026-12-02). The card keeps a gap beside a
+        # pinned sheet too, so its left corners are never squared.
+        self._set_flush_left(False)
         show = (self._open and not self._focus and not self._minimised
                 and drawn > 0)
         self._parts[0].setVisible(show)
@@ -415,15 +432,6 @@ class ConsoleBandController(OutputBandController):
             self._parts[0].raise_()
         if moved:
             self._geometry_changed()
-
-    def _pinned_left(self) -> bool:
-        """The settings sheet is pinned at the left edge, beside the console."""
-        sheet = self._sheet
-        try:
-            return bool(sheet is not None and not self._focus
-                        and sheet.mode == 'pinned' and sheet.side == 'left')
-        except (AttributeError, RuntimeError):
-            return False
 
     def _set_flush_left(self, flush: bool) -> None:
         """Plan 44 MF6: next to a pinned sheet the card's top-left corner is

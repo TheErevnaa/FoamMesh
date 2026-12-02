@@ -792,6 +792,16 @@ class MouseHandler(QObject):
         return False
 
 
+def _backgroundChanged():
+    """DP-6588. The rounded corners of the panels over the view blend into
+    the background behind them; a picked or reset background repaints them."""
+    try:
+        from foammesh.view.theming.smooth_corners import refresh_all
+        refresh_all()
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
 class HoldCover(QWidget):
     """UXB5 (N4). What the viewport shows while a hold dropped its paints.
 
@@ -3200,11 +3210,13 @@ class RenderingWidget(QWidget):
         self._userBackground['bottom'] = (r, g, b)
         self._renderer.SetBackground(r, g, b)
         self._renderer.TexturedBackgroundOff()
+        _backgroundChanged()
 
     def setBackground2(self, r, g, b):
         self._userBackground['top'] = (r, g, b)
         self._renderer.SetBackground2(r, g, b)
         self._renderer.TexturedBackgroundOff()
+        _backgroundChanged()
 
     def _keepUserBackground(self):
         """Put back the gradient ends the user picked after a theme pass.
@@ -3243,6 +3255,7 @@ class RenderingWidget(QWidget):
                             origin_axes=self._originAxesActor,
                             logo=self._logoRepresentation)
         self.refresh()
+        _backgroundChanged()
 
     def applyTheme(self, tokens):
         """Apply semantic viewport tokens supplied by the runtime theme manager."""

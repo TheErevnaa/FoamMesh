@@ -11,8 +11,12 @@ here ever installs a ``QGraphicsEffect`` on a content tree. Instead:
   overlay behind them that paints the same ring into the host's margin.
 * When a runtime probe says translucency cannot be trusted (software GL,
   remote desktop, a GL host that cannot blend, ``FOAMMESH_FLAT_ELEVATION``),
-  the surface gets the Plan 43 section 11 fallback: a 1 px outer line in the
-  theme's ``border.default`` and a 1 px light inner highlight.
+  nothing is drawn: mode ``'none'``. DP-6587 (user decision 2026-12-02: "Let's
+  not have this edge. The shadow is not necessary."). The Plan 43 section 11
+  stand-in that used to be drawn there -- a 1 px ``border.default`` outer line
+  and a 1 px light inner highlight, painted anti-aliased by a click-through
+  child -- read as a thin shadow-like edge behind the native sheet, pill and
+  panels, inside their 1-bit masks.
 
 Token names (MF0): ``shadow.menu|sheet|low|card|popover|snap``,
 ``border.default`` and the ``overlay.*`` grounds. They are read with fallbacks
@@ -30,23 +34,24 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QWidget
 
 #: name -> (dx, dy, blur, shadow token, fallback shadow colour, radius metric, fallback radius)
+#: DP-6588 (user decision 2026-12-02): a level whose radius is the corner of
+#: a panel floating over the 3D view (sheet, card, chip, popover, snap) has
+#: no metric of its own (``None``): its ring follows the one panel corner,
+#: ``smooth_corners.RADIUS``. The sheet's 7 and the popover's 5 are gone.
+#: ``menu`` keeps ``RADIUS_MENU``: menus are top-level popups of the window,
+#: not panels over the view.
 LEVELS = {
     'menu': (0, 10, 30, 'shadow.menu', '#000000cc', 'RADIUS_MENU', 5),
-    'sheet': (0, 12, 40, 'shadow.sheet', '#000000bb', 'RADIUS_SHEET', 7),
-    'card': (0, -8, 24, 'shadow.low', '#00000066', 'RADIUS_FLOAT', 6),
-    'chip': (0, 6, 20, 'shadow.popover', '#00000088', 'RADIUS_FLOAT', 6),
-    'popover': (0, 8, 24, 'shadow.popover', '#00000088', 'RADIUS_MENU', 5),
-    'snap': (0, 12, 32, 'shadow.snap', '#000000dd', 'RADIUS_FLOAT', 6),
+    'sheet': (0, 12, 40, 'shadow.sheet', '#000000bb', None, 6),
+    'card': (0, -8, 24, 'shadow.low', '#00000066', None, 6),
+    'chip': (0, 6, 20, 'shadow.popover', '#00000088', None, 6),
+    'popover': (0, 8, 24, 'shadow.popover', '#00000088', None, 6),
+    'snap': (0, 12, 32, 'shadow.snap', '#000000dd', None, 6),
 }
 
-#: The line-pair stand-in's colours when no theme is running. With a theme,
-#: the outer line is the theme's ``border.default`` (opaque, so it is already
-#: the section 3 pre-blend over the view): a fixed ``#00000099`` drew every
-#: light frame black (Plan 44 MF24 item 6).
-FALLBACK_OUTER = '#00000099'
-FALLBACK_INNER = '#ffffff0d'
-#: The theme token the outer line of the stand-in is drawn in.
-OUTER_LINE_TOKEN = 'border.default'
+#: The mode ``elevate`` reports where translucency cannot be trusted: no
+#: shadow and no stand-in (DP-6587).
+FLAT = 'none'
 
 _PROP = 'foammeshElevation'
 
@@ -82,20 +87,6 @@ def token(name: str, fallback: str | None = None) -> str | None:
     return fallback
 
 
-def fallback_lines(tokens=None) -> tuple[str, str]:
-    """(outer, inner) colours of the line-pair stand-in.
-
-    The outer line is the theme's ``border.default``; ``tokens`` (a mapping of
-    token values) is read instead of the running theme when given. The inner
-    highlight stays the faint white lift, which vanishes on a white plate.
-    """
-    if tokens is not None:
-        outer = tokens.get(OUTER_LINE_TOKEN) or FALLBACK_OUTER
-    else:
-        outer = token(OUTER_LINE_TOKEN, FALLBACK_OUTER) or FALLBACK_OUTER
-    return outer, FALLBACK_INNER
-
-
 def _metric(name: str, default: int) -> int:
     from . import metrics
     return int(getattr(metrics, name, default))
@@ -117,6 +108,9 @@ def level_margins(level: str) -> tuple[int, int, int, int]:
 
 def level_radius(level: str) -> int:
     spec = level_spec(level)
+    if spec[5] is None:
+        from .smooth_corners import RADIUS
+        return RADIUS
     return _metric(spec[5], spec[6])
 
 
@@ -243,8 +237,8 @@ def paint_ring(painter: QPainter, level: str, panel: QRectF, dpr: float = 1.0) -
 
 class Elevation:
     """What ``elevate`` did to a widget. ``mode`` is ``'window'`` (translucent
-    top-level), ``'ring'`` (sibling ring behind a child) or ``'lines'`` (the
-    fallback line pair)."""
+    top-level), ``'ring'`` (sibling ring behind a child) or ``'none'``
+    (``FLAT``: translucency cannot be trusted, so nothing is drawn)."""
 
     def __init__(self, widget, level, mode, margins=(0, 0, 0, 0)):
         self._widget = weakref.ref(widget)
@@ -353,84 +347,6 @@ class _RingBehind(QWidget):
         painter.end()
 
 
-#: Win32 WM_NCHITTEST and its "ask the window underneath" answer.
-_WM_NCHITTEST = 0x0084
-_HTTRANSPARENT = -1
-
-
-def pass_hit_test(event_type, message):
-    """Plan 45 H/I. ``(True, HTTRANSPARENT)`` for a WM_NCHITTEST on Windows,
-    else ``None``.
-
-    ``WA_TransparentForMouseEvents`` only steers Qt's own hit test inside one
-    native window. A decoration that has become a native window of its own
-    (over the GL viewport everything near it is native) is a Win32 window
-    that Windows hands the press to; Qt then delivers it to the decoration,
-    which passes it up to its parent and never to the control drawn under it.
-    MEASURED (plans/evidence/plan45/live0): the console card's ring and the
-    floating sheet's edge lines took every press meant for the console's
-    "--", its folded chip, Details and the sheet's "--". Answering
-    HTTRANSPARENT makes Windows offer the press to the window underneath.
-    """
-    if sys.platform != 'win32':
-        return None
-    name = bytes(event_type) if not isinstance(event_type, str) else event_type.encode()
-    if name != b'windows_generic_MSG':
-        return None
-    try:
-        import ctypes
-        import ctypes.wintypes
-        msg = ctypes.wintypes.MSG.from_address(int(message))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if msg.message == _WM_NCHITTEST:
-        return True, _HTTRANSPARENT
-    return None
-
-
-class _EdgeLines(QWidget):
-    """The fallback: a 1 px ``border.default`` outer line and a 1 px light inner highlight,
-    drawn at the target's own edge by a click-through child."""
-
-    def nativeEvent(self, event_type, message):
-        # Plan 45 I: click-through for Windows too, not only for Qt.
-        # (QWidget's own nativeEvent answers "not handled" to everything.)
-        return pass_hit_test(event_type, message) or (False, 0)
-
-    def __init__(self, target: QWidget, level: str):
-        super().__init__(target)
-        self._level = level
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setObjectName('foammeshElevationLines')
-        target.installEventFilter(self)
-        self.sync()
-
-    def sync(self):
-        self.setGeometry(self.parentWidget().rect())
-        self.raise_()
-
-    def eventFilter(self, watched, event):
-        if watched is self.parentWidget() and event.type() in (
-                QEvent.Type.Resize, QEvent.Type.ChildAdded, QEvent.Type.Show):
-            self.sync()
-        return False
-
-    def paintEvent(self, _event):
-        radius = level_radius(self._level)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        outer, inner = fallback_lines()
-        painter.setPen(parse_colour(outer) or parse_colour(FALLBACK_OUTER))
-        painter.drawRoundedRect(rect, radius, radius)
-        painter.setPen(parse_colour(inner))
-        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1),
-                                max(0, radius - 1), max(0, radius - 1))
-        painter.end()
-
-
 def elevate(widget: QWidget, level: str, *, paint_panel: bool = True) -> Elevation:
     """Give ``widget`` the shadow of ``level`` and return the handle.
 
@@ -442,8 +358,9 @@ def elevate(widget: QWidget, level: str, *, paint_panel: bool = True) -> Elevati
       ``paint_panel``, the rounded panel) is painted under its own paint.
       Call it before ``show()`` (a visible window is re-shown).
     * A child ``widget`` gets a ring sibling behind it, so the *host* must
-      leave the margin free; or, when ``probe_translucency(widget.parentWidget())``
-      fails, the line-pair fallback inside the widget's own edge.
+      leave the margin free.
+    * Where the probe fails (for a child: ``probe_translucency`` of its
+      parent) the mode is ``FLAT`` and nothing is added or drawn (DP-6587).
     """
     level_spec(level)
     previous = _HANDLES.get(widget)
@@ -455,8 +372,7 @@ def elevate(widget: QWidget, level: str, *, paint_panel: bool = True) -> Elevati
         handle = Elevation(widget, level, 'ring', level_margins(level))
         handle._parts.append(_RingBehind(widget, level))
     else:
-        handle = Elevation(widget, level, 'lines')
-        handle._parts.append(_EdgeLines(widget, level))
+        handle = Elevation(widget, level, FLAT)
     _HANDLES[widget] = handle
     widget.setProperty(_PROP, level)
     return handle
@@ -464,8 +380,7 @@ def elevate(widget: QWidget, level: str, *, paint_panel: bool = True) -> Elevati
 
 def _elevate_window(widget, level, paint_panel):
     if not probe_translucency():
-        handle = Elevation(widget, level, 'lines')
-        handle._parts.append(_EdgeLines(widget, level))
+        handle = Elevation(widget, level, FLAT)
         _HANDLES[widget] = handle
         widget.setProperty(_PROP, level)
         return handle

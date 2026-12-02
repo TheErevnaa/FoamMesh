@@ -1,8 +1,15 @@
-"""Plan 44 MF3 (Q5): the window's caption in the chrome colour.
+"""Plan 44 MF3 (Q5): the window's caption and frame in the chrome colour.
 
-The native title bar stays (the window is not frameless, so snap, the system
-menu and the resize borders are the system's own). What is themed is its
-colour, through ``DwmSetWindowAttribute``:
+Since the user decision of 2 December 2026 (DP-6586) the main window
+draws its own title bar row (``title_bar.py``, ``window_chrome*.py``). On
+Windows that window keeps its native frame (snap, the system menu and the
+resize borders stay the system's own) with the caption area handed to the
+row, so of what is set here only the dark/light attribute and the border
+colour show on it; ``WindowsChrome.sync`` sets them through this module. The
+native caption is still drawn, and coloured here, on every dialog and other
+top-level window, and on the main window when it keeps the native caption
+(``FOAMMESH_NATIVE_TITLE_BAR=1``, or the row could not be installed). The
+colour is set through ``DwmSetWindowAttribute``:
 
 * attribute 20, ``DWMWA_USE_IMMERSIVE_DARK_MODE``: dark or light caption.
   Windows 10 (build 19041 and later) honours only this one, so there the

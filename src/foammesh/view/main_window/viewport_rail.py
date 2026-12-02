@@ -39,14 +39,14 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget)
 
 from foammesh.view.main_window.tool_edges import (
-    RIGHT, ToolEdge, centred_span, make_pin_button, round_native_corners,
+    RIGHT, ToolEdge, centred_span, make_pin_button,
     set_pin_look, style_tool_tile)
 from foammesh.view.theming.fonts import caps_font
 from foammesh.view.theming.icons import apply_tinted_icon, tinted_icon
 from foammesh.view.theming.metrics import (
     FORM_MARGIN, GAP, GAP_TIGHT, MARGIN_TIGHT)
 from foammesh.view.theming.status_colors import (
-    OVERLAY_KINDS, style_floating_panel, style_overlay_panel)
+    style_floating_panel, style_overlay_panel)
 from widgets.async_dialog import popupMenu
 
 #: Plan 44 MF13 (mockup M:139-165): a 34 px rail of 26 px tiles with 16 px
@@ -165,10 +165,10 @@ class Popover(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAutoFillBackground(True)
         self.setAccessibleName(title)
+        # Plan 45 P16 / DP-6588: a native window over the GL view; the one
+        # 6 px corner is cut and blended by ``smooth_corners`` (put on by
+        # ``style_overlay_panel``).
         style_overlay_panel(self, 'popover')
-        # Plan 45 P16: a native window over the GL view; cut to the sheet's
-        # radius or the square outside it paints black.
-        round_native_corners(self, OVERLAY_KINDS['popover'][2])
 
         column = QVBoxLayout(self)
         column.setContentsMargins(FORM_MARGIN, MARGIN_TIGHT, FORM_MARGIN, FORM_MARGIN)
@@ -358,9 +358,9 @@ class ViewportRail(QObject):
         self._bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._bar.customContextMenuRequested.connect(self._customiseAt)
         self._bar.setFixedWidth(RAIL_WIDTH)
-        style_floating_panel(self._bar, radius=6)
-        # Plan 45 P16: the bar is a native window over the GL view.
-        round_native_corners(self._bar, 6)
+        # Plan 45 P16 / DP-6588: the bar is a native window over the GL
+        # view; ``style_floating_panel`` gives it the one 6 px corner.
+        style_floating_panel(self._bar)
         self._bar.installEventFilter(self)
 
         self._more = QToolButton()
@@ -380,6 +380,8 @@ class ViewportRail(QObject):
         self._pin = make_pin_button('rail', self.tr('side rail'))
         self._pin.setFixedSize(self._buttonSize().width(), 22)
         style_tool_tile(self._pin)
+        self._watchButton(self._pin)
+        self._watchButton(self._more)
         self._column.addWidget(self._pin, 0, Qt.AlignmentFlag.AlignHCenter)
         self._column.addStretch(1)
         self._column.addWidget(
@@ -717,10 +719,48 @@ class ViewportRail(QObject):
         self._column.insertWidget(
             at, item, 0, Qt.AlignmentFlag.AlignHCenter)
         self._tools[key] = tool
+        self._watchButton(tool.button)
         self._order.append(key)
         self._applyStyle(tool)
         self.reflow()
         return tool
+
+    def _railButtons(self) -> list:
+        buttons = [tool.button for tool in self._tools.values()]
+        return [widget for widget in buttons + [self._pin, self._more]
+                if widget is not None and isValid(widget)]
+
+    def _watchButton(self, widget) -> None:
+        """A button hidden during a theme switch is restyled only when it is
+        next shown (the theme manager defers it), so each one is watched for
+        its own restyle, not only the bar."""
+        if widget is not None and isValid(widget):
+            widget.installEventFilter(self)
+
+    def _reassertButtonSizes(self) -> None:
+        self._reassertQueued = False
+        if not isValid(self._bar):
+            return
+        widgets = self._railButtons()
+        before = [(w.minimumSize(), w.maximumSize()) for w in widgets]
+        for widget in widgets:
+            widget.ensurePolished()
+        for tool in self._tools.values():
+            if isValid(tool.button):
+                self._applyStyle(tool)
+        if isValid(self._more):
+            self._more.setFixedSize(self._buttonSize())
+        if isValid(self._pin):
+            self._pin.setFixedSize(self._buttonSize().width(), 22)
+        after = [(w.minimumSize(), w.maximumSize()) for w in widgets]
+        if after != before:
+            self.reflow()
+
+    def _queueReassert(self) -> None:
+        if getattr(self, '_reassertQueued', False):
+            return
+        self._reassertQueued = True
+        QTimer.singleShot(0, self._reassertButtonSizes)
 
     def _buttonSize(self) -> QSize:
         if self._preferences.get('labels'):
@@ -1267,6 +1307,17 @@ class ViewportRail(QObject):
         if watched is self._view and kind == QEvent.Type.Resize:
             self._place()
             self.reflow()
+        elif watched is self._bar and kind == QEvent.Type.StyleChange:
+            # DP-6588. A theme switch rewrites the bar's style sheet, and the
+            # re-polish gives every tile the sheet's minimum size again, over
+            # the fixed sizes set here (measured live after a switch to dark:
+            # the pin tile 33 px wide in the 34 px bar, the glyphs off centre
+            # and cut at the right). Put the fixed sizes back once it settles.
+            self._queueReassert()
+        elif (kind in (QEvent.Type.StyleChange, QEvent.Type.Polish)
+                and getattr(self, '_more', None) is not None
+                and any(watched is widget for widget in self._railButtons())):
+            self._queueReassert()
         elif watched is self._bar and kind in (
                 QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
             # A Hide that is the rail's own (Customise, the View menu) changes

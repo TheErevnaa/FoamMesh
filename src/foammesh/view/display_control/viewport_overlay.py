@@ -575,8 +575,10 @@ class RegionPicker(QWidget):
         self.filterChanged.emit(self.checkedKeys())
 
 
-#: The QSS radius of ``QFrame#viewportOverlay`` (viewport.qss.tmpl).
-OVERLAY_RADIUS = 6
+#: DP-6588. The ground ``QFrame#viewportOverlay`` fills its whole rectangle
+#: with (viewport.qss.tmpl: background and border both this token, radius 0);
+#: ``smooth_corners`` rounds it and blends its corners with the view.
+OVERLAY_FILL = 'background.surface'
 
 
 class ViewportOverlay(QFrame):
@@ -605,13 +607,6 @@ class ViewportOverlay(QFrame):
     #: Plan 43 LY6. How many parts are selected, for the bottom bar's
     #: "Selection" summary.
     selectionCountChanged = Signal(int)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # DP-2707. A native window over the GL view cannot be see-through, so
-        # the corners outside the 6 px radius painted black; cut them off.
-        from .legend_chip import rounded_mask
-        self.setMask(rounded_mask(self.width(), self.height(), OVERLAY_RADIUS))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -817,6 +812,16 @@ class ViewportOverlay(QFrame):
         self._partsTotal = 0
         self._sceneEmpty = True
         self.setChip(0, 0)
+        # DP-2707 / DP-6588. A native window over the GL view cannot be
+        # see-through; the one corner routine keeps it cut to the 6 px
+        # outline on every resize (chip, expanded list, rail readout alike)
+        # and blends the corner fringe with the view's background.
+        from foammesh.view.theming import smooth_corners
+        self._corners = smooth_corners.smooth(self, fill=OVERLAY_FILL)
+
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle that rounds this panel."""
+        return self._corners
 
     # -- state ------------------------------------------------------------- #
 

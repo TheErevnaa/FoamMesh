@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from foammesh.core.quality import legend_model as lm
 from foammesh.support.colormap import NAN_GREY
 from foammesh.view.display_control.legend_chip import (
-    LegendChip, Segment, blend, ink, rounded_mask)
+    LegendChip, Segment, blend, ink)
 from foammesh.view.theming.fonts import mono_font
 from foammesh.view.theming.metrics import (
     FORM_MARGIN, GAP, CompactDoubleSpinBox, unit_cell)
@@ -789,10 +789,11 @@ class ViewportLegend(QFrame):
             self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
             parent.installEventFilter(self)
             # The legend is a native, masked child: it cannot show a translucent
-            # shadow ring beside it, so it takes elevation's fallback (the
-            # outer line and inner highlight). A host that could blend would
-            # get a ring sibling, which a capture would then paint; so the
-            # shadow is only asked for where the fallback is what comes back.
+            # shadow ring beside it, so it takes elevation's flat mode, which
+            # draws nothing (DP-6587; the line-pair stand-in is gone). A host
+            # that could blend would get a ring sibling, which a capture would
+            # then paint; so the shadow is only asked for where the flat mode
+            # is what comes back, and it records the level on the legend.
             try:
                 from foammesh.view.theming.elevation import (
                     elevate, probe_translucency)
@@ -992,8 +993,10 @@ class ViewportLegend(QFrame):
         self._chip.setVisible(chip)
         if chip != self._chipState:
             self._chipState = chip
-            style_overlay_panel(self, 'chip' if chip else 'legend',
-                                5 if chip else 6)
+            # DP-6588: the chip and the open legend share the one 6 px
+            # corner (the chip was 5); the sheet's own radius is not what
+            # rounds it, smooth_corners is.
+            style_overlay_panel(self, 'chip' if chip else 'legend')
         if chip:
             self._outer.setContentsMargins(0, 0, 0, 0)
             self.setMinimumSize(0, 0)
@@ -1036,11 +1039,29 @@ class ViewportLegend(QFrame):
     # -- shape --------------------------------------------------------------- #
 
     def _remask(self):
-        radius = 5 if self._chipOnly() else 6
-        if self.width() > 2 * radius and self.height() > 2 * radius:
-            self.setMask(rounded_mask(self.width(), self.height(), radius))
+        """DP-6588. The one corner routine: 6 px on all four corners, chip
+        or open, cut and blended by ``smooth_corners``; the legend fills its
+        rectangle square in ``_groundColour``."""
+        from foammesh.view.theming import smooth_corners
+        handle = smooth_corners.handle_of(self)
+        if handle is None or not handle.alive():
+            smooth_corners.smooth(self, fill=self._groundColour)
         else:
-            self.clearMask()
+            handle.refresh()
+
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle that rounds the legend."""
+        from foammesh.view.theming import smooth_corners
+        return smooth_corners.handle_of(self)
+
+    def _groundColour(self) -> QColor:
+        """The colour the legend's sheet fills it with: the ``overlay.legend``
+        token in both the chip and the open legend (``OVERLAY_KINDS``),
+        else the window colour the sheet falls back to. Read at each paint,
+        so it follows the theme."""
+        from foammesh.view.theming.elevation import parse_colour, token
+        return (parse_colour(token('overlay.legend', None))
+                or self.palette().window().color())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -40,7 +40,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QSlider, QToolButton, QWidget)
 
-from foammesh.view.theming import motion
+from foammesh.view.theming import motion, smooth_corners
 from foammesh.view.theming.icons import theme_colour
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
 from foammesh.view.theming import status_colors
@@ -149,10 +149,6 @@ def centred_span(length: int, centre: float, low: int, high: int) -> int:
     return max(low, min(start, high - length))
 
 
-#: The object name of the watcher ``round_native_corners`` leaves on a widget.
-ROUNDED_MASK_NAME = 'roundedNativeMask'
-
-
 #: A pixel is kept by a rounded cut only when it is painted at least this much.
 _FULL = 252
 
@@ -161,7 +157,11 @@ def rounded_region(width: int, height: int, radius: int) -> Optional[QRegion]:
     """The rounded rectangle ``0, 0, width, height`` with corner *radius*, as
     a region; None when there is no corner to cut (no size, radius 0). A
     radius over half the short side is clamped to it, as the style sheet
-    does: a pill (radius = height / 2) has round ends."""
+    does.
+
+    DP-6588: the panels and toolbars over the 3D view no longer use this;
+    ``smooth_corners`` cuts and blends their corners. It stays for the
+    console card's cut until that moves too."""
     radius = min(float(radius), width / 2.0, height / 2.0)
     if radius <= 0:
         return None
@@ -203,57 +203,9 @@ def rounded_region(width: int, height: int, radius: int) -> Optional[QRegion]:
     return QRegion(bits)
 
 
-def apply_rounded_mask(widget: QWidget, radius: int) -> None:
-    """Cut *widget* to its rounded outline now (or clear the mask when there
-    is nothing to cut). DP-2707 / Plan 45 P16: a sibling of the GL view is a
-    native window and cannot be see-through, so the square outside a style
-    sheet's ``border-radius`` paints black unless the window is cut."""
-    region = rounded_region(widget.width(), widget.height(), radius)
-    if region is None:
-        widget.clearMask()
-    else:
-        widget.setMask(region)
-
-
-class _RoundedMask(QObject):
-    """Re-cuts its widget to the rounded outline on every resize."""
-
-    def __init__(self, widget: QWidget, radius: int):
-        super().__init__(widget)
-        self.setObjectName(ROUNDED_MASK_NAME)
-        self._widget = widget
-        self._radius = int(radius)
-        widget.installEventFilter(self)
-
-    def radius(self) -> int:
-        return self._radius
-
-    def setRadius(self, radius: int) -> None:
-        self._radius = int(radius)
-        self.apply()
-
-    def apply(self) -> None:
-        if isValid(self._widget):
-            apply_rounded_mask(self._widget, self._radius)
-
-    def eventFilter(self, watched, event):
-        if watched is self._widget and event.type() == QEvent.Type.Resize:
-            self.apply()
-        return False
-
-
-def round_native_corners(widget: QWidget, radius: int) -> QObject:
-    """Keep *widget* cut to a rounded rectangle of *radius* (the radius of its
-    style sheet), now and after every resize. Called again on the same
-    widget, it only changes the radius."""
-    watcher = widget.findChild(QObject, ROUNDED_MASK_NAME,
-                               Qt.FindChildOption.FindDirectChildrenOnly)
-    if isinstance(watcher, _RoundedMask):
-        watcher.setRadius(radius)
-        return watcher
-    watcher = _RoundedMask(widget, radius)
-    watcher.apply()
-    return watcher
+#: The nub's corner radius (it is a 5 px tab, not a panel: DP-6588 leaves
+#: its shape; ``smooth_corners`` clamps it to half the tab, 2 px).
+NUB_RADIUS = 3
 
 
 class NubButton(QToolButton):
@@ -269,7 +221,12 @@ class NubButton(QToolButton):
         # DP-2707. A sibling of the GL view is a native window, and a native
         # window over GL cannot be see-through: the undrawn part of the hit
         # area painted black. The window is cut to the tab it draws.
-        self.setMask(QRegion(self.drawnRect()))
+        # DP-6588: cut by the shared corner routine; its fringe pixels are
+        # blended against the viewport in ``paintEvent``.
+        drawn = self.drawnRect()
+        self.setMask(smooth_corners.corner_region(
+            drawn.width(), drawn.height(), NUB_RADIUS).translated(
+                drawn.topLeft()))
 
     def drawnRect(self) -> QRect:
         rect = self.rect()
@@ -291,11 +248,25 @@ class NubButton(QToolButton):
             round(accent.blue() * NUB_ALPHA + ground.blue() * (1 - NUB_ALPHA)))
 
     def paintEvent(self, _event) -> None:
+        # DP-6588. An anti-aliased rounded rect inside a 1-bit mask left its
+        # partly painted corner pixels on the native window's undrawn (black)
+        # ground: dark dots at the tab's ends. The tab is filled square and
+        # each corner's fringe is blended against the viewport background.
+        drawn = self.drawnRect()
+        colour = self.colour()
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.colour())
-        painter.drawRoundedRect(self.drawnRect(), 3, 3)
+        painter.fillRect(drawn, colour)
+        radii = smooth_corners.clamp_radii(drawn.width(), drawn.height(),
+                                           NUB_RADIUS)
+        sample = smooth_corners.viewport_sampler(self)
+        for corner, r in enumerate(radii):
+            if r <= 0:
+                continue
+            square = smooth_corners.corner_rect(
+                drawn.width(), drawn.height(), r, corner).translated(
+                    drawn.topLeft())
+            smooth_corners.paint_corner(painter, square, corner, colour,
+                                        sample)
         painter.end()
 
 
@@ -312,8 +283,9 @@ def make_edge_frame(view: QWidget, key: str, content: QWidget,
     row.setSpacing(GAP_TIGHT)
     row.addWidget(content, 1)
     row.addWidget(pin, 0, Qt.AlignmentFlag.AlignTop)
-    style_floating_panel(frame, radius=6)
-    round_native_corners(frame, 6)
+    # DP-6588: the one 6 px corner, cut and blended by ``smooth_corners``
+    # (``style_floating_panel`` puts it on).
+    style_floating_panel(frame)
     return frame
 
 
@@ -756,7 +728,6 @@ def centre_rect(clear: QRect, size: QSize, axis: str, cross: int, *,
 
 
 PARTS_PANEL_WIDTH = 260
-PARTS_PANEL_RADIUS = 6
 
 
 class PartsPanelEdge(QObject):
@@ -805,14 +776,16 @@ class PartsPanelEdge(QObject):
     # -- the panel's look (MF21, F10) --------------------------------------- #
 
     def _dress(self, popover) -> None:
-        """260 px, ``overlay.parts``, radius 6, ``elevate('card')``, and a
-        native window with a rounded mask: the GL view draws over a plain
-        sibling (section 3), and a native window cannot be translucent."""
+        """260 px, ``overlay.parts``, ``elevate('card')``, and a native
+        window: the GL view draws over a plain sibling (section 3), and a
+        native window cannot be translucent. Its corners are the one 6 px
+        corner of ``smooth_corners`` (DP-6588), put on by
+        ``style_overlay_panel``."""
         from foammesh.view.theming.elevation import elevate
         from foammesh.view.theming.status_colors import style_overlay_panel
         popover.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         popover.winId()
-        style_overlay_panel(popover, 'parts', PARTS_PANEL_RADIUS)
+        style_overlay_panel(popover, 'parts')
         self._elevation = elevate(popover, 'card')
         wanted = popover.wantedSize
 
@@ -821,16 +794,6 @@ class PartsPanelEdge(QObject):
             return QSize(min(PARTS_PANEL_WIDTH, size.width()), size.height())
 
         popover.wantedSize = panelSize
-        # The popover already keeps itself cut to its own radius (P16); the
-        # Parts panel's sheet radius is this one.
-        round_native_corners(popover, PARTS_PANEL_RADIUS)
-        self._remask()
-
-    def _remask(self) -> None:
-        popover = self._popover()
-        if popover is None:
-            return
-        apply_rounded_mask(popover, PARTS_PANEL_RADIUS)
 
     def accentExplode(self) -> int:
         """Colour the Explode slider with ``explode.accent``; how many."""
@@ -956,8 +919,11 @@ class PartsPanelEdge(QObject):
         QTimer.singleShot(0, self._settleHide)
 
     def _settleHide(self) -> None:
+        if not isValid(self) or not isValid(self._rail):
+            return
         popover = self._popover()
-        if (popover is None or popover.isVisible() or self._closedSeen):
+        if (popover is None or not isValid(popover) or popover.isVisible()
+                or self._closedSeen):
             return
         popover.closed.emit()
 
@@ -993,8 +959,6 @@ class PartsPanelEdge(QObject):
         if watched is self._anchor and kind == QEvent.Type.Enter:
             if self._anchor.isEnabled() and self._revealOnHover:
                 self.reveal()
-        elif kind == QEvent.Type.Resize and watched is self._popover():
-            self._remask()
         elif kind in (QEvent.Type.Show, QEvent.Type.Hide):
             self._visibilityChanged()
             if watched is self._popover():

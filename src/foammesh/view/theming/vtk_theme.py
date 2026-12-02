@@ -66,6 +66,111 @@ def radial_background_array(centre: str, mid: str, edge: str,
     return np.clip(np.rint(image + noise), 0, 255).astype(np.uint8)
 
 
+_array_cache: dict = {}
+#: DP-6588. Every texture made here, by its VTK address: its colours.
+_texture_keys: dict = {}
+
+
+def _address(texture) -> str:
+    try:
+        return texture.GetAddressAsString('vtkTexture')
+    except Exception:                                      # noqa: BLE001
+        return str(id(texture))
+
+
+def radial_background_pixels(centre: str, mid: str, edge: str):
+    """``radial_background_array`` for these three colours, made once.
+
+    DP-6588. The texture and every reader of its colours (the rounded
+    corners of the panels over the view) share these very pixels, so the
+    two cannot drift apart. The array is shared: do not write to it.
+    """
+    key = (centre, mid, edge)
+    array = _array_cache.get(key)
+    if array is None:
+        array = radial_background_array(centre, mid, edge)
+        array.setflags(write=False)
+        if len(_array_cache) > 8:
+            _array_cache.clear()
+        _array_cache[key] = array
+    return array
+
+
+def sample_texture(array, u: float, v: float) -> tuple[int, int, int]:
+    """The colour OpenGL draws from *array* at texture coordinate (u, v).
+
+    DP-6588. What the background texture's settings above ask of the GPU:
+    linear filtering, no mipmaps, clamped to the edge, texel centres at
+    ``(i + 0.5) / size``. *v* runs from the bottom (row 0), as VTK stores
+    the image. The 8-bit framebuffer rounds to the nearest level.
+    """
+    rows, cols = array.shape[0], array.shape[1]
+
+    def axis(coord, count):
+        pos = min(max(coord * count - 0.5, 0.0), count - 1.0)
+        low = int(pos)
+        high = min(low + 1, count - 1)
+        return low, high, pos - low
+
+    x0, x1, fx = axis(u, cols)
+    y0, y1, fy = axis(v, rows)
+    out = []
+    for channel in range(3):
+        a = float(array[y0, x0, channel])
+        b = float(array[y0, x1, channel])
+        c = float(array[y1, x0, channel])
+        d = float(array[y1, x1, channel])
+        top = a + (b - a) * fx
+        bottom = c + (d - c) * fx
+        out.append(int(round(top + (bottom - top) * fy)))
+    return out[0], out[1], out[2]
+
+
+def background_spec(renderer):
+    """What *renderer* paints behind the model, read from its own state.
+
+    DP-6588. One of
+    ``('radial', (centre, mid, edge))`` -- the token texture above, the
+    colours found by the texture object this module made;
+    ``('vertical', bottom_rgb, top_rgb)`` -- VTK's two-colour gradient
+    (``Background`` at the bottom, ``Background2`` at the top, DP-190), as a
+    colour the user picked leaves it; ``('solid', rgb)``. RGB in 0..1.
+    """
+    if (hasattr(renderer, 'GetTexturedBackground')
+            and renderer.GetTexturedBackground()):
+        texture = renderer.GetBackgroundTexture()
+        if texture is not None:
+            for key, made in list(_texture_cache.items()):
+                if made is texture:
+                    return ('radial', key)
+            # The cache drops textures past eight colour sets; the renderer
+            # may still hold one of them.
+            key = _texture_keys.get(_address(texture))
+            if key is not None:
+                return ('radial', key)
+    low = tuple(renderer.GetBackground())
+    if renderer.GetGradientBackground():
+        return ('vertical', low, tuple(renderer.GetBackground2()))
+    return ('solid', low)
+
+
+def background_rgb_at(spec, x: int, y: int, width: int, height: int
+                      ) -> tuple[int, int, int]:
+    """The 8-bit colour of pixel (*x*, *y*), counted from the TOP left, of a
+    *width* x *height* viewport painted as *spec* (``background_spec``)."""
+    width, height = max(1, int(width)), max(1, int(height))
+    u = (x + 0.5) / width
+    v = 1.0 - (y + 0.5) / height                      # from the bottom
+    kind = spec[0]
+    if kind == 'radial':
+        return sample_texture(radial_background_pixels(*spec[1]), u, v)
+    if kind == 'vertical':
+        low, high = spec[1], spec[2]
+        return tuple(int(round(255.0 * (a + (b - a) * v)))   # type: ignore[return-value]
+                     for a, b in zip(low, high))
+    return tuple(int(round(255.0 * c)) for c in spec[1])     # type: ignore[return-value]
+
+
 def radial_background_texture(centre: str, mid: str, edge: str):
     """A ``vtkTexture`` of the radial background, cached per colour triple."""
     key = (centre, mid, edge)
@@ -76,7 +181,7 @@ def radial_background_texture(centre: str, mid: str, edge: str):
     from vtkmodules.vtkCommonDataModel import vtkImageData
     from vtkmodules.vtkRenderingCore import vtkTexture
     from vtkmodules.util.numpy_support import numpy_to_vtk
-    array = radial_background_array(centre, mid, edge)
+    array = radial_background_pixels(centre, mid, edge)
     size = array.shape[0]
     image = vtkImageData()
     image.SetDimensions(size, size, 1)
@@ -93,6 +198,9 @@ def radial_background_texture(centre: str, mid: str, edge: str):
     if len(_texture_cache) > 8:
         _texture_cache.clear()
     _texture_cache[key] = texture
+    if len(_texture_keys) > 64:
+        _texture_keys.clear()
+    _texture_keys[_address(texture)] = key
     return texture
 
 

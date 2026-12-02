@@ -331,6 +331,16 @@ class SnapshotPopover(QFrame):
         self._elevation = elevation.elevate(self, 'snap')
         left, _top, right, _bottom = self._elevation.margins
         self.setFixedWidth(PANEL_WIDTH + left + right)
+        # DP-6588. Translucent, the ring's panel is drawn with the one 6 px
+        # corner (the 'snap' level's RADIUS_FLOAT). Where translucency cannot
+        # be trusted the popover is an opaque window with nothing drawn
+        # round it: it fills its rectangle square and the one corner
+        # routine cuts and blends the corners against the view.
+        self._corners = None
+        if self._elevation.mode != 'window':
+            from foammesh.view.theming import smooth_corners
+            self._corners = smooth_corners.smooth(
+                self, fill=self._fill, view=lambda: self._view)
         self._building = False
         self._syncSegments()
         self._formatChanged()
@@ -357,6 +367,24 @@ class SnapshotPopover(QFrame):
     def _syncSegments(self) -> None:
         self.sizeSegments.setCurrent(self.sizeCombo.currentData())
         self.textSizeSegments.setCurrent(self.textSizeCombo.currentData())
+
+    def _fill(self) -> QColor:
+        """The panel's ground: the colour the translucent ring's panel is
+        painted in (``overlay.popover``), else the window colour."""
+        return (elevation.parse_colour(elevation.token('overlay.popover', None))
+                or self.palette().window().color())
+
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle (opaque mode), or None
+        while the popover is translucent and its ring draws the corner."""
+        return self._corners
+
+    def paintEvent(self, event):
+        if getattr(self, '_corners', None) is not None:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), self._fill())
+            painter.end()
+        super().paintEvent(event)
 
     def panelRect(self) -> QRect:
         """The visible panel inside the shadow margin, in widget coordinates."""

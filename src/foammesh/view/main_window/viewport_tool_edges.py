@@ -33,14 +33,15 @@ from foammesh.core import display_unit
 
 from foammesh.view.main_window.tool_edges import (
     BOTTOM, EDGE_KEYS, EDGE_MARGIN, TOP, PartsPanelEdge, ToolEdge,
-    centre_rect, centring_insets, make_edge_frame, make_pin_button,
-    round_native_corners)
+    centre_rect, centring_insets, make_edge_frame, make_pin_button)
 from foammesh.view.theming.metrics import GAP
 from foammesh.view.theming.status_colors import style_floating_panel
 
 EXPLODE_WIDTH = 90
-#: Plan 44 MF3. The two pills: height, the side padding, and the glyph size
-#: of a tool (16 px on a 24 to 26 px button, U2).
+#: Plan 44 MF3. The two bars (once pills; DP-6588 made them 6 px rounded
+#: bars like the rail and the panels): height, the side padding, and the
+#: glyph size of a tool (16 px on a 24 to 26 px button, U2). The 12 px of
+#: padding at the ends keeps every tool clear of the 6 x 6 corner patches.
 TOP_PILL_HEIGHT = 32
 BOTTOM_PILL_HEIGHT = 30
 PILL_PADDING = 12
@@ -142,15 +143,14 @@ class ViewportToolEdges(QObject):
         return max(0, top.y() + TOP_PILL_HEIGHT + GAP)
 
     def _shapePill(self, frame, height: int) -> None:
-        """A floating pill: a rounded plate, 12 px of padding at the ends,
-        and a fixed minimum height (Plan 44 MF3)."""
-        style_floating_panel(frame, radius=height // 2)
+        """A floating bar: 12 px of padding at the ends and a fixed height
+        (Plan 44 MF3). DP-6588 (user decision 2026-12-02): no pill; the
+        corner is the one 6 px corner of every panel over the view, cut and
+        blended by ``smooth_corners`` (``style_floating_panel`` puts it on)."""
+        style_floating_panel(frame)
         row = frame.layout()
         row.setContentsMargins(PILL_PADDING, 0, PILL_PADDING, 0)
         frame.setFixedHeight(height)
-        # Plan 45 P16: the pill is a native window over the GL view; cut it
-        # to the sheet's radius or the square ends paint black.
-        round_native_corners(frame, height // 2)
 
     def _sizeGlyphs(self, content: QWidget) -> None:
         """U2. The icon-only tools of the top pill draw a 16 px glyph on a

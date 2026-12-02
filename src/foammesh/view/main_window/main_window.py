@@ -656,6 +656,8 @@ class MainWindow(QMainWindow):
                   or app.qApplication.primaryScreen())
         fit = getFit(geometry, screen.availableGeometry())
         self.setGeometry(fit)
+        # DP-6586. After the geometry, before the first show.
+        self._installWindowChrome()
         self._finishConstruction()
 
     def _constructionTurn(self) -> None:
@@ -721,13 +723,45 @@ class MainWindow(QMainWindow):
 
     # -- Plan 44 MF3: the top band, the status strip, the clear area ---------- #
 
-    #: The top band is 60 px: the menu bar and the step ribbon.
+    #: The menu bar's height, in the title bar row or in a row of its own.
     MENU_HEIGHT = 24
+    #: The step ribbon under the top row.
+    RIBBON_HEIGHT = 36
+
+    def menuBar(self):
+        """The window's menu bar, also while it sits in the title bar row.
+
+        Once the row is the menu widget, ``QMainWindow.menuBar()`` finds no
+        QMenuBar there, makes a new empty one and sets it in the row's place
+        (which deletes the row), so every caller reaches the real one here.
+        """
+        menubar = getattr(getattr(self, '_ui', None), 'menubar', None)
+        if menubar is not None:
+            return menubar
+        return super().menuBar()
+
+    def titleBar(self):
+        """FoamMesh's own title bar row, or None with the native caption."""
+        return getattr(self, '_titleBar', None)
+
+    def topRowHeight(self) -> int:
+        """The row above the ribbon: the 32 px title bar row, or the 24 px
+        menu row under the native caption."""
+        bar = self.titleBar()
+        return bar.HEIGHT if bar is not None else self.MENU_HEIGHT
 
     def _installTopBand(self) -> None:
-        """One 60 px band over the viewport: a 24 px menu above a 36 px
-        ribbon, with no margin, gap or gutter between it and the view."""
+        """One band over the viewport with no margin, gap or gutter between
+        it and the view: the 32 px title bar row (icon, menus, title, window
+        buttons) above the 36 px ribbon, 68 px in all (DP-6586).
+        With the native caption (``FOAMMESH_NATIVE_TITLE_BAR=1``, or the
+        offscreen platform), a 24 px menu row above the ribbon, 60 px."""
+        self._titleBar = None
+        self._windowChrome = None
         self.menuBar().setFixedHeight(self.MENU_HEIGHT)
+        from foammesh.view.theming import window_chrome
+        if window_chrome.wanted():
+            self._buildTitleBar()
         central = self.centralWidget()
         layout = central.layout() if central is not None else None
         if layout is not None:
@@ -742,6 +776,96 @@ class MainWindow(QMainWindow):
         # status strip's, and reaches every wait the same way.
         self._runHostInStatusBar = True
         self._syncStripToStatusBar()
+
+    def _buildTitleBar(self) -> None:
+        """The menu bar moves into the title bar row, which becomes the menu
+        widget. Moving the menu bar out of the window takes it off the main
+        window's layout (Qt clears the layout's menu bar when that child
+        leaves), so ``setMenuWidget`` has nothing to delete."""
+        from foammesh.view.main_window.title_bar import TitleBar
+        menubar = self.menuBar()
+        self._menubarFit = (menubar.sizePolicy(), menubar.minimumWidth(),
+                            menubar.maximumWidth())
+        bar = TitleBar(self, menubar)
+        bar.set_app_name(meshAppProperties.fullName)
+        self.setMenuWidget(bar)
+        self._titleBar = bar
+
+    def _dropTitleBar(self) -> None:
+        """Back to the native caption and a menu row of its own."""
+        bar = self._titleBar
+        if bar is None:
+            return
+        self._titleBar = None
+        menubar = self.menuBar()
+        self.removeEventFilter(bar)
+        menubar.removeEventFilter(bar)
+        menubar.setParent(self)
+        policy, minimum, maximum = self.__dict__.pop(
+            '_menubarFit', (menubar.sizePolicy(), 0, 16777215))
+        menubar.setSizePolicy(policy)
+        menubar.setMinimumWidth(minimum)
+        menubar.setMaximumWidth(maximum)
+        # setMenuBar deletes the row it replaces.
+        self.setMenuBar(menubar)
+        menubar.show()
+
+    def _installWindowChrome(self) -> None:
+        """Tell the window system about the title bar row: before the first
+        show and after the geometry is set, because the Windows chrome keeps
+        the client area where it is when it takes the caption away and the
+        generic one changes the window flags. When it cannot be installed
+        the window keeps the native caption and the old layout."""
+        bar = self._titleBar
+        if bar is None:
+            return
+        from foammesh.view.theming import window_chrome
+        chrome = window_chrome.install(self, bar)
+        if chrome is None:
+            logger.warning('Own title bar not installed: the native caption '
+                           'and the 24 px menu row are used')
+            self._dropTitleBar()
+            return
+        self._windowChrome = chrome
+        if not hasattr(chrome, 'normal_geometry'):
+            # The Windows chrome connects the system menu itself.
+            bar.systemMenuRequested.connect(chrome.show_system_menu)
+        chrome.sync()
+        self._syncTitleBarTheme()
+
+    def windowChrome(self):
+        """The installed window chrome, or None with the native caption."""
+        return getattr(self, '_windowChrome', None)
+
+    def _syncTitleBarTheme(self) -> None:
+        """The frameless chrome paints its own 1 px border in the theme's
+        border colour. The Windows chrome needs nothing here: the theme
+        manager's ``window_frame.apply_to_all`` sets the border colour and
+        the dark/light frame on every shown window already, and the row
+        itself is styled by the application style sheet."""
+        chrome = getattr(self, '_windowChrome', None)
+        setter = getattr(chrome, 'set_border_color', None)
+        if not callable(setter):
+            return
+        manager = getattr(app, 'themeManager', None)
+        tokens = getattr(manager, 'tokens', None)
+        try:
+            setter(tokens.value('border.default') if tokens is not None
+                   else None)
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the window border colour was not set',
+                         exc_info=True)
+
+    def nativeEvent(self, eventType, message):
+        """Windows messages for the title bar row go to the window chrome
+        first (hit test, caption area, the maximise button's snap layouts);
+        it answers None for everything else."""
+        chrome = getattr(self, '_windowChrome', None)
+        if chrome is not None:
+            answer = chrome.native_event(eventType, message)
+            if answer is not None:
+                return answer
+        return super().nativeEvent(eventType, message)
 
     def _syncStripToStatusBar(self) -> None:
         view = getattr(getattr(self, '_ui', None), 'renderingView', None)
@@ -758,7 +882,9 @@ class MainWindow(QMainWindow):
                 not (self.isMaximized() or self.isFullScreen()))
 
     def _applyCaption(self) -> None:
-        """Q5: the caption in the chrome colour (a no-op off Windows)."""
+        """Q5: the native caption in the chrome colour (a no-op off Windows).
+        Used while the window keeps the native caption; with the title bar
+        row the Windows chrome's ``sync`` colours the frame instead."""
         try:
             from foammesh.view.theming import window_frame
             manager = getattr(app, 'themeManager', None)
@@ -774,7 +900,15 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._applyCaption()
+        chrome = getattr(self, '_windowChrome', None)
+        if chrome is None:
+            self._applyCaption()
+        elif hasattr(chrome, 'normal_geometry') and not event.spontaneous():
+            # The Windows chrome, after the first show: by now the native-
+            # sibling rule may have made the row a native window, whose hit
+            # test it has to hand on; its sync also colours the frame. The
+            # generic chrome follows shows itself.
+            chrome.sync()
         self._syncSizeGrip()
 
     def clearRectOfView(self):
@@ -4921,6 +5055,7 @@ class MainWindow(QMainWindow):
                 self._meshManager.applyTheme(tokens)
         if getattr(self, '_meshManager', None) is not None:
             self._meshManager.rethemeFailedCells()
+        self._syncTitleBarTheme()
 
     def _applyThemedIcons(self):
         """Repaint SVG toolbar icons after each runtime palette change."""

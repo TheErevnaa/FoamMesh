@@ -1,13 +1,21 @@
 /*
  * Plan 44 MF5. The settings sheet: the floating frame and the one header
  * (final-layout.html .sheet, .page-h, .ib, .chip). The frame is a native
- * window with a masked radius, so the border radius here only shapes the line.
+ * window; its corners are `smooth_corners`' 6 px corner (DP-6588), whose
+ * fringe blends background.surface -- the fill below -- with the view, so
+ * change both together.
+ *
+ * DP-6587. No border and no border-radius: the 1-bit mask does the rounding,
+ * and the fill covers the whole rectangle, so every pixel the mask keeps is
+ * the sheet's own colour. A rounded, anti-aliased border inside the mask
+ * left corner pixels half-blended with the unpainted (black) native window,
+ * and the line itself read as an edge the user decided against (2026-12-02).
  */
 
 QFrame#settingsSheet {
     background: {{background.surface}};
-    border: 1px solid {{border.default}};
-    border-radius: {{radius.sheet}}px;
+    border: none;
+    border-radius: 0px;
 }
 
 /* Plan 45 PINQ: pinned, the sheet lies flat over the settings dock's slot

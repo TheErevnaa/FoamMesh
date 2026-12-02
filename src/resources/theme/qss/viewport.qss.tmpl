@@ -119,8 +119,13 @@ QLabel#viewportPlaceholderTitle {
  * of its own rather than inheriting the transparent render window. */
 QFrame#viewportOverlay {
     background: {{background.surface}};
-    border: 1px solid {{border.default}};
-    border-radius: 6px;
+    /* No edge line (user decision 2026-12-02, DP-6587): measured in the
+     * dark theme, the 1 px border.default line and its smoothed corner
+     * pixels read as a pale outline. The border keeps its 1 px of room in
+     * the panel's own colour, and the panel is square here: the one corner
+     * routine (smooth_corners, DP-6588) cuts and blends its 6 px corners. */
+    border: 1px solid {{background.surface}};
+    border-radius: 0px;
 }
 QLabel#overlayChip { color: {{foreground.muted}}; }
 /* Plan 44 F1 (MF21, mockup .prow small): a part row's role text. */

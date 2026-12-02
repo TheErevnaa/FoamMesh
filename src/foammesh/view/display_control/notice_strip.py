@@ -28,6 +28,9 @@ from foammesh.view.theming.status_colors import style_floating_panel
 OBJECT_NAME = 'noticeStrip'
 #: The widest a lone notice grows; longer text wraps.
 NOTICE_MAX_WIDTH = 560
+#: DP-6588. The ground a notice card is filled with (``style_floating_panel``,
+#: the ``edge`` kind of ``status_colors.OVERLAY_KINDS``).
+NOTICE_FILL = 'overlay.edge'
 
 
 class NoticeStrip(QFrame):
@@ -48,6 +51,13 @@ class NoticeStrip(QFrame):
         self._owner = _Watcher(self)
         self._view = None
         self._clearance = lambda: 0
+        # DP-6588. The strip is the native window, so it carries the one
+        # 6 px corner: while it holds notice cards only it is exactly as
+        # wide as the card, and its corners are the card's. With the
+        # full-width progress strip in it, it spans the view from its top
+        # edge, and the corners are square (``_syncCorners``).
+        from foammesh.view.theming import smooth_corners
+        self._corners = smooth_corners.smooth(self, fill=NOTICE_FILL)
 
     # -- the occupants ------------------------------------------------------ #
 
@@ -120,6 +130,7 @@ class NoticeStrip(QFrame):
         if height <= 0:
             self.setGeometry(rect.x, top, 0, 0)
             return
+        self._syncCorners()
         if self._shown(self._full):
             self.setGeometry(rect.x, top, rect.w, height)
         else:
@@ -129,6 +140,15 @@ class NoticeStrip(QFrame):
         for card in self._shown(self._cards):
             card.setMaximumWidth(NOTICE_MAX_WIDTH)
         self.raise_()
+
+    def corners(self):
+        """DP-6588. The ``smooth_corners`` handle that rounds the strip."""
+        return self._corners
+
+    def _syncCorners(self) -> None:
+        """Round with a notice card alone; square under the progress strip,
+        which runs the full width of the view."""
+        self._corners.set_radii(0 if self._shown(self._full) else None)
 
     def install(self, view) -> None:
         """Take the TOP slot of *view*'s overlay layout."""
