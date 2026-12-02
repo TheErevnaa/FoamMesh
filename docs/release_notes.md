@@ -1,5 +1,30 @@
 # FoamMesh Release Notes
 
+## 1.1.11 — 2026-12-02
+
+- **One title row.** The window has a single 32 px row at the top: the
+  FoamMesh icon, the File, Edit, Mesh, View, Settings and Help menus, the
+  case name, and minimise, maximise and close. It replaces the separate
+  Windows caption and menu bar, on Windows and Linux. Dragging the row moves
+  the window, a double click maximises it, and the window edges resize it.
+  Set `FOAMMESH_NATIVE_TITLE_BAR=1` to keep the system's own title bar.
+- **Smooth, uniform corners.** Every panel and toolbar over the 3-D view (the
+  settings sheet and its folded tab, the top toolbar, the right tool rail,
+  the parts chip, the legend, the pop-ups and the console) now has the same
+  6 px corner, and its edge pixels are blended against the view's background
+  in both themes. The stair-stepped corners and the stray light or dark
+  corner pixels are gone. The top toolbar is a rounded bar, not a pill.
+- **No edge lines.** The thin outline that stood in for a shadow around the
+  floating panels is removed, as is the pale outline on the parts chip and
+  the toolbars in the dark theme.
+- **Console.** The console card is rounded on all four corners, open and
+  folded. It keeps a gap under it and the same 6 px gap on both sides as the
+  other overlays, so it no longer touches the settings sheet or the edge of
+  the view. The black band above it and the squared top corners are fixed.
+- **Menu bar.** The menu titles fit their row again.
+- **Tool rail.** Switching the theme while FoamMesh is running no longer
+  makes the rail's buttons grow, sit off centre and get cut at the right.
+
 ## 1.1.10 — 2026-12-01
 
 - **Gmsh and the import-unit pin.** Unlocking the Export page's target unit
