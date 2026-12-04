@@ -1,5 +1,56 @@
 # FoamMesh Release Notes
 
+## 1.1.12 — 2026-12-04
+
+- **Dialogs fit the screen.** Every dialog, pop-up and tool window is kept
+  inside the free area of the screen it opens on. One taller than 70 % of
+  the free height opens at that height and scrolls, and none opens partly
+  off screen, at any display scale.
+- **Message boxes.** Error, question and restore messages use the full
+  width of the box beside the icon instead of a narrow column. Button names
+  say what they do, so the text no longer has to explain them. Messages no
+  longer show internal names or raw time stamps, and "Unlock and discard"
+  lists only the steps it really discards.
+- **Typed values are number boxes.** Lengths, angles, factors and points
+  that were free text are now number boxes with their range and unit:
+  Split by angle (1 to 179 deg), camera pose rotations (-180 to 180),
+  export thickness and origin, mesh scale, translate and rotate, the Add
+  and Edit volume shapes, far field, periodic pairs, regions and exclude
+  points. A point is one X Y Z row with the unit once. A shape that cannot
+  be meshed (a zero radius, a zero normal, a box with no volume) is refused
+  under its fields while you type, and the same rule is applied when a
+  shape is saved. A coordinate too long for its box is rounded to fewer
+  figures at rest, never cut; the stored value is unchanged.
+- **Numbers read as numbers.** Bounds, extents and mesh info show rounded
+  values, and a value that is 0 shows as 0, not 2.2e-17. The mesh check
+  dashboard and mesh info show tables with local times.
+- **Mesh quality parameters.** The limits stand in two columns headed
+  Strict gate and Relaxed gate, so the dialog opens about 420 px tall
+  without scrolling. Each limit is a number box that accepts only its
+  range. Where OpenFOAM has a switch-off value, an Off tick sets it.
+- **Volume controls and step editors.** Labels stand beside their fields,
+  and the target size is an "Auto (global)" tick beside a length box. Table
+  headings are no longer cut.
+- **Start window and new projects.** The start window is wider and shortens
+  long paths in the middle, with the full path in a tool tip. The "Will be"
+  line shows the whole project path. Names Windows cannot use as a folder
+  are refused.
+- **Pop-ups.** Save view as, Gmsh tools, Notifications, Check highlights
+  and Show elements fit their content without sideways scrolling. Gmsh tools
+  opens with its groups folded. In the CVT remesh panel, surfaces are picked
+  as chips, and a tag the model does not have is marked red. Run details
+  is as tall as the tab in front: Last run no longer keeps History's height.
+- **Preferences, About and Licences.** Preference tabs are sized to their
+  content. About shows its description as wrapped text, and the Third Party
+  notice is rendered rather than shown as raw Markdown.
+- **Help.** Help > What this step is for explains the current step at a
+  readable width. The command palette lists the steps in order, 1 to 11.
+- **Local API.** New routes reach the controls the dialogs gained:
+  `geometry.shape.check`, `geometry.transform.draft`,
+  `geometry.construct.read`, `.apply`, `.add` and `.start_over`,
+  `geometry.import.split_angle`, `window.camera_pose` and
+  `application.window.open_error`.
+
 ## 1.1.11 — 2026-12-02
 
 - **One title row.** The window has a single 32 px row at the top: the
