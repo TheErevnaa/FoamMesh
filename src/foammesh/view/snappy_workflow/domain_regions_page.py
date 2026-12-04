@@ -984,6 +984,34 @@ class RegionSeedPanel(ChildControlPanel):
         if dialog is not None:
             dialog.reject()
 
+    #: Why the editor did not open for the local API (dialog review
+    #: 2026-12-04): what Add or Edit would have answered by staying shut.
+    EDITOR_REFUSED = ('The region editor could not open: another editor or '
+                      'region detection is running, or the rows are locked.')
+
+    def openEditorFor(self, region=None) -> bool:
+        """Open the editor as Add does, or, with *region* (a row's name or
+        key), select that row and open it as Edit does. An editor already
+        open stays as it is. Answers that the editor is open; refuses a
+        region no row has, and an editor that could not open."""
+        if self.isEditing():
+            return True
+        if region is None:
+            self.open_add_dialog()
+        else:
+            wanted = str(region)
+            for index, row in enumerate(self._rows):
+                if wanted in (str(row.get('__key__', index)),
+                              str(row.get('name', ''))):
+                    self.table.selectRow(index)
+                    break
+            else:
+                raise LookupError(f'no region is named {wanted}')
+            self.open_edit_dialog()
+        if not self.isEditing():
+            raise LookupError(self.EDITOR_REFUSED)
+        return True
+
     # -- Plan 36 RP13 #8: the editor follows the case and the stored rows -- #
 
     def _caseId(self):

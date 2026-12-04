@@ -179,14 +179,19 @@ OPERATIONS = (
         'snappy.region_seed.placement', 'Region seed placement', 'case',
         ImpactClass.READ,
         summary='The region seed editor (point, placements, undo and redo) '
-                'and its controls: move the seed handle to a point, nudge '
-                'it along an axis, undo or redo a placement, merge the '
-                'selected region away, or press Section through the seed '
-                '(action section; on sets the toggle, else it flips). The '
-                'answer says whether the section is on (section).',
+                'and its controls: open it as Add does (action open), or '
+                'as Edit does on one region (open with region, its name or '
+                'key), close it as Cancel does (action close), move the '
+                'seed handle to a point, nudge it along an axis, undo or '
+                'redo a placement, merge the selected region away, or press '
+                'Section through the seed (action section; on sets the '
+                'toggle, else it flips). The answer says whether the editor '
+                'is open (editing) and the section is on (section).',
         parameters_schema=_schema(
             action={'type': 'string', 'enum': [
-                'move', 'nudge', 'undo', 'redo', 'merge', 'section']},
+                'open', 'close', 'move', 'nudge', 'undo', 'redo', 'merge',
+                'section']},
+            region=_STRING,
             point={'type': 'array', 'items': _NUMBER, 'minItems': 3,
                    'maxItems': 3},
             axis={'type': 'integer', 'minimum': 0, 'maximum': 2},

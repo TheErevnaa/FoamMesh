@@ -382,7 +382,14 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             RegionSeedPanel)
         panel = self._find(RegionSeedPanel, 'the region seed table')
         done = None
-        if action == 'move':
+        if action == 'open':
+            # Dialog review 2026-12-04 (DP-6653): the editor the other
+            # actions need, opened as Add or, with region, as Edit does.
+            done = panel.openEditorFor(values.get('region'))
+        elif action == 'close':
+            done = panel.isEditing()
+            panel.cancelEditor()
+        elif action == 'move':
             panel.movePlacement(values['point'])
         elif action == 'nudge':
             panel.nudgeSeed(int(values['axis']), int(values['steps']))
@@ -397,7 +404,8 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             done = panel.pressSection(values.get('on'))
         elif action is not None:
             raise ValueError(
-                'action is move, nudge, undo, redo, merge or section')
+                'action is open, close, move, nudge, undo, redo, merge or '
+                'section')
         state = panel.placementState()
         if done is not None:
             state['done'] = bool(done)
