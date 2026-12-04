@@ -7132,6 +7132,17 @@ runTimeModifiable true;
 
     _GEOMETRY_EXTENSIONS = {'.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep'}
 
+    @staticmethod
+    def _import_split_reading(session: CaseSession) -> dict:
+        """The import dialog's split angle for the case's project feature
+        angle (``mesh/featureAngle``): derived, starts at, range, note."""
+        from foammesh.core.facade.feature_angle import import_split_reading
+        try:
+            stored = session.state.checkout().getValue('mesh/featureAngle')
+        except Exception:  # noqa: BLE001 - unreadable: the default angle
+            stored = None
+        return import_split_reading(stored)
+
     async def _geometry_import(self, session: CaseSession, command: Command) -> OperationResult:
         import asyncio
         session.require_writable()
@@ -7238,6 +7249,9 @@ runTimeModifiable true;
             returncode=0)
         if budget.warnings:
             imported['diagnostic_warnings'] = list(budget.warnings)
+        # Dialog review API parity: the split angle the import dialog starts
+        # its Feature angle box at, and its note (ImportDialog._angleNote).
+        imported['split_angle'] = self._import_split_reading(session)
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -8657,6 +8671,23 @@ runTimeModifiable true;
             kind = command.parameters.get('kind')
             values = command.parameters.get('values')
             operations = [{'kind': kind, 'values': values}]
+            # Dialog review API parity: the Rotate tab's axis + angle (and
+            # the point it turns about), as well as XYZ Euler values.
+            axis = command.parameters.get('axis')
+            if kind == 'rotate' and axis is not None:
+                operations = [{'kind': 'rotate', 'axis': axis,
+                               'angle': command.parameters.get('angle'),
+                               'origin': command.parameters.get('origin')}]
+                if values is not None:
+                    operations[0]['values'] = values
+        from foammesh.core.geometry.transform import (
+            ROTATION_AXIS_ZERO, expand_axis_angle)
+        try:
+            operations = expand_axis_angle(operations)
+        except ValueError as error:
+            details = {'error': 'rotation_axis_zero', 'field': 'axis'} \
+                if str(error) == ROTATION_AXIS_ZERO else {}
+            raise ValidationFailedError(str(error), details=details) from error
         from foammesh.core.geometry import GeometryArtifactStore
         try:
             # Plan 35 CR7: as combine -- the re-diagnosis runs off the loop.
@@ -15742,6 +15773,16 @@ runTimeModifiable true;
                                      event=Event.ARTIFACT_RESTORED)
 
     async def _transform(self, session: CaseSession, command: Command, kind: str) -> OperationResult:
+        # Dialog review 2026-12-04. A move by 0, 0, 0, a turn by 0 deg or
+        # about a 0, 0, 0 axis, and a factor of 0 are refused in the Mesh
+        # transform dialog's own sentences, before anything else is asked.
+        from foammesh.core.mesh.transform import transform_refusal
+        refusal = transform_refusal(
+            kind, command.parameters.get('vector') or (),
+            command.parameters.get('angle_degrees'))
+        if refusal:
+            raise ValidationFailedError(refusal, details={
+                'operation': command.operation, 'refusal': refusal})
         self._require_mesh(session)
         utility = await self._utility_ready('transformPoints')
         registry = self._capabilities_registry()
@@ -17306,6 +17347,16 @@ runTimeModifiable true;
             session.revisions, invalidated_outputs=('quality',), payload=result.to_dict())
 
     async def _export_authored(self, session: CaseSession, command: Command) -> OperationResult:
+        # Dialog review API parity: the wedge dialog keeps OK grey on an
+        # axis of 0, 0, 0 and says so under Direction; refuse it the same.
+        raw = command.parameters.get('options')
+        if isinstance(raw, dict) and raw.get('model') == 'wedge':
+            from foammesh.core.mesh.extrusion_options import wedge_axis_problem
+            problem = wedge_axis_problem(raw.get('axis'))
+            if problem:
+                raise ValidationFailedError(problem, details={
+                    'error': 'wedge_axis_zero', 'field': 'options.axis',
+                    'axis': list(raw.get('axis'))})
         self._export_intent_gate(session, 'openfoam')   # Plan 49 SR7
         qualification = self._require_export_authorization(session, command)
         destination = self._destination(session, command)

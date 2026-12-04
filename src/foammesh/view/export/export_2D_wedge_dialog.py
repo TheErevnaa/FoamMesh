@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import qasync
-from PySide6.QtWidgets import QDialog, QWidget, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QLabel, QWidget, QVBoxLayout
 
 from widgets.async_message_box import AsyncMessageBox
 from widgets.new_project_widget import NewProjectWidget
@@ -15,6 +15,9 @@ from foammesh.view import inline_error
 from foammesh.core import display_unit
 from foammesh.view.theming.metrics import FORM_MARGIN, place_unit
 from foammesh.view.workflow_controls.length_box import model_text
+from foammesh.view.widgets.limited_inputs import (
+    DirectionPicker, LimitedNumber, VectorRow)
+from .export_2D_plane_dialog import _replace
 from .export_2D_wedge_dialog_ui import Ui_Export2DWedgeDialog
 from .export_2D_region_widgets import Export2DWedgeRegionWidget
 
@@ -38,12 +41,47 @@ class Export2DWedgeDialog(QDialog):
         # readers are tests asserting the value permanent invisibility
         # guarantees is not an answer. Both are gone from the form.
 
+        # DP-6599 (dialog review 2026-12-04). The angle was a text box
+        # checked against (0, 90) only at OK. It is a number box that stops
+        # at its real range, 0.01 to 90 degrees, starting at 5.
+        self._ui.angle = _replace(
+            self._ui.angle,
+            LimitedNumber(self._ui.widget, minimum=WEDGE_ANGLE_RANGE[0],
+                          maximum=WEDGE_ANGLE_RANGE[1],
+                          value=WEDGE_ANGLE_DEFAULT, decimals=2))
+        self._ui.angle.setToolTip(self.tr(
+            'The wedge angle, from 0.01 to 90 degrees'))
         # DP-198. The row said `Angle (deg)` while the refusal beneath it
         # said `Angle`; one name, and the unit beside the box.
         place_unit(self._ui.angle, 'deg')
-        # UXB3c. The origin is a point, typed in the project display unit.
-        for edit in (self._ui.originX, self._ui.originY, self._ui.originZ):
-            place_unit(edit, display_unit.current())
+
+        # DP-6599. Origin and direction were six text boxes in two group
+        # boxes. The origin is one X Y Z row in the project display unit
+        # (UXB3c: a point, so it is scaled to model units on the way out);
+        # the direction is an axis choice whose Custom refuses 0, 0, 0.
+        form = self._ui.formLayout
+        self._origin = VectorRow(self._ui.widget, value=(0.0, 0.0, 0.0),
+                                 unit=display_unit.current())
+        self._origin.setObjectName('origin')
+        self._direction = DirectionPicker(self._ui.widget,
+                                          value=(1.0, 0.0, 0.0))
+        self._direction.setObjectName('direction')
+        self._directionRule = QLabel(self._ui.widget)
+        self._directionRule.setObjectName('directionRule')
+        self._directionRule.setProperty('foammeshStatus', 'error')
+        self._directionRule.setWordWrap(True)
+        self._directionRule.setVisible(False)
+        form.addRow(self.tr('Origin'), self._origin)
+        form.addRow(self.tr('Direction'), self._direction)
+        form.addRow('', self._directionRule)
+        axis = self._ui.groupBox
+        self._ui.verticalLayout.removeWidget(axis)
+        axis.setParent(None)
+        axis.deleteLater()
+        for name in ('groupBox', 'groupBox_2', 'groupBox_3',
+                     'originX', 'originY', 'originZ',
+                     'directionX', 'directionY', 'directionZ'):
+            delattr(self._ui, name)
 
         self._regionWidgets = []
 
@@ -61,6 +99,7 @@ class Export2DWedgeDialog(QDialog):
         # was already on the form.
 
         regionsWidget = QWidget()
+        regionsWidget.setObjectName('regions')
         self._ui.parameters.layout().insertWidget(0, regionsWidget)
 
         layout = QVBoxLayout(regionsWidget)
@@ -79,22 +118,51 @@ class Export2DWedgeDialog(QDialog):
             name = geometry.value('name')
             self._boundaries.append(SelectorItem(name, name, gId))
 
+        # DP-6599. With no regions the container was an empty band at the
+        # top of the parameters box.
+        regionsWidget.setVisible(bool(self._regionWidgets))
+
         self._connectSignalsSlots()
+        self._updateOk()
+        # DP-6599. As tall as the rows: the form's own height left bands.
+        self.resize(600, self.sizeHint().height())
 
     def projectPath(self):
         return self._pathWidget.projectPath()
 
+    def origin(self):
+        """The origin as the boxes show it, in the display unit."""
+        return self._origin.value()
+
+    def direction(self):
+        return self._direction.value()
+
     def extrudeOptions(self):
+        # DP-6599. The payload is the one the text boxes produced: the
+        # origin as model-unit texts (`model_text`), the direction and the
+        # angle as plain number texts ('1', '0', '-1', '5').
         return ([(b.rname(), b.p1(), b.p2()) for b in self._regionWidgets],
                 ExtrudeOptions(ExtrudeModel.WEDGE,
-                               point=[model_text(self._ui.originX.text()),
-                                      model_text(self._ui.originY.text()),
-                                      model_text(self._ui.originZ.text())],
-                               axis=[self._ui.directionX.text(), self._ui.directionY.text(), self._ui.directionZ.text()],
-                               angle=self._ui.angle.text()))
+                               point=[model_text(repr(float(v)))
+                                      for v in self._origin.value()],
+                               axis=[_number_text(v)
+                                     for v in self._direction.value()],
+                               angle=_number_text(self._ui.angle.value())))
 
     def _connectSignalsSlots(self):
         self._ui.ok.clicked.connect(self._accept)
+        self._pathWidget.pathChanged.connect(self._updateOk)
+        self._direction.valueChanged.connect(self._updateOk)
+        self._direction.validChanged.connect(self._updateOk)
+
+    def _updateOk(self, *_):
+        """DP-6599. OK is grey while a value is wrong, and the rule is said
+        under the field it belongs to."""
+        problem = self._direction.problem()
+        self._directionRule.setText(problem)
+        self._directionRule.setVisible(bool(problem))
+        self._ui.ok.setEnabled(self._pathWidget.projectPath() is not None
+                               and not problem)
 
     def _openBoundarySelectorDialog(self, widget):
         self._dialog = self._createBoundarySelector()
@@ -124,23 +192,18 @@ class Export2DWedgeDialog(QDialog):
                 inline_error.show(self, self.tr('Select P2 — {0}').format(widget.rname()))
                 return
 
-        try:
-            self._ui.angle.validate(self.tr('Angle'), low=0, high=90, lowInclusive=False, highInclusive=False)
-            self._ui.originX.validate(self.tr('Origin X'))
-            self._ui.originY.validate(self.tr('Origin Y'))
-            self._ui.originZ.validate(self.tr('Origin Z'))
-            self._ui.directionX.validate(self.tr('Direction X'))
-            self._ui.directionY.validate(self.tr('Direction Y'))
-            self._ui.directionZ.validate(self.tr('Direction Z'))
-        except ValueError as e:
-            inline_error.show(self, str(e))
-            return
-
-
-        if (0   == float(self._ui.directionX.text())
-                == float(self._ui.directionY.text())
-                == float(self._ui.directionZ.text())):
+        if not self._direction.isValid():
             inline_error.show(self, self.tr('Direction cannot be a zero vector.'))
             return
 
         super().accept()
+
+
+#: DP-6599. The wedge angle a person can type, in degrees, and where it starts.
+WEDGE_ANGLE_RANGE = (0.01, 90.0)
+WEDGE_ANGLE_DEFAULT = 5.0
+
+
+def _number_text(value) -> str:
+    """A number as the text box would have held it: ``1``, ``-1``, ``2.5``."""
+    return format(float(value) + 0.0, '.12g')   # never '-0'

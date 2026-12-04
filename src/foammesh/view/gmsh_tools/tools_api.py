@@ -36,6 +36,8 @@ class ToolsApi:
                 name: {'hosted': panel.hosted(key) is not None,
                        'open': panel.sectionOpen(key)}
                 for name, key in self.SECTIONS.items()}
+            # DP-6604. Which folds of the dock are open.
+            state['folds'] = panel.folds()
             from foammesh.view.gmsh_tools.mount import RAIL_KEY
             state['tools_open'] = self._mount.window._viewportRail.isOpen(
                 RAIL_KEY)
@@ -225,12 +227,19 @@ class ToolsApi:
         """
         def run():
             mount = self._mount
-            if section not in self.SECTIONS:
+            folds = mount.panel.folds()
+            if section not in self.SECTIONS and section not in folds:
                 raise ValueError('section must be one of: '
-                                 + ', '.join(self.SECTIONS))
+                                 + ', '.join(list(self.SECTIONS)
+                                             + list(folds)))
             if not mount.on_gmsh:
                 raise ValueError('the Gmsh tools are on the Gmsh route '
                                  'only; this case is not on it')
+            if section not in self.SECTIONS:
+                # DP-6604. A fold of the dock, as its title does.
+                mount.panel.setFoldOpen(section, bool(opened))
+                return {'section': section,
+                        'open': mount.panel.foldOpen(section)}
             key = self.SECTIONS[section]
             panel = mount.panel
             if panel.hosted(key) is None:

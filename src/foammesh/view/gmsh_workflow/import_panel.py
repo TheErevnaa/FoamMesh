@@ -22,11 +22,13 @@ import threading
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QRadioButton, QVBoxLayout, QWidget,
 )
 
-from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
+from foammesh.view.theming.metrics import (CompactDoubleSpinBox, GAP_TIGHT,
+                                          unit_cell)
 from foammesh.core.gmsh import import_formats as formats
 from widgets import async_dialog
 
@@ -66,7 +68,11 @@ class GmshImportPanel(QWidget):
         row.addWidget(self._browse)
         layout.addLayout(row)
 
-        mode = QHBoxLayout()
+        # DP-6618 (live 2026-12-04): side by side the two choices were wider
+        # than the panel ("Merge (add to the mode..." and Browse were cut).
+        # They stand one under the other.
+        mode = QVBoxLayout()
+        mode.setSpacing(GAP_TIGHT)   # DP-194: a step of the scale
         self._open = QRadioButton(self.tr('Open (formats only Gmsh reads)'), self)
         self._open.setObjectName('gmshImportOpen')
         self._open.setChecked(True)
@@ -110,6 +116,10 @@ class GmshImportPanel(QWidget):
             lambda on: self._load.setText(
                 self.tr('Merge') if on else self.tr('Open')))
 
+        # DP-6618 (dialog review 2026-12-04). A rule above Reclassify 2D, so
+        # the heading does not read as part of the Open block.
+        layout.addWidget(QFrame(self, frameShape=QFrame.Shape.HLine,
+                                frameShadow=QFrame.Shadow.Sunken))
         layout.addWidget(QLabel(self.tr('Reclassify 2D'), self))
         cform = QFormLayout()
         self._angle = CompactDoubleSpinBox(self)
@@ -157,7 +167,10 @@ class GmshImportPanel(QWidget):
                        self._geometry):
             cform.addRow(widget)
         layout.addLayout(cform)
-        actions = QHBoxLayout()
+        # DP-6618 (live): four buttons in a row ran off the panel ("Close
+        # int..."); two by two, each reads whole.
+        actions = QGridLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
         self._reclassify = QPushButton(self.tr('Reclassify'), self)
         self._reclassify.setObjectName('gmshReclassifyRun')
         self._reclassify.clicked.connect(self.reclassify)
@@ -174,9 +187,9 @@ class GmshImportPanel(QWidget):
             'close them with one surface loop and one volume, so the model '
             'can be meshed in 3D again'))
         self._close.clicked.connect(self.closeIntoVolume)
-        for widget in (self._reclassify, self._topology, self._createGeometry,
-                       self._close):
-            actions.addWidget(widget)
+        for place, widget in enumerate((self._reclassify, self._topology,
+                                        self._createGeometry, self._close)):
+            actions.addWidget(widget, place // 2, place % 2)
         layout.addLayout(actions)
 
         self._status = QLabel('', self)

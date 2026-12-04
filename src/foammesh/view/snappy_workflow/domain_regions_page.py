@@ -21,8 +21,8 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QToolButton, QVBoxLayout, QWidget)
+    QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+    QPushButton, QVBoxLayout, QWidget)
 
 from foammesh.view.configuration_read import configuration_view
 from foammesh.app import app
@@ -224,6 +224,10 @@ class RegionSeedPanel(ChildControlPanel):
     #: column rather than squeezing into it.
     DOCK_MIN_WIDTH = 320
 
+    #: DP-6633 (dialog review 2026-12-04). Name and Type beside their
+    #: labels, and X, Y, Z on one row of equal boxes with the unit once.
+    TWO_COLUMN_EDITOR = True
+
     #: DP-920 (RP12 live pass). The seed coordinates, shown to six
     #: significant figures. Detection stores the float32 voxel centres it
     #: found, so an accepted seed at x = -0.005 was printed as
@@ -403,6 +407,17 @@ class RegionSeedPanel(ChildControlPanel):
             self._linkGizmo()
             if self._section is not None:
                 self._section.follow(point)
+        self._refreshGuard()
+
+    def _refreshGuard(self) -> None:
+        """DP-6633. OK follows the point however it moved (typed, dragged,
+        nudged, undone): `set_value` is silent, so it is asked here."""
+        dialog = self._openDialog
+        if dialog is not None:
+            try:
+                dialog.refreshGuard()
+            except RuntimeError:
+                pass
 
     # -- Plan 36 RP3: the seed is dragged in the viewport -------------------- #
 
@@ -487,10 +502,14 @@ class RegionSeedPanel(ChildControlPanel):
     def _addSectionButton(self, dialog) -> None:
         if self._sectionButton is not None:
             return
-        button = QToolButton(dialog)
+        # DP-6633 (dialog review 2026-12-04). A normal-size button beside
+        # OK and Cancel, not a small tool button alone under the form.
+        button = QPushButton(dialog)
         button.setObjectName('regionSeedSection')
         button.setText(self.tr('Section'))
         button.setCheckable(True)
+        button.setAutoDefault(False)
+        button.setDefault(False)
         button.setShortcut(QKeySequence(self.SECTION_SHORTCUT))
         adoptShortcut('regions.section', button)
         button.setToolTip(self.tr(
@@ -501,9 +520,29 @@ class RegionSeedPanel(ChildControlPanel):
         button.setAccessibleName(self.tr('Section through the seed'))
         button.setAccessibleDescription(button.toolTip())
         button.toggled.connect(self._setSection)
-        layout = dialog.layout()
-        layout.insertWidget(max(0, layout.count() - 1), button)
+        dialog.buttons.addButton(
+            button, QDialogButtonBox.ButtonRole.ActionRole)
         self._sectionButton = button
+
+    #: Dialog review 2026-12-04. Why Section through the seed did not turn
+    #: on: the window has no seed handle or no cut tool to cut with.
+    SECTION_REFUSED = ('The section could not start: the view has no seed '
+                       'handle or no cut tool to cut the model with.')
+
+    def pressSection(self, on=None) -> bool:
+        """Press *Section through the seed* as a click does (it toggles);
+        with *on* given, only when the section is not already so. Answers
+        whether the section is on; refuses when the editor is not open or
+        the section could not start (the button falls back off)."""
+        button = self._sectionButton
+        if self._openDialog is None or button is None:
+            raise ValueError('open a region editor first')
+        wanted = (not button.isChecked()) if on is None else bool(on)
+        if wanted != button.isChecked():
+            button.click()
+        if wanted and self._section is None:
+            raise LookupError(self.SECTION_REFUSED)
+        return self._section is not None
 
     def _setSection(self, on: bool) -> None:
         if not on:
@@ -564,6 +603,7 @@ class RegionSeedPanel(ChildControlPanel):
             if editor is not None:
                 editor.set_value(value)
         self.seedFeedback.judge(point, announce=False)
+        self._refreshGuard()
 
     # -- Plan 36 RP10: placements undo and redo ------------------------------ #
 
@@ -605,7 +645,9 @@ class RegionSeedPanel(ChildControlPanel):
                 'index': self._placementIndex,
                 'can_undo': self.canUndoPlacement(),
                 'can_redo': self.canRedoPlacement(),
-                'note': self.note()}
+                'note': self.note(),
+                # Dialog review 2026-12-04: Section through the seed.
+                'section': self._section is not None}
 
     def movePlacement(self, point) -> None:
         """Put the seed at *point* as a drag of the handle ends there.
@@ -745,6 +787,8 @@ class RegionSeedPanel(ChildControlPanel):
     def editor_dialog(self):
         dialog = super().editor_dialog()
         dialog.acceptGuard = self._acceptProblem
+        # DP-6633. The same rules grey OK while they hold, said under the form.
+        dialog.liveGuard = self._acceptProblem
         self._addSectionButton(dialog)
         self._sayBounds()
         # Both open paths call this after the values are set and before the
@@ -1574,6 +1618,35 @@ class ExcludePointPanel(ChildControlPanel):
     DOCK_MIN_WIDTH = RegionSeedPanel.DOCK_MIN_WIDTH
     POINT_KEYS = RegionSeedPanel.POINT_KEYS
     POINT_DIGITS = RegionSeedPanel.POINT_DIGITS
+    #: DP-6634 (dialog review 2026-12-04). X, Y, Z on one row, as a region's.
+    TWO_COLUMN_EDITOR = True
+
+    #: DP-6634. What the line under the point says, by where it is.
+    VERDICTS = {
+        'off_domain': ('Off the domain — OpenFOAM 13 would skip this point '
+                       'and keep every space. Move it inside the background '
+                       'box.'),
+        'at_seed': ('On a region seed — the seed wins, so nothing would be '
+                    'removed.'),
+        'space': 'In {name} — this space will be removed.',
+        'outside_space': ('In the space outside the surfaces — this space '
+                          'will be removed.'),
+        'inside': ('Inside the geometry — the space this point is in will '
+                   'be removed.'),
+        'outside': ('Outside the geometry — the space outside the surfaces '
+                    'will be removed.'),
+        'on_surface': ('On the surface — move the point off the wall; '
+                       'OpenFOAM 13 cannot tell which side is meant.'),
+        'unknown': ('Cannot tell which space this point is in yet — the '
+                    'surfaces are not loaded or not closed.'),
+    }
+    VERDICT_STATUSES = {
+        'off_domain': 'error', 'at_seed': 'error', 'space': 'success',
+        'outside_space': 'success', 'inside': 'success',
+        'outside': 'success', 'on_surface': 'error', 'unknown': 'warning',
+    }
+    #: The rule said under the form while OK is grey.
+    OFF_DOMAIN_RULE = 'OK is off until the point is inside the background box.'
 
     def _cell_text(self, key: str, value) -> tuple[str, str]:
         """Coordinates to six significant figures, as a region's (DP-920)."""
@@ -1590,8 +1663,18 @@ class ExcludePointPanel(ChildControlPanel):
         self._domain = None
         self._report = None
         self._findings = None
+        self._freshPoint = None
+        self._verdict = None
+        # DP-6634. The live line under X, Y and Z, built with no parent
+        # (DP-312): the editor adopts it.
+        self.pointFeedback = QLabel()
+        self.pointFeedback.setObjectName('excludePointFeedback')
+        self.pointFeedback.setWordWrap(True)
+        self.pointFeedback.setAccessibleName(self.tr('Where the point is'))
+        annotations = dict(kwargs.pop('annotations', None) or {})
+        annotations.setdefault('point.z', self.pointFeedback)
         super().__init__(facade_client, collection_id, title, *args,
-                         **kwargs)
+                         annotations=annotations, **kwargs)
         layout = self.layout()
         self._findings = QLabel(self)
         self._findings.setObjectName('excludePointFindings')
@@ -1778,12 +1861,133 @@ class ExcludePointPanel(ChildControlPanel):
         return self._gizmo
 
     def open_add_dialog(self) -> None:
-        if not self.isEditing():
+        # DP-6634. Never opened under another editor's lock: a form drawn
+        # greyed, with nothing to edit, until Add or Edit could be pressed.
+        if not self.isEditing() and self.isEnabled():
+            self._freshPoint = None
             super().open_add_dialog()
 
     def open_edit_dialog(self, *args) -> None:
-        if not self.isEditing():
+        if not self.isEditing() and self.isEnabled():
             super().open_edit_dialog(*args)
+
+    def editor_dialog(self):
+        dialog = super().editor_dialog()
+        dialog.liveGuard = self.pointProblem
+        return dialog
+
+    # -- DP-6634: where a new point starts, and what the line says ---------- #
+
+    def fresh_value(self, key: str, descriptor):
+        """A new point starts at the middle of the model, not at 0, 0, 0.
+
+        The viewport's surfaces first, else the box the point is dragged in;
+        the schema default only when neither is known.
+        """
+        if key in self.POINT_KEYS:
+            centre = self._modelCentre()
+            if centre is not None:
+                return centre[self.POINT_KEYS.index(key)]
+        return super().fresh_value(key, descriptor)
+
+    def _modelCentre(self):
+        if self._freshPoint is None:
+            self._freshPoint = ()
+            box = None
+            surfaces = getattr(_geometryManager(), 'getSurfaceBounds', None)
+            try:
+                extent = surfaces() if surfaces is not None else None
+                box = tuple(float(v) for v in extent.toTuple()) \
+                    if extent is not None else None
+            except Exception:  # noqa: BLE001 - no surfaces drawn yet
+                box = None
+            if (box is None or len(box) != 6) and self._bounds is not None:
+                try:
+                    box = tuple(float(v) for v in self._bounds())
+                except Exception:  # noqa: BLE001 - no case, no box
+                    box = None
+            if box is not None and len(box) == 6 and all(
+                    box[2 * axis] <= box[2 * axis + 1] for axis in range(3)):
+                self._freshPoint = tuple(
+                    (box[2 * axis] + box[2 * axis + 1]) / 2.0
+                    for axis in range(3))
+        return self._freshPoint or None
+
+    def _domainNow(self):
+        if self._domain is None:
+            return None
+        try:
+            return self._domain()
+        except Exception:  # noqa: BLE001 - no case, no domain check
+            return None
+
+    def judgePoint(self, point=None) -> str:
+        """Say where *point* (default: the editor's) is, under X, Y and Z.
+
+        Returns the verdict: ``off_domain``, ``at_seed``, ``space``,
+        ``outside_space``, ``inside``, ``outside``, ``on_surface`` or
+        ``unknown``.
+        """
+        from foammesh.core.mesh.exclude_points import (
+            AT_SEED, ON_DOMAIN_WALL, OUTSIDE_DOMAIN, exact_findings)
+
+        point = self._point() if point is None else tuple(point)
+        if point is None:
+            self._verdict = None
+            self.pointFeedback.setText('')
+            set_status(self.pointFeedback, None)
+            return ''
+        name = ''
+        codes = [one.code for one in exact_findings(
+            [('point', point)], seeds=self._seeds(),
+            domain=self._domainNow())]
+        if OUTSIDE_DOMAIN in codes or ON_DOMAIN_WALL in codes:
+            verdict = 'off_domain'
+        elif AT_SEED in codes:
+            verdict = 'at_seed'
+        else:
+            verdict, name = self._spaceVerdict(point)
+        self._verdict = verdict
+        text = self.tr(self.VERDICTS[verdict]).format(name=name)
+        self.pointFeedback.setText(text)
+        self.pointFeedback.setAccessibleDescription(text)
+        set_status(self.pointFeedback, self.VERDICT_STATUSES[verdict])
+        return verdict
+
+    @staticmethod
+    def _spaceVerdict(point):
+        """``(verdict, space name)`` from the labelled spaces, if any were
+        labelled while this case is open, else from inside/outside."""
+        manager = _geometryManager()
+        volumes = getattr(manager, '_regionVolumes', None)
+        try:
+            space = volumes.spaceAt(point) if volumes is not None else None
+        except Exception:  # noqa: BLE001 - no field yet
+            space = None
+        if space is not None and getattr(space, 'label', 0):
+            if space.outside:
+                return 'outside_space', ''
+            name = volumes.spaceName(space.label) or ''
+            if name:
+                return 'space', name
+        classify = getattr(manager, 'classifySeed', None)
+        try:
+            verdict = classify(point) if classify is not None else 'unknown'
+        except Exception:  # noqa: BLE001 - no classifier yet
+            verdict = 'unknown'
+        if verdict not in ('inside', 'outside', 'on_surface'):
+            verdict = 'unknown'
+        return verdict, ''
+
+    def pointVerdict(self) -> str:
+        """The verdict the line under the point last gave, or ``''``."""
+        return self._verdict or ''
+
+    def pointProblem(self) -> str:
+        """The rule that keeps OK grey, or ``''`` (DP-6634)."""
+        if self.judgePoint() == 'off_domain':
+            return self.tr(self.OFF_DOMAIN_RULE)
+        return ''
 
     def _run_editor(self, dialog, accepted) -> None:
         self._editorAccepted = accepted
@@ -1861,7 +2065,19 @@ class ExcludePointPanel(ChildControlPanel):
                 return None
         return tuple(values)
 
+    def _refreshGuard(self) -> None:
+        dialog = self._openDialog
+        if dialog is not None:
+            try:
+                dialog.refreshGuard()
+                return
+            except RuntimeError:
+                pass
+        self.judgePoint()
+
     def _placePoint(self, *_args) -> None:
+        # DP-6634: judged as it is typed, before the handle moves.
+        self._refreshGuard()
         point = self._point()
         manager = _geometryManager()
         preview = getattr(manager, 'previewExclude', None)
@@ -1910,6 +2126,7 @@ class ExcludePointPanel(ChildControlPanel):
             editor = self.editor(key)
             if editor is not None:
                 editor.set_value(value)
+        self._refreshGuard()
 
 
 class SnappyDomainRegionsPage(SnappyTaskPage):

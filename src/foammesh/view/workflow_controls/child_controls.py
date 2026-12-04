@@ -274,6 +274,19 @@ class ChildControlPanel(QGroupBox):
     #: does exactly that and does not read the payload.
     selectedSurfaceChanged = Signal(str)
 
+    #: DP-6619/6620/6633/6634 (dialog review 2026-12-04). A panel that sets
+    #: this gets the two-column row editor (`ChildEditorDialog` twoColumn).
+    TWO_COLUMN_EDITOR = False
+    #: DP-6619/6620. False: the chip under `Use selected in viewport` no
+    #: longer repeats the name the box above it already shows; it still
+    #: says when nothing usable is selected or several are.
+    SCOPE_ECHO = True
+
+    def editor_field_widgets(self) -> dict:
+        """``key -> widget`` the row editor draws in place of that editor's
+        box (DP-6619 hook). The panel keeps the two in step."""
+        return {}
+
     def __init__(self, facade_client, collection_id: str, title: str,
                  columns=(), parent=None, *, choices=None, annotations=None,
                  headings=None, unscoped_note=None, stretch=None,
@@ -438,7 +451,10 @@ class ChildControlPanel(QGroupBox):
             # Plan 41 GN18. A scope field takes the entity selected in the
             # viewport, and a chip names what it holds.
             from .scope_pick import addScopePickers
-            addScopePickers(self)
+            if self.SCOPE_ECHO:
+                addScopePickers(self)
+            else:
+                _addQuietScopePickers(self)
 
         # Plan 33 FORM-03/LAYER-05. Two wrapped lines under an empty table
         # on every child collection in the product -- MEASURED, the sentence
@@ -838,7 +854,9 @@ class ChildControlPanel(QGroupBox):
                 relevance=relevance_rules(self.collection_id),
                 annotations=self._annotations,
                 hidden=self.unread_rows,
-                greyed=greying_rules(self.collection_id))
+                greyed=greying_rules(self.collection_id),
+                twoColumn=self.TWO_COLUMN_EDITOR,
+                fieldWidgets=self.editor_field_widgets())
             for widget in self._annotations.values():
                 changed = getattr(widget, 'unreadChanged', None)
                 if changed is not None:
@@ -889,6 +907,7 @@ class ChildControlPanel(QGroupBox):
         # own. The dialog is reused, and one opened on a rotational pair would
         # otherwise still be showing rotation rows over a coincident one.
         dialog.applyRelevance()
+        dialog.refreshGuard()                             # DP-6620
         self.refreshScopeChips()
         self._openingTarget = ('add', None)               # DP-6575
         self._run_editor(dialog, self.add_child)
@@ -918,6 +937,7 @@ class ChildControlPanel(QGroupBox):
         self._load_selected()
         dialog = self.editor_dialog()
         dialog.applyRelevance()
+        dialog.refreshGuard()                             # DP-6620
         self.refreshScopeChips()
         self._openingTarget = ('edit', key)               # DP-6575
         self._run_editor(dialog, self.apply_selected)
@@ -1806,3 +1826,36 @@ def _field_label(name: str, descriptor=None) -> str:
         return '%s geometry scope' % humanise_option(prefix)
     title = str(getattr(descriptor, 'title', '') or '').strip()
     return title or _humanise(name)
+
+
+def _addQuietScopePickers(panel) -> None:
+    """DP-6619/6620. Pick rows whose chip does not echo the held value."""
+    from .scope_pick import ScopePickRow
+
+    class QuietScopePickRow(ScopePickRow):
+        """The pick button, and a chip only for what the box cannot say."""
+
+        def showChip(self, more: int = 0) -> None:
+            editor = self._editor
+            if (editor is not None
+                    and getattr(self, '_watched', None) is not editor):
+                editor.valueChanged.connect(lambda *_args: self.showChip())
+                self._watched = editor
+            if more > 0:
+                self._setChip(self.tr(
+                    '%d more selected; one field takes one') % more)
+                return
+            self._setChip('')
+
+        def _setChip(self, text: str) -> None:
+            super()._setChip(text)
+            # An empty chip takes no line of the form.
+            self._chip.setVisible(bool(text))
+
+    for key in tuple(panel._editors):
+        if not (panel._is_scope_field(key) or key in panel._choices):
+            continue
+        if key in panel._annotations:
+            continue
+        panel._annotations[key] = QuietScopePickRow(
+            panel, key, panel.editorHost())

@@ -15,6 +15,7 @@ from foammesh.app import app
 from foammesh.view.outside_task import modal
 from foammesh.core.quantities import count_text
 from foammesh.db.configurations_schema import CFDType, Shape, GeometryType
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.step_page import StepPage
 from widgets.async_message_box import AsyncMessageBox
 from .geometry import RESERVED_NAMES
@@ -829,7 +830,12 @@ class GeometryPage(StepPage):
         # of things trains you to do) got nothing at all and concluded the
         # options were gone.
         self._ui.geometryList.itemDoubleClicked.connect(self._doubleClicked)
-        self._list.selectedItemsChanged.connect(self._selectedItemsChanged)
+        # DP-6644. The tree and the page die together in one reference cycle;
+        # the tree's teardown still says its selection changed, and a slot on
+        # a page Python has half collected raised `Slot 'GeometryPage::' not
+        # found`. A weak slot does nothing once the page is gone.
+        self._list.selectedItemsChanged.connect(
+            weak_slot(self._selectedItemsChanged))
         self._ui.import_.clicked.connect(self._importClicked)
         self._ui.add.clicked.connect(self._addClicked)
         self._nameGeometryButtons()
@@ -964,7 +970,7 @@ class GeometryPage(StepPage):
         for signal in (model.rowsInserted, model.rowsRemoved,
                        model.modelReset, model.layoutChanged,
                        tree.expanded, tree.collapsed):
-            signal.connect(self._scheduleListSync)
+            signal.connect(weak_slot(self._scheduleListSync))   # DP-6644
         self._syncListEmptyState()
 
     def _scheduleListSync(self, *_args):

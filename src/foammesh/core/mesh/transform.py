@@ -18,6 +18,48 @@ from .info import MeshBounds, MeshInfo, MeshInfoService
 
 Vector = tuple[float, float, float]
 
+#: Dialog review 2026-12-04. The Mesh transform dialog's refusals, one
+#: sentence each. The dialog (``view/menu/mesh/dialogs.py`` TransformDialog,
+#: its ``_rule`` line) and the local API (``mesh.transform.*``) both say them
+#: through :func:`transform_refusal`, so the two cannot word a refusal apart.
+ZERO_MOVE = 'Enter a distance: moving by 0, 0, 0 changes nothing.'
+ZERO_ANGLE = 'Enter an angle: turning by 0 deg changes nothing.'
+ZERO_AXIS = 'A direction cannot be 0, 0, 0.'
+ZERO_SCALE = 'Each factor is above 0: scaling by 0 flattens the mesh.'
+TRANSFORM_REFUSALS = (ZERO_MOVE, ZERO_ANGLE, ZERO_AXIS, ZERO_SCALE)
+
+#: An angle closer to 0 than this turns nothing (the dialog's own test).
+ZERO_ANGLE_TOLERANCE = 1e-12
+
+
+def transform_refusal(operation: str, vector, angle_degrees=None) -> str:
+    """Why the transform would change nothing (or flatten the mesh), or ''.
+
+    ``translate`` by 0, 0, 0; ``rotate`` about a 0, 0, 0 axis or by 0 deg;
+    ``scale`` with a factor of 0. Anything else -- a vector that is not three
+    numbers, an angle that is not a number -- is left for the request's own
+    checks, which say what is wrong with it.
+    """
+    try:
+        values = tuple(float(value) for value in vector)
+    except (TypeError, ValueError):
+        values = ()
+    three = len(values) == 3 and all(math.isfinite(v) for v in values)
+    if operation == 'translate':
+        return ZERO_MOVE if three and not any(values) else ''
+    if operation == 'scale':
+        return ZERO_SCALE if three and any(v == 0 for v in values) else ''
+    if operation == 'rotate':
+        if three and not any(values):
+            return ZERO_AXIS
+        try:
+            angle = float(angle_degrees)
+        except (TypeError, ValueError):
+            return ''
+        if math.isfinite(angle) and abs(angle) < ZERO_ANGLE_TOLERANCE:
+            return ZERO_ANGLE
+    return ''
+
 
 @dataclass(frozen=True)
 class TransformPointsProfile:
@@ -105,7 +147,7 @@ class MeshTransformRequest:
         if not all(math.isfinite(value) for value in self.vector):
             raise ValueError('transform values must be finite')
         if self.operation == 'scale' and any(value == 0 for value in self.vector):
-            raise ValueError('scale components must be non-zero')
+            raise ValueError(ZERO_SCALE)
         rendered = _render_vector(self.vector)
         if self.operation in {'scale', 'translate'}:
             expression = f'{self.operation}={rendered}'
@@ -114,7 +156,7 @@ class MeshTransformRequest:
                 raise ValueError('rotation angle must be a finite number of degrees')
             magnitude = math.sqrt(sum(value * value for value in self.vector))
             if magnitude == 0:
-                raise ValueError('rotation axis must be non-zero')
+                raise ValueError(ZERO_AXIS)
             axis = tuple(value / magnitude for value in self.vector)
             cardinal = {
                 (1.0, 0.0, 0.0): 'Rx', (0.0, 1.0, 0.0): 'Ry',

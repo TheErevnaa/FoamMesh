@@ -681,11 +681,13 @@ class StepManager(QObject):
         titles = list(preview.get('titles') or ())
         name = titles[0] if titles else step_id
         # DP-6124: the same words as the engine branch's confirmation.
-        from foammesh.view.workflow_controls.lock_chip import (
-            unlock_summary_lines)
-        from .engine_branch import EngineBranchView
-        text ='\n'.join(unlock_summary_lines(preview, name,
-                                              EngineBranchView._bytes))
+        # DP-6593: one line for the later steps, their names behind Show
+        # steps, Yes worded "Unlock and discard", Cancel the default.
+        from .engine_branch import (
+            EngineBranchView, unlock_confirmation_parts, unlock_dress)
+        lines, later = unlock_confirmation_parts(preview, name,
+                                                 EngineBranchView._bytes)
+        text = '\n'.join(lines)
 
         def landed(_result) -> None:
             self.refreshStepLocks()
@@ -712,7 +714,8 @@ class StepManager(QObject):
             app.window, self.tr('Unlock and discard later results'), text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
-            then=lambda answer: result.append(answered(answer)))
+            then=lambda answer: result.append(answered(answer)),
+            dress=unlock_dress(later))
         return result[0] if result else True
 
     def _setCaseOpen(self, isOpen: bool):

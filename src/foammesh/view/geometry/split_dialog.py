@@ -112,6 +112,12 @@ def rankSegments(segments, regionedData=None) -> dict:
     return {region: rank for rank, region in enumerate(order)}
 
 
+#: DP-6627. The feature angle a split takes, in degrees.
+MIN_ANGLE, MAX_ANGLE = 1, 179
+#: DP-6627. Rows the Segments table shows before it scrolls.
+SEGMENT_ROWS = 6
+
+
 class SplitDialog(QDialog):
     def __init__(self, parent, files: [Path], angle, firstSlot: int = 0):
         super().__init__(parent)
@@ -137,9 +143,28 @@ class SplitDialog(QDialog):
 
         self._stlImporter = StlImporter()
 
-        self._ui.featureAngleSlider.setValue(angle)
-        self._ui.featureAngleText.setValidator(QIntValidator(0, 180, self._ui.featureAngleText))
+        # DP-6627 (dialog review 2026-12-04). 0 splits every facet and 180
+        # nothing; the range is 1-179, as Split by angle asks (DP-6594). An
+        # angle handed in outside it is shown as it came and refused under
+        # the slider until it is changed, never clipped unseen.
+        self._ui.featureAngleSlider.setRange(MIN_ANGLE, MAX_ANGLE)
+        # The scale under the slider names its ends (it said 0 and 180).
+        for name, end in (('label', MIN_ANGLE), ('label_2', MAX_ANGLE)):
+            scale = getattr(self._ui, name, None)
+            if scale is not None:
+                scale.setText(str(end))
+        self._ui.featureAngleSlider.setValue(int(angle))
+        self._ui.featureAngleText.setValidator(
+            QIntValidator(MIN_ANGLE, MAX_ANGLE, self._ui.featureAngleText))
         self._ui.featureAngleText.setText(str(angle))
+        self._angleProblem = QLabel(self)
+        self._angleProblem.setObjectName('featureAngleProblem')
+        self._angleProblem.setWordWrap(True)
+        self._angleProblem.setProperty('foammeshStatus', 'error')
+        self._angleProblem.hide()
+        self._ui.groupBox_1.layout().addWidget(
+            self._angleProblem, self._ui.groupBox_1.layout().rowCount(), 0, 1, -1)
+        self._layOutSegments()
 
         self._ui.minAreaSlider.setRange(0, 100)
         self._ui.minAreaText.setValidator(QDoubleValidator(0, 100, -1, self._ui.minAreaText))
@@ -260,12 +285,69 @@ class SplitDialog(QDialog):
         self._ui.okButton.clicked.connect(self._okClicked)
         self._ui.cancelButton.clicked.connect(self._cancelClicked)
 
+    def _layOutSegments(self):
+        """DP-6627. The table takes the free height; Preview split by the sliders.
+
+        The Segments table showed three and a half rows over an empty band
+        (a spacer under it), its Area column did not reach the edge, and
+        Apply sat at the bottom away from the sliders it re-runs.
+        """
+        left = self._ui.groupBox.layout()
+        for index in range(left.count()):
+            item = left.itemAt(index)
+            if item is not None and item.spacerItem() is not None:
+                left.removeItem(item)
+                break
+        left.setStretchFactor(self._ui.groupBox_8, 1)
+        tree = self._ui.segments
+        header = tree.header()
+        header.setStretchLastSection(True)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        pitch = max(tree.sizeHintForRow(0), tree.fontMetrics().height() + 8)
+        tree.setMinimumHeight(header.sizeHint().height() + SEGMENT_ROWS * pitch
+                              + 2 * tree.frameWidth())
+        self._ui.apply.setText(self.tr('Preview split'))
+        self._ui.apply.setToolTip(self.tr(
+            'Split again with the feature angle and area threshold above'))
+        self._ui.widget_7.layout().removeWidget(self._ui.apply)
+        self._ui.widget_7.hide()
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self._ui.apply)
+        position = left.indexOf(self._ui.groupBox_3) + 1
+        left.insertLayout(position, row)
+
+    def angleProblem(self) -> str:
+        """Why the angle in the box cannot be used, or ``''``."""
+        try:
+            angle = float(self._ui.featureAngleText.text())
+        except ValueError:
+            return self.tr('Feature angle must be a number from 1 to 179 deg.')
+        if not MIN_ANGLE <= angle <= MAX_ANGLE:
+            return self.tr('Feature angle must be from 1 to 179 deg '
+                           '(it is {0}).').format(self._ui.featureAngleText.text())
+        return ''
+
+    def _showAngleProblem(self) -> bool:
+        problem = self.angleProblem()
+        self._angleProblem.setText(problem)
+        self._angleProblem.setVisible(bool(problem))
+        if problem:
+            self._ui.apply.setEnabled(False)
+            self._ui.okButton.setEnabled(False)
+        elif self._regionedData is not None and (
+                self._splitting is None or self._splitting.done()):
+            # OK keeps the split shown; with none shown yet it waits for one.
+            self._ui.okButton.setEnabled(True)
+        return not problem
+
     def _featureAngleSliderChanged(self, value):
         self._ui.featureAngleText.setText(str(value))
 
     def _featureAngleTextEditingFinished(self):
         angle = int(self._ui.featureAngleText.text())
         self._ui.featureAngleSlider.setValue(angle)
+        self._showAngleProblem()
 
     def _minAreaSliderChanged(self, value):
         self._ui.minAreaText.setText(f'{value:.3g}')
@@ -277,7 +359,8 @@ class SplitDialog(QDialog):
             self._ui.minAreaSlider.setValue(minArea)
 
     def _parametersChanged(self, _text=None):
-        self._ui.apply.setEnabled(True)
+        if self._showAngleProblem():
+            self._ui.apply.setEnabled(True)
 
     def _segmentSelected(self):
         """Show the picked segment in the preview, not only in the table."""
@@ -304,6 +387,8 @@ class SplitDialog(QDialog):
         to a worker; Apply and OK wait for it. With no event loop running
         (a unit test building the dialog) it runs here, as it used to.
         """
+        if not self._showAngleProblem():
+            return
         angle = float(self._ui.featureAngleText.text())
         minArea = float(self._ui.minAreaText.text()) / 100
 
@@ -317,6 +402,7 @@ class SplitDialog(QDialog):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             self._showSplit(*work())
+            self._showAngleProblem()
             return
         if self._splitting is not None and not self._splitting.done():
             return

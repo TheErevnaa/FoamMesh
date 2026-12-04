@@ -436,10 +436,35 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
         self.exact_shown = None
         self.lineEdit().textEdited.connect(self._on_edited)
 
+    #: DP-6620/6634. At rest, the text the box is sized to show whole; a
+    #: coordinate box sets it to the sample it is sized for. ``None``: any.
+    restSample = None
+
     def textFromValue(self, value: float) -> str:
         if self.hasFocus():
             return f'{value:.10g}'
-        text = display_unit.significant(value)
+        text = self._writtenOut(value, display_unit.SIGNIFICANT_FIGURES)
+        sample = self.restSample
+        if sample:
+            # DP-6620/6634 (live captures 2026-12-04): 0.00002447 in a box
+            # sized for "-0.000000" was cut to "0.0000244"; counted in
+            # characters, "0.0000245" still lost half its last digit (a
+            # digit is wider than the sign). Measured in pixels against the
+            # sample, it is rounded to the figures that fit; typing shows
+            # every digit, and a value left alone is stored unchanged
+            # (``exact``).
+            metrics = self.fontMetrics()
+            room = metrics.horizontalAdvance(sample)
+            if metrics.horizontalAdvance(text) > room:
+                for figures in range(
+                        display_unit.SIGNIFICANT_FIGURES - 1, 0, -1):
+                    shorter = self._writtenOut(value, figures)
+                    if metrics.horizontalAdvance(shorter) <= room:
+                        return shorter
+        return text
+
+    def _writtenOut(self, value: float, figures: int) -> str:
+        text = display_unit.significant(value, figures)
         if 'e' in text and abs(value) < 1:
             # A length the box can hold is written out in full: a tolerance
             # of 1e-06 m reads 0.000001, never in the exponent form that

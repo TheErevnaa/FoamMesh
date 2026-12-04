@@ -1578,6 +1578,7 @@ class FoamMeshFacade:
                         'pair': conflict['pair'],
                         'reason': conflict['reason'],
                         'remedy': conflict['remedy']})
+            FoamMeshFacade._validate_shape_numbers(data, row_path, normalized)
             return
         # LY13-D1 (DP-2370..): what the legacy dialogs refused at entry.
         FoamMeshFacade._validate_group_name(collection_id, data, row_path,
@@ -1608,6 +1609,57 @@ class FoamMeshFacade:
                          'error': 'minimum_above_maximum',
                          'minimum_level': int(minimum),
                          'maximum_level': int(maximum)})
+
+    #: The stored keys whose edit asks for the shape's numbers to be judged.
+    _SHAPE_KEYS = ('shape', 'radius', 'innerRadius')
+
+    @staticmethod
+    def _validate_shape_numbers(data, row_path: str, normalized=None) -> None:
+        """Dialog review API parity: refuse what the volume dialog refuses.
+
+        The Add/Edit Volume dialog and its plane / disk / plate page grey OK
+        and say the rule under the fields (``core/geometry/shape_rules.py``);
+        the same row sent here is refused with the same sentence. Judged
+        only when this edit sets the shape or one of its numbers, so a row
+        saved before the rule can still be renamed or retyped.
+        """
+        from foammesh.core.geometry import shape_rules
+
+        touched = set(normalized or {})
+        if not (touched & set(FoamMeshFacade._SHAPE_KEYS)
+                or any(k.startswith(('point1/', 'point2/')) for k in touched)):
+            return
+
+        def value(key, default=None):
+            try:
+                found = data.getValue(f'{row_path}/{key}')
+            except Exception:  # noqa: BLE001 - absent: the schema default
+                return default
+            return default if found is None else found
+
+        shape = str(getattr(value('shape', ''), 'value', value('shape', '')))
+        gtype = str(getattr(value('gType', ''), 'value', value('gType', '')))
+        if shape not in shape_rules.JUDGED_SHAPES:
+            return
+        # A volume's own surfaces copy its shape and carry no numbers.
+        if shape in shape_rules.CLOSED_SHAPES and gtype == 'surface':
+            return
+
+        def vector(key, default):
+            return tuple(float(value(f'{key}/{axis}', d))
+                         for axis, d in zip('xyz', default))
+
+        try:
+            problem = shape_rules.shape_problem(
+                shape, vector('point1', (0, 0, 0)), vector('point2', (1, 1, 1)),
+                radius=value('radius', 1.0),
+                inner_radius=value('innerRadius', 0.0))
+        except (TypeError, ValueError):
+            return          # a non-number is the schema's to refuse
+        if problem:
+            raise ValidationFailedError(problem, details={
+                'collection': 'geometry.items', 'error': 'shape_rule',
+                'shape': shape, 'reason': problem})
 
     #: Collections whose rows are looked up by ``groupName``: the feature and
     #: volume bands attach to a group by that name, so two rows sharing one
@@ -1944,8 +1996,23 @@ class FoamMeshFacade:
         """Application settings live outside any case revision domain (§6.7)."""
         from .results import RevisionSnapshot
         if command.operation != 'application.settings.patch':
-            raise OperationNotFoundError('application operation is not registered', details={
-                'operation': command.operation})
+            # Dialog review 2026-12-04. A window control that stands with no
+            # case open (the project-open error question) is an application
+            # operation a Plan 48 route declares with scope 'application'.
+            # Its handler is synchronous and is given the application
+            # session, where the window registers what it lets the API do.
+            descriptor = self.operations.get(command.operation)
+            handler = self._operations.get(command.operation)
+            if (descriptor is None or descriptor.scope != 'application'
+                    or handler is None):
+                raise OperationNotFoundError('application operation is not registered', details={
+                    'operation': command.operation})
+            value = handler(self.application, command)
+            if inspect.isawaitable(value):
+                if inspect.iscoroutine(value):
+                    value.close()
+                raise RuntimeError(f'{command.operation} must answer synchronously')
+            return value
         values = command.parameters.get('values')
         if not isinstance(values, dict) or not values:
             raise ValidationFailedError('values must be a non-empty settings object')

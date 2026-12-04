@@ -26,6 +26,10 @@ from foammesh.core.gmsh import session_display as sd
 from foammesh.core.mesh import element_display as ed
 
 LEGEND_KEY = 'elementColours'
+#: DP-6603. Number boxes hold 1-6 digit values, so they are about 80 px wide.
+NUMBER_WIDTH = 80
+#: DP-6603. The show/hide ticks sit in two columns.
+TICK_COLUMNS = 2
 
 
 def _spin(name, low, high, value, decimals=2, step=1.0):
@@ -36,6 +40,7 @@ def _spin(name, low, high, value, decimals=2, step=1.0):
     box.setRange(low, high)
     box.setSingleStep(step)
     box.setValue(value)
+    box.setFixedWidth(NUMBER_WIDTH)
     return box
 
 
@@ -108,6 +113,11 @@ class ElementDisplayPanel(QWidget):
         self._bridge.failed.connect(self._failed)
         self._kindBoxes = {}
         self._building = False
+        #: DP-6603. Every form row's label, so all forms share one label
+        #: width and their fields start at one x.
+        self._formLabels = []
+        #: DP-6603. Each two-column tick grid and the ticks in it, in order.
+        self._tickGrids = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -136,13 +146,12 @@ class ElementDisplayPanel(QWidget):
         body.setSpacing(GAP)
         layout.addWidget(self._body)
 
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
+        form = self._form()
         self._colour = QComboBox()
         self._colour.setObjectName('elementColourBy')
         self._colour.setAccessibleName(self.tr('Colour elements by'))
         self._colour.currentIndexChanged.connect(self._changed)
-        form.addRow(self.tr('Colour by'), self._colour)
+        self._row(form, self.tr('Colour by'), self._colour)
         body.addLayout(form)
 
         # Cell types: one check per kind the mesh has.
@@ -159,6 +168,7 @@ class ElementDisplayPanel(QWidget):
         # What is drawn.
         self._drawFrame = self._frame(body, 'elementDrawFrame')
         self._flag = {}
+        drawTicks = self._tickGrid(self._drawFrame)
         for name, text, default in (
                 ('points', self.tr('Show nodes'), False),
                 ('lines', self.tr('Curve elements'), True),
@@ -167,12 +177,12 @@ class ElementDisplayPanel(QWidget):
                 ('volume_faces', self.tr('Volume faces'), True),
                 ('volume_edges', self.tr('Volume edges'), True),
                 ('draw_skin_only', self.tr('Skin only'), True)):
-            self._flag[name] = self._check(self._drawFrame, text,
+            self._flag[name] = self._check(drawTicks, text,
                                            'element_' + name, default)
         self._flag['draw_skin_only'].setToolTip(self.tr(
             'On: only the faces on the outside of the volume. Off: every '
             'face of every volume element.'))
-        grid = QFormLayout()
+        grid = self._form()
         self._nodeSize = _spin('elementNodeSize', 0.5, 50.0, 4.0, 1)
         self._nodeStyle = QComboBox()
         self._nodeStyle.setObjectName('elementNodeStyle')
@@ -185,7 +195,7 @@ class ElementDisplayPanel(QWidget):
                              (self.tr('Node style'), self._nodeStyle),
                              (self.tr('Line width'), self._lineWidth),
                              (self.tr('Shrink elements'), self._shrink)):
-            grid.addRow(text, widget)
+            self._row(grid, text, widget)
         for widget in (self._nodeSize, self._lineWidth, self._shrink):
             widget.valueChanged.connect(self._changed)
         self._nodeStyle.currentIndexChanged.connect(self._changed)
@@ -197,28 +207,30 @@ class ElementDisplayPanel(QWidget):
         self._labelType.setObjectName('elementLabelType')
         self._labelType.setAccessibleName(self.tr('Label type'))
         self._labelType.currentIndexChanged.connect(self._changed)
-        form = QFormLayout()
-        form.addRow(self.tr('Label type'), self._labelType)
+        form = self._form()
+        self._row(form, self.tr('Label type'), self._labelType)
         self._sampling = _spin('elementLabelSampling', 1, 100000, 1, 0)
         self._sampling.valueChanged.connect(self._changed)
-        form.addRow(self.tr('One label in every'), self._sampling)
+        self._row(form, self.tr('One label in every'), self._sampling)
         self._labelFrame.layout().addLayout(form)
+        labelTicks = self._tickGrid(self._labelFrame)
         self._flag['element_labels'] = self._check(
-            self._labelFrame, self.tr('Element labels'),
+            labelTicks, self.tr('Element labels'),
             'element_element_labels', False)
         self._flag['node_labels'] = self._check(
-            self._labelFrame, self.tr('Node labels'),
+            labelTicks, self.tr('Node labels'),
             'element_node_labels', False)
 
         # Gmsh items: shown while the mesh on screen is a Gmsh mesh.
         self._gmshFrame = self._frame(body, 'elementGmshFrame')
+        gmshTicks = self._tickGrid(self._gmshFrame)
         for name, text, default in (
                 ('light', self.tr('Light'), True),
                 ('light_two_side', self.tr('Light both sides'), True),
                 ('voronoi', self.tr('Voronoi'), False)):
-            self._flag[name] = self._check(self._gmshFrame, text,
+            self._flag[name] = self._check(gmshTicks, text,
                                            'element_' + name, default)
-        form = QFormLayout()
+        form = self._form()
         self._normals = _spin('elementNormals', 0.0, 20.0, 0.0, 2, 0.25)
         self._tangents = _spin('elementTangents', 0.0, 20.0, 0.0, 2, 0.25)
         self._subEdges = _spin('elementSubEdges', 1, 64, 2, 0)
@@ -236,14 +248,14 @@ class ElementDisplayPanel(QWidget):
             'Light the mesh edges: none, those of surfaces, or those of '
             'surfaces and volumes (Mesh.LightLines)'))
         self._lightLines.currentIndexChanged.connect(self._changed)
-        form.addRow(self.tr('Light the edges'), self._lightLines)
+        self._row(form, self.tr('Light the edges'), self._lightLines)
         for text, widget in ((self.tr('Normals (length, 0 off)'),
                               self._normals),
                              (self.tr('Tangents (length, 0 off)'),
                               self._tangents),
                              (self.tr('Edge pieces, high order'),
                               self._subEdges)):
-            form.addRow(text, widget)
+            self._row(form, text, widget)
             widget.valueChanged.connect(self._changed)
         self._gmshFrame.layout().addLayout(form)
 
@@ -252,6 +264,7 @@ class ElementDisplayPanel(QWidget):
         self._status.setWordWrap(True)
         body.addWidget(self._status)
         self._body.setVisible(False)
+        self._alignLabels()
         self._applyEngineVisibility()
 
     # -- building blocks ------------------------------------------------------ #
@@ -265,13 +278,65 @@ class ElementDisplayPanel(QWidget):
         layout.addWidget(frame)
         return frame
 
-    def _check(self, frame, text, name, checked):
+    def _check(self, ticks, text, name, checked):
         box = QCheckBox(text)
         box.setObjectName(name)
         box.setChecked(checked)
         box.toggled.connect(self._changed)
-        frame.layout().addWidget(box)
+        grid, boxes = ticks
+        boxes.append(box)
+        self._reflowTicks(grid, boxes, set())
         return box
+
+    def _tickGrid(self, frame):
+        """DP-6603. A two-column grid of ticks at the top of *frame*."""
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(GAP)
+        grid.setVerticalSpacing(GAP_TIGHT)
+        for column in range(TICK_COLUMNS):
+            grid.setColumnStretch(column, 1)
+        frame.layout().addLayout(grid)
+        ticks = (grid, [])
+        self._tickGrids.append(ticks)
+        return ticks
+
+    @staticmethod
+    def _reflowTicks(grid, boxes, hidden) -> None:
+        """Lay the ticks that are not hidden into two columns, in order, so a
+        hidden tick (Curve elements on a mesh without 1D cells) leaves no gap."""
+        for box in boxes:
+            grid.removeWidget(box)
+        place = 0
+        for box in boxes:
+            if box in hidden:
+                continue
+            grid.addWidget(box, place // TICK_COLUMNS, place % TICK_COLUMNS)
+            place += 1
+
+    def _form(self):
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        return form
+
+    def _row(self, form, text, widget) -> None:
+        label = QLabel(text)
+        label.setBuddy(widget)
+        self._formLabels.append(label)
+        form.addRow(label, widget)
+
+    def _alignLabels(self) -> None:
+        """DP-6603. One label width for every form in the panel."""
+        width = max((label.sizeHint().width() for label in self._formLabels),
+                    default=0)
+        for label in self._formLabels:
+            label.setFixedWidth(width)
+
+    def labelColumnWidth(self) -> int:
+        """The one width of the label column (DP-6603)."""
+        return self._formLabels[0].width() if self._formLabels else 0
 
     def _say(self, text: str) -> None:
         self._status.setText(str(text))
@@ -522,6 +587,9 @@ class ElementDisplayPanel(QWidget):
         has_lines = source is not None and bool(
             source.kind_counts.get('Lines'))
         self._flag['lines'].setVisible(has_lines)
+        hidden = set() if has_lines else {self._flag['lines']}
+        for grid, boxes in self._tickGrids:
+            self._reflowTicks(grid, boxes, hidden)
         # Plan 42 SG12. The Section tool offers its curves-and-points switch
         # while a mesh with line elements is on screen.
         offer = getattr(getattr(self, '_cutTool', None),

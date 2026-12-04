@@ -22,7 +22,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QHeaderView,
+    QLabel,
     QLineEdit, QListWidget, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget)
 
@@ -69,9 +70,17 @@ class ConstructPanel(QWidget):
         self._table.setHorizontalHeaderLabels(
             [self.tr('Shape'), self.tr('Object'), self.tr('Tool')])
         self._table.verticalHeader().setVisible(False)
-        self._table.horizontalHeader().setStretchLastSection(False)
-        self._table.setColumnWidth(0, 200)
-        self._table.setMinimumHeight(110)
+        # DP-6616 (dialog review 2026-12-04). The columns stopped at 400 of
+        # 544 px and the table stood 350 px tall for one shape. The shape
+        # name takes the free width, the two tick columns their content,
+        # and the height follows the number of shapes (``_fitTable``).
+        header = self._table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(_OBJECT, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(_TOOL, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self._table)
 
         pick = QHBoxLayout()
@@ -94,6 +103,14 @@ class ConstructPanel(QWidget):
         host.setLayout(self._form)
         layout.addWidget(host)
 
+        # DP-6616. Both options sit above the buttons they change, their
+        # boxes on the left like every other check box in the app.
+        self._remove = QCheckBox(
+            self.tr('Remove the imported geometries it was made from'), self)
+        self._remove.setObjectName('constructRemoveSources')
+        self._remove.setChecked(True)
+        layout.addWidget(self._remove)
+
         buttons = QHBoxLayout()
         self._apply = QPushButton(self.tr('Apply'), self)
         self._apply.setObjectName('constructApply')
@@ -111,17 +128,18 @@ class ConstructPanel(QWidget):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-        self._remove = QCheckBox(
-            self.tr('Remove the imported geometries it was made from'), self)
-        self._remove.setObjectName('constructRemoveSources')
-        self._remove.setChecked(True)
-        layout.addWidget(self._remove)
-
+        # DP-6616. The box under the buttons had no label; it lists what was
+        # done, so it says "Result" and stays hidden until there is one.
+        self._resultLabel = QLabel(self.tr('Result'), self)
+        self._resultLabel.setObjectName('constructResultLabel')
+        layout.addWidget(self._resultLabel)
         self._steps = QListWidget(self)
         self._steps.setObjectName('constructSteps')
-        self._steps.setAccessibleName(self.tr('Steps so far'))
+        self._steps.setAccessibleName(self.tr('Result: steps so far'))
         self._steps.setMaximumHeight(90)
+        self._resultLabel.setBuddy(self._steps)
         layout.addWidget(self._steps)
+        self._showResult()
         self._warning = QLabel('', self)
         self._warning.setObjectName('constructNamesWarning')
         self._warning.setWordWrap(True)
@@ -171,11 +189,29 @@ class ConstructPanel(QWidget):
                     if (name, column) in ticked and usable
                     else Qt.CheckState.Unchecked)
                 self._table.setItem(row, column, cell)
+        self._fitTable()
         risky = core.names_at_risk(self._sources.values())
         self._warning.setText(
             self.tr('Surface names typed on %s are not kept: the constructed '
                     'part is written as STEP, which holds no face names.')
             % ', '.join(str(n) for n in risky) if risky else '')
+
+    #: DP-6616. Rows the table shows without scrolling: about six, up to ten.
+    MIN_ROWS, MAX_ROWS = 6, 10
+
+    def _fitTable(self) -> None:
+        """Size the table to the shapes: six rows (~180 px), at most ten."""
+        rows = max(self.MIN_ROWS, min(self._table.rowCount(), self.MAX_ROWS))
+        pitch = (self._table.rowHeight(0) if self._table.rowCount()
+                 else self._table.verticalHeader().defaultSectionSize())
+        height = (self._table.horizontalHeader().sizeHint().height()
+                  + rows * pitch + 2 * self._table.frameWidth())
+        self._table.setFixedHeight(height)
+
+    def _showResult(self) -> None:
+        shown = self._steps.count() > 0
+        self._resultLabel.setVisible(shown)
+        self._steps.setVisible(shown)
 
     def _made(self) -> list:
         c = self._construction
@@ -259,11 +295,12 @@ class ConstructPanel(QWidget):
         if phase in ('a', 'c'):
             text = (self.tr('Keep the tools') if phase == 'a'
                     else self.tr('Keep the original (make a copy)'))
-            box = QCheckBox(self)
+            # DP-6616. The box carries its own text, box on the left.
+            box = QCheckBox(text, self)
             box.setObjectName('constructKeep')
             box.setAccessibleName(text)
             self._fields['_keep'] = box
-            self._form.addRow(text, box)
+            self._form.addRow(box)
 
     def values(self) -> dict:
         out = {}
@@ -371,6 +408,7 @@ class ConstructPanel(QWidget):
                 [s for s in sources if s] if self._remove.isChecked() else [])
             return
         self._steps.addItem(str(result))
+        self._showResult()
         self._say(str(result))
         self.refresh()
 
@@ -396,6 +434,7 @@ class ConstructPanel(QWidget):
         construction, self._construction = self._construction, None
         self._loaded = {}
         self._steps.clear()
+        self._showResult()
         if construction is not None:
             construction.close()
         self._say(self.tr('Started over.'))
@@ -419,4 +458,5 @@ class ConstructDialog(QDialog):
         panel.setParent(self)
         layout = QVBoxLayout(self)
         layout.addWidget(panel)
-        self.resize(560, 640)
+        # DP-6616. About 480 px tall: the table is six rows, not 350 px.
+        self.resize(560, 480)

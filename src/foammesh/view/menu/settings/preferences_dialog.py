@@ -10,16 +10,26 @@ new is stored and nothing is read from a second place.
 Appearance (Plan 40 UXE3): UI scale and the HiDPI rounding policy are read
 before the application is built, so they apply at the next start; density and
 font apply at once.
+
+Dialog review 2026-12-04: the drop-downs are capped at 240 px (DP-6607), the
+graphics status is one labelled line each, the colour scale has one *Set as my
+standard* button and a *Reset* menu, the WSL distribution is an editable list
+of the installed distributions (DP-6608), and Diagnostics, Geometry
+qualification and Connections share one tab, *Checks and connections*
+(DP-6609).  Every preference still reads and writes the same setting.
 """
 from __future__ import annotations
 
 import threading
 
+import posixpath
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QLabel,
-    QLineEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel,
+    QLineEdit, QMenu, QPushButton, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from foammesh.view.widget_factory import make
@@ -56,6 +66,86 @@ _MODE_NOTES = {
     QualificationMode.REPORT_ONLY: 'Geometry checks are run and reported, and block nothing.',
     QualificationMode.ENFORCING: 'A failing geometry check can stop a meshing run or an export.',
 }
+
+
+#: DP-6607. A drop-down is as wide as its choices need, at most this.
+COMBO_MAX_WIDTH = 240
+#: DP-6607. The graphics status lines, by the label each is shown under.
+_GPU_LABELS = (
+    ('Graphics in use: ', 'In use'),
+    ('Graphics adapters: ', 'Adapters'),
+    ('Use the dedicated GPU when available: ', 'Preference'),
+)
+#: DP-6607. The dialog is no taller than this unless a tab needs it.
+PREFERRED_HEIGHT = 560
+
+
+def gpu_status_text(lines) -> str:
+    """DP-6607. The graphics diagnostics as labelled lines (In use,
+    Adapters, Preference); any other line is kept as it is."""
+    out = []
+    for line in lines:
+        line = str(line)
+        for prefix, label in _GPU_LABELS:
+            if line.startswith(prefix):
+                line = '{0}: {1}'.format(label, line[len(prefix):])
+                break
+        out.append(line)
+    return '\n'.join(out)
+
+
+def bashrc_problem(path: str) -> str:
+    """DP-6608. What is wrong with a bashrc path, without asking WSL: it
+    must be an absolute Linux path to a file."""
+    text = str(path or '').strip()
+    if not text:
+        return 'Enter the path of the OpenFOAM 13 bashrc.'
+    if '\\' in text or (len(text) > 1 and text[1] == ':'):
+        return 'This is a path inside WSL, such as /opt/openfoam13/etc/bashrc, not a Windows path.'
+    if not text.startswith('/'):
+        return 'Start the path with /, for example /opt/openfoam13/etc/bashrc.'
+    if text.endswith('/') or not posixpath.basename(text):
+        return 'The path names a folder; name the bashrc file in it.'
+    return ''
+
+
+class _DistroCombo(QComboBox):
+    """DP-6608. The WSL distribution: an editable list of the installed
+    distributions.  ``text`` / ``setText`` are the line edit's, so every
+    caller that read or wrote the old text box still does."""
+
+    def __init__(self, text: str = '', parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setText(text)
+
+    def text(self) -> str:
+        return self.currentText()
+
+    def setText(self, text: str) -> None:
+        text = str(text)
+        index = self.findText(text, Qt.MatchFlag.MatchFixedString
+                              | Qt.MatchFlag.MatchCaseSensitive)
+        if index >= 0:
+            self.setCurrentIndex(index)
+        self.setEditText(text)
+
+    def setChoices(self, names) -> None:
+        """Offer *names*; what is typed stays."""
+        kept = self.currentText()
+        self.blockSignals(True)
+        try:
+            self.clear()
+            for name in names:
+                if self.findText(str(name)) < 0:
+                    self.addItem(str(name))
+        finally:
+            self.blockSignals(False)
+        self.setText(kept)
+
+    def choices(self) -> list:
+        return [self.itemText(i) for i in range(self.count())]
 
 
 #: What the GiB boxes accept (UF5): a quota below 1 GiB keeps next to
@@ -104,9 +194,12 @@ class PreferencesDialog(QDialog):
 
     #: A search for the WSL runtime finished (a DetectedRuntime, or None).
     runtimeFound = Signal(object)
+    #: DP-6608. The installed WSL distributions were listed.
+    distributionsListed = Signal(list)
 
     def __init__(self, parent=None, *, settings, themeManager,
-                 applyRuntime=None, findRuntime=None, privacy=None):
+                 applyRuntime=None, findRuntime=None, privacy=None,
+                 listDistributions=None):
         super().__init__(parent)
         self.setObjectName('preferencesDialog')
         self.setWindowTitle(self.tr('Preferences'))
@@ -115,6 +208,13 @@ class PreferencesDialog(QDialog):
         self._applyRuntime = applyRuntime
         self._findRuntime = findRuntime
         self.runtimeFound.connect(self._showFoundRuntime)
+        self.distributionsListed.connect(self._showDistributions)
+        # DP-6608. The distributions are listed with the app's own WSL
+        # discovery (``wsl --list --quiet``: it starts nothing).
+        if listDistributions is None and findRuntime is not None:
+            from foammesh.core.openfoam_runtime import detect
+            listDistributions = detect.list_distributions
+        self._listDistributions = listDistributions
         self._runtime = settings.getOpenFoamRuntime()
         #: Plan 44 MF26. The page forms, laid on the 78 px label column.
         self._forms: list[QFormLayout] = []
@@ -122,10 +222,13 @@ class PreferencesDialog(QDialog):
         self.pages = QTabWidget(self)
         self.pages.setObjectName('preferencesPages')
         self.pages.addTab(self._appearancePage(), self.tr('Appearance'))
-        self.pages.addTab(self._runtimePage(), self.tr('OpenFOAM runtime'))
-        self.pages.addTab(self._diagnosticsPage(), self.tr('Diagnostics'))
-        self.pages.addTab(self._qualificationPage(), self.tr('Geometry qualification'))
-        self.pages.addTab(self._connectionsPage(), self.tr('Connections'))
+        self.colourScale = None
+        if hasattr(self._settings, 'getColourStandard'):
+            self.pages.addTab(self._colourScalePage(), self.tr('Colour scale'))
+        self._runtimeIndex = self.pages.addTab(
+            self._runtimePage(), self.tr('OpenFOAM runtime'))
+        # DP-6609. Three short pages in one tab, a titled group each.
+        self.pages.addTab(self._checksPage(), self.tr('Checks and connections'))
         if privacy is not None:
             self.pages.addTab(self._privacyPage(privacy), self.tr('Privacy'))
 
@@ -142,6 +245,7 @@ class PreferencesDialog(QDialog):
         self.buttons.cancel.clicked.connect(self.reject)
         self.buttons.apply.clicked.connect(self.apply)
         self.buttons.ok.clicked.connect(self.accept)
+        self._checkBashrc()
 
         # Every page's tab stays in sight; none hides behind scroll arrows.
         self.setMinimumWidth(self.pages.tabBar().sizeHint().width() + 48)
@@ -154,6 +258,16 @@ class PreferencesDialog(QDialog):
         self.sheetTitle = messages.makeSheet(self, self.windowTitle())
         for form in self._forms:
             messages.labelGrid(form)
+        # DP-6607. A drop-down is as wide as its choices, no wider than 240 px.
+        for combo in self.findChildren(QComboBox):
+            if combo is not self.distroEdit:
+                combo.setMaximumWidth(COMBO_MAX_WIDTH)
+        self.distroEdit.setMaximumWidth(COMBO_MAX_WIDTH + 80)
+        # DP-6607. The height follows the tallest tab, about 560 px.
+        hint = self.sizeHint()
+        self.resize(hint.width(), max(min(hint.height(), PREFERRED_HEIGHT),
+                                      self.minimumSizeHint().height()))
+        self._startListing()
 
     def _form(self, page) -> QFormLayout:
         form = QFormLayout(page)
@@ -249,26 +363,89 @@ class PreferencesDialog(QDialog):
         self.gpuNote = _note()
         self.gpuNote.setObjectName('preferencesGpuNote')
         try:
-            self.gpuNote.setText(' '.join(gpu_preference.diagnostic_lines(
-                self._settings)))
+            # DP-6607. One labelled line each: In use, Adapters, Preference.
+            self.gpuNote.setText(gpu_status_text(
+                gpu_preference.diagnostic_lines(self._settings)))
         except Exception:                               # noqa: BLE001
             pass
         form.addRow(self.gpuNote)
         self.useDedicatedGpu.toggled.connect(self._gpuChanged)
 
-        # Plan 43 LY12. The colour standard every continuous field is painted
-        # with. A draft here; saved with OK/Apply.
-        self.colourScale = None
-        if hasattr(self._settings, 'getColourStandard'):
-            from foammesh.view.display_control.colour_scale_panel import (
-                ColourScalePanel)
-            # Plan 44 MF26: a caps section title, not a grey note.
-            self.colourScaleTitle = messages.sectionTitle(self.tr('Colour scale'), page)
-            form.addRow(self.colourScaleTitle)
-            self.colourScale = ColourScalePanel(
-                page, settings=self._settings, live=False)
-            form.addRow(self.colourScale)
         return page
+
+    def _colourScalePage(self) -> QWidget:
+        """Plan 43 LY12. The colour standard every continuous field is painted
+        with. A draft here; saved with OK/Apply.
+
+        DP-6589 (user decision 2026-12-04): a page of its own. Under the
+        Appearance rows it made that page 924 px tall and the dialog taller
+        than a 1,080 px screen has free.
+        """
+        from foammesh.view.display_control.colour_scale_panel import (
+            ColourScalePanel)
+        page = QWidget()
+        form = self._form(page)
+        # Plan 44 MF26: a caps section title, not a grey note.
+        self.colourScaleTitle = messages.sectionTitle(self.tr('Colour scale'), page)
+        form.addRow(self.colourScaleTitle)
+        self.colourScale = ColourScalePanel(
+            page, settings=self._settings, live=False)
+        form.addRow(self.colourScale)
+        # DP-6607. One button and a Reset menu in place of the three stacked
+        # buttons; each runs what the button it replaces ran.
+        self.colourScale.actionsBox.hide()
+        row = QHBoxLayout()
+        self.colourSetStandard = QPushButton(self.tr('Set as my standard'), page)
+        self.colourSetStandard.setObjectName('preferencesColourSetStandard')
+        self.colourSetStandard.setToolTip(self.tr(
+            'Keep this scale as the one every view opens with (saved with OK)'))
+        self.colourSetStandard.clicked.connect(
+            lambda _c=False: self.colourScale.makeStandard.click())
+        self.colourReset = QToolButton(page)
+        self.colourReset.setObjectName('preferencesColourReset')
+        self.colourReset.setText(self.tr('Reset'))
+        self.colourReset.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.colourReset)
+        self.colourResetMine = menu.addAction(self.tr('Back to my standard'))
+        self.colourResetMine.setObjectName('preferencesColourResetMine')
+        self.colourResetMine.triggered.connect(self.resetColourToMine)
+        self.colourResetApp = menu.addAction(
+            self.tr('The app standard, the rainbow scale'))
+        self.colourResetApp.setObjectName('preferencesColourResetApp')
+        self.colourResetApp.triggered.connect(self.resetColourToApp)
+        self.colourReset.setMenu(menu)
+        row.addWidget(self.colourSetStandard)
+        row.addWidget(self.colourReset)
+        row.addStretch(1)
+        form.addRow(row)
+        return page
+
+    def resetColourToMine(self, *_args) -> None:
+        """Reset > Back to my standard: what *Go back to the standard* does,
+        on the draft (Preferences saves with OK): show the stored standard."""
+        panel = self.colourScale
+        if panel is None:
+            return
+        if panel.goBack.isEnabled():
+            panel.goBack.click()
+            return
+        from foammesh.support import colour_standard
+        standard = colour_standard.saved(self._settings)
+        panel._show(standard)
+        panel.changed.emit(standard)
+
+    def resetColourToApp(self, *_args) -> None:
+        """Reset > The app standard: the rainbow scale, on the draft.
+
+        The panel here is not live, so its own *App standard* button writes
+        nothing; the draft shows the app standard and OK saves it (it clears
+        the stored standard, as the button does in the live panel)."""
+        panel = self.colourScale
+        if panel is None:
+            return
+        from foammesh.support import colour_standard
+        panel._show(colour_standard.APP_STANDARD)
+        panel.changed.emit(colour_standard.APP_STANDARD)
 
     def _gpuChanged(self, checked) -> None:
         if bool(checked) != bool(self._settings.getUseDedicatedGpu()):
@@ -279,12 +456,20 @@ class PreferencesDialog(QDialog):
         page = QWidget()
         form = self._form(page)
         runtime = self._runtime
-        self.distroEdit = QLineEdit(str(runtime['wsl_distro']), page)
+        self.distroEdit = _DistroCombo(str(runtime['wsl_distro']), page)
         self.distroEdit.setObjectName('preferencesWslDistro')
+        self.distroEdit.setToolTip(self.tr(
+            'The WSL distribution that holds OpenFOAM 13. Pick one that is '
+            'installed, or type its name.'))
         self.userEdit = QLineEdit(str(runtime['wsl_user']), page)
         self.userEdit.setObjectName('preferencesWslUser')
         self.bashrcEdit = QLineEdit(str(runtime['bashrc']), page)
         self.bashrcEdit.setObjectName('preferencesBashrc')
+        # DP-6608. The path is checked as it is typed (no WSL call).
+        self.bashrcNote = _note()
+        self.bashrcNote.setObjectName('preferencesBashrcNote')
+        self.bashrcNote.setProperty('foammeshTone', 'danger')
+        self.bashrcEdit.textChanged.connect(self._checkBashrc)
         self.stageTimeout = CompactSpinBox(page)
         self.stageTimeout.setObjectName('preferencesStageTimeout')
         # Plan 37 #7. 0 is no limit at all; every guided stage press reads
@@ -298,6 +483,8 @@ class PreferencesDialog(QDialog):
         form.addRow(self.tr('WSL distribution'), self.distroEdit)
         form.addRow(self.tr('WSL user'), self.userEdit)
         form.addRow(self.tr('OpenFOAM 13 bashrc'), self.bashrcEdit)
+        form.addRow('', self.bashrcNote)
+        self._checkBashrc()
         form.addRow(self.tr('Stage time limit'), unit_cell(self.stageTimeout, 's', page))
         self._diskRows(page, form)
         if self._findRuntime is not None:
@@ -389,6 +576,59 @@ class PreferencesDialog(QDialog):
         else:
             stage_snapshots.save_policy(policy)
         self._policy = policy
+
+    def _checkBashrc(self, *_args) -> str:
+        problem = bashrc_problem(self.bashrcEdit.text())
+        self.bashrcNote.setText(self.tr(problem) if problem else '')
+        self.bashrcNote.setVisible(bool(problem))
+        buttons = getattr(self, 'buttons', None)
+        if buttons is not None:
+            # A value that cannot be right keeps OK and Apply grey.
+            buttons.ok.setEnabled(not problem)
+            buttons.apply.setEnabled(not problem)
+        return problem
+
+    def _startListing(self) -> None:
+        """List the installed WSL distributions off the GUI thread."""
+        lister = self._listDistributions
+        if lister is None:
+            return
+
+        def listing():
+            try:
+                names = list(lister() or [])
+            except Exception:                           # noqa: BLE001
+                names = []
+            try:
+                self.distributionsListed.emit(names)
+            except RuntimeError:
+                pass                                    # the dialog has gone
+
+        threading.Thread(target=listing, name='list-wsl-distributions',
+                         daemon=True).start()
+
+    def _showDistributions(self, names) -> None:
+        self.distroEdit.setChoices(names)
+
+    def _checksPage(self) -> QWidget:
+        """DP-6609. Diagnostics, Geometry qualification and Connections, one
+        titled group each on one tab."""
+        tab = QWidget()
+        column = QVBoxLayout(tab)
+        for title, name, build in (
+                (self.tr('Diagnostics'), 'preferencesDiagnosticsGroup',
+                 self._diagnosticsPage),
+                (self.tr('Geometry qualification'),
+                 'preferencesQualificationGroup', self._qualificationPage),
+                (self.tr('Connections'), 'preferencesConnectionsGroup',
+                 self._connectionsPage)):
+            group = QGroupBox(title, tab)
+            group.setObjectName(name)
+            inside = QVBoxLayout(group)
+            inside.addWidget(build())
+            column.addWidget(group)
+        column.addStretch(1)
+        return tab
 
     def _diagnosticsPage(self) -> QWidget:
         page = QWidget()
@@ -532,11 +772,12 @@ class PreferencesDialog(QDialog):
         """Write every page; return False, and say why, if one is refused."""
         runtime = self._runtimeValues()
         policy = self._diskValues()
-        refusal = self._refusal(runtime) or self._diskRefusal(policy)
+        refusal = (self._refusal(runtime) or self._diskRefusal(policy)
+                   or self.tr(bashrc_problem(runtime['bashrc'])))
         self.problem.setText(refusal)
         self.problem.setVisible(bool(refusal))
         if refusal:
-            self.pages.setCurrentIndex(1)
+            self.pages.setCurrentIndex(self._runtimeIndex)
             return False
 
         self._applyAppearance()

@@ -120,3 +120,95 @@ class TransformStack:
     @classmethod
     def from_list(cls, items: list[dict]) -> 'TransformStack':
         return cls([TransformOp.from_dict(i) for i in (items or [])])
+
+
+# -- axis + angle (dialog review API parity) ---------------------------------- #
+
+#: What the Edit surface / volume dialog's Rotate tab says under a rotation
+#: axis of 0, 0, 0 (``TransformWidget._axisProblem``); ``geometry.transform``
+#: refuses the same axis with it.
+ROTATION_AXIS_ZERO = 'Rotation axis cannot be 0, 0, 0.'
+
+
+def axis_angle_to_euler_xyz(angle_degrees, axis):
+    """XYZ Euler angles (degrees) for a rotation of *angle_degrees* about *axis*.
+
+    The artifact store composes ``Rz @ Ry @ Rx``; this reads those three
+    angles back out of the axis-angle matrix. A zero axis has no rotation
+    (``None``).
+    """
+    ax, ay, az = (float(v) for v in axis)
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm == 0.0:
+        return None
+    ax, ay, az = ax / norm, ay / norm, az / norm
+    theta = math.radians(float(angle_degrees))
+    c, s, t = math.cos(theta), math.sin(theta), 1.0 - math.cos(theta)
+    r = (
+        (t * ax * ax + c, t * ax * ay - s * az, t * ax * az + s * ay),
+        (t * ax * ay + s * az, t * ay * ay + c, t * ay * az - s * ax),
+        (t * ax * az - s * ay, t * ay * az + s * ax, t * az * az + c),
+    )
+    pitch = math.asin(max(-1.0, min(1.0, -r[2][0])))
+    if abs(math.cos(pitch)) > 1e-9:
+        roll = math.atan2(r[2][1], r[2][2])
+        yaw = math.atan2(r[1][0], r[0][0])
+    else:
+        roll = math.atan2(-r[1][2], r[1][1])
+        yaw = 0.0
+    return (math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
+
+
+def rotation_axis_problem(axis) -> str:
+    """The Rotate tab's sentence for a zero axis, or ``''``."""
+    values = [float(v) for v in axis]
+    return ROTATION_AXIS_ZERO if all(abs(v) < 1e-12 for v in values) else ''
+
+
+def rotation_operations(angle_degrees, axis, origin=(0.0, 0.0, 0.0)) -> list:
+    """The store operations of a rotation about *axis* through *origin*.
+
+    Exactly what the Rotate tab's Apply lists: the store rotates about the
+    origin by XYZ Euler angles, so a rotation about another point is a
+    translate on either side of it. A zero axis is refused with the tab's
+    own sentence (``ValueError``).
+    """
+    if len(list(axis)) != 3 or len(list(origin)) != 3:
+        raise ValueError('a rotation axis and its origin are three numbers each')
+    problem = rotation_axis_problem(axis)
+    if problem:
+        raise ValueError(problem)
+    ox, oy, oz = (float(v) for v in origin)
+    euler = axis_angle_to_euler_xyz(angle_degrees, axis)
+    operations = []
+    moved = any((ox, oy, oz))
+    if moved:
+        operations.append({'kind': 'translate', 'values': [-ox, -oy, -oz]})
+    operations.append({'kind': 'rotate', 'values': list(euler)})
+    if moved:
+        operations.append({'kind': 'translate', 'values': [ox, oy, oz]})
+    return operations
+
+
+def expand_axis_angle(operations) -> list:
+    """*operations* with every ``{kind: rotate, axis, angle[, origin]}``
+    replaced by the Euler steps the store takes (others unchanged)."""
+    out = []
+    for item in operations or []:
+        if (isinstance(item, dict) and item.get('kind') == 'rotate'
+                and 'axis' in item):
+            if 'values' in item:
+                raise ValueError('a rotate step takes values (XYZ Euler '
+                                 'angles) or axis and angle, not both')
+            if item.get('angle') is None:
+                raise ValueError('a rotate step with an axis needs angle '
+                                 '(degrees)')
+            try:
+                out.extend(rotation_operations(
+                    item['angle'], item['axis'],
+                    item.get('origin') or (0.0, 0.0, 0.0)))
+            except TypeError as error:
+                raise ValueError(str(error)) from error
+        else:
+            out.append(item)
+    return out

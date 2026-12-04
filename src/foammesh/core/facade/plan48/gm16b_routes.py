@@ -146,6 +146,17 @@ def _faces(parameters) -> list:
         raise ValidationFailedError('faces must be surface tags') from None
 
 
+async def _refuse_unknown(controller, faces) -> None:
+    """Dialog review API parity: a typed tag the model has no surface for is
+    refused with the panel's chip rule (``CvtRemeshPanel._chipRule``)."""
+    from foammesh.core.gmsh import cvt_remesh as cvt
+
+    unknown = await asyncio.to_thread(cvt.unknown_surfaces, controller, faces)
+    if unknown:
+        raise ValidationFailedError(cvt.unknown_surface_rule(unknown), details={
+            'error': 'unknown_surface', 'field': 'faces', 'unknown': unknown})
+
+
 def _guard(call):
     """Run *call* off the loop, turning a refusal into a precondition error."""
     from foammesh.core.gmsh.cvt_remesh import CvtRefusal
@@ -201,17 +212,20 @@ def handlers() -> dict:
         return _result(session, command, out)
 
     async def measure(session, command):
-        found = await _guard(cvt.measure)(
-            _controller(session), _faces(command.parameters))
+        controller, faces = _controller(session), _faces(command.parameters)
+        await _refuse_unknown(controller, faces)
+        found = await _guard(cvt.measure)(controller, faces)
         return _result(session, command, found)
 
     async def run(session, command):
         p = command.parameters
         controller = _controller(session)
+        faces = _faces(p)
+        await _refuse_unknown(controller, faces)
 
         def work():
             return cvt.run(
-                controller, _faces(p), p.get('options') or {},
+                controller, faces, p.get('options') or {},
                 target_edge_length=p.get('target_edge_length'),
                 replace=bool(p.get('replace')), tolerance=p.get('tolerance'),
                 apply=p.get('apply', True))

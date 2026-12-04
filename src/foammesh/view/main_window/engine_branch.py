@@ -57,6 +57,57 @@ def stage_timeout_parameters() -> dict:
     return {'timeout_seconds': max(0, seconds)}
 
 
+def unlock_confirmation_parts(preview: dict, name, size_text) -> tuple:
+    """``(lines, later_steps)`` for the unlock confirmation (DP-6593).
+
+    The box listed every later step as a bullet -- 16 names, Geometry among
+    them although it is the step being unlocked -- and stood 596 px tall.
+    The head is now one sentence ("Every step from Preparation to Export
+    (15 steps) goes back to not done."), the names go behind a Show steps
+    toggle, and the rest (what is deleted, what is kept) reads as before,
+    from the lock chip's own lines (``unlock_summary_lines``).
+    """
+    from PySide6.QtCore import QCoreApplication
+    tr = lambda text: QCoreApplication.translate('EngineBranchView', text)  # noqa: E731
+    titles = [str(t) for t in (preview.get('titles') or preview.get('scope')
+                               or ()) if t]
+    later = [title for title in titles if title != str(name)]
+    if preview.get('resets_values'):
+        head = tr('Unlocking "{0}" deletes the mesh and the quality results, '
+                  'and Preparation must be run again.').format(name)
+    else:
+        head = tr('Unlocking "{0}" deletes the mesh and the quality '
+                  'results.').format(name)
+    if len(later) > 1:
+        head += ' ' + tr('Every step from {0} to {1} ({2} steps) goes back to '
+                         'not done; their values are kept.').format(
+                             later[0], later[-1], len(later))
+    elif later:
+        head += ' ' + tr('"{0}" goes back to not done; its values are '
+                         'kept.').format(later[0])
+    # The chip's lines: the head, one bullet per title, then the files.
+    tail = unlock_summary_lines(preview, name, size_text)[1 + len(titles):]
+    return [head, *tail], later
+
+
+#: DP-6593. The unlock box's buttons and toggle, in their own words.
+UNLOCK_YES_LABEL = 'Unlock and discard'
+UNLOCK_STEPS_LABELS = ('Show steps', 'Hide steps')
+
+
+def unlock_dress(later) -> dict:
+    """The unlock box's dress: Yes is "Unlock and discard", Cancel stays the
+    default and the primary button, the step names behind Show steps."""
+    from PySide6.QtCore import QCoreApplication
+    tr = lambda text: QCoreApplication.translate('EngineBranchView', text)  # noqa: E731
+    dress = {'labels': {QMessageBox.StandardButton.Yes: tr(UNLOCK_YES_LABEL)},
+             'primary': QMessageBox.StandardButton.Cancel}
+    if later:
+        dress['details'] = '\n'.join(later)
+        dress['detailsLabels'] = tuple(tr(text) for text in UNLOCK_STEPS_LABELS)
+    return dress
+
+
 #: Engine id -> {task_id: page class}. An engine with no entry renders no
 #: branch pages, which is how Snappy keeps its existing legacy step pages.
 BRANCH_PAGES: dict[str, dict] = {
@@ -2721,12 +2772,21 @@ class EngineBranchView(QWidget):
 
     def _confirm(self, title: str, text: str, then) -> None:
         """Ask before discarding work; ``then(True)`` on Yes. Tests replace
-        this. Plan 50 IP19: asked without a nested event loop."""
+        this. Plan 50 IP19: asked without a nested event loop.
+
+        DP-6593. The unlock leaves its dress (button words, folded step
+        list) in ``_unlockDress`` just before asking; it is used once. The
+        answer is still Yes or Cancel, so tests and callers read it as before.
+        """
+        dress = getattr(self, '_unlockDress', None)
+        if dress is not None:
+            self._unlockDress = None
         messages.askQuestion(
             self, title, text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
-            then=lambda answer: then(answer == QMessageBox.StandardButton.Yes))
+            then=lambda answer: then(answer == QMessageBox.StandardButton.Yes),
+            dress=dress)
 
     def _warn(self, title: str, text: str) -> None:
         """Say why nothing happened. Tests replace this."""
@@ -2748,7 +2808,8 @@ class EngineBranchView(QWidget):
         name = titles[0] if titles else preview.get('task_id')
         # Plan 43 LY9, section 2: the words of the decision (DP-6124: the
         # same words as the lock chip's, with the kept files apart).
-        lines = unlock_summary_lines(preview, name, self._bytes)
+        # DP-6593: one line for the later steps, the names behind Show steps.
+        lines, _later = unlock_confirmation_parts(preview, name, self._bytes)
         lines.append('')
         lines.append(self.tr('A copy is kept so that "Restore previous mesh '
                              'and settings" can put everything back: {0} of '
@@ -3008,7 +3069,14 @@ class EngineBranchView(QWidget):
             # Plan 50 IP19: a Yes asks again with the answer given, so the
             # unlock reads a fresh preview once the box closes.
             result = []
-            self._confirm(title, self.unlockConfirmation(preview),
+            text = self.unlockConfirmation(preview)
+            titles = list(preview.get('titles') or preview.get('scope') or ())
+            _lines, later = unlock_confirmation_parts(
+                preview, titles[0] if titles else preview.get('task_id'),
+                self._bytes)
+            # DP-6593: the box's words, used once by ``_confirm``.
+            self._unlockDress = unlock_dress(later)
+            self._confirm(title, text,
                           lambda yes: result.append(
                               bool(yes) and self.requestUnlock(
                                   task_id, confirmed=True)))

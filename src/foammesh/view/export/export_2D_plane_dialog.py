@@ -15,6 +15,7 @@ from foammesh.view import inline_error
 from foammesh.core import display_unit
 from foammesh.view.theming.metrics import FORM_MARGIN, place_unit
 from foammesh.view.workflow_controls.length_box import model_text
+from foammesh.view.widgets.limited_inputs import LimitedNumber
 from .export_2D_plane_dialog_ui import Ui_Export2DPlaneDialog
 from .export_2D_region_widgets import Export2DPlaneRegionWidget
 
@@ -37,9 +38,18 @@ class Export2DPlaneDialog(QDialog):
         # readers are tests asserting the value permanent invisibility
         # guarantees is not an answer. Both are gone from the form.
 
+        # DP-6599 (dialog review 2026-12-04). The thickness was a text box
+        # checked only as "a number" at OK, so 0 or -1 went to the export.
+        # It is a number box that stops above zero. Same objectName, and
+        # the export still gets the model-unit text it got before.
+        self._ui.thickness = _replace(
+            self._ui.thickness,
+            LimitedNumber(self._ui.widget, positive=True, value=1.0))
         # UXB3c. The thickness is typed in the project display unit, its
         # unit beside the box; the export gets model units.
         place_unit(self._ui.thickness, display_unit.current())
+        self._ui.thickness.setToolTip(self.tr(
+            'The extrusion thickness, above 0, in the project display unit'))
 
         self._regionWidgets = []
 
@@ -57,6 +67,7 @@ class Export2DPlaneDialog(QDialog):
         # was already on the form.
 
         regionsWidget = QWidget()
+        regionsWidget.setObjectName('regions')
         self._ui.parameters.layout().insertWidget(0, regionsWidget)
 
         layout = QVBoxLayout(regionsWidget)
@@ -74,17 +85,32 @@ class Export2DPlaneDialog(QDialog):
             name = geometry.value('name')
             self._boundaries.append(SelectorItem(name, name, gId))
 
+        # DP-6599. With no regions the container was an empty band at the
+        # top of the parameters box.
+        regionsWidget.setVisible(bool(self._regionWidgets))
+
         self._connectSignalsSlots()
+        self._updateOk()
+        # DP-6599. As tall as the rows: the form's own height left bands.
+        self.resize(600, self.sizeHint().height())
 
     def projectPath(self):
         return self._pathWidget.projectPath()
 
     def extrudeOptions(self):
+        # The same model-unit text the typed box gave (`model_text`), read
+        # off the number rather than off the drawn text.
         return ([(b.rname(), b.boundary(), b.boundary()) for b in self._regionWidgets],
-                ExtrudeOptions(ExtrudeModel.PLANE, thickness=model_text(self._ui.thickness.text())))
+                ExtrudeOptions(ExtrudeModel.PLANE,
+                               thickness=model_text(repr(float(self._ui.thickness.value())))))
 
     def _connectSignalsSlots(self):
         self._ui.ok.clicked.connect(self._accept)
+        self._pathWidget.pathChanged.connect(self._updateOk)
+
+    def _updateOk(self, *_):
+        """DP-6599. OK is grey while the destination cannot be written."""
+        self._ui.ok.setEnabled(self._pathWidget.projectPath() is not None)
 
     def _openBoundarySelectorDialog(self, widget):
         self._dialog = self._createBoundarySelector()
@@ -110,10 +136,21 @@ class Export2DPlaneDialog(QDialog):
                 inline_error.show(self, self.tr('Select boundary — {0}').format(widget.rname()))
                 return
 
-        try:
-            self._ui.thickness.validate(self.tr('Thickness'))
-        except ValueError as e:
-            inline_error.show(self, str(e))
+        if self._ui.thickness.value() <= 0:
+            # Cannot be reached through the box (it stops above zero); kept
+            # for a caller that sets the value some other way.
+            inline_error.show(self, self.tr('Thickness must be above 0.'))
             return
 
         super().accept()
+
+
+def _replace(old, new):
+    """Put ``new`` where the form placed ``old``, under ``old``'s name."""
+    new.setObjectName(old.objectName())
+    layout = old.parentWidget().layout()
+    layout.replaceWidget(old, new)
+    old.setObjectName('')
+    old.setParent(None)
+    old.deleteLater()
+    return new

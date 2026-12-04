@@ -18,19 +18,20 @@ One panel serves two places:
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget,
+    QLineEdit, QPushButton, QStyledItemDelegate, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from foammesh.core import display_unit
 from foammesh.core.facade.plan48.pa4_routes import replacement_set
 from foammesh.core.gmsh import option_catalogue as catalogue
+from foammesh.view.main_window.flow_layout import FlowLayout
 from foammesh.view.workflow_controls.length_box import (
-    LengthItemDelegate, mark_length_item,
+    LENGTH_ROLE, LengthItemDelegate, mark_length_item,
 )
 from widgets import async_dialog
 
@@ -45,6 +46,42 @@ def _text(value) -> str:
     if isinstance(value, float) and value == int(value) and abs(value) < 1e15:
         return str(int(value))
     return str(value)
+
+
+#: DP-6618. Width of the Value column.
+VALUE_COLUMN_WIDTH = 140
+#: DP-6618 (live 2026-12-04). The Default column takes its content up to
+#: this width (one long default string made it 5,041 px wide).
+DEFAULT_COLUMN_MAX = 90
+#: The columns. "Also on a page" and "Unit" stay in the model (hidden), and
+#: what they say is shown where it reads: the unit after each length number
+#: and "· page" after the name of an option a page control also sets.
+COLUMN_NAME, COLUMN_VALUE, COLUMN_DEFAULT, COLUMN_PAGE, COLUMN_UNIT = range(5)
+#: The item role that marks an option a page control also sets.
+PAGE_ROLE = Qt.ItemDataRole.UserRole + 7
+
+
+class _NameDelegate(QStyledItemDelegate):
+    """DP-6618. The option name, cut in the middle when it must be cut (the
+    group and the last word stay), with "· page" after an option a page
+    control also sets. The item's text stays the option name."""
+
+    def initStyleOption(self, option, index) -> None:    # noqa: N802
+        super().initStyleOption(option, index)
+        option.textElideMode = Qt.TextElideMode.ElideMiddle
+        if index.data(PAGE_ROLE):
+            option.text = option.text + '  · ' + QCoreApplication.translate(
+                'GmshOptionsPanel', 'page')
+
+
+class _UnitLengthDelegate(LengthItemDelegate):
+    """DP-6618. A length shows its display unit after the number, so the
+    Unit column is not needed to read it."""
+
+    def initStyleOption(self, option, index) -> None:    # noqa: N802
+        super().initStyleOption(option, index)
+        if index.data(LENGTH_ROLE) and option.text:
+            option.text = f'{option.text} {display_unit.current()}'
 
 
 class GmshOptionsPanel(QWidget):
@@ -87,7 +124,9 @@ class GmshOptionsPanel(QWidget):
             self._group.addItem(group, group)
         self._group.currentIndexChanged.connect(self._fill)
         row.addWidget(self._group)
-        self._changed = QCheckBox(self.tr('Set by me'), self)
+        # DP-6618. "Set by me" was cut to "Set ..."; the short words fit.
+        self._changed = QCheckBox(self.tr('Changed only'), self)
+        self._changed.setToolTip(self.tr('Show only the options you have set'))
         self._changed.setObjectName('gmshOptionsChangedOnly')
         self._changed.toggled.connect(self._fill)
         row.addWidget(self._changed)
@@ -101,21 +140,37 @@ class GmshOptionsPanel(QWidget):
             [self.tr('Option'), self.tr('Value'), self.tr('Default'),
              self.tr('Also on a page'), self.tr('Unit')])
         # UXB3c. A length option holds model units and shows the display unit.
-        self._lengths = LengthItemDelegate(self._table)
+        self._lengths = _UnitLengthDelegate(self._table)
         self._table.setItemDelegateForColumn(1, self._lengths)
         self._table.setItemDelegateForColumn(2, self._lengths)
+        self._names = _NameDelegate(self._table)
+        self._table.setItemDelegateForColumn(COLUMN_NAME, self._names)
         display_unit.subscribe(self._on_display_unit)
         self._table.verticalHeader().setVisible(False)
+        # DP-6618 (dialog review 2026-12-04). The Value column took the
+        # width and the names were cut ("Geometry.Auto..."), "Default" read
+        # "Defaul" and a horizontal scroll bar appeared. The name stretches
+        # (full name and help in its tooltip), Value is a fixed ~140 px and
+        # the rest take their content; nothing scrolls sideways.
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(1, VALUE_COLUMN_WIDTH)
+        self._table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Live 2026-12-04: the five columns came to 539 px in a 410 px
+        # table, so the name got 100 px and "Also on a page" and "Unit" sat
+        # off the edge where nothing could reach them. Default takes its
+        # content up to DEFAULT_COLUMN_MAX; the page note and the unit are
+        # shown in the name and the numbers (the columns stay, hidden, for
+        # whatever reads them), so three columns share the width.
         header.setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents)
+            COLUMN_DEFAULT, QHeaderView.ResizeMode.Fixed)
+        header.setMinimumSectionSize(36)
+        header.setStretchLastSection(False)
+        self._table.setColumnHidden(COLUMN_PAGE, True)
+        self._table.setColumnHidden(COLUMN_UNIT, True)
+        self._table.setMinimumWidth(0)
         self._table.setMinimumHeight(220)
         self._table.itemChanged.connect(self._on_item_changed)
         self._table.currentCellChanged.connect(self._on_current)
@@ -132,7 +187,9 @@ class GmshOptionsPanel(QWidget):
         self._errorLabel.setVisible(False)
         layout.addWidget(self._errorLabel)
 
-        buttons = QHBoxLayout()
+        # DP-6618 (live): six buttons are wider than the panel on the Compute
+        # page; they wrap onto a second line instead of running off it.
+        buttons = FlowLayout(spacing=6)
         for attribute, text, slot in (
                 ('_resetOne', self.tr('Reset option'), self.reset_current),
                 ('_resetAll', self.tr('Reset all'), self.reset_all),
@@ -150,7 +207,6 @@ class GmshOptionsPanel(QWidget):
             for attribute in ('_openOpt', '_saveOpt', '_saveDefault',
                               '_useDefault'):
                 getattr(self, attribute).setVisible(False)
-        buttons.addStretch(1)
         layout.addLayout(buttons)
         self.reload()
 
@@ -233,7 +289,9 @@ class GmshOptionsPanel(QWidget):
                 name_item = QTableWidgetItem(option.name)
                 name_item.setFlags(Qt.ItemFlag.ItemIsEnabled
                                    | Qt.ItemFlag.ItemIsSelectable)
-                name_item.setToolTip(option.help)
+                name_item.setToolTip(
+                    option.name + chr(10) * 2 + option.help if option.help
+                    else option.name)
                 name_item.setData(Qt.ItemDataRole.UserRole, option.name)
                 value = mapping.get(option.name, option.default)
                 value_item = QTableWidgetItem(_text(value))
@@ -249,6 +307,8 @@ class GmshOptionsPanel(QWidget):
                     value_item.setFont(font)
                 default_item = QTableWidgetItem(_text(option.default))
                 default_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                default_item.setToolTip(
+                    self.tr('Default: %s') % _text(option.default))
                 unit_item = QTableWidgetItem(
                     display_unit.current() if option.is_length else '')
                 unit_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -261,6 +321,12 @@ class GmshOptionsPanel(QWidget):
                 # Plan 42 SG20. An option a page control also sets: say so,
                 # and which one wins.
                 note = catalogue.precedence_note(option.name)
+                # DP-6618: the page note reads after the name ("· page"),
+                # in full in the name's tooltip and on the help line.
+                name_item.setData(PAGE_ROLE, bool(note))
+                if note:
+                    name_item.setToolTip(name_item.toolTip() + chr(10) * 2
+                                         + note)
                 page_item = QTableWidgetItem(
                     self.tr('page control: Options wins') if note else '')
                 page_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -273,9 +339,22 @@ class GmshOptionsPanel(QWidget):
         finally:
             self._table.setUpdatesEnabled(True)
             self._filling = False
+        self._fitDefaultColumn()
         self._summary.setText(
             f'{len(shown)} options shown. '
             f'{len(mapping)} set from this list.')
+
+    def _fitDefaultColumn(self) -> None:
+        """DP-6618. Default is as wide as what it shows, up to
+        :data:`DEFAULT_COLUMN_MAX` (a longer default is cut, whole in its
+        own tooltip); the name takes the rest."""
+        table = self._table
+        header = table.horizontalHeader()
+        wanted = max(table.sizeHintForColumn(COLUMN_DEFAULT),
+                     header.sectionSizeFromContents(COLUMN_DEFAULT).width())
+        table.setColumnWidth(COLUMN_DEFAULT,
+                             max(header.minimumSectionSize(),
+                                 min(wanted, DEFAULT_COLUMN_MAX)))
 
     @staticmethod
     def _choices_of(option):

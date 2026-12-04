@@ -1,24 +1,40 @@
 """Compact structured dialogs for U3 mesh operations."""
 from __future__ import annotations
 
-import json
+import math
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QPlainTextEdit, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QAbstractScrollArea, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton,
+    QPlainTextEdit, QSizePolicy, QTabWidget, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from foammesh.core.mesh import MeshInfo, MeshInfoService, MeshTransformRequest, parse_vector
-from foammesh.core.mesh.transform import parse_scale
+from foammesh.core.mesh.transform import (
+    TRANSFORM_REFUSALS, parse_scale, transform_refusal)
 from foammesh.core.quality import QualityReport
-from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
+from foammesh.view.theming.metrics import unit_cell
+from foammesh.view.widgets.limited_inputs import (
+    DirectionPicker, LimitedNumber, VectorRow, coordinate_box_width,
+    tidy_bytes, tidy_number, tidy_time,
+)
 from widgets import async_message_box as messages
 from widgets import async_dialog
+
+# QFileDialog stays importable from here: the tests patch it through this
+# module.
+__all__ = ['MeshInfoDialog', 'QualityDashboardDialog', 'TransformDialog',
+           'QFileDialog']
+
+#: DP-6600. Scale, Translate and Rotate open at one width.
+TRANSFORM_DIALOG_WIDTH = 420
+AXES = ('X', 'Y', 'Z')
 
 
 def _readonly_text(text: str) -> QPlainTextEdit:
@@ -48,6 +64,91 @@ def _put(table, row, column, value, *, numeric: bool = False) -> None:
     table.setItem(row, column, item)
 
 
+def _fit_table(table: QTableWidget) -> None:
+    """A read-only table no bigger than what it holds."""
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.verticalHeader().setVisible(False)
+    table.resizeColumnsToContents()
+    table.resizeRowsToContents()
+    table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    table.setSizeAdjustPolicy(
+        QAbstractScrollArea.SizeAdjustPolicy.AdjustToContents)
+    table.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+
+
+def bounds_rows(bounds) -> list[tuple[str, str, str, str]]:
+    """DP-6600 / DP-6629. Bounds as (axis, min, max, span), rounded.
+
+    About six significant digits; floating-point dust (below 1e-12 of the
+    model's size) reads 0, so ``2.2212601681055539e-17`` is ``0``.
+
+    DP-6600 (live capture 2026-12-04). The table shows six significant
+    digits *of the model's size*: beside a max of ``0.299969`` the last digit
+    shown is a millionth of a metre. A min of ``-3.02586e-7`` is smaller than
+    that last digit, so it is below what the table resolves and is shown as
+    ``0``, as a ruler would round it; the 1e-12 rule alone let it through
+    and printed seven digits finer than every other cell. A value the table
+    does resolve keeps its six significant digits.
+    """
+    spans = [abs(float(value)) for value in bounds.span]
+    scale = max(spans + [abs(float(v)) for v in bounds.minimum]
+                + [abs(float(v)) for v in bounds.maximum] + [1e-300])
+    return [(axis, bounds_text(lo, scale), bounds_text(hi, scale),
+             bounds_text(span, scale))
+            for axis, lo, hi, span in zip(AXES, bounds.minimum, bounds.maximum,
+                                          bounds.span)]
+
+
+#: Significant digits of the model's size a bounds table shows.
+BOUNDS_DIGITS = 6
+
+
+def bounds_text(value, scale: float) -> str:
+    """One bounds cell: ``value`` to six significant digits, and ``0`` when
+    it is below the last digit the table shows for a model of size ``scale``
+    (half of ``10 ** (exponent(scale) - 5)``)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if math.isfinite(number) and scale > 0 and math.isfinite(scale):
+        last_digit = 10.0 ** (math.floor(math.log10(scale)) - (BOUNDS_DIGITS - 1))
+        if abs(number) < last_digit / 2.0:
+            return '0'
+    return tidy_number(number, digits=BOUNDS_DIGITS, scale=scale)
+
+
+def _bounds_table(parent=None) -> QTableWidget:
+    table = QTableWidget(3, 4, parent)
+    table.setHorizontalHeaderLabels(('', 'Min', 'Max', 'Span'))
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+    table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    table.verticalHeader().setVisible(False)
+    table.horizontalHeader().setSectionResizeMode(
+        QHeaderView.ResizeMode.Stretch)
+    table.horizontalHeader().setSectionResizeMode(
+        0, QHeaderView.ResizeMode.ResizeToContents)
+    table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    return table
+
+
+def _fill_bounds(table: QTableWidget, bounds) -> None:
+    for row, values in enumerate(bounds_rows(bounds)):
+        for column, text in enumerate(values):
+            _put(table, row, column, text, numeric=column > 0)
+    table.resizeRowsToContents()
+    height = table.horizontalHeader().sizeHint().height() + sum(
+        table.rowHeight(row) for row in range(table.rowCount()))
+    table.setFixedHeight(height + 2 * table.frameWidth())
+
+
+# --------------------------------------------------------------------------- #
+# Mesh info (DP-6629)
+# --------------------------------------------------------------------------- #
+
 class MeshInfoDialog(QDialog):
     def __init__(self, info: MeshInfo, parent=None):
         super().__init__(parent)
@@ -56,7 +157,7 @@ class MeshInfoDialog(QDialog):
         self.resize(760, 560)
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
-        tabs.addTab(_readonly_text(info.to_text()), self.tr('Summary'))
+        tabs.addTab(self._summary(), self.tr('Summary'))
         tabs.addTab(self._patch_table(), self.tr('Patches'))
         tabs.addTab(self._zone_table(), self.tr('Zones'))
         tabs.addTab(self._file_table(), self.tr('Files'))
@@ -66,10 +167,93 @@ class MeshInfoDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         copy_button = buttons.addButton(self.tr('Copy summary'), QDialogButtonBox.ButtonRole.ActionRole)
         save_button = buttons.addButton(self.tr('Save report…'), QDialogButtonBox.ButtonRole.ActionRole)
+        # The text the API and a pasted report have always had.
         copy_button.clicked.connect(lambda: QGuiApplication.clipboard().setText(info.to_text()))
         save_button.clicked.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def summary_rows(self) -> list[tuple[str, str, str]]:
+        """DP-6629. (item, value, tooltip) for the Summary table."""
+        info = self._info
+
+        def count(name):
+            value = getattr(info, name, None)
+            return self.tr('unknown') if value is None else f'{int(value):,}'
+
+        rows = []
+        poly = getattr(info, 'poly_mesh_path', None)
+        if poly is not None:
+            rows.append((self.tr('Mesh folder'), str(poly), ''))
+        location = getattr(info, 'mesh_location', None)
+        if location:
+            rows.append((self.tr('Location'), '{0} (time {1})'.format(
+                location, getattr(info, 'mesh_time', '')), ''))
+        if any(hasattr(info, name) for name in ('cells', 'faces', 'points')):
+            rows.append((self.tr('Cells'), count('cells'), ''))
+            rows.append((self.tr('Faces'), count('faces'), ''))
+            rows.append((self.tr('Internal faces'), count('internal_faces'), ''))
+            rows.append((self.tr('Points'), count('points'), ''))
+        size = getattr(info, 'total_bytes', None)
+        if size is not None:
+            rows.append((self.tr('Size on disk'), tidy_bytes(size),
+                         self.tr('{0:,} bytes').format(int(size))))
+        fingerprint = str(getattr(info, 'fingerprint', '') or '')
+        if fingerprint:
+            rows.append((self.tr('Fingerprint'), fingerprint[:12], fingerprint))
+        patches = getattr(info, 'boundary_patches', None)
+        if patches is None:
+            patches = [p.name for p in getattr(info, 'patches', ())]
+        rows.append((self.tr('Patches'), ', '.join(patches) or self.tr('none'), ''))
+        zones = getattr(info, 'zones', ())
+        if zones:
+            rows.append((self.tr('Zones'), ', '.join(
+                f'{z.name} ({z.kind})' for z in zones), ''))
+        quality = getattr(info, 'last_quality', None)
+        if quality:
+            state = (self.tr('out of date') if quality.get('stale')
+                     else str(quality.get('severity') or self.tr('unknown')))
+            when = tidy_time(quality.get('checked_at')) or self.tr('an unknown time')
+            rows.append((self.tr('Last mesh check'),
+                         self.tr('{0}, {1}').format(state, when),
+                         str(quality.get('checked_at') or '')))
+        warnings = getattr(info, 'warnings', ())
+        if warnings:
+            rows.append((self.tr('Warnings'), self.tr('{0} (see the Warnings tab)').format(
+                len(warnings)), ''))
+        return rows
+
+    def _summary(self):
+        widget = QWidget()
+        widget.setObjectName('meshInfoSummaryPage')
+        layout = QVBoxLayout(widget)
+        rows = self.summary_rows()
+        table = QTableWidget(len(rows), 2, widget)
+        table.setObjectName('meshInfoSummary')
+        table.setHorizontalHeaderLabels((self.tr('Item'), self.tr('Value')))
+        for row, (key, value, tip) in enumerate(rows):
+            table.setItem(row, 0, QTableWidgetItem(key))
+            item = QTableWidgetItem(value)
+            if tip:
+                item.setToolTip(tip)
+            table.setItem(row, 1, item)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table, 1)
+        self._summaryTable = table
+        bounds = getattr(self._info, 'bounds', None)
+        self._boundsTable = None
+        if bounds:
+            caption = QLabel(self.tr('Bounds ({0})').format(bounds.unit), widget)
+            layout.addWidget(caption)
+            self._boundsTable = _bounds_table(widget)
+            self._boundsTable.setObjectName('meshInfoBounds')
+            _fill_bounds(self._boundsTable, bounds)
+            layout.addWidget(self._boundsTable)
+        return widget
 
     def _patch_table(self):
         table = QTableWidget(len(self._info.patches), 4)
@@ -123,6 +307,41 @@ class MeshInfoDialog(QDialog):
                            exception=error, title=self.tr('Save mesh report'))
 
 
+# --------------------------------------------------------------------------- #
+# Mesh check dashboard (DP-6628)
+# --------------------------------------------------------------------------- #
+
+#: The verdict badge's word for each severity.
+VERDICT_WORDS = {'pass': 'PASS', 'warning': 'WARN', 'warn': 'WARN',
+                 'fail': 'FAIL', 'incomplete': 'INCOMPLETE'}
+
+#: Plain words for the repair actions ``repair_recommendations`` names.
+ACTION_WORDS = {
+    'remove_cells': 'remove cells',
+    'collapse_short_edges': 'collapse short edges',
+    'smooth_points': 'smooth points',
+    'remove_faces': 'remove faces',
+    'stitch_patches': 'stitch patches',
+}
+
+#: The set kinds the viewport can highlight (a faceSet shows the cells that
+#: own its faces, ``failed_cells.discover_cell_set_files``).
+HIGHLIGHTABLE_SETS = {'cellSet': 'cell set', 'faceSet': 'face set'}
+
+#: Largest raw log read back from disk for the Raw log tab.
+RAW_LOG_LIMIT = 2 * 1024 * 1024
+
+_UNIT_SIGNS = {'deg': '°', 'm3': ' m³', 'm2': ' m²', 'm': ' m'}
+
+
+def _metric_value(value, units: str) -> str:
+    if value is None:
+        return '–'
+    if units == 'deg':
+        return '{0:.1f}°'.format(float(value))
+    return tidy_number(value, digits=4) + _UNIT_SIGNS.get(units, '')
+
+
 class QualityDashboardDialog(QDialog):
     setSelected = Signal(str)
 
@@ -133,65 +352,306 @@ class QualityDashboardDialog(QDialog):
         self.resize(820, 620)
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
-        verdict = [
-            self.tr('Verdict: {0}').format(report.result.severity.upper()),
-            self.tr('Checked: {0}').format(report.checked_at),
-            self.tr('Mesh fingerprint: {0}').format(report.mesh_fingerprint),
-            self.tr('State: STALE') if report.stale else self.tr('State: current'),
-        ]
-        tabs.addTab(_readonly_text('\n'.join(verdict)), self.tr('Verdict'))
-        metrics = report.result.to_dict()
-        tabs.addTab(_readonly_text(json.dumps(metrics, indent=2)), self.tr('Key metrics'))
+        self._tabs = tabs
+        tabs.addTab(self._verdict_tab(), self.tr('Verdict'))
+        tabs.addTab(self._metrics_tab(), self.tr('Key metrics'))
         tabs.addTab(_readonly_text('\n'.join(report.result.failed_check_details) or
                                     self.tr('No failed checks were reported.')),
                     self.tr('Failed checks'))
         tabs.addTab(self._sets_tab(), self.tr('Patches / sets'))
         tabs.addTab(_readonly_text(self._recommendations_text(report)),
                     self.tr('Recommendations'))
-        tabs.addTab(_readonly_text(raw_log), self.tr('Raw log'))
+        # DP-6628. The log the run printed, else the log the check wrote; no
+        # empty tab when there is neither.
+        self.raw_log = self._raw_log_text(report, raw_log)
+        if self.raw_log.strip():
+            tabs.addTab(_readonly_text(self.raw_log), self.tr('Raw log'))
         layout.addWidget(tabs)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    # -- verdict ---------------------------------------------------------- #
+
+    def verdict_word(self) -> str:
+        severity = str(getattr(self._report.result, 'severity', '') or '')
+        return VERDICT_WORDS.get(severity.lower(), severity.upper())
+
+    def verdict_lines(self) -> list[str]:
+        """The verdict tab as text (one line per row, no raw time or hash)."""
+        report = self._report
+        fingerprint = str(getattr(report, 'mesh_fingerprint', '') or '')
+        severity = str(getattr(report.result, 'severity', '') or '')
+        lines = [self.tr('Verdict: {0}').format(severity.upper())]
+        sentence = str(getattr(report.result, 'verdict', '') or '')
+        if sentence:
+            lines.append(sentence)
+        lines.append(self.tr('Checked: {0}').format(
+            tidy_time(getattr(report, 'checked_at', '')) or self.tr('unknown')))
+        lines.append(self.tr('Mesh fingerprint: {0}').format(
+            fingerprint[:12] or self.tr('none')))
+        lines.append(self.tr('State: STALE (the mesh changed after this check)')
+                     if getattr(report, 'stale', False)
+                     else self.tr('State: current'))
+        return lines
+
+    def _verdict_tab(self):
+        report = self._report
+        widget = QWidget()
+        widget.setObjectName('qualityVerdictPage')
+        layout = QVBoxLayout(widget)
+        word = self.verdict_word()
+        badge = QLabel(word, widget)
+        badge.setObjectName('qualityVerdictBadge')
+        badge.setProperty('verdict', word.lower())
+        badge.setAccessibleName(self.tr('Verdict: {0}').format(
+            str(getattr(report.result, 'severity', '')).upper()))
+        font = badge.font()
+        font.setPointSizeF(max(font.pointSizeF(), 9.0) * 2.2)
+        font.setBold(True)
+        badge.setFont(font)
+        colour = {'PASS': '#2e9d5b', 'WARN': '#c98a12',
+                  'FAIL': '#d04545'}.get(word, '#808080')
+        badge.setStyleSheet(
+            f'QLabel#qualityVerdictBadge {{ color: white; background: {colour};'
+            ' border-radius: 6px; padding: 6px 18px; }')
+        badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
+        self._badge = badge
+        lines = self.verdict_lines()[1:]
+        form = QFormLayout()
+        sentence = str(getattr(report.result, 'verdict', '') or '')
+        if sentence:
+            said = QLabel(sentence, widget)
+            said.setWordWrap(True)
+            layout.addWidget(said)
+            lines = lines[1:]
+        checked = QLabel(tidy_time(getattr(report, 'checked_at', ''))
+                         or self.tr('unknown'), widget)
+        checked.setObjectName('qualityCheckedAt')
+        checked.setToolTip(str(getattr(report, 'checked_at', '') or ''))
+        form.addRow(self.tr('Checked'), checked)
+        fingerprint = str(getattr(report, 'mesh_fingerprint', '') or '')
+        row = QHBoxLayout()
+        short = QLabel(fingerprint[:12] or self.tr('none'), widget)
+        short.setObjectName('qualityFingerprint')
+        short.setToolTip(fingerprint)
+        short.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        row.addWidget(short)
+        copy = QPushButton(self.tr('Copy'), widget)
+        copy.setObjectName('qualityFingerprintCopy')
+        copy.setToolTip(self.tr('Copy the full fingerprint'))
+        copy.setEnabled(bool(fingerprint))
+        copy.clicked.connect(
+            lambda: QGuiApplication.clipboard().setText(fingerprint))
+        row.addWidget(copy)
+        row.addStretch(1)
+        form.addRow(self.tr('Mesh fingerprint'), row)
+        state = QLabel(self.tr('Out of date: the mesh changed after this check.')
+                       if getattr(report, 'stale', False)
+                       else self.tr('Current'), widget)
+        state.setObjectName('qualityState')
+        form.addRow(self.tr('State'), state)
+        layout.addLayout(form)
+        layout.addStretch(1)
+        return widget
+
+    # -- metrics ---------------------------------------------------------- #
+
+    def metric_cells(self) -> list[tuple[str, str, str]]:
+        """(label, value, limit line) for every figure the grid shows."""
+        result = self._report.result
+        cells = []
+        for name, title in (('cells', self.tr('Cells')), ('faces', self.tr('Faces')),
+                            ('points', self.tr('Points')),
+                            ('patches', self.tr('Patches')),
+                            ('regions', self.tr('Regions'))):
+            value = getattr(result, name, None)
+            if value is not None:
+                cells.append((title, f'{int(value):,}', ''))
+        indicators = getattr(result, 'quality_indicators', None)
+        for indicator in (indicators() if callable(indicators) else ()):
+            if indicator.get('critical') is None:
+                continue
+            kind = 'Max' if indicator.get('critical_kind') == 'max' else 'Min'
+            label = f"{kind} {indicator.get('name', '')}"
+            value = _metric_value(indicator['critical'], indicator.get('units', ''))
+            limit = self.tr('Limit: {0} · {1}').format(
+                indicator.get('acceptable', ''), indicator.get('grade', ''))
+            if indicator.get('average') is not None:
+                limit += self.tr(' · average {0}').format(
+                    _metric_value(indicator['average'], indicator.get('units', '')))
+            cells.append((label, value, limit))
+        failed = getattr(result, 'failed_checks', None)
+        if failed is not None:
+            cells.append((self.tr('Failed checks'), f'{int(failed):,}', ''))
+        return cells
+
+    def _metrics_tab(self):
+        widget = QWidget()
+        widget.setObjectName('qualityMetricsPage')
+        grid = QGridLayout(widget)
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(12)
+        cells = self.metric_cells()
+        columns = 4 if len(cells) > 9 else 3
+        for index, (label, value, limit) in enumerate(cells):
+            box = QFrame(widget)
+            box.setObjectName('qualityMetric')
+            inner = QVBoxLayout(box)
+            inner.setContentsMargins(0, 0, 0, 0)
+            inner.setSpacing(0)
+            title = QLabel(label[:1].upper() + label[1:], box)
+            title.setProperty('foammeshTone', 'secondary')
+            inner.addWidget(title)
+            number = QLabel(value, box)
+            font = number.font()
+            font.setBold(True)
+            font.setPointSizeF(max(font.pointSizeF(), 9.0) * 1.3)
+            number.setFont(font)
+            inner.addWidget(number)
+            if limit:
+                note = QLabel(limit, box)
+                note.setWordWrap(True)
+                note.setProperty('foammeshTone', 'secondary')
+                inner.addWidget(note)
+            grid.addWidget(box, index // columns, index % columns,
+                           Qt.AlignmentFlag.AlignTop)
+        if not cells:
+            grid.addWidget(QLabel(self.tr('checkMesh reported no figures.'), widget), 0, 0)
+        grid.setRowStretch(grid.rowCount(), 1)
+        return widget
+
+    # -- recommendations -------------------------------------------------- #
 
     @staticmethod
     def _recommendations_text(report: QualityReport) -> str:
         """Render the deterministic checkMesh-failure → remedy mapping.
 
         Uses the shared ``repair_recommendations`` table (the authoritative
-        advice source) rather than only the parser's free-text lines.
+        advice source). DP-6628: only real failures -- checkMesh's routine
+        lines ("No time specified", "<<Writing ... to set") are not failures
+        -- in plain words, without internal action ids.
         """
+        from foammesh.core.quality.checkmesh_parser import substantive_warnings
         from foammesh.core.quality.repair_recommendations import recommendations
+        result = report.result
+        failed = substantive_warnings([str(line).strip() for line in
+                                       getattr(result, 'failed_check_details', ()) or ()])
+        warnings = substantive_warnings([str(line).strip() for line in
+                                         getattr(result, 'warnings', ()) or ()])
         lines = []
-        for item in recommendations(report.result):
-            actions = ', '.join(item['actions']) if item['actions'] else 'no automated remedy'
-            lines.append(f"• {item['failure']}")
-            lines.append(f"    advice:  {item['advice']}")
-            lines.append(f"    actions: {actions}")
-        general = list(report.result.recommendations)
+        if failed or warnings:
+            shown = SimpleNamespace(failed_check_details=failed, warnings=warnings)
+            for item in recommendations(shown):
+                failure = str(item['failure']).strip().lstrip('-→>* ').strip()
+                lines.append(f'• {failure}')
+                lines.append(f"    What to do: {item['advice']}")
+                if item['actions']:
+                    lines.append('    Mesh repair can: {0}.'.format(', '.join(
+                        ACTION_WORDS.get(action, action.replace('_', ' '))
+                        for action in item['actions'])))
+        general = list(getattr(result, 'recommendations', ()) or ())
         if general:
-            lines.append('')
-            lines.append('General guidance:')
+            if lines:
+                lines.append('')
+            lines.append('General advice:')
             lines.extend(f'  - {line}' for line in general)
-        return '\n'.join(lines) or 'No recommendations.'
+        if lines:
+            return '\n'.join(lines)
+        return 'No failed checks were reported, so nothing needs fixing.'
+
+    # -- raw log ---------------------------------------------------------- #
+
+    @staticmethod
+    def _raw_log_text(report, raw_log: str) -> str:
+        if raw_log and raw_log.strip():
+            return raw_log
+        path = getattr(report, 'log_path', None)
+        try:
+            path = Path(path) if path else None
+            if path is not None and path.is_file():
+                with path.open('r', encoding='utf-8', errors='replace') as handle:
+                    return handle.read(RAW_LOG_LIMIT)
+        except (OSError, TypeError, ValueError):
+            pass
+        return ''
+
+    # -- sets ------------------------------------------------------------- #
+
+    def highlight_text(self, kind: str | None) -> str:
+        noun = HIGHLIGHTABLE_SETS.get(str(kind or ''), self.tr('set'))
+        return self.tr('Highlight selected {0}').format(noun)
 
     def _sets_tab(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
         table = QTableWidget(len(self._report.sets), 3)
         table.setHorizontalHeaderLabels((self.tr('Name'), self.tr('Kind'), self.tr('Count')))
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         for row, item in enumerate(self._report.sets):
             for column, key in enumerate(('name', 'kind', 'count')):
                 _put(table, row, column, item.get(key, ''),
                      numeric=column == 2)
-        table.resizeColumnsToContents()
-        layout.addWidget(table)
-        highlight = QPushButton(self.tr('Highlight selected cell set'))
+        _fit_table(table)
+        layout.addWidget(table, 0, Qt.AlignmentFlag.AlignLeft)
+        highlight = QPushButton(self.highlight_text(None))
+        highlight.setObjectName('qualityHighlightSet')
+        highlight.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        def kind_at(row):
+            if row < 0 or row >= len(self._report.sets):
+                return None
+            return self._report.sets[row].get('kind')
+
+        def refresh(*_):
+            row = table.currentRow()
+            kind = kind_at(row)
+            highlight.setText(self.highlight_text(kind))
+            usable = row >= 0 and str(kind or '') in HIGHLIGHTABLE_SETS
+            highlight.setEnabled(usable)
+            highlight.setToolTip(
+                '' if usable else
+                self.tr('Select a cell set or a face set to see its cells.')
+                if row < 0 else
+                self.tr('Only cell sets and face sets can be shown in the view.'))
+
+        table.currentCellChanged.connect(refresh)
+        table.itemSelectionChanged.connect(refresh)
         highlight.clicked.connect(
             lambda: self.setSelected.emit(table.item(table.currentRow(), 0).text())
             if table.currentRow() >= 0 else None)
-        layout.addWidget(highlight)
+        refresh()
+        layout.addWidget(highlight, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch(1)
         return widget
+
+
+# --------------------------------------------------------------------------- #
+# Mesh scale, translate, rotate (DP-6600)
+# --------------------------------------------------------------------------- #
+
+class _TextField:
+    """The old one-line text box, kept as a way in for scripts and tests.
+
+    ``setText('1 1 1')``, ``setText('X')`` and ``setText('0 0 1')`` set the
+    new controls exactly as typing that into the old box did; ``text()``
+    reads them back in the same form.
+    """
+
+    def __init__(self, read, write):
+        self._read = read
+        self._write = write
+
+    def text(self) -> str:
+        return self._read()
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt name)
+        self._write(str(text))
+
+
+def _render(values) -> str:
+    return ' '.join(format(float(value), '.12g') for value in values)
 
 
 class TransformDialog(QDialog):
@@ -200,93 +660,326 @@ class TransformDialog(QDialog):
         super().__init__(parent)
         self._operation = operation
         self._info = info
+        self._text_error = ''
+        self._building = True
         # DP-171. `.title()` was the only reason three of the product's
         # window titles were capitalised mid-sentence.
         self.setWindowTitle(self.tr('Mesh {0}').format(operation))
+        # DP-6600. One width for all three.
+        self.setFixedWidth(TRANSFORM_DIALOG_WIDTH)
+        unit = getattr(info, 'display_unit', '') or ''
         layout = QVBoxLayout(self)
         form = QFormLayout()
-        self._vector = QLineEdit('1 1 1' if operation == 'scale' else '0 0 0')
-        self._angle = CompactDoubleSpinBox()
-        self._angle.setRange(-360000.0, 360000.0)
-        self._angle.setDecimals(6)
-        self._angle.setValue(90.0)
-        self._pivot = QLineEdit()
+        self._form = form
+        # DP-6600 (live capture 2026-12-04). With 96 px boxes the X, Y, Z
+        # rows needed 437 px of a 420 px dialog: Scale's Z box lost its right
+        # border and Translate's "Move by" label was squeezed to 0 px. The
+        # boxes are now as wide as a coordinate needs (sign + 8 figures), and
+        # a row that still cannot sit beside its label goes under it rather
+        # than squeezing the label away.
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        box = coordinate_box_width(self)
         self._transform_fields = QCheckBox(self.tr('Rotate vector/tensor fields'))
         self._source_unit = QComboBox(); self._target_unit = QComboBox()
         for combo in (self._source_unit, self._target_unit):
             combo.addItems(('m', 'cm', 'mm', 'um'))
         self._target_unit.setCurrentText('m')
+        self._angle = LimitedNumber(minimum=-360.0, maximum=360.0, value=90.0,
+                                    decimals=3)
+        self._angle.setObjectName('transformAngle')
         if operation == 'rotate':
-            self._vector.setText('Z')
-            form.addRow(self.tr('Axis (X/Y/Z or vector)'), self._vector)
+            self._axis = DirectionPicker(signed=False, value=(0.0, 0.0, 1.0))
+            self._axis.setObjectName('transformAxis')
+            form.addRow(self.tr('Axis'), self._axis)
             # DP-164. `(degrees)` was the app's fifth spelling of `deg`.
             form.addRow(self.tr('Angle'), unit_cell(self._angle, 'deg'))
-            form.addRow(self.tr('Pivot (optional)'), self._pivot)
+            self._about_point = QCheckBox(self.tr('About a point'))
+            self._about_point.setObjectName('transformAboutPoint')
+            form.addRow('', self._about_point)
+            self._pivot_row = VectorRow(unit=unit, box_width=box)
+            self._pivot_row.setObjectName('transformPivot')
+            self._centre = QPushButton(self.tr('Mesh centre'))
+            self._centre.setObjectName('transformMeshCentre')
+            self._centre.setToolTip(self.tr('Use the centre of the mesh bounding box'))
+            self._centre.clicked.connect(self._use_centre)
+            pivot = QWidget()
+            pivot_layout = QVBoxLayout(pivot)
+            pivot_layout.setContentsMargins(0, 0, 0, 0)
+            pivot_layout.addWidget(self._pivot_row)
+            pivot_layout.addWidget(self._centre, 0, Qt.AlignmentFlag.AlignLeft)
+            self._pivot_box = pivot
+            form.addRow(self.tr('Point'), pivot)
+            self._about_point.toggled.connect(self._pivot_shown)
+            self._pivot_shown(False)
+            self._axis.valueChanged.connect(self._update_preview)
+            self._pivot_row.valueChanged.connect(self._update_preview)
+            self._about_point.toggled.connect(self._update_preview)
+            self._angle.valueChanged.connect(self._update_preview)
             if fields_present:
                 self._transform_fields.setEnabled(field_transform_supported)
                 form.addRow(self.tr('Existing fields'), self._transform_fields)
+        elif operation == 'scale':
+            self._uniform = QCheckBox(self.tr('Same in X, Y and Z'))
+            self._uniform.setObjectName('transformUniform')
+            self._uniform.setChecked(True)
+            self._factor = LimitedNumber(value=1.0, positive=True, decimals=9,
+                                         minimum=0.0, maximum=1e9)
+            self._factor.setObjectName('transformFactor')
+            self._factors = VectorRow(value=(1.0, 1.0, 1.0), positive=True,
+                                      decimals=9, minimum=0.0, maximum=1e9,
+                                      box_width=box)
+            self._factors.setObjectName('transformFactors')
+            form.addRow('', self._uniform)
+            form.addRow(self.tr('Factor'), self._factor)
+            form.addRow(self.tr('Factors'), self._factors)
+            self._factorLabel = form.labelForField(self._factor)
+            self._factorsLabel = form.labelForField(self._factors)
+            mirror = QHBoxLayout()
+            self._mirror = []
+            for axis in AXES:
+                box = QCheckBox(self.tr('Mirror in {0}').format(axis))
+                box.setObjectName(f'transformMirror{axis}')
+                box.toggled.connect(self._update_preview)
+                mirror.addWidget(box)
+                self._mirror.append(box)
+            mirror.addStretch(1)
+            form.addRow(self.tr('Mirror'), mirror)
+            units = QHBoxLayout(); units.addWidget(self._source_unit); units.addWidget(QLabel('→'))
+            units.addWidget(self._target_unit)
+            apply_units = QPushButton(self.tr('Use conversion'))
+            apply_units.clicked.connect(self._use_units)
+            units.addWidget(apply_units)
+            units.addStretch(1)
+            form.addRow(self.tr('Unit shortcut'), units)
+            self._uniform.toggled.connect(self._uniform_toggled)
+            self._factor.valueChanged.connect(self._update_preview)
+            self._factors.valueChanged.connect(self._update_preview)
+            self._uniform_toggled(True)
         else:
-            form.addRow(
-                self.tr('Factor (one value, or X Y Z)') if operation == 'scale'
-                else self.tr('Components (X Y Z)'), self._vector)
-            if operation == 'scale':
-                units = QHBoxLayout(); units.addWidget(self._source_unit); units.addWidget(QLabel('→'))
-                units.addWidget(self._target_unit)
-                apply_units = QPushButton(self.tr('Use conversion'))
-                apply_units.clicked.connect(self._use_units)
-                units.addWidget(apply_units)
-                form.addRow(self.tr('Unit shortcut'), units)
-            else:
-                form.addRow(self.tr('Vector unit'), QLabel(info.display_unit))
+            self._offset = VectorRow(unit=unit, box_width=box)
+            self._offset.setObjectName('transformOffset')
+            form.addRow(self.tr('Move by'), self._offset)
+            self._offset.valueChanged.connect(self._update_preview)
         layout.addLayout(form)
+        # The old one-line boxes, as a way in for scripts and tests.
+        self._vector = _TextField(self._vector_text, self._set_vector_text)
+        self._pivot = _TextField(self._pivot_text, self._set_pivot_text)
+        self._rule = QLabel()
+        self._rule.setObjectName('transformRule')
+        self._rule.setWordWrap(True)
+        self._rule.setProperty('foammeshTone', 'secondary')
+        layout.addWidget(self._rule)
         self._warning = QLabel()
         self._warning.setWordWrap(True)
         layout.addWidget(self._warning)
         self._preview = QLabel()
         self._preview.setWordWrap(True)
         layout.addWidget(self._preview)
+        self._previewTable = _bounds_table(self)
+        self._previewTable.setObjectName('transformPreviewBounds')
+        layout.addWidget(self._previewTable)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(self.tr('Run'))
+        self._run = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self._run.setText(self.tr('Run'))
         buttons.accepted.connect(self._accept_validated)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self._vector.textChanged.connect(self._update_preview)
-        self._pivot.textChanged.connect(self._update_preview)
-        self._angle.valueChanged.connect(self._update_preview)
+        self._building = False
         self._update_preview()
 
-    def request(self) -> MeshTransformRequest:
+    # -- the controls ------------------------------------------------------ #
+
+    def _uniform_toggled(self, uniform: bool) -> None:
+        """The tick changed: carry the factor across, then show the boxes."""
+        if uniform:
+            # One factor: the X box's, so a person sees a number they typed.
+            self._factor.blockSignals(True)
+            self._factor.setValue(self._factors.value()[0])
+            self._factor.blockSignals(False)
+        else:
+            self._factors.blockSignals(True)
+            self._factors.setValue((self._factor.value(),) * 3)
+            self._factors.blockSignals(False)
+        self._show_uniform(uniform)
+
+    def _show_uniform(self, uniform: bool) -> None:
+        for widget in (self._factor, self._factorLabel):
+            if widget is not None:
+                widget.setVisible(uniform)
+        for widget in (self._factors, self._factorsLabel):
+            if widget is not None:
+                widget.setVisible(not uniform)
+        self._update_preview()
+
+    def _pivot_shown(self, shown: bool) -> None:
+        self._pivot_box.setEnabled(shown)
+        self._centre.setEnabled(shown and bool(getattr(self._info, 'bounds', None)))
+
+    def _use_centre(self) -> None:
+        bounds = getattr(self._info, 'bounds', None)
+        if not bounds:
+            return
+        self._pivot_row.setValue(tuple(
+            (float(lo) + float(hi)) / 2.0
+            for lo, hi in zip(bounds.minimum, bounds.maximum)))
+
+    def _scale_vector(self) -> tuple:
+        if self._uniform.isChecked():
+            magnitudes = (self._factor.value(),) * 3
+        else:
+            magnitudes = self._factors.value()
+        return tuple(-value if box.isChecked() else value
+                     for value, box in zip(magnitudes, self._mirror))
+
+    def _set_scale(self, vector) -> None:
+        magnitudes = tuple(abs(float(value)) for value in vector)
+        for value, box in zip(vector, self._mirror):
+            box.blockSignals(True)
+            box.setChecked(float(value) < 0)
+            box.blockSignals(False)
+        uniform = len(set(magnitudes)) == 1
+        self._uniform.blockSignals(True)
+        self._uniform.setChecked(uniform)
+        self._uniform.blockSignals(False)
+        self._factor.blockSignals(True)
+        self._factor.setValue(magnitudes[0])
+        self._factor.blockSignals(False)
+        self._factors.blockSignals(True)
+        self._factors.setValue(magnitudes)
+        self._factors.blockSignals(False)
+        self._show_uniform(uniform)
+
+    # -- the old text way in ----------------------------------------------- #
+
+    def _vector_text(self) -> str:
+        if self._operation == 'scale':
+            # Always X Y Z, as the old box read ("1 1 1").
+            return _render(self._scale_vector())
         if self._operation == 'rotate':
-            axis_text = self._vector.text().strip()
-            axis = axis_text if axis_text.lower() in {'x', 'y', 'z'} else parse_vector(axis_text)
-            pivot = parse_vector(self._pivot.text()) if self._pivot.text().strip() else None
-            request = MeshTransformRequest.rotation(axis, self._angle.value(), pivot)
+            vector = self._axis.value()
+            named = {(1.0, 0.0, 0.0): 'X', (0.0, 1.0, 0.0): 'Y', (0.0, 0.0, 1.0): 'Z'}
+            return named.get(tuple(float(v) for v in vector), _render(vector))
+        return _render(self._offset.value())
+
+    def _set_vector_text(self, text: str) -> None:
+        try:
+            if self._operation == 'scale':
+                vector = parse_scale(text)
+                refusal = transform_refusal('scale', vector)
+                if refusal:
+                    raise ValueError(refusal)
+                self._set_scale(vector)
+            elif self._operation == 'rotate':
+                key = text.strip().lower()
+                axes = {'x': (1.0, 0.0, 0.0), 'y': (0.0, 1.0, 0.0), 'z': (0.0, 0.0, 1.0)}
+                self._axis.setValue(axes[key] if key in axes else parse_vector(text))
+            else:
+                self._offset.setValue(parse_vector(text))
+            self._text_error = ''
+        except ValueError as error:
+            self._text_error = str(error)
+        self._update_preview()
+
+    def _pivot_text(self) -> str:
+        if self._operation != 'rotate' or not self._about_point.isChecked():
+            return ''
+        return _render(self._pivot_row.value())
+
+    def _set_pivot_text(self, text: str) -> None:
+        if self._operation != 'rotate':
+            return
+        try:
+            if text.strip():
+                self._pivot_row.setValue(parse_vector(text))
+                self._about_point.setChecked(True)
+            else:
+                self._about_point.setChecked(False)
+            self._text_error = ''
+        except ValueError as error:
+            self._text_error = str(error)
+        self._update_preview()
+
+    # -- the request ------------------------------------------------------- #
+
+    def request(self) -> MeshTransformRequest:
+        if self._text_error:
+            raise ValueError(self._text_error)
+        if self._operation == 'rotate':
+            if not self._axis.isValid():
+                raise ValueError(self._axis.problem())
+            pivot = (tuple(self._pivot_row.value())
+                     if self._about_point.isChecked() else None)
+            request = MeshTransformRequest.rotation(
+                tuple(self._axis.value()), self._angle.value(), pivot)
             return MeshTransformRequest(
                 request.operation, request.vector, request.angle_degrees,
                 request.pivot, self._transform_fields.isChecked())
         if self._operation == 'scale':
-            return MeshTransformRequest('scale', parse_scale(self._vector.text()))
-        return MeshTransformRequest(self._operation, parse_vector(self._vector.text()))
+            return MeshTransformRequest('scale', self._scale_vector())
+        return MeshTransformRequest(self._operation, tuple(self._offset.value()))
+
+    def problem(self) -> str:
+        """Why Run is grey, or ''."""
+        if self._text_error:
+            if self._text_error in TRANSFORM_REFUSALS:
+                return self.tr(self._text_error)
+            return self.tr('Enter a valid transform: {0}').format(self._text_error)
+        # Dialog review 2026-12-04: the sentences are the local API's too
+        # (core/mesh/transform.py transform_refusal, mesh.transform.*).
+        if self._operation == 'translate':
+            refusal = transform_refusal('translate', self._offset.value())
+        elif self._operation == 'rotate':
+            refusal = transform_refusal('rotate', self._axis.value(),
+                                        self._angle.value())
+            if not refusal and not self._axis.isValid():
+                return self._axis.problem()
+        else:
+            refusal = transform_refusal('scale', self._scale_vector())
+        return self.tr(refusal) if refusal else ''
+
+    def _rule_text(self) -> str:
+        if self._operation == 'scale':
+            return self.tr('Each factor is above 0. Tick Mirror to flip an axis.')
+        if self._operation == 'translate':
+            return self.tr('The distance is in {0}.').format(
+                getattr(self._info, 'display_unit', '') or self.tr('model units'))
+        return self.tr('The angle is from -360 to 360 deg, positive by the '
+                       'right-hand rule about the axis.')
 
     def _use_units(self):
         request = MeshTransformRequest.scale_units(
             self._source_unit.currentText(), self._target_unit.currentText())
-        self._vector.setText(' '.join(format(value, '.12g') for value in request.vector))
+        self._set_scale(request.vector)
+        self._update_preview()
 
     def _update_preview(self, *_args):
+        if getattr(self, '_building', True):
+            return
+        problem = self.problem()
+        self._run.setEnabled(not problem)
+        self._rule.setText(problem or self._rule_text())
+        self._rule.setProperty('foammeshTone', 'error' if problem else 'secondary')
         try:
             request = self.request()
-            preview = request.preview_bounds(self._info.bounds) if self._info.bounds else None
+            bounds = getattr(self._info, 'bounds', None)
+            preview = request.preview_bounds(bounds) if bounds else None
             self._warning.setText(
-                self.tr('Warning: negative scale mirrors the mesh and may reverse orientation.')
+                self.tr('Warning: a negative scale (mirroring) mirrors the mesh '
+                        'and may reverse its orientation.')
                 if request.has_negative_scale else '')
-            self._preview.setText(
-                self.tr('Resulting bounds ({0}): min {1}, max {2}, span {3}').format(
-                    preview.unit, preview.minimum, preview.maximum, preview.span)
-                if preview else self.tr('Bounding-box preview is unavailable for this mesh.'))
+            if preview:
+                self._preview.setText(self.tr(
+                    'Resulting bounds ({0}): min, max and span').format(preview.unit))
+                _fill_bounds(self._previewTable, preview)
+                self._previewTable.setVisible(True)
+            else:
+                self._preview.setText(
+                    self.tr('Bounding-box preview is unavailable for this mesh.'))
+                self._previewTable.setVisible(False)
         except ValueError as error:
             self._preview.setText(self.tr('Enter a valid transform to preview it: {0}').format(error))
+            self._previewTable.setVisible(False)
 
     def _accept_validated(self):
         try:

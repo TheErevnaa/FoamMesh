@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QBoxLayout, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLabel, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QBoxLayout, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFormLayout, QHBoxLayout, QLabel, QScrollArea, QSpinBox, QVBoxLayout,
+    QWidget,
 )
 
 from foammesh.core.gmsh import fields as _gmsh_fields
@@ -33,6 +34,9 @@ from foammesh.db.configurations_schema import (
 )
 from foammesh.view.workflow_controls.field_widgets import (
     NUMBER_FIELD_MAX_WIDTH, add_editor_row)
+from foammesh.view.widgets.limited_inputs import (
+    COORDINATE_SAMPLE, coordinate_box_width)
+from foammesh.view.theming.metrics import GAP, GAP_TIGHT
 
 
 #: ``translation_x`` / ``centre.x`` -- both spellings are in the schema.
@@ -44,6 +48,10 @@ _SCROLL_AFTER_ROWS = 12
 
 #: The most height a docked, scrolling form claims for itself, in pixels.
 _DOCKED_FORM_HEIGHT = 420
+
+#: DP-6633 (dialog review 2026-12-04). The narrowest a component box of a
+#: one-row X, Y, Z vector is drawn, so the three fit a settings column.
+_COMPONENT_MIN_WIDTH = 52
 
 
 #: Plan 30 WP12 (F-43). The size-field branches come from the Gmsh control
@@ -364,8 +372,24 @@ class ChildEditorDialog(QDialog):
 
     def __init__(self, title: str, editors: dict, parent=None,
                  relevance=None, annotations=None, hidden=None,
-                 greyed=None):
+                 greyed=None, twoColumn=False, fieldWidgets=None):
         super().__init__(parent)
+        #: DP-6619/6620/6633/6634 (dialog review 2026-12-04). A panel that
+        #: opts in keeps its labels beside its fields when docked (each label
+        #: goes over its field only when the column is too narrow for both),
+        #: lays a vector's X, Y and Z on one row of equal boxes with the unit
+        #: once, puts a check box's words beside the box, and drops the caps
+        #: title that repeats the panel's own heading.
+        self._twoColumn = bool(twoColumn)
+        #: ``key -> widget`` drawn in place of that editor's own box. The
+        #: panel keeps the widget and the editor in step; the editor stays
+        #: what is read and written (DP-6619).
+        self._fieldWidgets = dict(fieldWidgets or {})
+        #: DP-6620. ``liveGuard()`` returns the sentence that keeps OK grey
+        #: (or ``''``); it is judged again on every change of any field.
+        self.liveGuard = None
+        self._liveProblem = ''
+        self._guardSources: list = []
         self.setWindowTitle(title)
         self.setObjectName('childEditorDialog')
         self.setModal(True)
@@ -386,6 +410,10 @@ class ChildEditorDialog(QDialog):
         self._hiddenByRules: set = set()
         #: DP-922. The x/y/z row of each vector, stacked when docked.
         self._vectorRows: list = []
+        #: DP-6633. The X, Y and Z captions of each vector row.
+        self._vectorCaptions: list = []
+        #: DP-6633. The scroller viewports whose width decides stacking.
+        self._watchedViewports: list = []
 
         outer = QVBoxLayout(self)
         form_host = QWidget(self)
@@ -402,9 +430,25 @@ class ChildEditorDialog(QDialog):
                             self._vector(keys))
             else:
                 editor = editors[keys[0]]
-                # The editor's own label carries the schema's title and its
-                # tooltip; reusing it keeps documentation attached to the field.
-                form.addRow(editor.label, self._scalar(editor))
+                replacement = self._fieldWidgets.get(keys[0])
+                if replacement is not None:
+                    form.addRow(editor.label,
+                                self._replaced(editor, replacement))
+                elif (self._twoColumn
+                        and isinstance(editor.editor, QCheckBox)):
+                    # DP-6619. `Enabled` beside its box, not a label over a
+                    # bare box; the label column stays empty on this row.
+                    editor.editor.setText(
+                        str(getattr(editor, '_name', '')
+                            or editor.label.text()))
+                    editor.editor.setToolTip(editor.label.toolTip())
+                    editor.label.setVisible(False)
+                    form.addRow('', self._scalar(editor))
+                else:
+                    # The editor's own label carries the schema's title and
+                    # its tooltip; reusing it keeps documentation attached to
+                    # the field.
+                    form.addRow(editor.label, self._scalar(editor))
             self._rowKeys.append(frozenset(keys))
             rows += 1
             # C31-11. A note that belongs to one field is placed under that
@@ -466,6 +510,12 @@ class ChildEditorDialog(QDialog):
         self.refusal.setVisible(False)
         outer.addWidget(self.refusal)
         outer.addWidget(self.buttons)
+        for editor in self._editors.values():
+            signal = getattr(editor, 'valueChanged', None)
+            if signal is None:
+                continue
+            signal.connect(self._guardChanged)
+            self._guardSources.append(editor)
 
         # Plan 44 MF26. The sheet look: a caps title, the 78 px label column
         # and the buttons on the right, Cancel then OK.
@@ -483,19 +533,57 @@ class ChildEditorDialog(QDialog):
         """
         note = str(note or '')
         self._lockedNoteText = note
-        ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok is not None:
-            ok.setEnabled(not note)
-            ok.setToolTip(note)
-            ok.setAccessibleDescription(note)
+        self._showOk()
 
     def lockedNote(self) -> str:
         return self._lockedNoteText
+
+    def _showOk(self) -> None:
+        """OK is pressable only with no lock and no live problem."""
+        ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok is None:
+            return
+        note = self._lockedNoteText or self._liveProblem
+        ok.setEnabled(not note)
+        ok.setToolTip(note)
+        ok.setAccessibleDescription(note)
+
+    def _guardChanged(self, *_args) -> None:
+        self.refreshGuard()
+
+    def refreshGuard(self) -> str:
+        """Judge ``liveGuard`` again: grey OK and say the rule, or clear it.
+
+        DP-6620 (dialog review 2026-12-04). A value that cannot be right is
+        refused while it is typed, not after OK: OK stays grey and the rule
+        is said under the fields, in the refusal line.
+        """
+        problem = ''
+        if self.liveGuard is not None:
+            try:
+                problem = str(self.liveGuard() or '')
+            except RuntimeError:
+                problem = ''
+        self._liveProblem = problem
+        if problem:
+            self.refusal.setText(problem)
+            self.refusal.setVisible(True)
+        elif self.refusal.property('foammeshLiveRule'):
+            self.refusal.setText('')
+            self.refusal.setVisible(False)
+        self.refusal.setProperty('foammeshLiveRule', bool(problem))
+        self._showOk()
+        return problem
+
+    def liveProblem(self) -> str:
+        return self._liveProblem
 
     def accept(self) -> None:
         # DP-1190. A locked step's form only closes by Cancel, whatever
         # pressed OK (Enter included).
         if self._lockedNoteText:
+            return
+        if self.refreshGuard():
             return
         if self.acceptGuard is not None:
             problem = str(self.acceptGuard() or '')
@@ -537,7 +625,8 @@ class ChildEditorDialog(QDialog):
 
     def setCompact(self, compact: bool) -> None:
         """DP-922. Stack each vector's components (docked) or line them up."""
-        direction = (QBoxLayout.Direction.TopToBottom if compact
+        direction = (QBoxLayout.Direction.TopToBottom
+                     if compact and not self._twoColumn
                      else QBoxLayout.Direction.LeftToRight)
         for row in self._vectorRows:
             row.setDirection(direction)
@@ -545,10 +634,21 @@ class ChildEditorDialog(QDialog):
         # Add): beside a 78 px label the `Use selected in viewport` button
         # ends past the 205 px the settings column leaves, and OK, in the
         # row below, was cut with it. Docked, each label sits over its field.
+        # DP-6619 (dialog review 2026-12-04): a two-column form keeps each
+        # label beside its field and wraps only a row that does not fit.
         if self._form is not None:
-            self._form.setRowWrapPolicy(
-                QFormLayout.RowWrapPolicy.WrapAllRows if compact
-                else QFormLayout.RowWrapPolicy.DontWrapRows)
+            if compact and self._twoColumn:
+                policy = QFormLayout.RowWrapPolicy.WrapLongRows
+            elif compact:
+                policy = QFormLayout.RowWrapPolicy.WrapAllRows
+            else:
+                policy = QFormLayout.RowWrapPolicy.DontWrapRows
+            self._form.setRowWrapPolicy(policy)
+        # DP-6619/6633. Docked under the panel's own heading, the caps title
+        # said the same words again.
+        title = getattr(self, 'sheetTitle', None)
+        if title is not None and self._twoColumn:
+            title.setVisible(not compact)
         # DP-6125. A long form is in a scroll area whose width was fixed from
         # the form laid out side by side (X, Y, Z in one row, every row
         # shown): 686 px. Docked, that was the width the 205 px column was
@@ -562,14 +662,128 @@ class ChildEditorDialog(QDialog):
             # given no height and settled at about 40 px, one row of a
             # 14-row form (name, scope, mode, segments, law, coefficient ...).
             # The page scrolls; the form must not shrink to a slit inside it.
-            host = area.widget()
-            wanted = (host.sizeHint().height() if host is not None else 0)
-            area.setMinimumHeight(
-                min(max(wanted, 0), _DOCKED_FORM_HEIGHT) if compact else 0)
         self._compact = bool(compact)
+        self._fitVectorRows()
+        self._fitDockedHeight()
+
+    def _fitDockedHeight(self) -> None:
+        """Docked, the scrolling form claims the height of the rows it shows
+        (at most ``_DOCKED_FORM_HEIGHT``); floating, it claims none.
+
+        DP-6620 (second live capture 2026-12-04). The claim was made once,
+        on docking, from the rows shown then; choosing Translation showed
+        its rows afterwards, and the periodic pair editor scrolled 376 px of
+        form inside a 292 px area. It is measured again whenever rows are
+        shown or hidden.
+        """
+        area = getattr(self, '_area', None)
+        if area is None:
+            return
+        host = area.widget()
+        if host is not None and host.layout() is not None:
+            host.layout().activate()
+        wanted = (host.sizeHint().height() if host is not None else 0)
+        width = area.viewport().width()
+        if host is not None and host.hasHeightForWidth() and width > 0:
+            # Third live capture: wrapped rows are taller at the column's
+            # width than in the size hint, and the area still scrolled 23 px.
+            wanted = max(wanted, host.heightForWidth(width))
+        area.setMinimumHeight(
+            min(max(wanted, 0), _DOCKED_FORM_HEIGHT) if self.isCompact()
+            else 0)
 
     def isCompact(self) -> bool:
         return bool(getattr(self, '_compact', False))
+
+    # -- X, Y, Z rows that fit the column (DP-6633/6634, DP-6620) ---------- #
+
+    @staticmethod
+    def _oneRowWidth(row) -> int:
+        """What *row* needs with X, Y and Z side by side, from the minimums
+        of its parts (the direction does not change them, so stacking cannot
+        talk itself back out of stacking)."""
+        widths = []
+        for index in range(row.count()):
+            item = row.itemAt(index)
+            if item is not None and not item.isEmpty():
+                widths.append(item.minimumSize().width())
+        margins = row.contentsMargins()
+        return (sum(widths) + max(0, row.spacing()) * max(0, len(widths) - 1)
+                + margins.left() + margins.right())
+
+    def _offeredWidth(self) -> int:
+        """The form's width less whatever an enclosing scroller cuts off."""
+        offered = self._form.parentWidget().width()
+        watched = self._watchedViewports
+        ancestor = self._form.parentWidget().parent()
+        while isinstance(ancestor, QWidget):
+            if (isinstance(ancestor, QScrollArea)
+                    and ancestor.widget() is not None):
+                viewport = ancestor.viewport()
+                if viewport not in watched:
+                    viewport.installEventFilter(self)
+                    watched.append(viewport)
+                offered -= max(0, ancestor.widget().width() - viewport.width())
+            ancestor = ancestor.parent()
+        margins = self._form.contentsMargins()
+        return offered - margins.left() - margins.right()
+
+    def _fitVectorRows(self, *_args) -> None:
+        """Docked, a two-column form keeps X, Y and Z on one row while the
+        column has room for three coordinate-wide boxes, and stacks them
+        when it has not, so no box is ever cut at the column's edge."""
+        if not (self._twoColumn and self._vectorRows
+                and self._form is not None):
+            return
+        if not self.isCompact():
+            for row in self._vectorRows:
+                row.setDirection(QBoxLayout.Direction.LeftToRight)
+            return
+        if (self._form.parentWidget() is None
+                or not self._form.parentWidget().isVisible()):
+            return
+        offered = self._offeredWidth()
+        if offered <= 0:
+            return
+        for row, captions in zip(self._vectorRows, self._vectorCaptions):
+            # Judged with each caption at its own width; stacked, the
+            # captions take one width, measured in the polished font, so the
+            # X, Y and Z boxes start in one line.
+            widened = sum(max(0, caption.minimumWidth()
+                              - caption.minimumSizeHint().width())
+                          for caption in captions)
+            stacked = self._oneRowWidth(row) - widened > offered
+            direction = (QBoxLayout.Direction.TopToBottom if stacked
+                         else QBoxLayout.Direction.LeftToRight)
+            if row.direction() != direction:
+                row.setDirection(direction)
+            width = (max((caption.sizeHint().width()
+                          for caption in captions), default=0)
+                     if stacked else 0)
+            for caption in captions:
+                if caption.minimumWidth() != width:
+                    caption.setMinimumWidth(width)
+        # DP-6620. Stacked or unstacked, the form's height moved.
+        self._fitDockedHeight()
+
+    def vectorRowsStacked(self) -> list:
+        """True per X, Y, Z row that is stacked (for the tests and harness)."""
+        return [row.direction() == QBoxLayout.Direction.TopToBottom
+                for row in self._vectorRows]
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        super().resizeEvent(event)
+        self._fitVectorRows()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        super().showEvent(event)
+        self._fitVectorRows()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 (Qt name)
+        if (event.type() in (QEvent.Type.Resize, QEvent.Type.Show)
+                and watched in getattr(self, '_watchedViewports', ())):
+            self._fitVectorRows()
+        return super().eventFilter(watched, event)
 
     # -- show only the fields the chosen kind actually has ------------------ #
 
@@ -615,6 +829,19 @@ class ChildEditorDialog(QDialog):
             except (RuntimeError, TypeError):
                 pass
         self._relevanceSources = []
+        for source in self._guardSources:
+            try:
+                source.valueChanged.disconnect(self._guardChanged)
+            except (RuntimeError, TypeError):
+                pass
+        self._guardSources = []
+        self.liveGuard = None
+        for widget in self._fieldWidgets.values():
+            try:
+                widget.setParent(owner)
+                widget.hide()
+            except RuntimeError:
+                continue
         for editor in list(self._editors.values()):
             # DP-2874: the reset arrow and the `*` are the editor's too.
             for widget in (editor.label, editor.editor, editor.unit_label,
@@ -679,6 +906,7 @@ class ChildEditorDialog(QDialog):
             self._form.setRowVisible(row, visible)
         self._applyGreying()
         self.adjustSize()
+        self._fitDockedHeight()   # DP-6620
 
     def _applyGreying(self) -> None:
         """Grey the rows a greying rule says are not read (values kept)."""
@@ -710,12 +938,36 @@ class ChildEditorDialog(QDialog):
         add_editor_row(row, editor)           # DP-2873: compact numbers
         return host
 
+    def _replaced(self, editor, widget) -> QWidget:
+        """*widget* in place of *editor*'s box, with its reset arrow and *."""
+        host = QWidget(self)
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        widget.setParent(host)
+        widget.setVisible(True)
+        row.addWidget(widget, 1)
+        marks = QHBoxLayout()
+        marks.setContentsMargins(0, 0, 0, 0)
+        marks.setSpacing(0)
+        for mark in (getattr(editor, 'reset_button', None),
+                     getattr(editor, 'badge_label', None)):
+            if mark is not None:
+                marks.addWidget(mark)
+        row.addLayout(marks)
+        editor.label.setBuddy(widget)
+        return host
+
     def _vector(self, keys) -> QWidget:
         host = QWidget(self)
         row = QHBoxLayout(host)
         row.setContentsMargins(0, 0, 0, 0)
+        if self._twoColumn:
+            # DP-6633. Coordinate-wide boxes: the gaps are the app's own,
+            # so three boxes and the unit fit the settings column.
+            row.setSpacing(GAP)
         unit = ''
         pair = None
+        captions = []
         for key in keys:
             editor = self._editors[key]
             axis = _COMPONENT.match(str(key)).group('axis')
@@ -724,8 +976,11 @@ class ChildEditorDialog(QDialog):
             pair = QWidget(host)
             pairRow = QHBoxLayout(pair)
             pairRow.setContentsMargins(0, 0, 0, 0)
+            if self._twoColumn:
+                pairRow.setSpacing(GAP_TIGHT)
             caption = QLabel(axis.upper(), pair)
             caption.setBuddy(editor.editor)
+            captions.append(caption)
             # The component label is the only thing naming this box, so it is
             # what a screen reader must read out with the quantity.
             editor.editor.setAccessibleName(
@@ -736,12 +991,31 @@ class ChildEditorDialog(QDialog):
             # DP-2873. Each component box is a compact number too.
             if isinstance(editor.editor, (QSpinBox, QDoubleSpinBox)):
                 editor.editor.setMaximumWidth(NUMBER_FIELD_MAX_WIDTH)
+                if self._twoColumn:
+                    # DP-6633. Three equal boxes, each wide enough for a
+                    # coordinate (sign + 8 figures): 52-58 px boxes cut
+                    # 0.2319 to "0.231" and -0.001406 to "-0.00" (live
+                    # capture 2026-12-04). A column too narrow for three
+                    # such boxes stacks them (`_fitVectorRows`).
+                    editor.editor.setMinimumWidth(max(
+                        _COMPONENT_MIN_WIDTH,
+                        coordinate_box_width(editor.editor)))
+                    # DP-6620/6634. At rest it shows no more than that
+                    # sample holds: a longer value is rounded, not cut.
+                    editor.editor.restSample = COORDINATE_SAMPLE
             pairRow.addWidget(editor.editor, 1)
-            row.addWidget(pair, 0)
+            row.addWidget(pair, 1 if self._twoColumn else 0)
             unit = unit or (editor.descriptor.unit or '')
         if unit and pair is not None:
             # DP-6111. The editor's own unit label, which reads the project
             # display unit (mm) and follows it, not the stored metres.
-            pair.layout().addWidget(editor.unit_label)
+            # DP-6633: on a one-row vector the unit closes the row, once,
+            # after Z -- not inside Z's pair, which a stacked form drew as
+            # a Z box out of line with X and Y.
+            if self._twoColumn:
+                row.addWidget(editor.unit_label)
+            else:
+                pair.layout().addWidget(editor.unit_label)
         self._vectorRows.append(row)
+        self._vectorCaptions.append(captions)
         return host

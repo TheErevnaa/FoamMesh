@@ -70,6 +70,42 @@ def import_split_angle(angle) -> int:
     return int(round(min(180.0, 2.0 * normalise(angle))))
 
 
+#: DP-6596. The whole degrees the import dialog's split box takes: 0 would
+#: cut at every facet edge and 180 at none.
+IMPORT_SPLIT_BOX = (1, 179)
+
+#: What the import dialog says under the box when the derived angle is
+#: outside it (``ImportDialog._angleNote``).
+IMPORT_SPLIT_NOTE = ('The project feature angle gives {0} deg; the split '
+                     'takes {1} to {2} deg, so it starts at {3} deg.')
+
+
+def import_split_start(degrees) -> tuple[int, int, str]:
+    """``(derived, starts at, note)`` for a derived split angle *degrees*.
+
+    Dialog review API parity: the import dialog starts its box here and says
+    the note when the value had to be moved into 1-179; a client reads the
+    same numbers and sentence from ``geometry.import.split_angle`` and the
+    ``geometry.import`` reply.
+    """
+    low, high = IMPORT_SPLIT_BOX
+    degrees = int(round(float(degrees)))
+    shown = min(max(degrees, low), high)
+    note = (IMPORT_SPLIT_NOTE.format(degrees, low, high, shown)
+            if shown != degrees else '')
+    return degrees, shown, note
+
+
+def import_split_reading(angle) -> dict:
+    """The import's split angle as the dialog shows it, for project angle
+    *angle* (``mesh/featureAngle``)."""
+    derived, shown, note = import_split_start(import_split_angle(angle))
+    low, high = IMPORT_SPLIT_BOX
+    return {'project_feature_angle': normalise(angle), 'derived': derived,
+            'split_angle': shown, 'range': [low, high],
+            'clamped': shown != derived, 'note': note}
+
+
 #: Plan 40 U1. Degrees the layers' feature angle sits above 2 A.
 LAYER_OFFSET = 40.0
 

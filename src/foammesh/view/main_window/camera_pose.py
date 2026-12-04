@@ -9,6 +9,9 @@ nothing here is engine-specific.
 """
 from __future__ import annotations
 
+import dataclasses
+import math
+
 from PySide6.QtWidgets import (QDialog, QGridLayout, QHBoxLayout,
                                QLabel, QPushButton, QVBoxLayout)
 
@@ -20,6 +23,22 @@ from foammesh.view.workflow_controls.length_box import ModelLengthBox
 FIELDS = (('rx', 'Rotation X'), ('ry', 'Rotation Y'), ('rz', 'Rotation Z'),
           ('tx', 'Translation X'), ('ty', 'Translation Y'),
           ('tz', 'Translation Z'), ('scale', 'Scale'))
+
+#: DP-6601: a rotation is an angle, so its box runs from -180 to 180 degrees.
+ROTATION_LIMIT = 180.0
+
+
+def wrap_degrees(value: float) -> float:
+    """*value* folded into -180..180 degrees (the same direction)."""
+    value = float(value)
+    if not math.isfinite(value):
+        return 0.0
+    if -ROTATION_LIMIT <= value <= ROTATION_LIMIT:
+        return value
+    folded = math.fmod(value + ROTATION_LIMIT, 360.0)
+    if folded < 0:
+        folded += 360.0
+    return folded - ROTATION_LIMIT
 
 
 class CameraPoseDialog(QDialog):
@@ -42,8 +61,12 @@ class CameraPoseDialog(QDialog):
             else:
                 spin = CompactDoubleSpinBox(self)
                 spin.setDecimals(4)
-                spin.setRange(0.0001 if name == 'scale' else -1e9,
-                              1e6 if name == 'scale' else 1e9)
+                if name == 'scale':
+                    spin.setRange(0.0001, 1e6)
+                else:
+                    spin.setRange(-ROTATION_LIMIT, ROTATION_LIMIT)
+                    spin.setToolTip(self.tr(
+                        'An angle from -180 to 180 degrees'))
                 spin.setSingleStep(1.0 if name.startswith('r') else 0.1)
                 spin.setValue(1.0 if name == 'scale' else 0.0)
             spin.setObjectName('cameraPose_' + name)
@@ -64,8 +87,13 @@ class CameraPoseDialog(QDialog):
         read = QPushButton(self.tr('Read from view'), self)
         read.setObjectName('cameraPoseRead')
         read.clicked.connect(lambda _c=False: self.readPose())
+        close = QPushButton(self.tr('Close'), self)
+        close.setObjectName('cameraPoseClose')
+        close.clicked.connect(lambda _c=False: self.close())
         row.addWidget(apply_)
         row.addWidget(read)
+        row.addStretch(1)
+        row.addWidget(close)
         layout.addLayout(row)
         self._status = QLabel('', self)
         self._status.setObjectName('cameraPoseStatus')
@@ -145,12 +173,16 @@ class CameraPoseDialog(QDialog):
         pose = sd.pose_from_vectors(camera.GetPosition(), camera.GetFocalPoint(),
                                     camera.GetViewUp(), self.rotationCentre(),
                                     size * 2.5)
+        pose = dataclasses.replace(pose, rx=wrap_degrees(pose.rx),
+                                   ry=wrap_degrees(pose.ry),
+                                   rz=wrap_degrees(pose.rz))
         for name, spin in self._pose.items():
             spin.blockSignals(True)
+            value = getattr(pose, name)
             if isinstance(spin, ModelLengthBox):
-                spin.setModelValue(getattr(pose, name))
+                spin.setModelValue(value)
             else:
-                spin.setValue(getattr(pose, name))
+                spin.setValue(value)
             spin.blockSignals(False)
         self._say('')
         return pose

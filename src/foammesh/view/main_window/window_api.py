@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from foammesh.view.main_window.window_controls_api import (
     WindowControlsMixin)
+from foammesh.view.main_window.window_review_api import WindowReviewMixin
 
 ATTRIBUTE = 'pa5_window'
 
@@ -28,7 +29,7 @@ def _visible_first(widgets):
     return widgets[0] if widgets else None
 
 
-class WindowApi(WindowControlsMixin):
+class WindowApi(WindowControlsMixin, WindowReviewMixin):
     """The window, as the local API drives it."""
 
     def __init__(self, window):
@@ -391,8 +392,12 @@ class WindowApi(WindowControlsMixin):
             done = panel.redoPlacement()
         elif action == 'merge':
             done = panel.mergeSelected()
+        elif action == 'section':
+            # Dialog review 2026-12-04: Section through the seed.
+            done = panel.pressSection(values.get('on'))
         elif action is not None:
-            raise ValueError('action is move, nudge, undo, redo or merge')
+            raise ValueError(
+                'action is move, nudge, undo, redo, merge or section')
         state = panel.placementState()
         if done is not None:
             state['done'] = bool(done)

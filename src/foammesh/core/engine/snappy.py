@@ -112,6 +112,7 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
                         'exist for the prepared geometry.'),
         WorkflowTask(
             'snappy.base_grid', 'Base grid', 20,
+            description='Build the background block of hexahedral cells that encloses the geometry; its cell size is the coarsest size in the mesh.',
             depends_on=('snappy.domain_regions',), engine_stage='blockMesh',
             capabilities=(CapabilityRequirement('blockMesh'),),
             fields=_fields(
@@ -171,6 +172,7 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
             artifacts=(_FEATURE_EDGES,), run_gated=True),
         WorkflowTask(
             'snappy.castellation', 'Castellation', 40,
+            description='Refine the background cells near the surfaces and features, then keep only the cells in the fluid region.',
             depends_on=('snappy.surface_features',), engine_stage='castellation',
             capabilities=(CapabilityRequirement('snappyHexMesh'),),
             fields=_fields(
@@ -204,6 +206,7 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
             artifacts=(_POLY_MESH,), run_gated=True),
         WorkflowTask(
             'snappy.snap', 'Snap', 50,
+            description='Move the stepped cell faces onto the geometry so the mesh boundary follows the surfaces and feature edges.',
             depends_on=('snappy.castellation',), engine_stage='snap',
             capabilities=(CapabilityRequirement('snappyHexMesh'),),
             fields=_fields(
@@ -228,6 +231,7 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
             # DP-1311 (user, 2026-10-20, option A): one step name on both
             # engines; Gmsh's is `Layers` (GN18). The task id is unchanged.
             'snappy.layers', 'Layers', 60,
+            description='Add thin cell layers along the walls to resolve the boundary layer; this step is optional.',
             cardinality=TaskCardinality.OPTIONAL,
             depends_on=('snappy.fidelity_snap',), engine_stage='layers',
             capabilities=(CapabilityRequirement('snappyHexMesh'),),
@@ -264,6 +268,7 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
         # three mutating stages earlier. Only a checkMesh run advances it now.
         WorkflowTask(
             'snappy.qa', 'Quality', 70,
+            description='Check the finished mesh with checkMesh against the quality limits set here.',
             depends_on=('snappy.layers',), engine_stage='checkMesh',
             capabilities=(CapabilityRequirement('checkMesh'),),
             # The thresholds do double duty: snappy undoes a phase that breaks

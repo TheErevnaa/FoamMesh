@@ -55,8 +55,50 @@ def relation_fields(values: dict) -> dict:
     return fields
 
 
+def _number(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_zero(values: dict, base: str) -> bool:
+    return all(abs(_number(values.get(f'{base}.{axis}'))) < 1e-12
+               for axis in 'xyz')
+
+
 class GmshPeriodicPairPanel(ChildControlPanel):
     """``gmsh.periodic_pairs.controls``, with the pair measured on OK."""
+
+    #: DP-6620 (dialog review 2026-12-04): labels beside fields, Translation
+    #: X, Y and Z on one row, no chips repeating the two faces.
+    TWO_COLUMN_EDITOR = True
+    SCOPE_ECHO = False
+
+    def editor_dialog(self):
+        dialog = super().editor_dialog()
+        dialog.liveGuard = self.transformProblem
+        return dialog
+
+    def transformProblem(self, values: dict | None = None) -> str:
+        """The rule that keeps OK grey while the transform cannot be right.
+
+        DP-6620. A translation of 0, 0, 0 pairs a surface with itself, a
+        rotation about a 0, 0, 0 axis has no axis, and a 0 degree rotation
+        maps nothing anywhere. An affine pair is measured by nobody here.
+        """
+        values = self.child_values() if values is None else values
+        transform = str(getattr(values.get('transform'), 'value',
+                                values.get('transform')) or '')
+        if transform == 'translation' and _is_zero(values, 'translation'):
+            return self.tr('The translation cannot be 0, 0, 0: that pairs '
+                           'a surface with itself.')
+        if transform == 'rotation':
+            if _is_zero(values, 'rotation_axis'):
+                return self.tr('The rotation axis cannot be 0, 0, 0.')
+            if abs(_number(values.get('rotation_angle_degrees'))) < 1e-12:
+                return self.tr('The rotation angle cannot be 0 degrees.')
+        return ''
 
     def fresh_value(self, key: str, descriptor):
         """A new pair starts with two different surfaces.

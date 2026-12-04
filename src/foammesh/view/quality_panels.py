@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
-    QGroupBox, QLabel, QListWidget, QListWidgetItem, QVBoxLayout,
+    QGroupBox, QLabel, QListView, QListWidget, QListWidgetItem, QVBoxLayout,
 )
 
 from foammesh.core.quality.policy import TIER_REPORT
@@ -86,6 +86,37 @@ class _CheckMeshGroup(FieldGroupPage):
             note.refresh()
 
 
+class _ListFitter(QObject):
+    """DP-6606. Keeps a wrapping list as tall as its rows (up to *most*
+    pixels, then it scrolls), and refits when its width changes."""
+
+    def __init__(self, view, parent=None, *, most: int = 320):
+        super().__init__(parent)
+        self._view = view
+        self._most = most
+        view.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self._view and event.type() in (
+                QEvent.Type.Resize, QEvent.Type.Show):
+            self.fit()
+        return False
+
+    def fit(self) -> int:
+        view = self._view
+        view.doItemsLayout()
+        height = 0
+        for row in range(view.count()):
+            rect = view.visualItemRect(view.item(row))
+            height += max(rect.height(), view.sizeHintForRow(row))
+        frame = 2 * view.frameWidth()
+        wanted = max(height + frame + 2, view.fontMetrics().height() + frame)
+        wanted = min(wanted, self._most)
+        if view.height() != wanted or view.minimumHeight() != wanted:
+            view.setFixedHeight(wanted)
+        return wanted
+
+
 class CheckHighlightsPanel(QGroupBox):
     """The sets and surfaces the last checkMesh wrote, one toggle each.
 
@@ -128,6 +159,15 @@ class CheckHighlightsPanel(QGroupBox):
         self._list.setObjectName('checkHighlightsList')
         self._list.setAccessibleName('Check outputs to draw')
         self._list.itemChanged.connect(self._onItemChanged)
+        # DP-6606. Each output wraps to the panel's width under its name, no
+        # side scroll bar, and the list is as tall as its rows.
+        self._list.setWordWrap(True)
+        self._list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self._list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list.setResizeMode(QListView.ResizeMode.Adjust)
+        self._list.setUniformItemSizes(False)
+        self._fitter = _ListFitter(self._list, self)
         inner.addWidget(self._list)
         self.refresh()
 
@@ -176,6 +216,7 @@ class CheckHighlightsPanel(QGroupBox):
         finally:
             self._filling = False
         self._list.setVisible(bool(rows))
+        self._fitter.fit()
         self._note.setText(self._summary(manifest, rows))
         # DP-1104. Before any check the box held one standing sentence on
         # the default screen; it waits for something to show instead.

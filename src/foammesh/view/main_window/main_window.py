@@ -79,6 +79,8 @@ from foammesh.view.widgets.justification_dialog import JustificationDialog
 from foammesh.view.widgets.mesh_import_dialog import MeshImportDialog
 from foammesh.view.menu.help.about_dialog import AboutDialog
 from foammesh.view.menu.help.license_dialog import LicenseDialog
+from foammesh.view.menu.help.step_help_dialog import StepHelpDialog
+from foammesh.view.menu.help.step_help_texts import setup_help
 from foammesh.support import lifecycle
 from .crash_notice import CrashNoticeBanner, CrashReportDialog
 from foammesh.view.menu.settings.preferences_dialog import PreferencesDialog
@@ -349,6 +351,10 @@ class MainWindow(QMainWindow):
                 view=self._ui.renderingView, tool=self._renderingTool,
                 display=self._displayControl, ui=self._ui)
             setRenderer(self._presentationRenderer)
+        # Dialog review 2026-12-04. The window's questions that stand with no
+        # case open (the project-open error) answer over the local API too.
+        from foammesh.view.main_window import window_review_api
+        window_review_api.register_application(self)
         self._constructionTurn()
         self._outputTabs = OutputTabRegistry(self._ui.regionCTabHost)
         # Plan 26 WP3: the mesh viewport is no longer one of these tabs. It is
@@ -644,6 +650,14 @@ class MainWindow(QMainWindow):
         runDetailsLayout.addWidget(self._runDetailsEmpty)
         runDetailsLayout.addWidget(self._runStatusStrip)
         runDetailsLayout.addStretch(1)
+        # DP-6598. The view opened 315 x 582 px: the Last run tab held one
+        # sentence in a tall empty box and every History line wrapped two or
+        # three times. It opens about 560 px wide, and its height follows the
+        # tab in front (Last run is as tall as what it says).
+        self._runDetailsView.setMinimumWidth(MainWindow.RUN_DETAILS_WIDTH)
+        self._runHistoryText.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._runDetailsTabs.currentChanged.connect(
+            lambda _index: MainWindow.fitRunDetails(self))
 
         # C3. `availableVirtualGeometry()` is the union of every attached
         # monitor, so a window opening on a 1080 px screen was clamped against
@@ -2881,9 +2895,75 @@ class MainWindow(QMainWindow):
         if history is not None:
             history.setPlainText(self._historyText())
         self._refreshHistoryPanel()
+        MainWindow.fitRunDetails(self)
         view.show()
         view.raise_()
         view.activateWindow()
+
+    #: DP-6598. The run details view opens this wide, so log lines fit.
+    RUN_DETAILS_WIDTH = 560
+
+    def fitRunDetails(self) -> None:
+        """DP-6598. Size the run details view to the tab in front.
+
+        A ``QTabWidget`` is as tall as its tallest page, so the one-sentence
+        Last run tab stood as tall as History. The pages not in front ignore
+        their size, and the view takes the height of the one that is.
+        """
+        tabs = getattr(self, '_runDetailsTabs', None)
+        view = getattr(self, '_runDetailsView', None)
+        if tabs is None or view is None:
+            return
+        current = tabs.currentWidget()
+        for index in range(tabs.count()):
+            page = tabs.widget(index)
+            policy = (QSizePolicy.Policy.Preferred if page is current
+                      else QSizePolicy.Policy.Ignored)
+            page.setSizePolicy(policy, policy)
+            # DP-6598 (third live capture 2026-12-04). On Windows, Qt holds
+            # a window to its layout's height-for-width whatever it is
+            # resized to, and the tab stack takes that from every page,
+            # hidden ones too, policy or not: History's wrapped hint kept
+            # Last run 519 px tall. A page not in front gives up its word
+            # wrap, so only the page in front has a height for a width.
+            for label in page.findChildren(QLabel):
+                if page is current:
+                    if label.property('runDetailsWrap'):
+                        label.setProperty('runDetailsWrap', None)
+                        label.setWordWrap(True)
+                elif label.wordWrap():
+                    label.setProperty('runDetailsWrap', True)
+                    label.setWordWrap(False)
+            # The page's layout keeps the height-for-width it worked out
+            # with the wrap on until it is told the labels changed.
+            if page.layout() is not None:
+                page.layout().invalidate()
+        if current is None:
+            return
+        # DP-6598 (live capture 2026-12-04). Opened on History and then
+        # switched to Last run, the view stayed 550 px tall: the window's
+        # minimum height was still History's, set the last time the layout
+        # ran, so the resize below was clamped to it. The layout is run now,
+        # with the new policies, before the view is resized.
+        for index in range(tabs.count()):
+            tabs.widget(index).updateGeometry()
+        tabs.updateGeometry()
+        layout = view.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        # QTabWidget's own size hint is its tallest page whatever the
+        # policies say, so the height is added up from the page in front.
+        page = current.sizeHint().expandedTo(current.minimumSizeHint())
+        bar = tabs.tabBar().sizeHint().height()
+        frame = 2 * tabs.style().pixelMetric(
+            tabs.style().PixelMetric.PM_DefaultFrameWidth) + 4
+        layout = view.layout()
+        margins = layout.contentsMargins() if layout is not None else None
+        outer = 0 if margins is None else margins.top() + margins.bottom()
+        height = page.height() + bar + frame + outer
+        width = max(MainWindow.RUN_DETAILS_WIDTH, view.minimumWidth())
+        view.resize(width, max(height, view.minimumHeight()))
 
     def showRunStarted(self, message: str, *, allocation=None) -> None:
         """A run is under way, and this is where its Cancel lives (F-09).
@@ -5002,6 +5082,8 @@ class MainWindow(QMainWindow):
                            'hold_while_opening', None)
             if hold is not None:
                 self._releaseStartupOpen = hold()
+            # DP-6590: an open that fails says "the last case".
+            self._startupCasePath = str(initial_case)
             opening = self._openProject(str(initial_case))
             release = self.__dict__.get('_releaseStartupOpen')
             if release is not None and hasattr(opening, 'add_done_callback'):
@@ -6581,7 +6663,13 @@ class MainWindow(QMainWindow):
         submit(app.facadeClient, 'history.redo', {}, then=redone)
 
     def _historyText(self) -> str:
-        """The case's state and artifact history, one line per entry (DP-753)."""
+        """The case's state and artifact history, one line per entry (DP-753).
+
+        DP-6598. Each entry was "2026-12-02 19:32:30  Artifact
+        workflow.run_pipeline  [done; recovery: none]" and wrapped over two
+        or three lines. It is now one line in plain words, in local time:
+        "2 Dec 2026 19:32  Meshing run finished".
+        """
         if app.project is None:
             return self.tr('Open a case to see its history.')
         result = query(app.facadeClient, 'history.query', {'limit': 50})
@@ -6590,22 +6678,59 @@ class MainWindow(QMainWindow):
         history.sort(key=lambda item: item.get('timestamp', ''))
         lines = []
         for item in history[-50:]:
-            timestamp = item.get('timestamp', '').replace('T', ' ')[:19]
-            if item.get('kind') == 'artifact':
-                recovery = item.get('recovery_status') or 'none'
-                fingerprint = ''
-                if item.get('before_fingerprint') or item.get('after_fingerprint'):
-                    fingerprint = '  {0} → {1}'.format(
-                        (item.get('before_fingerprint') or 'none')[:10],
-                        (item.get('after_fingerprint') or 'none')[:10])
-                lines.append('{0}  Artifact  {1}  [{2}; recovery: {3}]{4}'.format(
-                    timestamp, item.get('operation', ''), item.get('status', ''),
-                    recovery, fingerprint))
-            else:
-                lines.append('{0}  State  {1}  [{2}]'.format(
-                    timestamp, item.get('action', ''), item.get('status', '')))
+            lines.append(MainWindow.historyLine(self, item))
         return ('\n'.join(lines)
-                or self.tr('No state or artifact transactions have been recorded.'))
+                or self.tr('Nothing has been recorded in this case yet: no '
+                           'settings changes, runs or exports.'))
+
+    #: DP-6598. What a recorded status reads as, after the entry's name.
+    _HISTORY_STATUS = {
+        'done': 'finished', 'accepted': 'finished', 'applied': 'finished',
+        'committed': '', 'succeeded': 'finished', 'success': 'finished',
+        'published': 'finished', 'ok': 'finished',
+        'failed': 'failed', 'error': 'failed', 'refused': 'refused',
+        'cancelled': 'stopped', 'canceled': 'stopped', 'stopped': 'stopped',
+        'rolled_back': 'undone', 'reverted': 'undone',
+        'running': 'started', 'pending': 'started', 'started': 'started'}
+    #: DP-6598. Operations whose words are not their spelled-out id.
+    _HISTORY_NAMES = {
+        'mesh.check': 'Mesh check', 'workflow.run_pipeline': 'Meshing run',
+        'mesh.restore': 'Mesh restore', 'mesh.publish': 'Mesh publish',
+        'mesh.info': 'Mesh information', 'case.save': 'Save',
+        # Live capture 2026-12-04: these read "Workflow run stage finished"
+        # and "Workflow generate dictionaries finished".
+        'workflow.run_stage': 'Mesh stage run',
+        'workflow.generate_dictionaries': 'Case file update',
+        'edit': 'Settings changed', 'undo': 'Undo', 'redo': 'Redo'}
+
+    def historyLine(self, item: dict) -> str:
+        """DP-6598. One history entry as one line of plain words."""
+        from foammesh.core.naming import humanise_option
+        from foammesh.view.widgets.limited_inputs import tidy_time
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        stamp = tidy_time(item.get('timestamp') or '')
+        if item.get('kind') == 'artifact':
+            operation = str(item.get('operation') or '')
+        else:
+            operation = str(item.get('action') or '')
+        name = MainWindow._HISTORY_NAMES.get(operation)
+        if name is None and operation.startswith('export:'):
+            name = tr('{0} export').format(
+                humanise_option(operation.split(':', 1)[1]))
+        if name is None and operation.startswith('workflow.pipeline.'):
+            name = tr('{0} stage').format(MainWindow.recoveryStepName(operation))
+        if name is None:
+            from foammesh.core.facade.stage_history import GEOMETRY_STEPS
+            spelled = ' '.join(operation.replace('.', ' ').replace(':', ' ')
+                               .replace('_', ' ').split())
+            name = (GEOMETRY_STEPS.get(operation)
+                    or (humanise_option(spelled) if spelled else '')
+                    or tr('Recorded change'))
+        status = str(item.get('status') or '').lower()
+        word = MainWindow._HISTORY_STATUS.get(
+            status, humanise_option(status).lower() if status else '')
+        sentence = name if not word else '{0} {1}'.format(name, tr(word))
+        return '{0}  {1}'.format(stamp, sentence).strip()
 
     @qasync.asyncSlot()
     async def showMeshInfo(self):
@@ -7069,6 +7194,95 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(summary, 10000)
         self._updateMenuStates()
 
+    #: DP-6630. Operations that run one mesh stage. Their recovery point
+    #: keeps the mesh the stage started from (``source.stage``), so the step
+    #: that ran is the one after it.
+    _STAGE_RUN_OPERATIONS = frozenset(('workflow.run_stage',))
+
+    @staticmethod
+    def recoveryStepName(operation, source=None) -> str:
+        """DP-6630. A recovery point's operation as the workflow names it.
+
+        ``workflow.pipeline.layers`` is the Layers step. ``workflow.run_stage``
+        is named from the stage snapshot the point keeps (*source*): a point
+        that keeps the Snap mesh was taken before the Layers step ran. A
+        geometry operation has its history label; anything else is spelled
+        in words.
+        """
+        from foammesh.core.facade.stage_history import GEOMETRY_STEPS, STAGE_NAMES
+        from foammesh.core.naming import humanise_option
+        text = str(operation or '').strip()
+        if not text:
+            return ''
+        if text in GEOMETRY_STEPS:
+            return GEOMETRY_STEPS[text]
+        if text in MainWindow._STAGE_RUN_OPERATIONS:
+            ran = MainWindow.stageAfter(
+                (source or {}).get('stage') if isinstance(source, dict) else None)
+            return STAGE_NAMES.get(ran, '') if ran else ''
+        node = text.rsplit('.', 1)[-1]
+        if node in STAGE_NAMES:
+            return STAGE_NAMES[node]
+        return humanise_option(node.replace('_', ' ')) or text
+
+    @staticmethod
+    def stageAfter(stage) -> str:
+        """DP-6630. The mesh stage that reads *stage*'s mesh, or ''."""
+        from foammesh.core.jobs.stage_snapshots import PREDECESSOR, STAGE_ORDER
+        stage = str(stage or '')
+        if stage not in STAGE_ORDER:
+            return ''
+        # The staged order (Castellation after the base grid, not the
+        # all-in-one snappyHexMesh run, which keeps no stage of its own).
+        following = [name for name in STAGE_ORDER
+                     if PREDECESSOR.get(name) == stage]
+        return following[0] if following else ''
+
+    @staticmethod
+    def recoveryIsStep(operation, source=None) -> bool:
+        """True when the point's step is a workflow step ("the Layers step")."""
+        text = str(operation or '')
+        return bool(MainWindow.recoveryStepName(text, source)) and (
+            text.startswith('workflow.pipeline.')
+            or text in MainWindow._STAGE_RUN_OPERATIONS)
+
+    def restoreQuestionText(self, payload) -> str:
+        """DP-6630. The restore question in plain words, in local time."""
+        from foammesh.view.widgets.limited_inputs import tidy_time
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        operation, source = payload.get('operation'), payload.get('source')
+        step = MainWindow.recoveryStepName(operation, source)
+        stamp = tidy_time(payload.get('created_at') or '')
+        day, _, clock = stamp.rpartition(' ')
+        when = ''
+        if day and ':' in clock:
+            when = tr(', on {0} at {1}').format(day, clock)
+        if step and MainWindow.recoveryIsStep(operation, source):
+            first = tr('Replace the current mesh with the copy saved before '
+                       'the {0} step ran{1}?').format(step, when)
+        elif step:
+            first = tr('Replace the current mesh with the copy saved before '
+                       '{0} ran{1}?').format(step, when)
+        elif str(operation or '') in MainWindow._STAGE_RUN_OPERATIONS:
+            first = tr('Replace the current mesh with the copy saved before '
+                       'the last mesh step ran{0}?').format(when)
+        else:
+            first = tr('Replace the current mesh with the copy saved before '
+                       'the last step ran{0}?').format(when)
+        return first + ' ' + tr('This is not Undo, and the mesh check will '
+                                'need to run again.')
+
+    def restoredText(self, payload) -> str:
+        """DP-6630. The status line after a restore, in the same words."""
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        operation, source = payload.get('operation'), payload.get('source')
+        step = MainWindow.recoveryStepName(operation, source)
+        if step and MainWindow.recoveryIsStep(operation, source):
+            return tr('Restored the mesh saved before the {0} step ran.').format(step)
+        if step:
+            return tr('Restored the mesh saved before {0} ran.').format(step)
+        return tr('Restored the previous mesh.')
+
     @qasync.asyncSlot()
     async def _restorePreviousMesh(self):
         if app.project is None:
@@ -7082,14 +7296,19 @@ class MainWindow(QMainWindow):
             self._updateMenuStates()
             return
         payload = points[-1]
+        # DP-6630. The question named an internal stage id, a raw ISO time
+        # with microseconds and "artifact restore", and Yes (which replaces
+        # the mesh) was the primary button. Now: the step as the workflow
+        # shows it, local time, Restore / Cancel with Cancel the default.
+        # The answer is still Yes (Restore) or not, so the seam and the
+        # local API's ``mesh.restore`` route are unchanged.
         confirmation = await messages.questionAsync(
             self, self.tr('Restore previous mesh'),
-            self.tr('Replace the current mesh with the recovery copy saved before '
-                    '"{0}" ({1})?\nThis is an artifact restore, not Undo; the '
-                    'current mesh will be replaced and its quality results become stale.').format(
-                payload.get('operation', 'unknown'), payload.get('created_at', 'unknown time')),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
+            MainWindow.restoreQuestionText(self, payload),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+            dress={'labels': {QMessageBox.StandardButton.Yes: self.tr('Restore')},
+                   'primary': QMessageBox.StandardButton.Cancel})
         if confirmation != QMessageBox.StandardButton.Yes:
             return
         try:
@@ -7103,9 +7322,12 @@ class MainWindow(QMainWindow):
         if self._meshManager is not None:
             self._meshManager.clearFailedCells()
             await self._meshManager.load(0)
-        self.statusBar().showMessage(
-            self.tr('Restored the mesh saved before "{0}".').format(
-                outcome.payload.get('operation', payload.get('operation', 'unknown'))), 8000)
+        # DP-6630. The status line named the raw operation id
+        # ("workflow.run_stage"); it names the step, as the question did.
+        restored = (outcome.payload or {}).get('operation')
+        named = (payload if not restored or restored == payload.get('operation')
+                 else {'operation': restored})
+        self.statusBar().showMessage(MainWindow.restoredText(self, named), 8000)
         self._updateMenuStates()
 
     async def _runSurfaceRepair(self):
@@ -7817,19 +8039,48 @@ class MainWindow(QMainWindow):
                 return page
         return None
 
+    #: DP-6631. The setup steps, as the completion lock names them.
+    _SETUP_HELP_STEPS = ((Step.GEOMETRY, 'setup.geometry'),
+                         (Step.GEOMETRY_REPAIR, 'setup.preparation'))
+
+    def _currentSetupStep(self):
+        """DP-6631. The setup step on screen, when no task page is.
+
+        Geometry, Preparation and Mesh setup are not engine task pages, so
+        Help > What this step is for was grey on them (live capture
+        2026-12-04). Their help is written in `step_help_texts`.
+        """
+        for widget in self.findChildren(QWidget, 'meshingMethodPage'):
+            if widget.isVisible():
+                return 'setup.mesh_setup'
+        manager = getattr(self, '_stepManager', None)
+        pages = getattr(manager, '_pages', None) or {}
+        for step, step_id in MainWindow._SETUP_HELP_STEPS:
+            widget = getattr(pages.get(step), '_widget', None)
+            if widget is not None and widget.isVisible():
+                return step_id
+        return None
+
     def _updateStepHelpActions(self):
         """Offer each entry only where it has something to open.
 
         DP-758: a disabled entry says why, on hover and in the status bar,
         instead of being grey with no explanation.
+
+        DP-6631: every step has help. A task page whose purpose is empty
+        still opens the window, which says "This step has no description";
+        Geometry, Preparation and Mesh setup open their written help.
         """
         page = self._currentStepPage()
-        if page is None:
+        setup = (getattr(self, '_currentSetupStep', lambda: None)()
+                 if page is None else None)
+        if page is None and setup is None:
             reasons = (self.tr('Open a meshing task to see its help'),) * 2
+        elif page is None:
+            reasons = ('', self.tr('This step has no calculated settings'))
         else:
             reasons = (
-                '' if page.stepHelpText()
-                else self.tr('This step has no help of its own'),
+                '',
                 '' if page.detailRows()
                 else self.tr('This step has no calculated settings'))
         for action, reason in zip(
@@ -7842,6 +8093,17 @@ class MainWindow(QMainWindow):
         page = self._currentStepPage()
         if page is not None:
             self._dialog = page.showStepHelp()
+            return
+        setup = getattr(self, '_currentSetupStep', lambda: None)()
+        written = setup_help(setup)
+        if written is not None:
+            dialog = StepHelpDialog(self.tr(written.title),
+                                    self.tr(written.purpose),
+                                    self.tr(written.prerequisites), self,
+                                    how_to=[self.tr(step)
+                                            for step in written.how_to])
+            self._dialog = dialog
+            dialog.open()
 
     def _openStepDetails(self):
         page = self._currentStepPage()
@@ -8166,9 +8428,69 @@ class MainWindow(QMainWindow):
             await AsyncMessageBox().warning(
                 self, self.tr('Project open error'), sentence)
         except ValueError as error:
-            MainWindow._sayCaseNotOpened(self, str(error))
-            await AsyncMessageBox().warning(
-                self, self.tr('Project open error'), str(error))
+            # DP-6590. This read "cannot open case: directory is neither an
+            # empty, OpenFOAM, nor FoamMesh case" -- a raw exception string
+            # that did not name the folder -- with OK as the only way on.
+            sentence = MainWindow.caseNotOpenedSentence(self, path, error)
+            MainWindow._sayCaseNotOpened(self, sentence)
+            MainWindow.offerAnotherCase(self, sentence)
+        finally:
+            if self.__dict__.get('_startupCasePath') == str(path):
+                self._startupCasePath = None
+
+    #: DP-6590. The object name of the project-open error box.
+    OPEN_ERROR_BOX = 'projectOpenErrorBox'
+
+    def caseNotOpenedSentence(self, path, error) -> str:
+        """DP-6590. Why a case did not open, as a sentence naming the folder."""
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        which = (tr('the last case') if self.__dict__.get('_startupCasePath')
+                 == str(path) else tr('the case'))
+        text = str(error)
+        if 'neither an empty, OpenFOAM, nor FoamMesh case' in text:
+            return tr('FoamMesh could not open {0}, {1}. The folder is not '
+                      'empty and is not an OpenFOAM or FoamMesh case.').format(
+                          which, path)
+        reason = text
+        for prefix in ('cannot open case in place: ', 'cannot open case: '):
+            if reason.startswith(prefix):
+                reason = reason[len(prefix):]
+                break
+        reason = reason.strip().rstrip('.')
+        if reason:
+            reason = reason[:1].upper() + reason[1:] + '.'
+        return tr('FoamMesh could not open {0}, {1}. {2}').format(
+            which, path, reason).strip()
+
+    def offerAnotherCase(self, sentence: str):
+        """DP-6590. The open error, with the ways on: Open another…, Start
+        window, OK. Not awaited: the box waits for the person, the window
+        does not."""
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        if QApplication.instance() is None:
+            # No application, no box (a head-less shell): the status line,
+            # the Console and the log already carry the sentence.
+            return None
+        mbox = messages.box(QMessageBox.Icon.Warning, tr('Project open error'),
+                            sentence, QMessageBox.StandardButton.NoButton,
+                            self if isinstance(self, QWidget) else None)
+        mbox.setObjectName(MainWindow.OPEN_ERROR_BOX)
+        another = mbox.addButton(tr('Open another…'),
+                                 QMessageBox.ButtonRole.ActionRole)
+        another.setObjectName('openAnotherCase')
+        start = mbox.addButton(tr('Start window'), QMessageBox.ButtonRole.ActionRole)
+        start.setObjectName('openStartWindow')
+        ok = mbox.addButton(QMessageBox.StandardButton.Ok)
+        mbox.setDefaultButton(ok)
+        mbox._ownActionButtons = (another, start)
+
+        def chosen(clicked):
+            if clicked is another:
+                self._actionOpen()
+            elif clicked is start:
+                self._openStartWindow()
+
+        return messages.openBox(mbox, chosen)
 
     def _sayCaseNotOpened(self, sentence: str):
         """DP-6475. Where a person looks when a case did not open: the status
@@ -8288,6 +8610,21 @@ class MainWindow(QMainWindow):
         self._batchLocked = False
         self._updateMenuStates()
 
+    def keepUntitledText(self) -> str:
+        """DP-6592. The untitled-case question: one sentence, no button key."""
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        return tr('This case has never been saved anywhere permanent. It is '
+                  'in a temporary folder that is cleaned up automatically.')
+
+    def keepUntitledDress(self, scratch) -> dict:
+        """DP-6592. Keep… (primary), Discard, Cancel; the path small and muted."""
+        tr = getattr(self, 'tr', None) or (lambda text: text)
+        return {'labels': {QMessageBox.StandardButton.Ok: tr('Keep…'),
+                           QMessageBox.StandardButton.Discard: tr('Discard'),
+                           QMessageBox.StandardButton.Cancel: tr('Cancel')},
+                'primary': QMessageBox.StandardButton.Ok,
+                'informative': str(scratch), 'mutedInformative': True}
+
     @qasync.asyncSlot()
     async def _closeProject(self, toQuit=False, saveChanges=None):
         # DP-2764. ``saveChanges`` answers the close's questions as their
@@ -8362,18 +8699,21 @@ class MainWindow(QMainWindow):
         # be told, and it must name the folder rather than say "unsaved".
         if app.isScratchCase() and not self._relocatingScratch:
             scratch = Path(app.project.path)
+            # DP-6592. The body explained each button ("Ok: choose where to
+            # keep it ..."), which meant the buttons were badly named. They
+            # say what they do now -- Keep… (primary), Discard, Cancel --
+            # and the temporary path sits beneath, smaller and muted. The
+            # answers are the same StandardButtons (Ok keeps, Discard lets
+            # it go, Cancel goes back), so every caller reads them as before.
             confirm = QMessageBox.StandardButton.Discard if saveChanges is False else \
-                await AsyncMessageBox().question(
+                await messages.questionAsync(
                 self, self.tr('Keep this untitled case?'),
-                self.tr('This case has never been saved anywhere permanent. '
-                        'It is in a temporary folder that is cleaned up '
-                        'automatically:\n\n{0}\n\n'
-                        'Ok: choose where to keep it\n'
-                        'Discard: close and let it be deleted\n'
-                        'Cancel: go back').format(scratch),
+                MainWindow.keepUntitledText(self),
                 QMessageBox.StandardButton.Ok
                 | QMessageBox.StandardButton.Cancel
-                | QMessageBox.StandardButton.Discard)
+                | QMessageBox.StandardButton.Discard,
+                QMessageBox.StandardButton.Ok,
+                dress=MainWindow.keepUntitledDress(self, scratch))
             if confirm == QMessageBox.StandardButton.Cancel:
                 return False
             if confirm == QMessageBox.StandardButton.Ok:

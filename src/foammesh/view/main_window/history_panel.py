@@ -7,6 +7,8 @@ one move: the panel works out how many Undos or Redos lie between.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from qtpy.QtCore import Qt, Signal
 from qtpy.QtGui import QFont
 from qtpy.QtWidgets import (
@@ -15,6 +17,27 @@ from qtpy.QtWidgets import (
 
 #: What each row means, kept on the item so a jump can be worked out.
 _ROLE = Qt.ItemDataRole.UserRole
+
+
+def local_clock(at) -> str:
+    """``HH:MM:SS`` in local time for a history stamp (DP-6598).
+
+    The stamps are written in UTC (``2026-12-04T16:13:00Z``). The list used
+    to cut the clock out of the text, so it read 16:13 while the log under
+    it, and the clock on the wall, read 20:13. A stamp with no offset is
+    read as UTC, as the history writes it; one that cannot be read is shown
+    as it was cut before.
+    """
+    text = str(at or '').strip()
+    if not text:
+        return ''
+    try:
+        moment = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return text.replace('T', ' ')[11:19]
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().strftime('%H:%M:%S')
 
 
 class HistoryPanel(QWidget):
@@ -73,7 +96,7 @@ class HistoryPanel(QWidget):
         self._updateButton()
 
     def _add(self, text, move, at, *, kind='', undone=False, current=False):
-        stamp = at.replace('T', ' ')[11:19] if at else ''
+        stamp = local_clock(at)
         item = QListWidgetItem(f'{stamp}  {text}' if stamp else text)
         item.setData(_ROLE, move)
         font = QFont(item.font())

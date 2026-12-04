@@ -17,6 +17,7 @@ a non-pass — that a waiver is an explicit decision rather than a dismissal.
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
+from shiboken6 import isValid
 
 from PySide6.QtWidgets import (
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
@@ -283,7 +284,9 @@ class QualificationTaskPage(EngineTaskPage):
     def _applyRowResize(self) -> None:
         self._rowResizePending = False
         table = getattr(self, '_evidenceTable', None)
-        if table is not None:
+        # DP-6647. The pass runs from the event loop; the page may have been
+        # torn down (its table deleted) before the timer fired.
+        if table is not None and isValid(table):
             table.resizeRowsToContents()
 
     def refreshEvidence(self) -> None:

@@ -734,12 +734,25 @@ class ExecutionPreferencesPage(FieldGroupPage):
         """``then(count)``, or ``then(None)`` when cancelled (Plan 50 IP19:
         asked without a nested event loop)."""
         from widgets import async_dialog
+        cap = self.coreCap()
+        start = self.redistributeDefault(current)
+        # DP-6623. The box stops at the cores this PC has, and the label says
+        # so. The count it opens on is a proposal (the ceiling, or what Auto
+        # resolves to), not a stored value, so one above the cap opens on
+        # the cap; what is chosen goes to ``redistribute`` as before.
         async_dialog.getInt(
             self, self.tr('Change core count'),
-            self.tr('Spread the decomposed mesh over (cores)'),
-            self.redistributeDefault(current), 2, 4096, 1,
+            self.tr('Spread the decomposed mesh over 2-{0} cores on '
+                    'this PC').format(cap),
+            min(start, cap), 2, cap, 1,
             then=lambda value, accepted: then(
                 int(value) if accepted else None))
+
+    @staticmethod
+    def coreCap() -> int:
+        """The most cores a redistribute can use here: this PC's count."""
+        import os
+        return max(2, int(os.cpu_count() or 2))
 
     def redistributeDefault(self, current: int = 0) -> int:
         """The count the redistribute dialog opens on.

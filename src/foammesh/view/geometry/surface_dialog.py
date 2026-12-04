@@ -16,14 +16,15 @@ from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, commit_guard,
 from widgets.async_message_box import AsyncMessageBox
 
 from foammesh.app import app
-from foammesh.core.geometry.measure import (format_measurements,
-                                             surface_measurements)
+from foammesh.core import display_unit
+from foammesh.core.geometry.measure import surface_measurements
 from foammesh.db import surface_authoring as authoring
 from foammesh.db import surface_intent as intent
 from foammesh.rendering.vtk_loader import polyDataToActor
 from foammesh.view.theming.vtk_theme import rgb
 from .surface_dialog_ui import Ui_SurfaceDialog
 from .transform_widget import TransformWidget
+from foammesh.view.widgets.limited_inputs import tidy_number
 
 
 #: Plan 49 SR2. The five roles, in plain words (plan section 3).
@@ -47,6 +48,49 @@ PURPOSE_TEXT = {
     'far_field': 'Far field', 'symmetry': 'Symmetry', 'wedge': 'Wedge',
     'unclassified': 'Unclassified', 'interface': 'Interface',
 }
+
+
+#: DP-6625. Significant digits of the measurements line.
+MEASURE_DIGITS = 4
+
+
+def measurement_text(measurements: dict | None) -> str:
+    """The facets, area and box of a surface, rounded for reading.
+
+    DP-6625 (dialog review 2026-12-04). The line printed ``X: 2.221e-17 to
+    0.3 m`` for a face at 0. Each number now has about four significant
+    digits, and a coordinate below 1e-12 of the surface's own size is shown
+    as 0 (``tidy_number`` with that scale). Same words and units as
+    ``measure.format_measurements`` (DP-6115: the project display unit).
+    """
+    if not measurements:
+        return ''
+    unit = display_unit.current()
+    per = display_unit.metres_per_unit()
+    bounds = [value / per for value in measurements['bounds']]
+    spans = [bounds[2 * i + 1] - bounds[2 * i] for i in range(3)]
+    size = sum(span * span for span in spans) ** 0.5 or max(
+        (abs(value) for value in bounds), default=0.0) or 1.0
+
+    def number(value):
+        return tidy_number(value, digits=MEASURE_DIGITS, scale=size)
+
+    box = ', '.join(
+        '{0}: {1} to {2} {3}'.format(axis, number(bounds[2 * i]),
+                                     number(bounds[2 * i + 1]), unit)
+        for i, axis in enumerate(('X', 'Y', 'Z')))
+    return '{0} facets, area {1} {2}², {3}'.format(
+        measurements['facets'],
+        tidy_number(measurements['area'] / per ** 2, digits=MEASURE_DIGITS),
+        unit, box)
+
+
+#: DP-6625. How Purpose and Mesh type differ, on both rows.
+PURPOSE_TIP = ('What the surface is for: wall, inlet, outlet, far field and so '
+               'on. Choosing a purpose also sets the mesh type to match it.')
+PATCH_TYPE_TIP = ('The patch type written into the mesh (wall, patch, symmetry, '
+                  '...). It follows the purpose; choose another one here only '
+                  'when the solver needs a different type.')
 
 
 def _patchTypeText(patchType) -> str:
@@ -98,6 +142,11 @@ class SurfaceDialog(QDialog):
                                    'until the mesh is published.'),
                     Qt.ItemDataRole.ToolTipRole)
         self._ui.intentIssue.hide()
+        for widget, tip in ((self._ui.purpose, PURPOSE_TIP),
+                            (self._ui.purposeLabel, PURPOSE_TIP),
+                            (self._ui.patchType, PATCH_TYPE_TIP),
+                            (self._ui.patchTypeLabel, PATCH_TYPE_TIP)):
+            widget.setToolTip(self.tr(tip))
         self._mountPairing()
         #: The document the dialog opened on, for the live preview.
         self._document = None
@@ -337,7 +386,7 @@ class SurfaceDialog(QDialog):
         a courtesy and must never stop the dialog from opening.
         """
         polyData = next(iter(self._sources.values()), None)
-        text = format_measurements(surface_measurements(polyData))
+        text = measurement_text(surface_measurements(polyData))
         if not text:
             self._measurements.hide()
             return

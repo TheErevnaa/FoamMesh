@@ -8,9 +8,16 @@ brings it forward.  Plan 48 DK: the Entities, Visibility and display and
 Plugin views panels are *hosted* here -- the Gmsh pages mount their panel in
 the section of the same key (:meth:`mountHosted`), closed until asked for;
 the Model buttons open the section.
+
+DP-6604. The dock opens as a short list: every group is a fold, closed at
+first except Model, and a hosted section is drawn only while it is open (the
+Model buttons and keys open it, its title tick closes it), so no empty box
+sits in the list.  The plane offset of Place points is labelled.
 """
 
 from __future__ import annotations
+
+import re
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
@@ -22,6 +29,7 @@ from foammesh.view.gmsh_tools import point_placement as placing
 from foammesh.view.theming.metrics import (
     CompactDoubleSpinBox, FORM_MARGIN, GAP, GAP_TIGHT,
 )
+from foammesh.view.widgets.folder_header import FolderHeader
 
 #: The hosted sections, in the order they are drawn: ``(key, title)``.
 HOSTED = (
@@ -29,6 +37,35 @@ HOSTED = (
     ('visibility', 'Visibility and display'),
     ('plugin_views', 'Plugin views'),
 )
+
+#: DP-6604. The folds of the dock by the name the local API gives them, and
+#: the group each one is.  Model is the one open at first.
+FOLDS = {
+    'model': 'gmshToolsModel',
+    'bounding_boxes': 'gmshToolsBoxes',
+    'place_points': 'gmshToolsPlacement',
+    'previews': 'gmshToolsPreviews',
+    'partitions': 'gmshToolsPartitions',
+}
+OPEN_AT_FIRST = ('model',)
+#: DP-6604 (live). A fold of the dock is drawn as its title line: no group
+#: card. The rule names the fold itself, so a group box inside a panel the
+#: fold holds keeps its own card.
+FOLD_PROPERTY = 'gmshToolsFold'
+FOLD_STYLE = ('QGroupBox[gmshToolsFold="true"] { border: none; '
+              'margin: 0px; padding: 0px; }')
+#: The height the dock opens at must stay under this, with nothing to scroll
+#: (the rail popover's viewport was 476 px in the live capture).
+OPEN_HEIGHT_LIMIT = 476
+
+
+def fold_key(title: str) -> str:
+    """The API name of a registered panel's fold: its title without the
+    bracketed part, in lower case with underscores ("Remesh surface (CVT)" is
+    ``remesh_surface``)."""
+    text = re.sub(r'\(.*?\)', '', str(title)).strip().lower()
+    return re.sub(r'[^a-z0-9]+', '_', text).strip('_')
+
 
 HELP_ELEMENT_PICK = (
     'Reverse and Delete take element numbers: pick single elements in the '
@@ -52,6 +89,8 @@ class GmshToolsPanel(QWidget):
         self._dock = dock
         self._links = dict(links or {})
         self._building = True
+        #: DP-6604. ``key -> (header, body)`` of every fold.
+        self._folds: dict = {}
         self.setObjectName('gmshToolsPanel')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -78,7 +117,8 @@ class GmshToolsPanel(QWidget):
     def addPanel(self, title: str, widget) -> QGroupBox:
         """A registered panel, in a group of its own before the status."""
         box, inner = self._group(title, 'gmshToolsPanel_' + (
-            widget.objectName() or title.replace(' ', '_')))
+            widget.objectName() or title.replace(' ', '_')),
+            fold=fold_key(title))
         inner.addWidget(widget)
         layout = self.layout()
         layout.insertWidget(max(0, layout.count() - 2), box)
@@ -100,9 +140,16 @@ class GmshToolsPanel(QWidget):
         body.setVisible(False)
         outer.addWidget(body)
         box.toggled.connect(body.setVisible)
+        # DP-6604. A closed section is not drawn: the Model buttons open it,
+        # its title tick closes it, so the list holds no empty box.
+        box.toggled.connect(lambda on, k=key: self._showHost(k))
         box.setVisible(False)
         self._sections[key] = (box, body)
         return box
+
+    def _showHost(self, key: str) -> None:
+        box, _body = self._sections[key]
+        box.setVisible(box.isChecked() and key in self._hosted)
 
     def mountHosted(self, key: str, widget) -> bool:
         """Put *widget* in the section *key*; a panel held before is released.
@@ -118,7 +165,7 @@ class GmshToolsPanel(QWidget):
         body.layout().addWidget(widget)
         widget.setVisible(True)
         self._hosted[key] = widget
-        box.setVisible(True)
+        self._showHost(key)
         return True
 
     def unmountHosted(self, key: str, widget) -> None:
@@ -169,13 +216,58 @@ class GmshToolsPanel(QWidget):
 
     # -- groups ------------------------------------------------------------ #
 
-    def _group(self, title: str, name: str) -> tuple:
-        box = QGroupBox(title, self)
+    def _group(self, title: str, name: str, fold: str = '') -> tuple:
+        """A group whose title is a fold (DP-6604): closed at first unless it
+        is one of :data:`OPEN_AT_FIRST`.  Returns the group and the layout of
+        its body."""
+        box = QGroupBox(self)
         box.setObjectName(name)
-        inner = QVBoxLayout(box)
-        inner.setContentsMargins(FORM_MARGIN, FORM_MARGIN, FORM_MARGIN, FORM_MARGIN)
+        # DP-6604 (live 2026-12-04): a closed fold was a 64 px card (the
+        # group border, 8 px of padding above and below and the margins
+        # round its title). A fold is its title line, with the body under
+        # it while open: no card round it.
+        box.setProperty(FOLD_PROPERTY, True)
+        box.setStyleSheet(FOLD_STYLE)
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(GAP_TIGHT)
+        key = fold or next((k for k, n in FOLDS.items() if n == name), name)
+        header = FolderHeader(title, box)
+        header.setObjectName(name + 'Fold')
+        header.setAccessibleName(title)
+        header.setProperty('foammeshFoldTitle', title)
+        # A section of the dock may open closed (FolderHeader opens open);
+        # the reason is here: the dock opens as a short list (DP-6604).
+        header.setProperty('foammeshSectionFold', True)
+        outer.addWidget(header)
+        body = QWidget(box)
+        body.setObjectName(name + 'Body')
+        inner = QVBoxLayout(body)
+        inner.setContentsMargins(0, 0, 0, GAP_TIGHT)
         inner.setSpacing(GAP_TIGHT)
+        outer.addWidget(body)
+        header.setChecked(key in OPEN_AT_FIRST)
+        header.setContents(body)
+        self._folds[key] = (header, body)
         return box, inner
+
+    # -- folds (DP-6604) ---------------------------------------------------- #
+
+    def folds(self) -> dict:
+        """Which folds of the dock are open, by API name."""
+        return {key: header.isChecked()
+                for key, (header, _body) in self._folds.items()}
+
+    def foldOpen(self, key: str) -> bool:
+        return key in self._folds and self._folds[key][0].isChecked()
+
+    def setFoldOpen(self, key: str, opened: bool = True) -> bool:
+        """Open or close the fold *key*, as its title does; False for an
+        unknown key."""
+        if key not in self._folds:
+            return False
+        self._folds[key][0].setChecked(bool(opened))
+        return True
 
     def _button(self, text, name, handler, tip='') -> QPushButton:
         button = QPushButton(text, self)
@@ -260,8 +352,12 @@ class GmshToolsPanel(QWidget):
         self._offset.setDecimals(6)
         self._offset.setToolTip(self.tr('Where the work plane cuts its axis'))
         self._offset.valueChanged.connect(self._planeChanged)
-        plane.addWidget(self._plane)
-        plane.addWidget(self._offset)
+        plane.addWidget(self._plane, 1)
+        # DP-6604. The number beside the plane is its offset: say so.
+        offsetLabel = QLabel(self.tr('Offset'), self)
+        offsetLabel.setBuddy(self._offset)
+        plane.addWidget(offsetLabel)
+        plane.addWidget(self._offset, 1)
         inner.addLayout(plane)
         grid = QHBoxLayout()
         grid.addWidget(QLabel(self.tr('Snap'), self))

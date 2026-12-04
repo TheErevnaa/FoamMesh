@@ -4,11 +4,103 @@ from __future__ import annotations
 import dataclasses
 import math
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QLabel
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QHeaderView, QLabel, QWidget
 
 from foammesh.core import display_unit
+from foammesh.view.theming.metrics import GAP
+from foammesh.view.widgets.limited_inputs import LimitedNumber
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
+
+
+class AutoSizeControl(QWidget):
+    """DP-6619. Target size as an `Auto (global)` tick and a number box.
+
+    The box was one spin box whose floor read `Auto (the global targ...`,
+    cut at the docked width, and the only way to say Auto was to spin a
+    number down past its least value. Ticked, the row is meshed at the
+    global target size and ``None`` is written, as before; unticked, the box
+    takes only lengths above 0, in the project display unit, and the metres
+    behind it are what is written.
+    """
+
+    #: ``None`` (Auto) or the size in metres.
+    valueChanged = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('volumeTargetSize')
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(GAP)
+        self.box = LimitedNumber(self, minimum=0.0, maximum=1e9, value=1.0,
+                                 decimals=9, positive=True,
+                                 unit=display_unit.current(), width=0)
+        self.box.setObjectName('volumeTargetSizeBox')
+        self.box.setMinimumWidth(72)
+        self.box.setMaximumWidth(130)
+        self.box.setAccessibleName(self.tr('Target size'))
+        self.auto = QCheckBox(self.tr('Auto (global)'), self)
+        self.auto.setObjectName('volumeTargetSizeAuto')
+        self.auto.setToolTip(self.tr(
+            'Mesh this volume at the global target size'))
+        row.addWidget(self.box, 1)
+        row.addWidget(self.auto)
+        self._metres = None
+        self.auto.toggled.connect(self._autoToggled)
+        self.box.valueChanged.connect(self._boxChanged)
+
+    def value(self):
+        """``None`` while Auto is ticked, else the size in metres."""
+        if self.auto.isChecked():
+            return None
+        if self._metres is not None:
+            return self._metres
+        return display_unit.from_display(self.box.value())
+
+    def setValue(self, metres, fallback=None) -> None:  # noqa: N802
+        """Show *metres* (``None`` ticks Auto) without saying it changed.
+
+        *fallback* is shown, greyed, in the box while Auto is ticked: the
+        global size the volume is meshed at.
+        """
+        self.box.setSuffix(' ' + display_unit.current())
+        blocked = (self.auto.blockSignals(True), self.box.blockSignals(True))
+        try:
+            shown = metres if metres is not None else fallback
+            number = _positive(shown)
+            if number is not None:
+                self.box.setValue(display_unit.to_display(number))
+            self.auto.setChecked(metres is None)
+            self.box.setEnabled(metres is not None)
+            # The exact stored metres, until the box is typed in.
+            self._metres = _positive(metres)
+        finally:
+            self.auto.blockSignals(blocked[0])
+            self.box.blockSignals(blocked[1])
+
+    def showRefused(self, fallback=None) -> None:
+        """A stored size the schema refuses: not Auto, and not a number the
+        box can hold. Auto is unticked and the box open, so the next tick or
+        typed size is the user's; the panel says the stored value."""
+        self.setValue(None, fallback=fallback)
+        blocked = self.auto.blockSignals(True)
+        try:
+            self.auto.setChecked(False)
+        finally:
+            self.auto.blockSignals(blocked)
+        self.box.setEnabled(True)
+        self._metres = None
+
+    def _autoToggled(self, on: bool) -> None:
+        self.box.setEnabled(not on)
+        if not on:
+            self._metres = None
+        self.valueChanged.emit(self.value())
+
+    def _boxChanged(self, *_args) -> None:
+        self._metres = None
+        self.valueChanged.emit(self.value())
 
 from .base import GmshTaskPage
 from .folds import add_fold, count_fold, fold_rows
@@ -30,6 +122,132 @@ class VolumeControlPanel(ChildControlPanel):
 
     SIZE_KEY = 'target_size'
     GLOBAL_SIZE_FIELD = 'gmsh.global_sizing.target_size'
+
+    #: DP-6619 (dialog review 2026-12-04): labels beside fields, `Enabled`
+    #: beside its box, no chip repeating the volume the box shows.
+    TWO_COLUMN_EDITOR = True
+    SCOPE_ECHO = False
+
+    _sizeControl = None
+    _sizeEditor = None
+    #: A stored size the schema refuses (0 or below), as loaded: shown and
+    #: flagged until the user changes it, never quietly saved as Auto.
+    _badStoredSize = None
+
+    def sizeControl(self) -> AutoSizeControl:
+        """The `Auto (global)` tick and number box the editor shows."""
+        if self._sizeControl is None:
+            self._sizeControl = AutoSizeControl(self.editorHost())
+            self._sizeControl.hide()
+            self._sizeControl.valueChanged.connect(self._sizeTyped)
+        return self._sizeControl
+
+    def editor_field_widgets(self) -> dict:
+        if self.SIZE_KEY not in self._editors:
+            return {}
+        return {self.SIZE_KEY: self.sizeControl()}
+
+    def editor_dialog(self):
+        dialog = super().editor_dialog()
+        dialog.liveGuard = self.liveSizeProblem
+        self._followSizeEditor()
+        self._showSize()
+        return dialog
+
+    def _followSizeEditor(self) -> None:
+        editor = self._editors.get(self.SIZE_KEY)
+        if editor is self._sizeEditor:
+            return
+        if self._sizeEditor is not None:
+            try:
+                self._sizeEditor.valueChanged.disconnect(self._sizeEdited)
+            except (RuntimeError, TypeError):
+                pass
+        self._sizeEditor = editor
+        if editor is not None:
+            editor.valueChanged.connect(self._sizeEdited)
+
+    def _showSize(self) -> None:
+        """The control shows what the editor holds (load, reset, undo)."""
+        editor = self._editors.get(self.SIZE_KEY)
+        if editor is None or self._sizeControl is None:
+            return
+        if self._badStoredSize is not None:
+            self._sizeControl.showRefused(fallback=self.globalTargetSize())
+            return
+        self._sizeControl.setValue(editor.value(),
+                                   fallback=self.globalTargetSize())
+
+    def _sizeEdited(self, *_args) -> None:
+        if getattr(self, '_writingSize', False):
+            return
+        # Reset, or a value written from outside the control.
+        self._badStoredSize = None
+        self._showSize()
+
+    def _sizeTyped(self, value) -> None:
+        editor = self._editors.get(self.SIZE_KEY)
+        if editor is None:
+            return
+        self._badStoredSize = None
+        self._writingSize = True
+        try:
+            editor.set_value(value)
+            editor.valueChanged.emit(editor.field_id, editor.value())
+        finally:
+            self._writingSize = False
+
+    def _load_selected(self) -> None:
+        super()._load_selected()
+        index = self._selected_index()
+        self._badStoredSize = None
+        if 0 <= index < len(self._rows):
+            stored = self._rows[index].get(self.SIZE_KEY)
+            if stored not in (None, '') and _positive(stored) is None:
+                self._badStoredSize = stored
+        self._showSize()
+
+    def open_add_dialog(self) -> None:
+        self._badStoredSize = None
+        super().open_add_dialog()
+        self._showSize()
+
+    def liveSizeProblem(self) -> str:
+        """The rule under the form while the size cannot be sent, or ''."""
+        if self._badStoredSize is not None:
+            try:
+                shown = display_unit.format_length(float(self._badStoredSize))
+            except (TypeError, ValueError):
+                shown = str(self._badStoredSize)
+            return self.tr(
+                'The saved target size, {0}, is not above 0. Tick Auto '
+                '(global) or type a size above 0.').format(shown)
+        return self.sizeProblem(self.child_values())
+
+    def _fit_headings(self) -> None:
+        """DP-6619. The last heading keeps a margin, so `Transf.` is whole."""
+        super()._fit_headings()
+        header = self.table.horizontalHeader()
+        last = len(self._columns) - 1
+        if last < 0 or last == self._stretch_index():
+            return
+        wrap = header.wrapping()
+        # The margin comes out of the table's spare width only: at the
+        # narrowest sheet the other headings need every pixel (DP-6619
+        # took 6 px from `Volume`, chr2 d3).
+        spare = self.table.viewport().width() - sum(
+            self._column_need(column, wrap)
+            for column in range(len(self._columns)))
+        need = (header.measure(last, wrap).width()
+                + max(0, min(spare,
+                             header.fontMetrics().horizontalAdvance('  '))))
+        if header.sectionResizeMode(last) != QHeaderView.ResizeMode.Fixed:
+            header.setSectionResizeMode(last, QHeaderView.ResizeMode.Fixed)
+        if header.sectionSize(last) != need:
+            header.resizeSection(last, need)
+
+    def _stretch_index(self):
+        return getattr(self, '_stretch', None)
 
     def refreshChoices(self) -> None:
         super().refreshChoices()

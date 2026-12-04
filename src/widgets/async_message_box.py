@@ -164,24 +164,168 @@ class SheetMessageBox(QMessageBox):
         self._markPrimary()
 
     def _markPrimary(self) -> None:
-        """The accept (or Yes) button is the primary one."""
+        """The accept (or Yes) button is the primary one.
+
+        DP-6593 / DP-6630. A box that names its own primary button (a
+        destructive choice whose safe answer, Cancel, is the default) marks
+        that one alone, so the blue button is never the one that discards.
+        """
+        held = getattr(self, '_primaryButton', None)
         for button in self.buttons():
             role = self.buttonRole(button)
-            if role in (QMessageBox.ButtonRole.AcceptRole, QMessageBox.ButtonRole.YesRole):
+            if held is not None:
+                primary = button is held
+            else:
+                primary = role in (QMessageBox.ButtonRole.AcceptRole,
+                                   QMessageBox.ButtonRole.YesRole)
+            if primary:
                 button.setProperty('foammeshRole', 'primary')
-                button.style().unpolish(button)
-                button.style().polish(button)
+            elif held is not None and button.property('foammeshRole') == 'primary':
+                button.setProperty('foammeshRole', None)
+            else:
+                continue
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    # -- DP-6592 / DP-6593 / DP-6630: a box dressed in its own words -------- #
+    def dress(self, *, labels=None, primary=None, details='', detailsLabels=None,
+              informative='', mutedInformative=False) -> None:
+        """Name the buttons for what they do, and keep the long part folded.
+
+        *labels* maps a ``StandardButton`` to its words ("Restore",
+        "Unlock and discard"); the button keeps its role and the answer it
+        returns, so every caller and the local API read the same answer.
+        *primary* is the ``StandardButton`` drawn as the primary one.
+        *details* goes behind the details toggle, worded *detailsLabels*
+        (``('Show steps', 'Hide steps')``). *informative* is set beneath the
+        sentence; *mutedInformative* draws it (a temporary path) smaller and
+        muted.
+        """
+        for standard, text in dict(labels or {}).items():
+            button = self.button(standard)
+            if button is not None:
+                button.setText(text)
+                button.setAccessibleName(text.rstrip('…'))
+        if primary is not None:
+            self._primaryButton = self.button(primary)
+        if informative:
+            self.setInformativeText(informative)
+        if details:
+            self.setDetailedText(details)
+        self._detailsLabels = tuple(detailsLabels) if detailsLabels else None
+        if self._detailsLabels:
+            toggle = self.detailsToggle()
+            self._detailsOpen = False
+            if toggle is not None and not getattr(toggle, '_sheetRelabel', False):
+                toggle.clicked.connect(self._flipDetails)
+                toggle._sheetRelabel = True
+            self._relabelDetails()
+        if mutedInformative:
+            from PySide6.QtWidgets import QLabel as _Label
+            from foammesh.view.theming import metrics
+            label = self.findChild(_Label, 'qt_msgbox_informativelabel')
+            if label is not None:
+                label.setProperty('foammeshTone', 'muted')
+                font = label.font()
+                font.setPixelSize(max(1, int(round(metrics.TYPE_SMALL))))
+                label.setFont(font)
+                label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse)
+                label.style().unpolish(label)
+                label.style().polish(label)
+        self._markPrimary()
+
+    def detailsToggle(self):
+        """Qt's own "Show Details..." button, or None."""
+        for button in self.buttons():
+            if (self.buttonRole(button) == QMessageBox.ButtonRole.ActionRole
+                    and self.standardButton(button) == QMessageBox.StandardButton.NoButton
+                    and button not in getattr(self, '_ownActionButtons', ())):
+                return button
+        return None
+
+    def _flipDetails(self, *_args) -> None:
+        # Qt's own handler (connected first) has shown or hidden the text
+        # and put its "Show Details..." words back; ours follow it.
+        self._detailsOpen = not getattr(self, '_detailsOpen', False)
+        self._relabelDetails()
+
+    def _relabelDetails(self, *_args) -> None:
+        labels = getattr(self, '_detailsLabels', None)
+        toggle = self.detailsToggle()
+        if not labels or toggle is None:
+            return
+        text = labels[1] if getattr(self, '_detailsOpen', False) else labels[0]
+        toggle.setText(text)
+        toggle.setAccessibleName(text)
 
     def showEvent(self, event):
         self.placeSheetTitle()
+        self._relabelDetails()
         super().showEvent(event)
         # QMessageBox fixes its own size in its showEvent, ignoring
         # setMinimumWidth, so a narrow sheet is widened after it.
         self._holdMinimumWidth()
 
+    def _closeIconGap(self) -> bool:
+        """DP-6590. The text starts right after the icon and takes the width.
+
+        Qt puts a spacer column between the icon and the text. With no
+        stretch on any column, every widening (the 460 px minimum above, a
+        longer button row) was shared out equally, so the spacer grew to
+        about 190 px and the sentence was squeezed into the right-hand third
+        of the box. The spacer is held at the sheet gap and the text column
+        takes every extra pixel. Returns whether anything changed.
+        """
+        grid = self.layout()
+        if grid is None or not hasattr(grid, 'columnCount'):
+            return False
+        changed = False
+        textColumn = None
+        for index in range(grid.count()):
+            item = grid.itemAt(index)
+            row, column, _rows, columns = grid.getItemPosition(index)
+            spacer = item.spacerItem()
+            if spacer is not None and columns == 1:
+                hint = spacer.sizeHint()
+                if hint.width() != SHEET_GAP or not getattr(self, '_gapClosed', False):
+                    spacer.changeSize(SHEET_GAP, 0, QSizePolicy.Policy.Fixed,
+                                      QSizePolicy.Policy.Fixed)
+                    changed = True
+                continue
+            widget = item.widget()
+            if widget is not None and widget.objectName() in (
+                    'qt_msgbox_label', 'qt_msgbox_informativelabel'):
+                textColumn = column
+                widget.setAlignment(Qt.AlignmentFlag.AlignLeft
+                                    | Qt.AlignmentFlag.AlignTop)
+        if textColumn is not None:
+            for column in range(grid.columnCount()):
+                stretch = 1 if column == textColumn else 0
+                if grid.columnStretch(column) != stretch:
+                    grid.setColumnStretch(column, stretch)
+                    changed = True
+        if changed:
+            self._gapClosed = True
+            grid.invalidate()
+        return changed
+
     def _holdMinimumWidth(self) -> None:
-        if self.width() < SHEET_BOX_MINIMUM:
-            self.setFixedSize(SHEET_BOX_MINIMUM, self.height())
+        gapChanged = self._closeIconGap()
+        width = max(self.width(), SHEET_BOX_MINIMUM)
+        if width == self.width() and not gapChanged:
+            return
+        # The text column is wider now, so the sentence wraps onto fewer
+        # lines: the height follows it rather than keeping the narrow one.
+        grid = self.layout()
+        height = self.height()
+        if grid is not None:
+            if grid.hasHeightForWidth():
+                height = grid.totalHeightForWidth(width)
+            else:
+                height = grid.totalSizeHint().height()
+        self.setFixedSize(width, max(height, grid.totalMinimumSize().height()
+                                     if grid is not None else height))
 
     def event(self, event):
         result = super().event(event)
@@ -333,7 +477,7 @@ _decisionBoxes = set()   # an open decision is kept alive until it is answered
 
 
 def ask(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON, *, then,
-        _given=None):
+        _given=None, dress=None):
     """A decision in the sheet look, asked without a nested event loop.
 
     Plan 50 IP19 (ST-1, DP-6360). What ``decide`` did with ``exec()``: the box
@@ -360,6 +504,11 @@ def ask(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON, *, then,
         then(answer(parent, title, text, buttons, defaultButton))
         return None
     mbox = _decisionBox(icon, parent, title, text, buttons, defaultButton)
+    if dress:
+        # DP-6592/6593/6630: the buttons in their own words; the answer is
+        # still the StandardButton, so the seam above and every caller read
+        # the same thing.
+        mbox.dress(**dress)
     return openBox(mbox, lambda clicked: then(
         QMessageBox.StandardButton.Cancel if clicked is None
         else mbox.standardButton(clicked)))
@@ -389,7 +538,8 @@ def openBox(mbox, then):
     return mbox
 
 
-def askAsync(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON):
+def askAsync(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON, *,
+             dress=None):
     """``await`` form of :func:`ask`: the ``StandardButton`` pressed."""
     future = asyncio.get_running_loop().create_future()
 
@@ -398,7 +548,7 @@ def askAsync(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON):
             future.set_result(button)
 
     openLater(future, lambda: ask(icon, parent, title, text, buttons,
-                                  defaultButton, then=answered))
+                                  defaultButton, then=answered, dress=dress))
     return future
 
 
@@ -417,7 +567,7 @@ def openBoxAsync(mbox):
 _YES_NO = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
 
 
-def askQuestion(parent, title, text, *choice, then):
+def askQuestion(parent, title, text, *choice, then, dress=None):
     """A question, answered through ``then(button)``; never a nested loop.
 
     *choice* is ``[buttons[, defaultButton]]``: Yes | No and no default
@@ -425,11 +575,16 @@ def askQuestion(parent, title, text, *choice, then):
     """
     buttons, defaultButton = (tuple(choice) + (_YES_NO, _NO_BUTTON)[len(choice):])[:2]
     return ask(QMessageBox.Icon.Question, parent, title, text, buttons, defaultButton,
-               then=then, _given=(parent, title, text) + tuple(choice))
+               then=then, _given=(parent, title, text) + tuple(choice),
+               dress=dress)
 
 
-def questionAsync(parent, title, text, *choice):
-    """``await`` a question: the ``StandardButton`` pressed."""
+def questionAsync(parent, title, text, *choice, dress=None):
+    """``await`` a question: the ``StandardButton`` pressed.
+
+    *dress* is :meth:`SheetMessageBox.dress`'s keywords (button words, the
+    primary button, folded details).
+    """
     future = asyncio.get_running_loop().create_future()
 
     def answered(button):
@@ -437,7 +592,7 @@ def questionAsync(parent, title, text, *choice):
             future.set_result(button)
 
     openLater(future, lambda: askQuestion(parent, title, text, *choice,
-                                          then=answered))
+                                          then=answered, dress=dress))
     return future
 
 

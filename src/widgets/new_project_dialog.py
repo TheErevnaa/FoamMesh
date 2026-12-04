@@ -37,6 +37,13 @@ class NewProjectDialog(QDialog):
         self.setWindowTitle(title)
         self._buttonBox.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
 
+        # DP-6622. `resize(500, self.size().height())` above ran before
+        # there was a layout, so the height was Qt's default for a new
+        # window and the spare height stood as an empty band above the
+        # buttons. The dialog is as tall as its rows, and wide enough for
+        # a real case path.
+        self.resize(560, self.sizeHint().height())
+
         self._connectSignalsSlots()
 
     def projectPath(self):

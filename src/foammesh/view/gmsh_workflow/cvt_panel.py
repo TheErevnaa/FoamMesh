@@ -10,8 +10,10 @@ control is a plain number field with Gmsh's own default:
   one updates the other once the surfaces are known.
 * **Normal computation radius** is a fraction of Revoropt's scale radius, not a
   length; the length it equals is shown beside it, and either can be typed.
-* **Surfaces** are typed or picked in the viewport. The run is isolated, so
-  hiding is not what restricts it; only the picked surfaces are remeshed.
+* **Surfaces** are chips, filled by Pick in the viewport; a tag typed in the
+  line beside them is added on Enter only when the model has it (DP-6604).
+  The run is isolated, so hiding is not what restricts it; only the chipped
+  surfaces are remeshed, and Remesh waits until every tag is valid.
 * **Replace originals** swaps the picked surfaces for the result face by face
   and is refused, with the failed check named, unless the replacement contract
   holds. **Keep both** then keeps the result beside the originals.
@@ -24,16 +26,20 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import cvt_remesh
 from foammesh.core.quantities import count_text
-from foammesh.view.theming.metrics import CompactDoubleSpinBox, CompactSpinBox
+from foammesh.view.main_window.flow_layout import FlowLayout
+from foammesh.view.theming import elevation
+from foammesh.view.theming.metrics import (
+    GAP_TIGHT, CompactDoubleSpinBox, CompactSpinBox)
 from foammesh.view.workflow_controls.length_box import ModelLengthBox
 from widgets import async_dialog
 
@@ -43,6 +49,37 @@ COLUMNS = ('', 'Before', 'After')
 class _Bridge(QObject):
     done = Signal(object)
     failed = Signal(str)
+
+
+def _fit_chip_holder(holder) -> None:
+    """Give *holder* (the chip row, or the sentence under it) the height its
+    contents take at the width it really has.
+
+    DP-6652 (live captures 2026-12-04). Left to the form's
+    height-for-width, two chips on one 24 px line got a 52 px row (the
+    height of the chips stacked one per line), and the two-line sentence
+    under them a 63 px box: a band of blank either way. The height is set
+    from the contents at the real width, on every change of width, of chips
+    and of words.
+    """
+    if not holder.isVisibleTo(holder.parentWidget()) or holder.width() <= 0:
+        return
+    height = max(holder.heightForWidth(holder.width()), 0)
+    if height != holder.minimumHeight() or height != holder.maximumHeight():
+        holder.setFixedHeight(height)
+
+
+class _ChipHolderWidth(QObject):
+    """Refits the chip row and the sentence when shown or when their width
+    changes (DP-6652)."""
+
+    def eventFilter(self, watched, event):  # noqa: N802 (Qt name)
+        kind = event.type()
+        if kind == QEvent.Type.Show or (
+                kind == QEvent.Type.Resize
+                and event.size().width() != event.oldSize().width()):
+            _fit_chip_holder(watched)
+        return False
 
 
 class CvtRemeshPanel(QWidget):
@@ -84,12 +121,17 @@ class CvtRemeshPanel(QWidget):
         form.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(form)
 
+        # DP-6604 (live pass). The surfaces are chips, filled by Pick; the
+        # line only adds a typed tag, and a tag the model does not have is
+        # refused there, never added.
+        self._tags = []
         row = QHBoxLayout()
         self._faces = QLineEdit(self)
         self._faces.setObjectName('gmshCvtSurfaces')
-        self._faces.setAccessibleName(self.tr('Surfaces'))
-        self._faces.setPlaceholderText(self.tr('surface tags, e.g. 1, 4'))
-        self._faces.editingFinished.connect(self.refreshMeasure)
+        self._faces.setAccessibleName(self.tr('Add a surface by its tag'))
+        self._faces.setPlaceholderText(self.tr('Type a tag, Enter adds it'))
+        self._faces.returnPressed.connect(self.addTyped)
+        self._faces.textChanged.connect(lambda _t: self._showChips())
         row.addWidget(self._faces, 1)
         self._pick = QPushButton(self.tr('Pick'), self)
         self._pick.setObjectName('gmshCvtPick')
@@ -97,6 +139,22 @@ class CvtRemeshPanel(QWidget):
         self._pick.clicked.connect(lambda _c=False: self.startPick())
         row.addWidget(self._pick)
         form.addRow(self.tr('Surfaces'), row)
+        self._chips = QWidget(self)
+        self._chips.setObjectName('gmshCvtSurfaceChips')
+        self._chipsWidth = _ChipHolderWidth(self)
+        self._chips.installEventFilter(self._chipsWidth)
+        # The chips wrap, so many picked surfaces never widen the dock.
+        chipRow = FlowLayout(self._chips, spacing=GAP_TIGHT)
+        chipRow.setContentsMargins(0, 0, 0, 0)
+        self._chips.setVisible(False)
+        form.addRow('', self._chips)
+        self._chipRule = QLabel(self)
+        self._chipRule.setObjectName('gmshCvtSurfaceRule')
+        self._chipRule.setWordWrap(True)
+        self._chipRule.setProperty('foammeshTone', 'danger')
+        self._chipRule.setVisible(False)
+        self._chipRule.installEventFilter(self._chipsWidth)
+        form.addRow('', self._chipRule)
 
         self._sites = CompactSpinBox(self)
         self._sites.setObjectName('gmshCvtSites')
@@ -163,6 +221,7 @@ class CvtRemeshPanel(QWidget):
         self._run.setObjectName('gmshCvtRun')
         self._run.clicked.connect(lambda _c=False: self.runAsync())
         buttons.addWidget(self._run)
+        self._updateRun(False)
         self._keep = QPushButton(self.tr('Keep both'), self)
         self._keep.setObjectName('gmshCvtKeep')
         self._keep.setToolTip(self.tr(
@@ -259,22 +318,197 @@ class CvtRemeshPanel(QWidget):
     # -- the surfaces -------------------------------------------------------- #
 
     def faces(self) -> list:
-        out = []
-        for word in self._faces.text().replace(';', ',').replace(
+        """The surfaces to remesh: the chips, in order."""
+        return list(self._tags)
+
+    def setFaces(self, faces) -> None:
+        """Set the chips to *faces* (Pick, the routes and the chip's press).
+
+        A tag the model does not have still shows, as a flagged chip, so the
+        refusal can be read and the chip removed; Remesh waits until it is.
+        """
+        tags = set()
+        for face in faces or ():
+            try:
+                tags.add(int(face))
+            except (TypeError, ValueError):
+                continue
+        self._tags = sorted(tags)
+        self._faces.clear()
+        self._showChips()
+        self.refreshMeasure()
+
+    @staticmethod
+    def _parse(text: str):
+        """``(tags, bad words)`` of a typed line such as ``surface:4; 7 7``."""
+        tags, bad = [], []
+        for word in str(text or '').replace(';', ',').replace(
                 ' ', ',').split(','):
             word = word.strip()
             if not word:
                 continue
-            word = word.split(':')[-1]
             try:
-                out.append(int(word))
+                tags.append(int(word.split(':')[-1]))
             except ValueError:
-                continue
-        return sorted(set(out))
+                bad.append(word)
+        return tags, bad
 
-    def setFaces(self, faces) -> None:
-        self._faces.setText(', '.join(str(int(f)) for f in faces))
-        self.refreshMeasure()
+    def typed(self) -> list:
+        """The tags typed in the line and not yet added."""
+        return sorted(set(self._parse(self._faces.text())[0]))
+
+    def addTyped(self) -> bool:
+        """Enter in the line: add the typed tags as chips.
+
+        Refused, with the tags left in the line, when one is not a number or
+        not a surface of the model; nothing is added then.
+        """
+        tags, bad = self._parse(self._faces.text())
+        if bad or not tags:
+            self._showChips()
+            return False
+        known = self.modelSurfaces()
+        if known is not None and any(t not in known for t in tags):
+            self._showChips()
+            return False
+        self.setFaces(self._tags + tags)
+        return True
+
+    # -- the chips (DP-6604) ------------------------------------------------- #
+
+    def modelSurfaces(self):
+        """The surface tags of the model on screen, or ``None`` while the
+        model is not known (nothing is refused then; the run checks).
+
+        The viewport's pick map answers first; without one the session is
+        asked, unless a run holds it (nothing is refused then).
+        """
+        try:
+            from .shared_pick import selection_service
+            source = selection_service().pick_source
+            picker = source.picker() if source is not None else None
+            found = picker.map.entities(2) if picker is not None else None
+        except Exception:                             # noqa: BLE001
+            found = None
+        if found:
+            return {int(tag) for _dim, tag in found}
+        return self._sessionSurfaces()
+
+    def _sessionSurfaces(self):
+        controller = self._controller()
+        session = getattr(controller, 'session', None)
+        if session is None or not getattr(session, 'alive', False):
+            return None
+        lock = getattr(controller, '_lock', None)
+        if lock is not None and not lock.acquire(False):
+            return None
+        try:
+            found = session.call('model.getEntities', 2) or ()
+            known = {int(tag) for _dim, tag in found}
+        except Exception:                             # noqa: BLE001
+            return None
+        finally:
+            if lock is not None:
+                lock.release()
+        return known or None
+
+    def unknownFaces(self) -> list:
+        """Tags, chipped or typed, that are not surfaces of the model."""
+        known = self.modelSurfaces()
+        if known is None:
+            return []
+        return sorted({tag for tag in self._tags + self.typed()
+                       if tag not in known})
+
+    def chips(self) -> list:
+        """The chips shown: ``(tag, known)`` in order."""
+        layout = self._chips.layout()
+        out = []
+        for index in range(layout.count()):
+            chip = layout.itemAt(index).widget()
+            if chip is not None and not chip.property('removed'):
+                out.append((int(chip.property('surfaceTag')),
+                            not bool(chip.property('unknownTag'))))
+        return out
+
+    @staticmethod
+    def _flag(widget, on: bool) -> None:
+        if bool(widget.property('foammeshInvalid')) == bool(on):
+            return
+        widget.setProperty('foammeshInvalid', bool(on))
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _showChips(self) -> None:
+        layout = self._chips.layout()
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().setProperty('removed', True)
+                item.widget().hide()
+                item.widget().deleteLater()
+        known = self.modelSurfaces()
+        unknown = ({t for t in self._tags if t not in known}
+                   if known is not None else set())
+        for tag in self._tags:
+            chip = QToolButton(self._chips)
+            chip.setObjectName('gmshCvtSurfaceChip')
+            # The row is labelled Surfaces, so a chip is its number.
+            chip.setText(self.tr('%d  ✕') % tag)
+            chip.setAccessibleName(self.tr('Surface %d') % tag)
+            chip.setProperty('surfaceTag', tag)
+            chip.setProperty('unknownTag', tag in unknown)
+            chip.setProperty('foammeshInvalid', tag in unknown)
+            chip.setAutoRaise(False)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            if tag in unknown:
+                # DP-6652 (third live capture). The theme's rule for this
+                # chip lost to a style sheet set higher up the dock, and 999
+                # was drawn like 1: the chip carries its own.
+                error = elevation.token('status.error', '#e5484d')
+                chip.setStyleSheet(
+                    f'color: {error}; border: 1px solid {error};')
+                chip.setToolTip(self.tr(
+                    'The model has no surface %d. Press to remove it.') % tag)
+            else:
+                chip.setToolTip(self.tr('Press to remove surface %d.') % tag)
+            chip.clicked.connect(
+                lambda _c=False, t=tag: self.removeFace(t))
+            layout.addWidget(chip)
+            # Third live capture: a chip added to a shown row is only shown
+            # by a queued call, so the row was measured without it (0 px)
+            # and chip 1 stayed out of sight. It is shown now.
+            chip.show()
+        self._chips.setVisible(bool(self._tags))
+        _fit_chip_holder(self._chips)
+        # The typed line: a word that is no tag, or a tag the model lacks.
+        typed, bad = self._parse(self._faces.text())
+        wrong_typed = ({t for t in typed if t not in known}
+                       if known is not None else set())
+        self._flag(self._faces, bool(bad or wrong_typed))
+        rule = ''
+        if unknown or wrong_typed:
+            # Dialog review API parity: gmsh.cvt.run / .measure refuse
+            # unknown tags with this same sentence.
+            rule = cvt_remesh.unknown_surface_rule(unknown | wrong_typed)
+        elif bad:
+            rule = self.tr('A surface is named by its number, such as 4; '
+                           '%s is not one.') % ', '.join(bad)
+        self._chipRule.setText(rule)
+        self._chipRule.setVisible(bool(rule))
+        _fit_chip_holder(self._chipRule)
+        self._updateRun(bool(unknown or wrong_typed or bad))
+
+    def _updateRun(self, invalid=None) -> None:
+        """Remesh waits for a surface and for every tag to be valid."""
+        if invalid is None:
+            invalid = self._chipRule.isVisibleTo(self)
+        self._run.setEnabled(
+            not self._busy and bool(self._tags) and not invalid)
+
+    def removeFace(self, tag: int) -> None:
+        """The chip's press: take *tag* out of the surfaces."""
+        self.setFaces([f for f in self._tags if f != int(tag)])
 
     def startPick(self) -> bool:
         if self._picker is None:
@@ -420,6 +654,11 @@ class CvtRemeshPanel(QWidget):
         if not faces:
             self._say(self.tr('Pick at least one surface.'))
             return {}
+        unknown = self.unknownFaces()
+        if unknown:
+            self._say(self.tr('The model has no surface %s.') % ', '.join(
+                str(t) for t in unknown))
+            return {}
         edge = None
         values = self.values()
         try:
@@ -451,11 +690,11 @@ class CvtRemeshPanel(QWidget):
 
     def _finished(self, _report) -> None:
         self._busy = False
-        self._run.setEnabled(True)
+        self._updateRun()
 
     def _failed(self, message: str) -> None:
         self._busy = False
-        self._run.setEnabled(True)
+        self._updateRun()
         self._say(message)
 
     def _adopt(self, report: dict) -> None:

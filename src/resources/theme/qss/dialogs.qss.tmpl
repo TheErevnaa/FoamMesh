@@ -59,6 +59,8 @@ QLabel[foammeshStatus="error"] { color: {{status.error}}; }
 QLabel[foammeshStatus="info"] { color: {{status.info}}; }
 /* Plan 40 UXD6: an entry the product will not take sits in a red outline, with its one-line note under it. */
 *[foammeshInvalid="true"] { border: 1px solid {{status.error}}; }
+/* DP-6652. A surface chip the model does not have: the tool-button rules of the sheet outrank the outline above, so it is said again for the chip, in red words too. */
+QToolButton#gmshCvtSurfaceChip[unknownTag="true"] { color: {{status.error}}; border: 1px solid {{status.error}}; }
 QLabel#inlineNote, QLabel#inlineBanner { padding: 1px 4px; }
 QLabel#inlineNote { background: {{background.surface}}; border: 1px solid {{border.default}}; }
 QLabel[foammeshTone="muted"] { color: {{foreground.muted}}; }

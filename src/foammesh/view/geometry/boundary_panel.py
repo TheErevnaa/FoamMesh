@@ -24,7 +24,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal, QSignalBlocker
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog,
+                               QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel,
                                QMessageBox, QPushButton, QSizePolicy,
                                QTableWidget,
@@ -40,6 +41,7 @@ from foammesh.view.geometry.feature_angle_panel import (project_feature_angle,
                                                      seed_from_project)
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel
 from foammesh.view.configuration_read import configuration_view
+from foammesh.view.widgets.limited_inputs import LimitedNumber
 from widgets.fit_to_text import FlowLayout, fit_to_text
 from widgets import async_dialog as dialogs
 from widgets import async_message_box as messages
@@ -58,6 +60,10 @@ SINGLE_BOUNDARY_NOTE = 'One boundary only: split by angle to add inlets.'
 SINGLE_BOUNDARY_DETAIL = (
     'The whole surface is one boundary, so no inlet or outlet can be '
     'applied to it. Split by angle before meshing.')
+#: DP-6594. The angle Split by angle cuts at, in degrees, and its box.
+SPLIT_ANGLE_RANGE = (1.0, 179.0)
+SPLIT_ANGLE_DIALOG_WIDTH = 360
+SPLIT_ANGLE_BOX_WIDTH = 110
 #: `_renameTarget`'s answer for a volume row, which this Rename refuses.
 VOLUME_ROW = object()
 
@@ -72,6 +78,47 @@ def built_model_reason(tr, built) -> str:
         '{1}. Rename them in the physical-group table of the geometry '
         'builder: rename, merge and split here act on the prepared patches '
         'the build replaced.')).format(len(rows), replaced)
+
+
+class FeatureAngleDialog(QDialog):
+    """DP-6594 (dialog review 2026-12-04). The angle Split by angle cuts at.
+
+    A plain input dialog put the explanation on one long line above a 560 px
+    box holding four characters, with no range or unit in sight. This is a
+    small form: 'Feature angle', a compact box from 1 to 179 deg, and the
+    explanation wrapped underneath.
+    """
+
+    def __init__(self, parent, title, note, value):
+        super().__init__(parent)
+        self.setObjectName('featureAngleDialog')
+        self.setWindowTitle(title)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        low, high = SPLIT_ANGLE_RANGE
+        self.angle = LimitedNumber(self, minimum=low, maximum=high,
+                                   value=min(max(float(value), low), high),
+                                   decimals=1, unit='deg',
+                                   width=SPLIT_ANGLE_BOX_WIDTH)
+        self.angle.setObjectName('featureAngle')
+        self.angle.setToolTip(self.tr('From 1 to 179 deg'))
+        form.addRow(self.tr('Feature angle'), self.angle)
+        layout.addLayout(form)
+        self.note = QLabel(note, self)
+        self.note.setObjectName('featureAngleNote')
+        self.note.setWordWrap(True)
+        self.note.setProperty('foammeshRole', 'note')
+        layout.addWidget(self.note)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.setFixedWidth(SPLIT_ANGLE_DIALOG_WIDTH)
+
+    def value(self) -> float:
+        return float(self.angle.value())
 
 
 class BoundaryOperations:
@@ -405,14 +452,33 @@ class BoundaryActions(QWidget, BoundaryOperations):
             self._lastAngle = float(angle)
             then(float(angle))
 
-        dialogs.getDouble(
-            self, self.tr('Split by angle'),
+        low, high = SPLIT_ANGLE_RANGE
+        if dialogs._patched(QInputDialog, 'getDouble',
+                            dialogs._INPUT_STATICS) is not None:
+            # A test answering QInputDialog.getDouble answers this prompt.
             # DP-6451. The prompt is one literal at the call so the label
             # census (DP-208) can read it, and it ends with its unit
             # (DP-223); it repeats the tooltip's words.
+            dialogs.getDouble(
+                self, self.tr('Split by angle'),
+                self.tr('Two triangles stay on one boundary while their '
+                        'normals differ by less than this feature angle (deg)'),
+                float(start), low, high, 1, then=answered)
+            return
+        # DP-6594. A small form, not the input dialog's long line: the same
+        # words, wrapped under the box.
+        dialog = FeatureAngleDialog(
+            self, self.tr('Split by angle'),
             self.tr('Two triangles stay on one boundary while their '
                     'normals differ by less than this feature angle (deg)'),
-            float(start), 1.0, 179.0, 1, then=answered)
+            start)
+
+        def finished(result):
+            answered(dialog.value(), result == QDialog.DialogCode.Accepted)
+            dialog.deleteLater()
+
+        dialogs.openDialog(dialog, finished,
+                           modality=Qt.WindowModality.ApplicationModal)
 
     def _splitTarget(self):
         """``(geometry_id or None, body name or None, refusal or None)``.

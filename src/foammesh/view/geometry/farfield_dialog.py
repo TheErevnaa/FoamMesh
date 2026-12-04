@@ -20,7 +20,7 @@ said here and cannot be accepted.
 from __future__ import annotations
 
 import qasync
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                QHBoxLayout, QLabel, QVBoxLayout, QWidget)
 
@@ -51,6 +51,12 @@ ENABLED = PREFIX + 'enabled'
 SHAPE = PREFIX + 'shape'
 CENTRE_MODE = PREFIX + 'centre_mode'
 ALWAYS = ('enabled', 'shape', 'centreMode')
+#: DP-6617. The padding's unit, spelled out, and what it means.
+PADDING_UNIT = '× model diagonal'
+PADDING_TIP = ('Padding is counted in model diagonals: 2 puts two lengths of '
+               'the diagonal of the bounding box of the geometry between the '
+               'geometry and each side of the box.')
+PARAGRAPH = chr(10) * 2
 
 def spec_from_values(values: dict) -> farfield_spec.FarfieldSpec:
     """A ``FarfieldSpec`` from field-id values (the dialog's or the store's)."""
@@ -130,6 +136,14 @@ class FarfieldDialog(QDialog):
         form_host = QWidget(self)
         self._form = QFormLayout(form_host)
         apply_form_metrics(self._form)
+        # DP-6617 (dialog review 2026-12-04). Labels left-aligned and flush
+        # with the intro above, not right-aligned in a narrow centre band.
+        self._form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft
+                                     | Qt.AlignmentFlag.AlignVCenter)
+        margins = self._form.contentsMargins()
+        self._form.setContentsMargins(0, margins.top(), margins.right(),
+                                      margins.bottom())
+        self._cells: dict = {}
         for field_id, _leaf in FIELDS:
             editor = FieldEditor(client.descriptor(field_id), self)
             row = QHBoxLayout()
@@ -140,7 +154,14 @@ class FarfieldDialog(QDialog):
             editor.setRow(self._form, cell)
             editor.valueChanged.connect(self._changed)
             self._editors[field_id] = editor
+            self._cells[field_id] = cell
         outer.addWidget(form_host)
+        # DP-6617. "diagonals" alone did not say of what.
+        padding = self._editors[PREFIX + 'padding']
+        padding.unit_label.setText(self.tr(PADDING_UNIT))
+        padding.unit_label.setToolTip(self.tr(PADDING_TIP))
+        padding.label.setToolTip(PARAGRAPH.join(
+            part for part in (self.tr(PADDING_TIP), padding.label.toolTip()) if part))
 
         self._fitNote = QLabel(self)
         self._fitNote.setObjectName('farfieldDialogFitNote')
@@ -275,6 +296,7 @@ class FarfieldDialog(QDialog):
             if editor.applies() != applies:
                 editor.setApplicability(applies, reason)
         align_unit_column((self._form,))
+        self._enableUnderTick(spec.enabled)
 
         problems = self.problems()
         self._problems.setText('\n'.join(
@@ -287,6 +309,20 @@ class FarfieldDialog(QDialog):
         # Rows just shown settle their heights on the next pass of the
         # event loop; fit again once they have.
         self._fitTimer.start()
+
+    def _enableUnderTick(self, enabled: bool) -> None:
+        """DP-6617. The rows under "Enclose in farfield" grey while it is off.
+
+        They looked live with the tick off. The values are kept (and are
+        not written: an untouched row is not in the patch).
+        """
+        for field_id, editor in self._editors.items():
+            if field_id == ENABLED:
+                continue
+            editor.label.setEnabled(bool(enabled) and editor.applies())
+            cell = self._cells.get(field_id)
+            if cell is not None:
+                cell.setEnabled(bool(enabled))
 
     def _fitContents(self) -> None:
         """Grow to what the fields and the notes under them need.

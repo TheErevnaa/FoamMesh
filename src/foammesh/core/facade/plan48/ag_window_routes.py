@@ -52,11 +52,14 @@ OPERATIONS = (
         'window.notifications', 'Notification centre', 'case',
         ImpactClass.READ,
         summary='The notifications the bell keeps (id, text, severity, '
-                'when, repeat count, seen, whether Go to applies) and the '
-                'unseen count; open or close the panel, Clear all, or press '
-                'Go to on one entry.',
+                'when, repeat count, seen, whether Go to applies, and each '
+                'row\'s fold: open, more_shown, more_text, summary) and the '
+                'unseen count; open or close the panel, Clear all, press Go '
+                'to on one entry, or press More/Less on one row (more: its '
+                'id; more_open: the fold wanted, else it toggles).',
         parameters_schema=_schema(
-            clear=_BOOL, open=_BOOL, go_to={'type': 'integer'})),
+            clear=_BOOL, open=_BOOL, go_to={'type': 'integer'},
+            more={'type': 'integer'}, more_open=_BOOL)),
     OperationDescriptor(
         'quality.selections.list', 'Saved element selections', 'case',
         ImpactClass.READ,

@@ -3,11 +3,13 @@
 
 from pathlib import Path
 
-from PySide6.QtGui import QIntValidator
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog,
-                               QLabel, QListWidgetItem, QMessageBox)
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtWidgets import (QAbstractSpinBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QLabel, QListWidgetItem,
+                               QMessageBox, QSpinBox)
 
 from foammesh.app import app
+from foammesh.core.facade import feature_angle
 from foammesh.core.geometry.measure import format_size, union_bounds
 from foammesh.core.geometry.units import UNIT_TO_M, suggest_unit
 from .geometry_import_dialog_ui import Ui_ImportDialog
@@ -35,6 +37,14 @@ MEASURABLE = {'.stl', '.obj'}
 
 #: The split dialog's own slider and validator: whole degrees, 0 to 180.
 FEATURE_ANGLE_RANGE = (0, 180)
+
+#: DP-6596 (dialog review 2026-12-04). What the import dialog's Feature angle
+#: box takes: whole degrees from 1 to 179. 0 would cut at every facet edge and
+#: 180 at none, so neither is a split a person means to ask for.
+FEATURE_ANGLE_BOX = feature_angle.IMPORT_SPLIT_BOX
+
+#: Every geometry suffix the file picker offers, for a dropped file.
+GEOMETRY_SUFFIXES = ('.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep')
 
 
 def parseFeatureAngle(text) -> int:
@@ -94,20 +104,119 @@ class ImportDialog(QDialog):
         self._ui.unit.setCurrentIndex(
             self._ui.unit.findData(app.settings.getRecentImportUnit()))
         self._ui.buttonBox.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
-        # DP-637. Letters cannot be typed; what a paste or an empty field
-        # leaves is refused at OK, before anything is imported.
-        self._ui.featureAngle.setValidator(
-            QIntValidator(*FEATURE_ANGLE_RANGE, self))
+        # DP-6596 (dialog review 2026-12-04). Feature angle was a text box
+        # with an integer validator and no unit; DP-637 had to refuse at OK
+        # whatever a paste left in it. It is a whole-degree box from 1 to
+        # 179 with `deg` in it, so nothing else can be typed. Same
+        # objectName; `featureAngle()` hands the import the same text
+        # ('60') the text box did.
+        self._ui.featureAngle = self._angleBox(self._ui.featureAngle)
+        self._angleNote = QLabel(self._ui.splitSurface)
+        self._angleNote.setObjectName('featureAngleNote')
+        self._angleNote.setProperty('foammeshTone', 'muted')
+        self._angleNote.setWordWrap(True)
+        self._angleNote.setVisible(False)
+        self._ui.formLayout.addRow('', self._angleNote)
         # Plan 40 UXA2 (#31). The split angle starts from the project's
         # feature angle rather than from a number of its own.
         try:
             from foammesh.core.facade.feature_angle import import_split_angle
-            self._ui.featureAngle.setText(str(import_split_angle(
-                app.db.getValue('mesh/featureAngle'))))
+            self.setStartingAngle(import_split_angle(
+                app.db.getValue('mesh/featureAngle')))
         except Exception:                                    # noqa: BLE001
             pass
 
+        # DP-6596. The empty Files box said nothing about what goes in it.
+        self._filesHint = QLabel(self.tr(
+            'No files chosen. Press Select, or drop STL, OBJ, STEP, IGES or '
+            'BREP files here.'), self._ui.files.viewport())
+        self._filesHint.setObjectName('filesHint')
+        self._filesHint.setProperty('foammeshTone', 'muted')
+        self._filesHint.setWordWrap(True)
+        self._filesHint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._filesHint.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._ui.files.viewport().installEventFilter(self)
+        self.setAcceptDrops(True)
+        self._refreshFilesHint()
+
         self._connectSignalsSlots()
+
+    def _angleBox(self, old):
+        """The whole-degree Feature angle box, put where the text box was."""
+        box = QSpinBox(old.parentWidget())
+        box.setObjectName(old.objectName())
+        box.setRange(*FEATURE_ANGLE_BOX)
+        box.setSuffix(' deg')
+        box.setValue(60)
+        box.setKeyboardTracking(False)
+        box.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
+        box.setToolTip(self.tr(
+            'Surfaces are split where neighbouring facets meet at more than '
+            'this angle. Whole degrees from {0} to {1}.').format(
+                *FEATURE_ANGLE_BOX))
+        box.setAccessibleName(self.tr('Feature angle'))
+        self._ui.formLayout.replaceWidget(old, box)
+        self._ui.label_2.setBuddy(box)
+        old.setObjectName('')
+        old.setParent(None)
+        old.deleteLater()
+        return box
+
+    def setStartingAngle(self, degrees) -> None:
+        """Start the box at ``degrees``; say so when it is outside 1-179.
+
+        The value comes from the project feature angle (twice it, capped at
+        180). The box cannot hold 0 or 180, so such a value is moved to the
+        nearest end and the note under the box says what the project gave,
+        rather than changing it without a word.
+        """
+        # Dialog review API parity: the numbers and the note are
+        # feature_angle.import_split_start's, which geometry.import's reply
+        # and geometry.import.split_angle give a client.
+        _degrees, shown, note = feature_angle.import_split_start(degrees)
+        self._ui.featureAngle.setValue(shown)
+        if note:
+            self._angleNote.setText(note)
+            self._angleNote.setVisible(True)
+        else:
+            self._angleNote.setVisible(False)
+
+    def eventFilter(self, watched, event):
+        if (watched is self._ui.files.viewport()
+                and event.type() == QEvent.Type.Resize):
+            self._filesHint.setGeometry(watched.rect().adjusted(8, 8, -8, -8))
+        return super().eventFilter(watched, event)
+
+    def _refreshFilesHint(self):
+        self._filesHint.setGeometry(
+            self._ui.files.viewport().rect().adjusted(8, 8, -8, -8))
+        self._filesHint.setVisible(self._ui.files.count() == 0)
+
+    @staticmethod
+    def _droppedFiles(mime):
+        if mime is None or not mime.hasUrls():
+            return []
+        return [url.toLocalFile() for url in mime.urls()
+                if url.isLocalFile()
+                and Path(url.toLocalFile()).suffix.lower() in GEOMETRY_SUFFIXES]
+
+    def dragEnterEvent(self, event):
+        if self._droppedFiles(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        files = self._droppedFiles(event.mimeData())
+        if files:
+            event.acceptProposedAction()
+            self._filesSelected(files)
+        else:
+            event.ignore()
 
     def files(self):
         return [Path(self._ui.files.item(i).text()) for i in range(self._ui.files.count())]
@@ -123,7 +232,10 @@ class ImportDialog(QDialog):
         return self._ui.unit.currentData() or 'm'
 
     def featureAngle(self):
-        return self._ui.featureAngle.text() if self._ui.splitSurface.isChecked() else None
+        # DP-6596. The box holds a whole number of degrees; it reaches the
+        # import as the same text the old text box gave ('60').
+        return (str(self._ui.featureAngle.value())
+                if self._ui.splitSurface.isChecked() else None)
 
     def _connectSignalsSlots(self):
         self._ui.select.clicked.connect(self._openFileDialog)
@@ -143,6 +255,7 @@ class ImportDialog(QDialog):
             self._ui.files.addItem(QListWidgetItem(f))
 
         self._ui.buttonBox.button(QDialogButtonBox.StandardButton.Ok).setEnabled(True)
+        self._refreshFilesHint()
 
         app.settings.updateRecentImportDirectory(Path(files[0]).parent)
         self._measured = {path: _fileBounds(path) for path in self.files()
@@ -193,7 +306,7 @@ class ImportDialog(QDialog):
         """Why OK cannot import this selection, or ``None``."""
         if self._ui.splitSurface.isChecked():
             try:
-                parseFeatureAngle(self._ui.featureAngle.text())
+                parseFeatureAngle(self.featureAngle())
             except ValueError as error:
                 return str(error)
         # SG22 (Q1 C): the mix of CAD and surfaces is not judged here. The

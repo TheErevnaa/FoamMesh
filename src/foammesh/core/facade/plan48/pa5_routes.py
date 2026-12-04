@@ -180,15 +180,17 @@ OPERATIONS = (
         ImpactClass.READ,
         summary='The region seed editor (point, placements, undo and redo) '
                 'and its controls: move the seed handle to a point, nudge '
-                'it along an axis, undo or redo a placement, or merge the '
-                'selected region away.',
+                'it along an axis, undo or redo a placement, merge the '
+                'selected region away, or press Section through the seed '
+                '(action section; on sets the toggle, else it flips). The '
+                'answer says whether the section is on (section).',
         parameters_schema=_schema(
             action={'type': 'string', 'enum': [
-                'move', 'nudge', 'undo', 'redo', 'merge']},
+                'move', 'nudge', 'undo', 'redo', 'merge', 'section']},
             point={'type': 'array', 'items': _NUMBER, 'minItems': 3,
                    'maxItems': 3},
             axis={'type': 'integer', 'minimum': 0, 'maximum': 2},
-            steps={'type': 'integer'})),
+            steps={'type': 'integer'}, on=_BOOL)),
     OperationDescriptor(
         'snappy.layers.first_layer', 'First-layer height from y+', 'case',
         ImpactClass.READ,

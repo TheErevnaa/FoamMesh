@@ -69,9 +69,12 @@ class WindowControlsMixin:
         return bar
 
     def notifications(self, clear=None, open=None,              # noqa: A002
-                      go_to=None) -> dict:
+                      go_to=None, more=None, more_open=None) -> dict:
         bar = self._status_bar()
         panel = bar.panel
+        if more_open is not None and more is None:
+            raise ValueError('more_open needs more: the id of the '
+                             'notification whose More to press')
         if clear:
             if not panel.clearButton.isEnabled():
                 raise ValueError('there are no notifications to clear')
@@ -80,14 +83,24 @@ class WindowControlsMixin:
             bar.bell.click()
         elif open is False:
             panel.hide()
+        if more is not None:
+            # Dialog review 2026-12-04: the row's More/Less button.
+            panel.pressMore(int(more), more_open)
         if go_to is not None:
             panel.goTo(int(go_to))
         entries = bar.log.entries()
+
+        def fold(entry):
+            try:
+                return panel.rowFold(entry.id)
+            except ValueError:
+                return {'open': False, 'more_shown': False, 'more_text': '',
+                        'summary': panel.summaryText(entry)}
         return {
             'entries': [{'id': e.id, 'text': e.text, 'severity': e.severity,
                          'when': e.when, 'count': e.count, 'seen': e.seen,
                          'has_target': e.target is not None,
-                         'shown': panel.rowText(e)}
+                         'shown': panel.rowText(e), **fold(e)}
                         for e in reversed(entries)],
             'empty_text': '' if entries else panel.emptyText(),
             'unseen': bar.log.unseen(),

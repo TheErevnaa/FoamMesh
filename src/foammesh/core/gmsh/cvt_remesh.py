@@ -45,6 +45,48 @@ class CvtRefusal(RuntimeError):
     """The action cannot run; the message says why."""
 
 
+#: Dialog review API parity. What the panel says under the surface chips for
+#: a typed tag the model does not have (``CvtRemeshPanel._chipRule``);
+#: ``gmsh.cvt.run`` and ``gmsh.cvt.measure`` refuse such tags with it.
+UNKNOWN_SURFACE_RULE = ('Only surfaces of the model can be remeshed; the '
+                        'model has no surface %s.')
+
+
+def unknown_surface_rule(tags) -> str:
+    """The chip rule for the unknown surface *tags*, or ``''``."""
+    tags = sorted({int(t) for t in tags or ()})
+    return (UNKNOWN_SURFACE_RULE % ', '.join(str(t) for t in tags)
+            if tags else '')
+
+
+def unknown_surfaces(controller, faces) -> list:
+    """The tags in *faces* that are not surfaces of the model in the session.
+
+    ``[]`` while the model is not known (no live session, or it would not
+    say): nothing is refused then and the run's own checks answer, as the
+    panel does while it has no model to compare against.
+    """
+    session = getattr(controller, 'session', None)
+    if session is None or not getattr(session, 'alive', False):
+        return []
+    try:
+        with controller._lock:
+            found = session.call('model.getEntities', 2) or ()
+        known = {int(tag) for _dim, tag in found}
+    except Exception:                                 # noqa: BLE001
+        return []
+    if not known:
+        return []
+    wanted = []
+    for item in faces or ():
+        tag = item[1] if isinstance(item, (list, tuple)) else item
+        try:
+            wanted.append(int(tag))
+        except (TypeError, ValueError):
+            continue
+    return sorted({t for t in wanted if t not in known})
+
+
 def worker():
     """The shared module of the worker, loaded once from the resource tree."""
     module = sys.modules.get('foammesh._cvt_worker')

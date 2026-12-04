@@ -2,10 +2,13 @@
 # -*- coding: utf-8 -*-
 
 import qasync
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import (QDialog, QFormLayout, QHBoxLayout, QLabel,  # noqa: F401
+                               QMessageBox, QVBoxLayout, QWidget)
 from PySide6.QtCore import QEvent, QTimer
 
 from foammesh.support.simple_db.simple_schema import ValidationError
+from foammesh.core import display_unit
+from foammesh.core.geometry import shape_rules
 from foammesh.core.facade.errors import FacadeError
 from foammesh.view import inline_error
 from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, commit_guard,
@@ -20,10 +23,10 @@ from foammesh.rendering.vtk_loader import (hexPolyData, cylinderPolyData, sphere
 from foammesh.view.theming.metrics import size_stack_to_current_page
 from foammesh.view.theming.vtk_theme import rgb
 from .geometry import RESERVED_NAMES
-from .open_surface_page import OpenSurfacePage
+from .open_surface_page import LENGTH_DECIMALS, LengthMemory, OpenSurfacePage
+from foammesh.view.widgets.limited_inputs import LimitedNumber, VectorRow
 from .transform_widget import TransformWidget
 from .volume_dialog_ui import Ui_VolumeDialog
-from widgets import async_message_box as messages
 
 
 BASE_NAMES = {
@@ -86,6 +89,17 @@ class VolumeDialog(QDialog):
 
         self._ui.dialogContent.layout().addWidget(self._transformWidget)
 
+        #: DP-6614. Lengths shown in the display unit, stored in metres.
+        self._lengths = LengthMemory()
+        self._buildShapePages()
+        self._typeOnOneRow()
+        # DP-6614. OK is the dialog's primary button; Preview is an ordinary
+        # one (it used to take the default and be drawn as the main action).
+        self._ui.preview.setAutoDefault(False)
+        self._ui.preview.setDefault(False)
+        self._ui.ok.setAutoDefault(True)
+        self._ui.ok.setDefault(True)
+
         self._connectSignalsSlots()
         if app.themeManager is not None:
             app.themeManager.themeChanged.connect(self._applyTheme)
@@ -114,11 +128,21 @@ class VolumeDialog(QDialog):
         self._shape = shape
 
         self._dbElement.setValue('shape', shape)
+        if shape == Shape.PLATE:
+            # DP-6591. Every volume row starts with point2 = (1, 1, 1), which
+            # is no plate span (OpenFOAM wants two positive entries and one
+            # zero), so Add > Plate failed its own preview on open. A plate
+            # starts as a 1 x 1 square facing +Z.
+            for axis, value in zip('xyz', ('1', '1', '0')):
+                self._dbElement.setValue(f'point2/{axis}', value)
 
         self._transformWidget.hide()
 
         self._load()
-        self._previewCustomVolume()
+        # DP-6591. Draw on open only what can be drawn; an invalid value is
+        # said under its field and nothing pops up.
+        if not self._problem():
+            self._previewCustomVolume()
 
         self.adjustSize()
 
@@ -143,9 +167,17 @@ class VolumeDialog(QDialog):
 
     def event(self, ev):
         if ev.type() == QEvent.Type.LayoutRequest:
-            QTimer.singleShot(0, self.adjustSize)
+            QTimer.singleShot(0, self._adjustLater)
 
         return super().event(ev)
+
+    def _adjustLater(self):
+        # The rule under a field shows and hides, which asks for a layout
+        # pass; the dialog may be gone by the time the timer fires.
+        try:
+            self.adjustSize()
+        except RuntimeError:
+            pass
 
     def done(self, result):
         for actor in self._actors:
@@ -193,6 +225,7 @@ class VolumeDialog(QDialog):
             elif self._shape in OPEN_SURFACE_SHAPES:
                 self._loadOpenSurfacePage()
                 self._forbidCellZone()
+            self._refreshValidity()
 
     def _forbidCellZone(self):
         """An open surface cannot become a cell zone, so do not offer it.
@@ -220,6 +253,7 @@ class VolumeDialog(QDialog):
         page = self._openSurfacePages.get(self._shape)
         if page is None:
             page = OpenSurfacePage(self._shape, self._ui.geometryStack)
+            page.changed.connect(self._refreshValidity)
             self._ui.geometryStack.addWidget(page)
             self._openSurfacePages[self._shape] = page
         return page
@@ -233,76 +267,197 @@ class VolumeDialog(QDialog):
 
     def _loadHexPage(self):
         showStackPage(self._ui.geometryStack, 'hex')
-
-        x1, y1, z1 = self._dbElement.getVector('point1')
-        x2, y2, z2 = self._dbElement.getVector('point2')
-        self._ui.minX.setText(x1)
-        self._ui.minY.setText(y1)
-        self._ui.minZ.setText(z1)
-        self._ui.maxX.setText(x2)
-        self._ui.maxY.setText(y2)
-        self._ui.maxZ.setText(z2)
+        for box, value in zip(self._hexMin.boxes + self._hexMax.boxes,
+                              tuple(self._dbElement.getVector('point1'))
+                              + tuple(self._dbElement.getVector('point2'))):
+            self._lengths.load(box, value)
 
     def _loadSpherePage(self):
         showStackPage(self._ui.geometryStack, 'sphere')
-
-        x, y, z = self._dbElement.getVector('point1')
-        self._ui.centerX.setText(x)
-        self._ui.centerY.setText(y)
-        self._ui.centerZ.setText(z)
-
-        self._ui.sphereRadius.setText(self._dbElement.getValue('radius'))
+        for box, value in zip(self._sphereCentre.boxes,
+                              self._dbElement.getVector('point1')):
+            self._lengths.load(box, value)
+        self._lengths.load(self._ui.sphereRadius, self._dbElement.getValue('radius'))
 
     def _loadCylinderpage(self):
         showStackPage(self._ui.geometryStack, 'cylinder')
-
-        x1, y1, z1 = self._dbElement.getVector('point1')
-        x2, y2, z2 = self._dbElement.getVector('point2')
-        self._ui.axis1X.setText(x1)
-        self._ui.axis1Y.setText(y1)
-        self._ui.axis1Z.setText(z1)
-        self._ui.axis2X.setText(x2)
-        self._ui.axis2Y.setText(y2)
-        self._ui.axis2Z.setText(z2)
-
-        self._ui.cylinderRadius.setText(self._dbElement.getValue('radius'))
-
-        # LY13-D3 (A-088a): the annulus group is live. Outer R is the same
-        # number as R (the stored `radius`); Inner R is the bore, 0 = solid.
-        self._ui.outerRadius.setText(self._ui.cylinderRadius.text())
+        for box, value in zip(self._axis1.boxes + self._axis2.boxes,
+                              tuple(self._dbElement.getVector('point1'))
+                              + tuple(self._dbElement.getVector('point2'))):
+            self._lengths.load(box, value)
+        self._lengths.load(self._ui.outerRadius, self._dbElement.getValue('radius'))
+        # LY13-D3 (A-088a): Inner radius is the bore, 0 = solid. Its maximum
+        # follows the outer radius; a stored bore that is not inside the
+        # outer radius is shown as stored and refused under the field.
         try:
             inner = float(self._dbElement.getValue('innerRadius') or 0)
         except (KeyError, TypeError, ValueError):
             inner = 0.0
-        self._ui.innerRadius.setText(str(inner) if inner else '0')
-        self._wireAnnulus()
-
-    def _wireAnnulus(self):
-        if getattr(self, '_annulusWired', False):
-            return
-        self._annulusWired = True
-        radius, outer = self._ui.cylinderRadius, self._ui.outerRadius
-
-        def mirror(source, target):
-            def sync(text):
-                if target.text() != text:
-                    target.setText(text)
-            source.textChanged.connect(sync)
-        mirror(radius, outer)
-        mirror(outer, radius)
+        self._ui.innerRadius.setMaximum(
+            max(self._ui.outerRadius.value(), display_unit.to_display(inner)))
+        self._lengths.load(self._ui.innerRadius,
+                           self._dbElement.getValue('innerRadius') or '0')
 
     def _annulusError(self):
-        """Why the Inner R / Outer R pair is unusable, or ``None``."""
-        try:
-            inner = float(self._ui.innerRadius.text() or 0)
-            outer = float(self._ui.cylinderRadius.text())
-        except ValueError:
-            return self.tr('Inner R and Outer R must be numbers.')
-        if inner < 0:
-            return self.tr('Inner R cannot be negative.')
-        if inner > 0 and inner >= outer:
-            return self.tr('Inner R must be smaller than Outer R.')
-        return None
+        """Why the Inner / Outer radius pair is unusable, or ``None``."""
+        # Dialog review API parity: the words are shape_rules', which the
+        # geometry.items routes refuse with too.
+        return shape_rules.annulus_problem(self._ui.innerRadius.value(),
+                                           self._ui.outerRadius.value()) or None
+
+    # -- DP-6614: the limited fields ---------------------------------------- #
+
+    def _buildShapePages(self):
+        """Hex, sphere and cylinder as flat rows of limited number boxes.
+
+        DP-6614 (dialog review 2026-12-04). The Designer pages were group
+        boxes of free-text edits, checked only at OK with "Invalid
+        coordinates.", and the cylinder showed the outer radius twice (R and
+        Outer R). The pages are rebuilt here in the Plane / Disk row style:
+        one note, then one row per point, in the display unit. The boxes
+        keep the Designer object names (``minX`` .. ``innerRadius``) and
+        replace the attributes on ``self._ui``.
+        """
+        stack = self._ui.geometryStack
+        for old in (self._ui.hex, self._ui.sphere, self._ui.cylinder):
+            stack.removeWidget(old)
+            old.setObjectName(old.objectName() + 'Designer')
+            old.hide()
+        unit = self._lengths.unit()
+        self._shapeProblems = {}
+
+        def page(name, note):
+            widget = QWidget(stack)
+            widget.setObjectName(name)
+            layout = QVBoxLayout(widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            text = QLabel(note, widget)
+            text.setObjectName(f'{name}Note')
+            text.setWordWrap(True)
+            layout.addWidget(text)
+            form = QFormLayout()
+            layout.addLayout(form)
+            problem = QLabel(widget)
+            problem.setObjectName(f'{name}Problem')
+            problem.setWordWrap(True)
+            problem.setProperty('foammeshStatus', 'error')
+            problem.hide()
+            layout.addWidget(problem)
+            self._shapeProblems[name] = problem
+            stack.addWidget(widget)
+            return widget, form
+
+        def vector(form, label, names):
+            row = VectorRow(form.parentWidget(), unit=unit,
+                            decimals=LENGTH_DECIMALS)
+            for box, name in zip(row.boxes, names):
+                box.setObjectName(name)
+                box.setAccessibleName(f'{label} {name[-1]}')
+                setattr(self._ui, name, box)
+            row.valueChanged.connect(self._refreshValidity)
+            form.addRow(label, row)
+            return row
+
+        def length(form, label, name, *, positive):
+            box = LimitedNumber(form.parentWidget(), minimum=0.0, maximum=1e9,
+                                value=1.0, decimals=LENGTH_DECIMALS, unit=unit,
+                                positive=positive)
+            box.setObjectName(name)
+            box.setAccessibleName(label)
+            box.valueChanged.connect(self._refreshValidity)
+            setattr(self._ui, name, box)
+            form.addRow(label, box)
+            return box
+
+        _, form = page('hex', self.tr(
+            'A box aligned with the axes, from its minimum corner to its '
+            'maximum corner. The maximum must be above the minimum on X, Y '
+            'and Z.'))
+        self._hexMin = vector(form, self.tr('Minimum'), ('minX', 'minY', 'minZ'))
+        self._hexMax = vector(form, self.tr('Maximum'), ('maxX', 'maxY', 'maxZ'))
+
+        _, form = page('sphere', self.tr('A sphere: its centre and a radius above 0.'))
+        self._sphereCentre = vector(form, self.tr('Centre'),
+                                    ('centerX', 'centerY', 'centerZ'))
+        length(form, self.tr('Radius'), 'sphereRadius', positive=True)
+
+        _, form = page('cylinder', self.tr(
+            'A cylinder between two points on its axis. An inner radius above '
+            '0 makes it a pipe wall; 0 is a solid cylinder.'))
+        self._axis1 = vector(form, self.tr('Axis point 1'),
+                             ('axis1X', 'axis1Y', 'axis1Z'))
+        self._axis2 = vector(form, self.tr('Axis point 2'),
+                             ('axis2X', 'axis2Y', 'axis2Z'))
+        length(form, self.tr('Outer radius'), 'outerRadius', positive=True)
+        length(form, self.tr('Inner radius'), 'innerRadius', positive=False)
+        self._ui.innerRadius.setToolTip(self.tr(
+            'From 0 (a solid cylinder) up to just below the outer radius'))
+        # One number, one box: R and Outer R were the same stored `radius`.
+        self._ui.cylinderRadius = self._ui.outerRadius
+        self._ui.singleRadius = None
+        self._ui.annulusRadius = None
+        self._ui.outerRadius.valueChanged.connect(self._outerChanged)
+
+    def _outerChanged(self, outer):
+        # The bore's maximum follows the outer radius.
+        self._ui.innerRadius.setMaximum(max(0.0, float(outer)))
+
+    def _typeOnOneRow(self):
+        """DP-6614 / DP-6626. None and Cell zone on one row, beside "Type"."""
+        row = QWidget(self._ui.widget_5)
+        row.setObjectName('typeRow')
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for radio in (self._ui.none, self._ui.cellZone):
+            radio.setParent(row)
+            layout.addWidget(radio)
+        self._ui.cellZone.setText(self.tr('Cell zone'))
+        layout.addStretch(1)
+        self._ui.formLayout_3.addRow(self.tr('Type'), row)
+        self._ui.typeGroup.hide()
+
+    def _problem(self):
+        """The rule the shape's values break, in words, or ``''``."""
+        shape = self._shape
+        if shape in (Shape.HEX, Shape.HEX6):
+            # Dialog review API parity: every sentence here is shape_rules',
+            # which geometry.items.create / .patch refuse with as well.
+            problem = shape_rules.hex_problem(self._hexMin.value(),
+                                              self._hexMax.value())
+            if problem:
+                return problem
+        elif shape == Shape.SPHERE:
+            stored = self._lengths.clipped(self._ui.sphereRadius)
+            if stored is not None:
+                return shape_rules.radius_problem(stored)
+        elif shape == Shape.CYLINDER:
+            stored = self._lengths.clipped(self._ui.outerRadius)
+            if stored is not None:
+                return shape_rules.radius_problem(stored, outer=True)
+            problem = shape_rules.axis_points_problem(self._axis1.value(),
+                                                      self._axis2.value())
+            if problem:
+                return problem
+            if (message := self._annulusError()):
+                return message
+        elif shape in OPEN_SURFACE_SHAPES and self._shape in self._openSurfacePages:
+            return self._openSurfacePage().problem()
+        return ''
+
+    def _refreshValidity(self, *_):
+        """Say the broken rule under the fields; OK and Preview grey on it."""
+        if self._shape is None or self._shape == Shape.TRI_SURFACE_MESH:
+            self._ui.ok.setEnabled(True)
+            self._ui.preview.setEnabled(True)
+            return
+        text = self._problem()
+        label = self._shapeProblems.get(
+            'hex' if self._shape == Shape.HEX6 else self._shape.value)
+        if label is not None:
+            label.setText(text)
+            label.setVisible(bool(text))
+        self._ui.ok.setEnabled(not text)
+        self._ui.preview.setEnabled(not text)
 
     async def _updateElement(self):
         name = self._ui.name.text()
@@ -378,32 +533,53 @@ class VolumeDialog(QDialog):
                             '{1}').format(self._ui.name.text(), error))
                 return
 
+    def _refuse(self):
+        """``False`` with the rule said under the field, when one is broken."""
+        if (message := self._problem()):
+            self._refreshValidity()
+            return message
+        return None
+
     def _updateHexData(self):
-        if not self._validateHex():
-            messages.warning(self, self.tr('Add geometry failed'), self.tr('Invalid coordinates.'))
+        if self._refuse():
             return False
 
-        self._dbElement.setValue('point1/x', self._ui.minX.text(), self.tr('Minimum X'))
-        self._dbElement.setValue('point1/y', self._ui.minY.text(), self.tr('Minimum Y'))
-        self._dbElement.setValue('point1/z', self._ui.minZ.text(), self.tr('Minimum Z'))
-        self._dbElement.setValue('point2/x', self._ui.maxX.text(), self.tr('Maximum X'))
-        self._dbElement.setValue('point2/y', self._ui.maxY.text(), self.tr('Maximum Y'))
-        self._dbElement.setValue('point2/z', self._ui.maxZ.text(), self.tr('Maximum Z'))
+        # The labels are literal, one per call, so the refusal census
+        # (DP-182) reads every name a refusal can use.
+        self._dbElement.setValue('point1/x', self._lengths.text(self._hexMin.boxes[0]),
+                                 self.tr('Minimum X'))
+        self._dbElement.setValue('point1/y', self._lengths.text(self._hexMin.boxes[1]),
+                                 self.tr('Minimum Y'))
+        self._dbElement.setValue('point1/z', self._lengths.text(self._hexMin.boxes[2]),
+                                 self.tr('Minimum Z'))
+        self._dbElement.setValue('point2/x', self._lengths.text(self._hexMax.boxes[0]),
+                                 self.tr('Maximum X'))
+        self._dbElement.setValue('point2/y', self._lengths.text(self._hexMax.boxes[1]),
+                                 self.tr('Maximum Y'))
+        self._dbElement.setValue('point2/z', self._lengths.text(self._hexMax.boxes[2]),
+                                 self.tr('Maximum Z'))
 
         return True
 
     def _updateCylinderData(self):
-        if (message := self._annulusError()):
+        if (message := self._refuse()):
             inline_error.show(self, message)
             return False
-        self._dbElement.setValue('point1/x', self._ui.axis1X.text(), self.tr('Axis point 1 X'))
-        self._dbElement.setValue('point1/y', self._ui.axis1Y.text(), self.tr('Axis point 1 Y'))
-        self._dbElement.setValue('point1/z', self._ui.axis1Z.text(), self.tr('Axis point 1 Z'))
-        self._dbElement.setValue('point2/x', self._ui.axis2X.text(), self.tr('Axis point 2 X'))
-        self._dbElement.setValue('point2/y', self._ui.axis2Y.text(), self.tr('Axis point 2 Y'))
-        self._dbElement.setValue('point2/z', self._ui.axis2Z.text(), self.tr('Axis point 2 Z'))
-        self._dbElement.setValue('radius', self._ui.cylinderRadius.text(), self.tr('radius'))
-        self._dbElement.setValue('innerRadius', self._ui.innerRadius.text() or '0',
+        self._dbElement.setValue('point1/x', self._lengths.text(self._axis1.boxes[0]),
+                                 self.tr('Axis point 1 X'))
+        self._dbElement.setValue('point1/y', self._lengths.text(self._axis1.boxes[1]),
+                                 self.tr('Axis point 1 Y'))
+        self._dbElement.setValue('point1/z', self._lengths.text(self._axis1.boxes[2]),
+                                 self.tr('Axis point 1 Z'))
+        self._dbElement.setValue('point2/x', self._lengths.text(self._axis2.boxes[0]),
+                                 self.tr('Axis point 2 X'))
+        self._dbElement.setValue('point2/y', self._lengths.text(self._axis2.boxes[1]),
+                                 self.tr('Axis point 2 Y'))
+        self._dbElement.setValue('point2/z', self._lengths.text(self._axis2.boxes[2]),
+                                 self.tr('Axis point 2 Z'))
+        self._dbElement.setValue('radius', self._lengths.text(self._ui.outerRadius),
+                                 self.tr('radius'))
+        self._dbElement.setValue('innerRadius', self._lengths.text(self._ui.innerRadius),
                                  self.tr('Inner radius'))
 
         return True
@@ -417,6 +593,9 @@ class VolumeDialog(QDialog):
         from the shape, so nothing has to be stored twice.
         """
         page = self._openSurfacePage()
+        if page.problem():
+            self._refreshValidity()
+            return False
         # Each noun is translated on its own and the axis letter appended
         # afterwards. Translating the composed f-string made the lookup key
         # change with the shape, so no key was ever the one in the catalogue.
@@ -438,10 +617,16 @@ class VolumeDialog(QDialog):
         return True
 
     def _updateSphereData(self):
-        self._dbElement.setValue('point1/x', self._ui.centerX.text(), self.tr('Centre X'))
-        self._dbElement.setValue('point1/y', self._ui.centerY.text(), self.tr('Centre Y'))
-        self._dbElement.setValue('point1/z', self._ui.centerZ.text(), self.tr('Centre Z'))
-        self._dbElement.setValue('radius', self._ui.sphereRadius.text(), self.tr('Radius'))
+        if self._refuse():
+            return False
+        self._dbElement.setValue('point1/x', self._lengths.text(self._sphereCentre.boxes[0]),
+                                 self.tr('Centre X'))
+        self._dbElement.setValue('point1/y', self._lengths.text(self._sphereCentre.boxes[1]),
+                                 self.tr('Centre Y'))
+        self._dbElement.setValue('point1/z', self._lengths.text(self._sphereCentre.boxes[2]),
+                                 self.tr('Centre Z'))
+        self._dbElement.setValue('radius', self._lengths.text(self._ui.sphereRadius),
+                                 self.tr('Radius'))
 
         return True
 
@@ -458,15 +643,17 @@ class VolumeDialog(QDialog):
                 if points := self._validateHex():
                     polyData = hexPolyData(*points)
             elif self._shape == Shape.CYLINDER:
-                polyData = cylinderPolyData(
-                    (float(self._ui.axis1X.text()), float(self._ui.axis1Y.text()), float(self._ui.axis1Z.text())),
-                    (float(self._ui.axis2X.text()), float(self._ui.axis2Y.text()), float(self._ui.axis2Z.text())),
-                    float(self._ui.cylinderRadius.text()),
-                    float(self._ui.innerRadius.text() or 0))
+                if not self._problem():
+                    polyData = cylinderPolyData(
+                        tuple(self._lengths.metres(b) for b in self._axis1.boxes),
+                        tuple(self._lengths.metres(b) for b in self._axis2.boxes),
+                        self._lengths.metres(self._ui.outerRadius),
+                        self._lengths.metres(self._ui.innerRadius))
             elif self._shape == Shape.SPHERE:
-                polyData = spherePolyData(
-                    (float(self._ui.centerX.text()), float(self._ui.centerY.text()), float(self._ui.centerZ.text())),
-                    float(self._ui.sphereRadius.text()))
+                if not self._problem():
+                    polyData = spherePolyData(
+                        tuple(self._lengths.metres(b) for b in self._sphereCentre.boxes),
+                        self._lengths.metres(self._ui.sphereRadius))
             elif self._shape in OPEN_SURFACE_SHAPES:
                 polyData = self._openSurfacePolyData()
         except ValueError:
@@ -475,8 +662,10 @@ class VolumeDialog(QDialog):
         if polyData:
             self._sources = {self._gId: polyData}
         else:
+            # DP-6591. No "Preview failed / Invalid coordinates." pop-up: the
+            # field at fault and its rule are said under the fields.
             self._sources.clear()
-            await AsyncMessageBox().warning(self, self.tr('Preview failed'), self.tr('Invalid coordinates.'))
+            self._refreshValidity()
 
         self._displayPreview()
 
@@ -549,8 +738,9 @@ class VolumeDialog(QDialog):
         refuse -- a span without exactly two non-zero entries -- draws nothing,
         which is the dialog's existing way of saying the numbers are wrong.
         """
-        vectors = self._openSurfacePage().vectors()
-        if vectors is None:
+        page = self._openSurfacePage()
+        vectors = page.vectors()
+        if vectors is None or page.problem():
             return None
         first, second = vectors
         if self._shape == Shape.PLANE:
@@ -576,11 +766,8 @@ class VolumeDialog(QDialog):
         return max(distance, 1.0)
 
     def _validateHex(self):
-        try:
-            point1 = (float(self._ui.minX.text()), float(self._ui.minY.text()), float(self._ui.minZ.text()))
-            point2 = (float(self._ui.maxX.text()), float(self._ui.maxY.text()), float(self._ui.maxZ.text()))
-        except ValueError:
-            return None
+        point1 = tuple(self._lengths.metres(box) for box in self._hexMin.boxes)
+        point2 = tuple(self._lengths.metres(box) for box in self._hexMax.boxes)
 
         minX, minY, minZ = point1
         maxX, maxY, maxZ = point2

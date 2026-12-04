@@ -14,6 +14,10 @@ from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
 
 SECTIONS = ('entities', 'visibility', 'plugins')
+#: DP-6604. The dock's folds (each group's title opens and closes it; Model is
+#: open at first), driven by the same route as the hosted sections.
+FOLDS = ('model', 'bounding_boxes', 'place_points', 'previews', 'partitions',
+         'remesh_surface')
 
 OPERATIONS = (
     OperationDescriptor(
@@ -21,12 +25,15 @@ OPERATIONS = (
         'case', ImpactClass.READ,
         summary='section entities, visibility or plugins: open (default) or '
                 'close that section of the dock, as its title bar does; '
-                'without section, read which sections hold a panel and '
-                'which are open.',
+                'section model, bounding_boxes, place_points, previews, '
+                'partitions or remesh_surface: open or close that fold of '
+                'the dock, as its title does; without section, read which '
+                'sections hold a panel and which are open.',
         parameters_schema={
             'type': 'object', 'additionalProperties': False,
             'properties': {
-                'section': {'type': 'string', 'enum': list(SECTIONS)},
+                'section': {'type': 'string',
+                            'enum': list(SECTIONS) + list(FOLDS)},
                 'open': {'type': 'boolean'}}}),
 )
 

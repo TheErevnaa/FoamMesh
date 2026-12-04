@@ -1,0 +1,160 @@
+"""What a step is for, written for the Help menu (DP-6631).
+
+Dialog review 2026-12-04, live capture the same day. Help > What this step is
+for splits a page's own help text into a purpose and a "How to" list
+(`step_help_dialog.split_help`). For most steps that is enough. For the ones
+below it was not:
+
+* Domain & regions, Quality (snappy), Sizing and Publish (Gmsh) carry a
+  long help text that mixes what the step is for with caveats, file
+  locations and shortcuts; split by rule, the purpose stayed long and
+  the first How-to bullet ("Declare the surfaces closed to override that.")
+  lost what "that" referred to.
+* Geometry, Preparation and Mesh setup are not engine task pages, so they
+  had no help at all and the Help entry was grey.
+* Qualification summary and Export said what they do in internal words
+  ("disposition", "the common target registry").
+
+Each entry here is a short purpose paragraph and a How-to list, written to
+stand alone. The page's own words are unchanged and still what the dialog
+reports as `detail()` (and what the page's tooltip shows); this table only
+decides what the Help window paints for these steps.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StepHelp:
+    """One step's help: a title, the purpose, the How-to list, the needs."""
+
+    title: str
+    purpose: str
+    how_to: tuple = ()
+    prerequisites: str = ''
+
+
+#: The three steps before the engine's own tasks (ids as the completion
+#: lock knows them, `core.workflow.task_state_store.SETUP_STEPS`).
+SETUP_STEP_HELP = {
+    'setup.geometry': StepHelp(
+        'Geometry',
+        'Bring in the shapes to mesh: import CAD or surface files, or add a '
+        'simple shape. Every later step meshes the geometry listed here.',
+        ('Use Import to read CAD or surface files into the case.',
+         'Use Add to build a hex (box), cylinder or sphere.',
+         'Right-click a row to view, edit or remove that piece of '
+         'geometry.',
+         'Press Proceed when the list is complete; Preparation comes next.'),
+        'No prerequisites.'),
+    'setup.preparation': StepHelp(
+        'Preparation',
+        'Check the imported geometry and make it fit to mesh. FoamMesh lists '
+        'what it finds and offers three ways on: repair it, wrap it in a new '
+        'watertight surface, or use it as it is.',
+        ('Repair: tick the repairs to make, then Preview them or apply them '
+         'and proceed.',
+         'Wrap: choose external or internal flow and a base resolution to '
+         'cover the geometry with one closed surface.',
+         'Use as-is: take the geometry unchanged when it needs no repair.',
+         'Restore revision goes back to an earlier prepared geometry.'),
+        'Requires: Geometry'),
+    'setup.mesh_setup': StepHelp(
+        'Mesh setup',
+        'Choose what the mesh is for and the meshing engine, snappyHexMesh '
+        'or Gmsh. An engine can be chosen once FoamMesh has found its '
+        'runtime on this computer.',
+        ('Pick the solver preset under "Preset: mesh for".',
+         'Pick the engine under "Meshing engine"; the line under each says '
+         'whether its runtime was found.',
+         'Open Diagnostics to re-probe the runtimes or to see the OpenFOAM '
+         'runtime diagnostics.'),
+        'Requires: Preparation'),
+}
+
+#: Engine task pages whose own help text needed rewriting for this window,
+#: by task id. The page's prerequisites line is kept as the page writes it.
+TASK_HELP = {
+    'snappy.domain_regions': StepHelp(
+        'Domain & regions',
+        'Place region seeds. A seed is a point inside a space you want '
+        'meshed: snappyHexMesh keeps only the cells it can reach from a '
+        'seed, so a seed on the wrong side of a surface meshes the space '
+        'you did not want.',
+        ('Press Detect (Alt+T) to find the spaces the surfaces close off '
+         'and place a seed in each one you keep; one Undo takes them all '
+         'back.',
+         'Drag a seed in the view, nudge it with Alt and an arrow key, or '
+         'cut to it on a Section plane (Alt+O); Ctrl+Z undoes a placement '
+         'while the editor is open.',
+         'Add an exclude point to take a space out of the mesh; a space '
+         'that also holds a region seed is kept.',
+         'If a surface meant to be watertight has a pinhole or comes in '
+         'several parts, OpenFOAM treats it as open and drops the '
+         'refinement regions and cell zones built on it, with a note in '
+         'the log. Set Surface closure to "Assume closed" to treat it as '
+         'closed.',
+         'Set narrow gaps and the surface search on Refinement.')),
+    'snappy.qa': StepHelp(
+        'Quality',
+        'Check the finished mesh with checkMesh against the quality limits '
+        'set here. The limits change the verdict, never the mesh: lower one '
+        'and check again to judge the mesh you already have.',
+        ('To judge against the mesher\'s own limits, FoamMesh writes '
+         'system/meshQualityDict from the limits on Refinement and Layers; '
+         'generate the case files again before it takes effect.',
+         'Failed cells, faces and points are written to '
+         'constant/polyMesh/sets.',
+         'The check highlights draw the point sets and the problem-face '
+         'surface that checkMesh writes under postProcessing/checkMesh.')),
+    'gmsh.global_sizing': StepHelp(
+        'Sizing',
+        'Set the target and minimum element size, how the size follows '
+        'curvature, and the meshing algorithms. Size fields, surface sizing '
+        'and edge controls make the mesh finer in chosen places; where two '
+        'cover the same place, the finest size wins.',
+        ('Distance field: choose the surfaces it measures from.',
+         'Box, ball, cylinder and frustum fields use their own coordinates: '
+         'a box is two opposite corners, a frustum a start point, an axis '
+         'and a radius at each end.',
+         'Math expression: write the size in x, y and z; the size numbers '
+         'are not used. The expression is checked against the geometry '
+         'before a run is accepted.',
+         'Restrict holds one size inside the chosen entities and nowhere '
+         'else; Curvature refines where the chosen surfaces bend.',
+         'Surface sizing: pick a boundary and a target size; the mesh grows '
+         'back to the global size over the blend distance (0 grows over '
+         'one global cell).',
+         'Edge control: transfinite mode fixes the node count along every '
+         'boundary curve of the group\'s faces; size mode sets a local '
+         'element size on those curves instead.',
+         'Priority only sorts the rows, highest first; it does not decide '
+         'which size wins.')),
+    'gmsh.publish': StepHelp(
+        'Publish polyMesh',
+        'Write constant/polyMesh from the mesh Gmsh made, typing each patch '
+        'from the prepared boundary categories, with a manifest of the '
+        'prepared surface each patch came from. It reads the mesh again; '
+        'it does not mesh again.',
+        ('Run to end already publishes. Press Publish again only to '
+         'republish after changing patch categories, without running Gmsh '
+         'again.',)),
+    'common.summary': StepHelp(
+        'Qualification summary',
+        'Combine the geometry fidelity, resolution and mesh quality results '
+        'into one verdict on the mesh.'),
+    'common.export': StepHelp(
+        'Export',
+        'Write the finished mesh out in the format your solver reads.'),
+}
+
+
+def task_help(task_id) -> StepHelp | None:
+    """The rewritten help for an engine task, or ``None`` to use the page's."""
+    return TASK_HELP.get(str(task_id or ''))
+
+
+def setup_help(step_id) -> StepHelp | None:
+    """The help for a setup step (Geometry, Preparation, Mesh setup)."""
+    return SETUP_STEP_HELP.get(str(step_id or ''))

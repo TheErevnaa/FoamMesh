@@ -11,6 +11,7 @@ Modal boxes are untouched: they stay for decisions (overwrite, discard, quit).
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -19,9 +20,10 @@ from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
-    QStatusBar, QToolButton, QVBoxLayout, QWidget)
+    QSizePolicy, QStatusBar, QToolButton, QVBoxLayout, QWidget)
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
 from foammesh.view.theming.status_colors import set_bold_text
+from foammesh.view.widgets.folded_note import FoldedNote
 
 #: Longest sentence the bar itself shows, as a share of the window width.
 BAR_SHARE = 0.55
@@ -38,6 +40,79 @@ _WARNING_WORDS = (
     'warning', 'cannot', "can't", 'could not', "couldn't", 'failed', 'fail',
     'refused', 'not ', 'no ', 'unavailable', 'error', 'missing', 'skipped',
     'stopped', 'cancelled', 'canceled', 'lost', 'unable')
+
+
+#: DP-6605. The space between two notices, and above and below a row's text.
+ROW_GAP = GAP_TIGHT
+ROW_PAD = 2
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+
+
+def first_sentence(text: str) -> str:
+    """DP-6605. The first sentence of *text* (all of it when it is one)."""
+    flat = ' '.join(str(text or '').split())
+    parts = _SENTENCE_END.split(flat, maxsplit=1)
+    return parts[0] if parts else flat
+
+
+#: DP-6605 (live 2026-12-04). Where a long word (a folder path) may wrap.
+_BREAK_AFTER = re.compile(r'([\\/_.,;:=-])(?=\S)')
+_ZWSP = '\u200b'
+#: The width of the notification popup: its rows fit it, nothing scrolls
+#: sideways.
+PANEL_WIDTH = 460
+
+
+def breakable(text: str) -> str:
+    """*text* with an invisible break after each path separator, so a folder
+    path wraps inside the row instead of widening it."""
+    return _BREAK_AFTER.sub(r'\1' + _ZWSP, str(text or ''))
+
+
+class NoticeLine(FoldedNote):
+    """DP-6605. A notification's text: its first sentence on one line, the
+    whole text when opened. ``text()`` is the whole row text (the local
+    API's ``shown``); a resize or a fold says so, so the row's More button
+    shows exactly while something is off screen.
+
+    Live 2026-12-04: the rows were 482 px in a 432 px viewport (a word
+    wrapped label is as wide as its longest word, and a folder path is one
+    word), and an opened row stayed 28 px tall, cutting its second line. The
+    line now takes the width the row gives it (a path breaks at its
+    separators) and, opened, holds the height of its wrapped text.
+    """
+
+    reflowed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        self._whole = ''
+        super().__init__(parent)
+        policy = self.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+        self.setSizePolicy(policy)
+        self.foldChanged.connect(lambda _opened: self._holdHeight())
+
+    def setText(self, text: str) -> None:                  # noqa: N802
+        self._whole = str(text or '')
+        super().setText(breakable(self._whole))
+
+    def text(self) -> str:                                  # noqa: D401
+        """The whole row text, as it was given (no break marks)."""
+        return self._whole
+
+    def _holdHeight(self) -> None:
+        """Opened, the line asks for the height of its wrapped text, so the
+        row (and the list under the scroll area) grows with it."""
+        wanted = (self.heightForWidth(self.width())
+                  if self.isOpen() and self.width() > 0 else 0)
+        if self.minimumHeight() != wanted:
+            self.setMinimumHeight(max(wanted, 0))
+
+    def resizeEvent(self, event) -> None:                   # noqa: N802
+        super().resizeEvent(event)
+        self._holdHeight()
+        self.reflowed.emit()
 
 
 def classify(text: str) -> str:
@@ -125,19 +200,29 @@ class NotificationPanel(QFrame):
         head.addWidget(self.clearButton)
         outer.addLayout(head)
         self._rows = QVBoxLayout()
+        # DP-6605: about 4 px between notices, not a blank line.
         self._rows.setSpacing(GAP_TIGHT)
         holder = QWidget()
         holder.setLayout(self._rows)
         scroll = QScrollArea()
+        scroll.setObjectName('notificationScroll')
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # DP-6605 (live): the rows fit the width; nothing scrolls sideways.
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(holder)
+        self._scroll = scroll
         outer.addWidget(scroll, 1)
-        self.setMinimumSize(460, 260)
+        self.setMinimumSize(PANEL_WIDTH, 260)
+        self.setMaximumWidth(PANEL_WIDTH)
         log.changed.connect(self.rebuild)
         self.rebuild()
 
     def rebuild(self) -> None:
+        #: Dialog review 2026-12-04: each row's text and More button, by
+        #: notification id, for the local API's fold state (``rowFold``).
+        self._folds = {}
         while self._rows.count():
             item = self._rows.takeAt(0)
             if item.widget() is not None:
@@ -157,19 +242,42 @@ class NotificationPanel(QFrame):
         row.setObjectName('notificationRow')
         row.setProperty('severity', entry.severity)
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(MARGIN_TIGHT, MARGIN_TIGHT, MARGIN_TIGHT, MARGIN_TIGHT)
-        label = QLabel(self.rowText(entry))
-        label.setWordWrap(True)
+        # DP-6605. A long notice (the GPU paragraph) filled the popup in bold
+        # and pushed every other entry out of view, and the short ones stood
+        # a blank line apart. Each notice is now its first sentence in normal
+        # weight, with More to read the rest, and rows sit 4 px apart.
+        layout.setContentsMargins(MARGIN_TIGHT, ROW_PAD, MARGIN_TIGHT, ROW_PAD)
+        layout.setSpacing(GAP_TIGHT)
+        label = NoticeLine(row)
+        label.setObjectName('notificationText')
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText(self.rowText(entry))
+        label.setSummary(self.summaryText(entry))
+        label.setAccessibleName(self.rowText(entry))
         label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
-        if entry.severity == 'warning':
-            set_bold_text(label)
-        layout.addWidget(label, 1)
+        layout.addWidget(label, 1, Qt.AlignmentFlag.AlignTop)
+        more = QPushButton(self.tr('More'), row)
+        more.setObjectName('notificationMore')
+        more.setFlat(True)
+        more.setCursor(Qt.CursorShape.PointingHandCursor)
+        more.clicked.connect(label.toggle)
+
+        def follow(*_args, note=label, button=more):
+            opened = note.isOpen()
+            button.setText(self.tr('Less') if opened else self.tr('More'))
+            button.setVisible(opened or note.holdsMore())
+
+        label.foldChanged.connect(follow)
+        label.reflowed.connect(follow)
+        follow()
+        layout.addWidget(more, 0, Qt.AlignmentFlag.AlignTop)
+        self.__dict__.setdefault('_folds', {})[entry.id] = (label, more)
         button = QPushButton(self.tr('Go to'))
         button.setObjectName('notificationGoTo')
         button.setEnabled(entry.target is not None)
         button.clicked.connect(lambda _=False, e=entry: self._go(e))
-        layout.addWidget(button)
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
         return row
 
     def _go(self, entry: Notification) -> None:
@@ -183,9 +291,43 @@ class NotificationPanel(QFrame):
         text = entry.text + (f'  (x{entry.count})' if entry.count > 1 else '')
         return f'{stamp}  {text}'
 
+    @staticmethod
+    def summaryText(entry: Notification) -> str:
+        """DP-6605. The one line a folded row shows: the time and the
+        first sentence (with the repeat count)."""
+        stamp = time.strftime('%H:%M:%S', time.localtime(entry.when))
+        text = first_sentence(entry.text) + (
+            f'  (x{entry.count})' if entry.count > 1 else '')
+        return f'{stamp}  {text}'
+
     def emptyText(self) -> str:
         """What the panel says when there is nothing in it."""
         return self.tr('Nothing to report.')
+
+    def _fold(self, entry_id: int):
+        found = self.__dict__.get('_folds', {}).get(int(entry_id))
+        if found is None:
+            raise ValueError(f'there is no notification {entry_id}')
+        return found
+
+    def rowFold(self, entry_id: int) -> dict:
+        """Dialog review 2026-12-04. The row's fold as shown: whether the
+        whole text is open, whether its More/Less button shows, the button's
+        word and the one line the folded row shows."""
+        note, more = self._fold(entry_id)
+        return {'open': note.isOpen(), 'more_shown': not more.isHidden(),
+                'more_text': more.text(), 'summary': note.summary()}
+
+    def pressMore(self, entry_id: int, opened=None) -> dict:
+        """Press the row's More (or Less) button, as a click does; with
+        ``opened`` given, only when the row is not already so."""
+        note, more = self._fold(entry_id)
+        if more.isHidden():
+            raise ValueError('that notification shows all of its text; it '
+                             'has no More to press')
+        if opened is None or bool(opened) != note.isOpen():
+            more.click()
+        return self.rowFold(entry_id)
 
     def goTo(self, entry_id: int) -> None:
         """Press the *Go to* of the row for entry ``entry_id``."""

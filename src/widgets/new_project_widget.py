@@ -6,11 +6,137 @@ from pathlib import Path
 
 import weakref
 
-from PySide6.QtCore import QEvent, QObject, QRegularExpression, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QGuiApplication, QRegularExpressionValidator
-from PySide6.QtWidgets import QFileDialog, QSizePolicy, QWidget
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QGuiApplication, QPainter, QValidator
+from PySide6.QtWidgets import (QFileDialog, QLabel, QLineEdit, QSizePolicy,
+                               QStyle, QStyleOptionFrame, QWidget)
 
 from .new_project_widget_ui import Ui_NewProjectWidget
+
+
+#: DP-6622. The characters Windows refuses in a folder or file name, plus the
+#: control characters. The name box refuses them as they are typed and says so.
+FORBIDDEN_NAME_CHARACTERS = '\\/:*?"<>|'
+
+
+def elide_path(text: str, metrics: QFontMetrics, width: int) -> str:
+    """``text`` shortened in the middle to fit ``width`` pixels (DP-6595/6622).
+
+    A path keeps its drive (or root) and its last folder -- the two ends a
+    reader recognises -- and as many folders beside them as fit, with ``…``
+    for the folders left out: ``N:\\FoamMesh\\…\\ops-cov-gmsh``. Text that
+    fits is returned unchanged, and a name too long for even ``drive…last``
+    falls back to Qt's own middle elision.
+    """
+    text = str(text or '')
+    if width <= 0 or metrics.horizontalAdvance(text) <= width:
+        return text
+    sep = '\\' if '\\' in text else '/'
+    parts = text.split(sep)
+
+    def build(head, tail):
+        return sep.join(parts[:head] + ['…'] + parts[-tail:])
+
+    def fits(candidate):
+        return metrics.horizontalAdvance(candidate) <= width
+
+    if len(parts) >= 3 and fits(build(1, 1)):
+        head, tail = 1, 1
+        # At least one folder stays left out, or there is nothing to elide.
+        while head + tail + 1 <= len(parts) - 1:
+            # The tail grows first: the folders next to the case say more
+            # than the folders next to the drive.
+            if fits(build(head, tail + 1)):
+                tail += 1
+            elif fits(build(head + 1, tail)):
+                head += 1
+            else:
+                break
+        return build(head, tail)
+    return metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, width)
+
+
+class _ElidedPathEdit(QLineEdit):
+    """A path box that shows ``drive\\…\\folder`` while it is not being edited.
+
+    DP-6622. The location box showed the tail of the path from a character
+    somewhere in the middle (``4b0aa7-…``), with nothing to say it was cut.
+    The text itself is never changed -- ``text()`` is the whole path, which
+    is what the export, the save and the local API read -- only the drawing
+    of a box that does not have the focus. With the focus, it is an ordinary
+    line edit again.
+    """
+
+    def _elided(self):
+        if self.hasFocus():
+            return None
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(
+            QStyle.SubElement.SE_LineEditContents, option, self)
+        margins = self.textMargins()
+        width = rect.width() - margins.left() - margins.right() - 4
+        text = self.text()
+        shown = elide_path(text, self.fontMetrics(), width)
+        return None if shown == text else (shown, rect)
+
+    def shownText(self):  # noqa: N802
+        """What the box draws now: the elided path, or the text itself."""
+        elided = self._elided()
+        return elided[0] if elided else self.displayText()
+
+    def paintEvent(self, event):
+        elided = self._elided()
+        if elided is None:
+            super().paintEvent(event)
+            return
+        shown, rect = elided
+        painter = QPainter(self)
+        option = QStyleOptionFrame()
+        self.initStyleOption(option)
+        self.style().drawPrimitive(
+            QStyle.PrimitiveElement.PE_PanelLineEdit, option, painter, self)
+        margins = self.textMargins()
+        rect = rect.adjusted(margins.left() + 2, margins.top(),
+                             -margins.right() - 2, -margins.bottom())
+        painter.setPen(self.palette().color(
+            self.palette().ColorGroup.Normal if self.isEnabled()
+            else self.palette().ColorGroup.Disabled,
+            self.palette().ColorRole.Text))
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft
+                                   | Qt.AlignmentFlag.AlignVCenter), shown)
+        painter.end()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
+
+class _FolderNameValidator(QValidator):
+    """Refuses the characters Windows forbids in a folder name (DP-6622).
+
+    The old regular expression refused them too, silently: a key that did
+    nothing. This one also tells the widget which character it refused, so
+    the form can say why.
+    """
+
+    def __init__(self, parent, refused):
+        super().__init__(parent)
+        self._refused = refused
+
+    def validate(self, text, pos):
+        bad = [c for c in text
+               if c in FORBIDDEN_NAME_CHARACTERS or ord(c) < 32]
+        if text[:1].isspace():
+            bad.append(text[0])
+        if bad:
+            self._refused(bad[0])
+            return QValidator.State.Invalid, text, pos
+        return QValidator.State.Acceptable, text, pos
 
 
 class _ActivationWatch(QObject):
@@ -120,8 +246,13 @@ class NewProjectWidget(QWidget):
 
         self._ui = Ui_NewProjectWidget()
         self._ui.setupUi(self)
+        self._replaceLocationBox()
 
         self._suffix = ''
+        #: DP-6622. `hideValidationMessage()` and a fixed path keep the
+        #: refusal off the form for good; otherwise it shows when it has
+        #: something to say and takes no row when it has not.
+        self._validationSuppressed = False
 
         self._validatedPath = None
 
@@ -153,6 +284,7 @@ class NewProjectWidget(QWidget):
             label.setSizePolicy(QSizePolicy.Policy.Ignored,
                                 QSizePolicy.Policy.Minimum)
         self._ui.validationMessage.setWordWrap(True)
+        self._ui.validationMessage.setVisible(False)
         # R43/R105/R125. The destination used to be told in two labels sitting
         # side by side in one row: "Will be created in <location>/" wrapped to
         # four lines inside the group box, and the folder-name label beside it
@@ -160,7 +292,14 @@ class NewProjectWidget(QWidget):
         # halves now go into one label, on one line, elided in the middle so
         # the tail of the path -- the part being checked -- stays readable and
         # the dialog does not grow a line every time the path gets longer.
-        self._ui.locationDescription.setWordWrap(False)
+        #
+        # DP-6599/DP-6622 (dialog review 2026-12-04). The elision measured a
+        # label that had not been laid out yet and cut the sentence down to
+        # `Will be…d\home\`, which says nothing. The line now carries the
+        # whole resulting path and wraps; its width is still the width it is
+        # given (the Ignored policy above), so typing does not widen the
+        # dialog -- it can only add a line.
+        self._ui.locationDescription.setWordWrap(True)
 
         # W-O1. The two row labels were built by Designer without a buddy, so
         # nothing told Qt -- or a screen reader, or a census of the settings
@@ -189,9 +328,19 @@ class NewProjectWidget(QWidget):
         # once into the line the reader reads and once into a label
         # nobody could see. The hidden half is gone from the form.
 
+        # DP-6407 refused these characters silently; DP-6622 says why.
+        self._nameNote = QLabel(self)
+        self._nameNote.setObjectName('nameNote')
+        self._nameNote.setProperty('foammeshTone', 'muted')
+        self._nameNote.setWordWrap(True)
+        self._nameNote.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                     QSizePolicy.Policy.Minimum)
+        self._nameNote.setVisible(False)
+        self._ui.verticalLayout.insertWidget(
+            self._ui.verticalLayout.indexOf(self._ui.validationMessage),
+            self._nameNote)
         self._ui.projectName.setValidator(
-            QRegularExpressionValidator(QRegularExpression(r'[^\s\\/:*?"<>|][^\\/:*?"<>|]*'),
-                                        self._ui.projectName))  # DP-6407
+            _FolderNameValidator(self._ui.projectName, self._nameRefused))
 
         # R17. The field that names the folder the case lands in was too
         # narrow to show it: the form gave it whatever was left after the
@@ -247,11 +396,52 @@ class NewProjectWidget(QWidget):
     def setFixedProjectPath(self, path):
         self._ui.projectName.setText(path.name)
         self._ui.projectLocation.setText(str(path.parent.resolve()))
+        self._validationSuppressed = True
         self._ui.validationMessage.hide()
         self.setEnabled(False)
 
     def hideValidationMessage(self):
+        self._validationSuppressed = True
         self._ui.validationMessage.hide()
+
+    def nameNote(self) -> str:
+        """The note under the name box, or ``''`` while it is hidden."""
+        return self._nameNote.text() if not self._nameNote.isHidden() else ''
+
+    def _nameRefused(self, character):
+        """A key the name box refused: say which rule it broke (DP-6622)."""
+        if ord(character) < 32:
+            text = self.tr('A folder name cannot contain tabs or other '
+                           'control characters.')
+        elif character.isspace():
+            text = self.tr('A folder name cannot start with a space.')
+        else:
+            text = self.tr('A folder name cannot contain “{0}”. Not allowed: '
+                           '\\ / : * ? " < > |').format(character)
+        self._nameNote.setText(text)
+        self._nameNote.setVisible(True)
+
+    def _hideNameNote(self, *_):
+        self._nameNote.setVisible(False)
+
+    def _replaceLocationBox(self):
+        """Put the eliding path box where Designer put a plain one (DP-6622).
+
+        Same class family (a QLineEdit), same objectName, tooltip and place,
+        so `findChild(QLineEdit, 'projectLocation')`, the export form and the
+        local API find it exactly as before.
+        """
+        old = self._ui.projectLocation
+        new = _ElidedPathEdit(self._ui.project)
+        new.setObjectName('projectLocation')
+        new.setToolTip(old.toolTip())
+        new.setEnabled(old.isEnabled())
+        self._ui.horizontalLayout.replaceWidget(old, new)
+        old.setObjectName('')
+        old.setParent(None)
+        old.deleteLater()
+        self._ui.projectLocation = new
+        new.show()
 
     def setDestinationShown(self, shown: bool) -> None:
         """Draw the derived destination sentence, or keep it off the form.
@@ -375,14 +565,9 @@ class NewProjectWidget(QWidget):
             self._diskCheckedWhileHidden = False
             self.revalidateLater()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # R43/R105. The elision has to follow the width the layout hands out.
-        if self._destinationText:
-            self._renderDestination()
-
     def _connectSignalsSlots(self):
         self._ui.projectName.textChanged.connect(self._updateProjectPath)
+        self._ui.projectName.textChanged.connect(self._hideNameNote)
         # E13. The location read-only but framed exactly like the name beside
         # it, so typing into it went nowhere visible -- the keystrokes landed
         # in Project Name and produced `pipe_gmsh_exportDFoamMeshDemo`. It is
@@ -452,6 +637,14 @@ class NewProjectWidget(QWidget):
 
         self._validatedPath = None
 
+        try:
+            self._judge(inputs, facts, location, path, written)
+        finally:
+            self._ui.validationMessage.setVisible(
+                bool(self._ui.validationMessage.text())
+                and not self._validationSuppressed)
+
+    def _judge(self, inputs, facts, location, path, written):
         if not inputs['name']:
             self._ui.validationMessage.clear()
         elif not facts['locationIsFolder']:
@@ -512,13 +705,12 @@ class NewProjectWidget(QWidget):
         self._renderDestination()
 
     def _renderDestination(self):
-        """Put the destination sentence on one line, whatever its length.
+        """Put the whole destination sentence on the form (DP-6622).
 
-        R43/R105/R125. Wrapping it produced four lines inside a group box
-        sized for one, grew the dialog as the path was typed, and cut the
-        sentence off at `...\\scratch` -- the tail of the path is the half
-        the user is checking. Middle elision keeps both ends visible, and
-        the whole path stays available as the tooltip.
+        R43/R105/R125 put it on one line, elided in the middle; measured in
+        the 2026-12-04 dialog review it was elided before the label had a
+        width and read `Will be…h\\gmsh\\`. It now says the whole path and
+        wraps (see `__init__`), and the tooltip carries it as before.
         """
         label = self._ui.locationDescription
         text = self._destinationText
@@ -529,11 +721,8 @@ class NewProjectWidget(QWidget):
         if not self._destinationShown:
             label.setVisible(False)
             return
-        width = label.contentsRect().width()
-        rendered = (QFontMetrics(label.font()).elidedText(
-            text, Qt.TextElideMode.ElideMiddle, width) if width > 0 else text)
-        if label.text() != rendered:
-            label.setText(rendered)
+        if label.text() != text:
+            label.setText(text)
 
     def _showLocationTail(self):
         """Scroll the location field to its end (R17).

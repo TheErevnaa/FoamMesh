@@ -22,11 +22,16 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QPushButton, QWidget)
+    QHBoxLayout, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
+    QWidget)
 from widgets.async_dialog import getSaveFileName, openDialog
 
 COPY_SCALE = 2
 SCALES = (1, 2, 4)
+#: DP-6602. The Save view as card is sized to its content: about 420 px wide
+#: with a 16 px margin on every side, so no row reaches the card edge.
+SAVE_VIEW_WIDTH = 420
+SAVE_VIEW_MARGIN = 16
 #: Children of the view that are the picture itself, not overlay.
 _NOT_OVERLAY = ('_widget', '_placeholder', '_holdCover', '_strip', '_presetBar',
                 '_hoverTip')
@@ -100,11 +105,21 @@ class SaveViewDialog(QDialog):
         super().__init__(parent)
         self.setObjectName('saveViewDialog')
         self.setWindowTitle(self.tr('Save view as'))
-        form = QFormLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(*(SAVE_VIEW_MARGIN,) * 4)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        outer.addLayout(form)
         row = QHBoxLayout()
         self._path = QLineEdit(str(Path(directory) / 'view.png') if directory
                                else 'view.png')
         self._path.setObjectName('saveViewPath')
+        self._path.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                 QSizePolicy.Policy.Fixed)
+        self._path.setToolTip(self._path.text())
+        self._path.textChanged.connect(self._path.setToolTip)
         browse = QPushButton(self.tr('Browse…'))
         browse.clicked.connect(self._browse)
         row.addWidget(self._path, 1)
@@ -130,7 +145,9 @@ class SaveViewDialog(QDialog):
                                    | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        outer.addWidget(buttons)
+        self.setFixedWidth(SAVE_VIEW_WIDTH)
+        self.adjustSize()
 
     def _browse(self):
         # Plan 50 IP19: no nested event loop.

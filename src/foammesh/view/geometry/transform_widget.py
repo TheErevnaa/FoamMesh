@@ -2,16 +2,20 @@
 # -*- coding: utf-8 -*-
 import qasync
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import (QCheckBox, QFormLayout, QHBoxLayout, QLabel,
+                               QPushButton, QSizePolicy, QWidget)
 from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 
-from foammesh.support.pfloat import PFloat
-from foammesh.view import inline_error
-from foammesh.view.theming.metrics import place_unit
-from widgets.async_message_box import AsyncMessageBox
+from foammesh.core.geometry import transform as core_transform
+from foammesh.view.widgets.limited_inputs import (DirectionPicker, LimitedNumber,
+                                                  VectorRow, tidy_number)
 
 from .transform_widget_ui import Ui_TransformWidget
+
+#: The least scale factor a box takes (DP-6626): 0 flattened the geometry.
+MIN_SCALE = 1e-6
+AXIS_NAMES = {(1.0, 0.0, 0.0): 'X', (0.0, 1.0, 0.0): 'Y', (0.0, 0.0, 1.0): 'Z'}
 
 
 def axisAngleToEulerXYZ(angleDegrees, axis):
@@ -19,32 +23,30 @@ def axisAngleToEulerXYZ(angleDegrees, axis):
 
     The artifact store composes ``Rz @ Ry @ Rx``; this reads those three
     angles back out of the axis-angle matrix. A zero axis has no rotation.
+    The arithmetic is ``core.geometry.transform``'s, which the
+    ``geometry.transform`` route's axis + angle form uses as well.
     """
-    import math
-
-    ax, ay, az = (float(v) for v in axis)
-    norm = math.sqrt(ax * ax + ay * ay + az * az)
-    if norm == 0.0:
-        return None
-    ax, ay, az = ax / norm, ay / norm, az / norm
-    theta = math.radians(float(angleDegrees))
-    c, s, t = math.cos(theta), math.sin(theta), 1.0 - math.cos(theta)
-    r = (
-        (t * ax * ax + c, t * ax * ay - s * az, t * ax * az + s * ay),
-        (t * ax * ay + s * az, t * ay * ay + c, t * ay * az - s * ax),
-        (t * ax * az - s * ay, t * ay * az + s * ax, t * az * az + c),
-    )
-    pitch = math.asin(max(-1.0, min(1.0, -r[2][0])))
-    if abs(math.cos(pitch)) > 1e-9:
-        roll = math.atan2(r[2][1], r[2][2])
-        yaw = math.atan2(r[1][0], r[0][0])
-    else:
-        roll = math.atan2(-r[1][2], r[1][1])
-        yaw = 0.0
-    return (math.degrees(roll), math.degrees(pitch), math.degrees(yaw))
+    return core_transform.axis_angle_to_euler_xyz(angleDegrees, axis)
 
 
 class TransformWidget(QWidget):
+    """Scale, rotate and move a body, one listed step at a time.
+
+    DP-6626 (dialog review 2026-12-04). Each tab's button applied its
+    transform at once and added it to the ones before, with nothing on
+    screen saying what had been applied: Scale pressed twice with 2 gave 4.
+    The factors were free text (0 flattened the body, a negative factor
+    mirrored it unannounced) and a zero rotation axis was dropped from the
+    stored operations while the preview still turned.
+
+    Now the factors are positive boxes with a Uniform tick, mirroring is its
+    own tick per axis (written as the same signed factor as before), the
+    axis is X, Y, Z or a custom direction that refuses 0, 0, 0, and every
+    applied step is listed under the tabs ("Applied: scale 2, 2, 2; rotate
+    90 deg about Z") with Undo last. OK saves exactly the listed steps:
+    ``operations()`` is the steps' artifact-store operations, in order.
+    """
+
     transformed = Signal()
 
     def __init__(self, parent):
@@ -52,34 +54,167 @@ class TransformWidget(QWidget):
         self._ui = Ui_TransformWidget()
         self._ui.setupUi(self)
 
-        # DP-198. The three rows of this form that carry a length said so
-        # in their own labels -- `X (m)`, `Y (m)`, `Z (m)` above the origin
-        # boxes and again above the translation boxes, six brackets for one
-        # fact. The unit stands beside the number now, in the column after
-        # the box, which is where every row the app builds itself puts it.
-        # The rotation axis takes no unit: it is a direction, not a length.
-        for box in (self._ui.originX, self._ui.originY, self._ui.originZ,
-                    self._ui.translateX, self._ui.translateY,
-                    self._ui.translateZ):
-            place_unit(box, 'm')
-        place_unit(self._ui.rotationAngle, 'deg')
-
         self._meshes = None
-        #: What was applied, in order, as the artifact store's transform
-        #: operations, so the same transform can reach the mesher's copy.
-        self._operations = []
+        #: The meshes as they were before any step, for Undo last.
+        self._originals = None
+        #: The applied steps: (description, operations, vtkTransform).
+        self._steps = []
 
+        self._buildTabs()
         self._connectSignalsSlots()
+        self._showSteps()
+
+    # -- building ------------------------------------------------------------ #
+
+    @staticmethod
+    def _clear(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _buildTabs(self):
+        ui = self._ui
+
+        # Scale: positive factors, Uniform, and mirroring as its own choice.
+        layout = ui.scaleTab.layout()
+        self._clear(layout)
+        form = QFormLayout()
+        layout.addLayout(form)
+        factors = QWidget(ui.scaleTab)
+        row = QHBoxLayout(factors)
+        row.setContentsMargins(0, 0, 0, 0)
+        for axis in 'XYZ':
+            box = LimitedNumber(factors, minimum=MIN_SCALE, maximum=1e6, value=1.0,
+                                decimals=6, positive=True, width=90)
+            box.setObjectName('scale' + axis)
+            box.setAccessibleName(self.tr('Scaling factor ') + axis)
+            row.addWidget(QLabel(axis, factors))
+            row.addWidget(box)
+            setattr(ui, 'scale' + axis, box)
+        row.addStretch(1)
+        form.addRow(self.tr('Factors'), factors)
+        self._uniform = QCheckBox(self.tr('Uniform (one factor for X, Y and Z)'), ui.scaleTab)
+        self._uniform.setObjectName('scaleUniform')
+        self._uniform.setChecked(True)
+        form.addRow('', self._uniform)
+        mirrors = QWidget(ui.scaleTab)
+        row = QHBoxLayout(mirrors)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._mirrors = []
+        for axis in 'XYZ':
+            box = QCheckBox(axis, mirrors)
+            box.setObjectName('mirror' + axis)
+            box.setToolTip(self.tr('Mirror the body across the plane normal to '
+                                   '{0}: the factor is written negative.').format(axis))
+            row.addWidget(box)
+            self._mirrors.append(box)
+        row.addStretch(1)
+        form.addRow(self.tr('Mirror'), mirrors)
+        ui.scale = self._applyButton(layout, self.tr('Apply scale'), 'scale')
+
+        # Rotate: an angle, a centre and an axis that cannot be 0, 0, 0.
+        layout = ui.rotateTab.layout()
+        self._clear(layout)
+        form = QFormLayout()
+        layout.addLayout(form)
+        ui.rotationAngle = LimitedNumber(ui.rotateTab, minimum=-360.0, maximum=360.0,
+                                         value=10.0, decimals=6, unit='deg')
+        ui.rotationAngle.setObjectName('rotationAngle')
+        ui.rotationAngle.setAccessibleName(self.tr('Rotation angle'))
+        form.addRow(self.tr('Rotation angle'), ui.rotationAngle)
+        self._origin = VectorRow(ui.rotateTab, unit='m', box_width=90)
+        self._origin.setObjectName('rotationOrigin')
+        for axis, box in zip('XYZ', self._origin.boxes):
+            box.setObjectName('origin' + axis)
+            box.setAccessibleName(self.tr('Rotation origin ') + axis)
+            setattr(ui, 'origin' + axis, box)
+        form.addRow(self.tr('Rotation origin'), self._origin)
+        self._axis = DirectionPicker(ui.rotateTab, value=(0.0, 0.0, 1.0), signed=False)
+        self._axis.setObjectName('rotationAxis')
+        self._axis.combo.setObjectName('rotationAxisChoice')
+        self._axis.combo.setAccessibleName(self.tr('Rotation axis'))
+        for axis, box in zip('XYZ', self._axis.custom.boxes):
+            box.setObjectName('axis' + axis)
+            box.setAccessibleName(self.tr('Rotation axis ') + axis)
+            setattr(ui, 'axis' + axis, box)
+        form.addRow(self.tr('Rotation axis'), self._axis)
+        self._axisProblem = QLabel(ui.rotateTab)
+        self._axisProblem.setObjectName('rotationAxisProblem')
+        self._axisProblem.setWordWrap(True)
+        self._axisProblem.setProperty('foammeshStatus', 'error')
+        self._axisProblem.hide()
+        layout.addWidget(self._axisProblem)
+        ui.rotate = self._applyButton(layout, self.tr('Apply rotation'), 'rotate')
+
+        # Move.
+        layout = ui.translateTab.layout()
+        self._clear(layout)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self._offset = VectorRow(ui.translateTab, unit='m', box_width=90)
+        self._offset.setObjectName('translationOffset')
+        for axis, box in zip('XYZ', self._offset.boxes):
+            box.setObjectName('translate' + axis)
+            box.setAccessibleName(self.tr('Translation offset ') + axis)
+            setattr(ui, 'translate' + axis, box)
+        form.addRow(self.tr('Translation offset'), self._offset)
+        ui.translate = self._applyButton(layout, self.tr('Apply move'), 'translate')
+
+        # The list of what is applied, under the tabs, and Undo last.
+        self._appliedRow = QWidget(self)
+        row = QHBoxLayout(self._appliedRow)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._applied = QLabel(self._appliedRow)
+        self._applied.setObjectName('appliedSteps')
+        self._applied.setWordWrap(True)
+        self._undo = QPushButton(self.tr('Undo last'), self._appliedRow)
+        self._undo.setObjectName('undoLastStep')
+        self._undo.setAutoDefault(False)
+        row.addWidget(self._applied, 1)
+        row.addWidget(self._undo)
+        self.layout().addWidget(self._appliedRow)
+
+        # Height to the content: no spacer is left in any tab.
+        ui.tabWidget.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                   QSizePolicy.Policy.Maximum)
+
+    def _applyButton(self, layout, text, name):
+        row = QHBoxLayout()
+        row.addStretch(1)
+        button = QPushButton(text, self)
+        button.setObjectName(name)
+        button.setAutoDefault(False)
+        row.addWidget(button)
+        layout.addLayout(row)
+        return button
+
+    # -- what the dialogs read ------------------------------------------------ #
 
     def setMeshes(self, sources):
         self._meshes = sources
-        self._operations = []
+        self._originals = dict(sources) if sources is not None else None
+        self._steps = []
+        self._showSteps()
 
     def meshes(self):
         return self._meshes
 
     def operations(self):
-        return [dict(op) for op in self._operations]
+        return [dict(op) for _text, ops, _transform in self._steps for op in ops]
+
+    def steps(self):
+        """What the Applied line lists, one text per step."""
+        return [text for text, _ops, _transform in self._steps]
+
+    def scaleFactors(self):
+        """The signed factors a Scale step writes (a mirrored axis negative)."""
+        return [(-1.0 if mirror.isChecked() else 1.0) * box.value()
+                for mirror, box in zip(self._mirrors, (self._ui.scaleX, self._ui.scaleY,
+                                                       self._ui.scaleZ))]
 
     def showEvent(self, ev):
         if not ev.spontaneous():
@@ -91,24 +226,46 @@ class TransformWidget(QWidget):
         self._ui.scale.clicked.connect(self._scale)
         self._ui.rotate.clicked.connect(self._rotate)
         self._ui.translate.clicked.connect(self._translate)
+        self._undo.clicked.connect(self.undoLast)
+        for box in (self._ui.scaleX, self._ui.scaleY, self._ui.scaleZ):
+            box.valueChanged.connect(lambda value, source=box: self._uniformFrom(source, value))
+        self._uniform.toggled.connect(
+            lambda on: on and self._uniformFrom(self._ui.scaleX, self._ui.scaleX.value()))
+        self._axis.validChanged.connect(self._axisValidity)
+        self._axis.valueChanged.connect(lambda *_: self._axisValidity())
 
-    @qasync.asyncSlot()
-    async def _scale(self):
-        self._ui.scale.setEnabled(False)
-
-        try:
-            x = float(PFloat(self._ui.scaleX.text(), self.tr('Scaling factor X')))
-            y = float(PFloat(self._ui.scaleY.text(), self.tr('Scaling factor Y')))
-            z = float(PFloat(self._ui.scaleZ.text(), self.tr('Scaling factor Z')))
-        except ValueError as e:
-            inline_error.show(self, str(e))
-            self._ui.scale.setEnabled(True)
+    def _uniformFrom(self, source, value):
+        if not self._uniform.isChecked():
             return
+        for box in (self._ui.scaleX, self._ui.scaleY, self._ui.scaleZ):
+            if box is not source and box.value() != value:
+                box.blockSignals(True)
+                box.setValue(value)
+                box.blockSignals(False)
 
-        transform = vtkTransform()
-        transform.Scale(x, y, z)
-        self._operations.append({'kind': 'scale', 'values': [x, y, z]})
+    def _axisValidity(self, *_):
+        problem = self._axis.problem()
+        # Dialog review API parity: geometry.transform refuses a zero axis
+        # with this same sentence.
+        self._axisProblem.setText(core_transform.ROTATION_AXIS_ZERO
+                                  if problem else '')
+        self._axisProblem.setVisible(bool(problem))
+        self._ui.rotate.setEnabled(not problem)
 
+    # -- the steps ------------------------------------------------------------ #
+
+    def _showSteps(self):
+        if self._steps:
+            self._applied.setText(self.tr('Applied: {0}. OK saves these steps.')
+                                  .format('; '.join(self.steps())))
+        else:
+            self._applied.setText(self.tr('Nothing applied yet. Each Apply adds '
+                                          'a step here; OK saves them.'))
+        self._undo.setEnabled(bool(self._steps))
+
+    def _transformMeshes(self, transform):
+        if not self._meshes:
+            return
         for gId, source in self._meshes.items():
             transformFilter = vtkTransformPolyDataFilter()
             transformFilter.SetInputData(source)
@@ -116,26 +273,48 @@ class TransformWidget(QWidget):
             transformFilter.Update()
             self._meshes[gId] = transformFilter.GetOutput()
 
+    def _push(self, text, operations, transform):
+        self._steps.append((text, operations, transform))
+        self._transformMeshes(transform)
+        self._showSteps()
         self.transformed.emit()
 
-        self._ui.scale.setEnabled(True)
+    def undoLast(self):
+        """Take the last step back: replay the others on the original meshes."""
+        if not self._steps:
+            return
+        self._steps.pop()
+        if self._meshes is not None and self._originals is not None:
+            for gId, source in self._originals.items():
+                self._meshes[gId] = source
+            for _text, _ops, transform in self._steps:
+                self._transformMeshes(transform)
+        self._showSteps()
+        self.transformed.emit()
+
+    @staticmethod
+    def _numbers(values):
+        return ', '.join(tidy_number(v, digits=4) for v in values)
+
+    @qasync.asyncSlot()
+    async def _scale(self):
+        x, y, z = self.scaleFactors()
+        transform = vtkTransform()
+        transform.Scale(x, y, z)
+        text = self.tr('scale {0}').format(self._numbers((x, y, z)))
+        mirrored = [axis for axis, box in zip('XYZ', self._mirrors) if box.isChecked()]
+        if mirrored:
+            text += self.tr(' (mirrored on {0})').format(', '.join(mirrored))
+        self._push(text, [{'kind': 'scale', 'values': [x, y, z]}], transform)
 
     @qasync.asyncSlot()
     async def _rotate(self):
-        self._ui.rotate.setEnabled(False)
-
-        try:
-            angle = float(PFloat(self._ui.rotationAngle.text(), self.tr('Rotation angle')))
-            originX = float(PFloat(self._ui.originX.text(), self.tr('Rotation origin X')))
-            originY = float(PFloat(self._ui.originY.text(), self.tr('Rotation origin Y')))
-            originZ = float(PFloat(self._ui.originZ.text(), self.tr('Rotation origin Z')))
-            axisX = float(PFloat(self._ui.axisX.text(), self.tr('Rotation axis X')))
-            axisY = float(PFloat(self._ui.axisY.text(), self.tr('Rotation axis Y')))
-            axisZ = float(PFloat(self._ui.axisZ.text(), self.tr('Rotation axis Z')))
-        except ValueError as e:
-            inline_error.show(self, str(e))
-            self._ui.rotate.setEnabled(True)
+        if not self._axis.isValid():
+            self._axisValidity()
             return
+        angle = self._ui.rotationAngle.value()
+        originX, originY, originZ = self._origin.value()
+        axisX, axisY, axisZ = self._axis.value()
 
         transform = vtkTransform()
         transform.PostMultiply()
@@ -143,52 +322,27 @@ class TransformWidget(QWidget):
         transform.RotateWXYZ(angle, axisX, axisY, axisZ)
         transform.Translate(originX, originY, originZ)
         # The store rotates about the origin by XYZ Euler angles; the same
-        # rotation about another point is a translate on either side of it.
-        euler = axisAngleToEulerXYZ(angle, (axisX, axisY, axisZ))
-        if euler is not None:
-            if any((originX, originY, originZ)):
-                self._operations.append(
-                    {'kind': 'translate', 'values': [-originX, -originY, -originZ]})
-            self._operations.append({'kind': 'rotate', 'values': list(euler)})
-            if any((originX, originY, originZ)):
-                self._operations.append(
-                    {'kind': 'translate', 'values': [originX, originY, originZ]})
-
-        for gId, source in self._meshes.items():
-            transformFilter = vtkTransformPolyDataFilter()
-            transformFilter.SetInputData(source)
-            transformFilter.SetTransform(transform)
-            transformFilter.Update()
-            self._meshes[gId] = transformFilter.GetOutput()
-
-        self.transformed.emit()
-
-        self._ui.rotate.setEnabled(True)
+        # rotation about another point is a translate on either side of it
+        # (core_transform.rotation_operations, which geometry.transform's
+        # axis + angle form also uses).
+        try:
+            operations = core_transform.rotation_operations(
+                angle, (axisX, axisY, axisZ), (originX, originY, originZ))
+        except ValueError:
+            operations = []
+        axis = AXIS_NAMES.get((float(axisX), float(axisY), float(axisZ)))
+        about = axis if axis else '({0})'.format(self._numbers((axisX, axisY, axisZ)))
+        text = self.tr('rotate {0}\N{DEGREE SIGN} about {1}').format(
+            tidy_number(angle, digits=4), about)
+        if any((originX, originY, originZ)):
+            text += self.tr(' through {0} m').format(
+                self._numbers((originX, originY, originZ)))
+        self._push(text, operations, transform)
 
     @qasync.asyncSlot()
     async def _translate(self):
-        self._ui.translate.setEnabled(False)
-
-        try:
-            x = float(PFloat(self._ui.translateX.text(), self.tr('Translation offset X')))
-            y = float(PFloat(self._ui.translateY.text(), self.tr('Translation offset Y')))
-            z = float(PFloat(self._ui.translateZ.text(), self.tr('Translation offset Z')))
-        except ValueError as e:
-            inline_error.show(self, str(e))
-            self._ui.translate.setEnabled(True)
-            return
-
+        x, y, z = self._offset.value()
         transform = vtkTransform()
         transform.Translate(x, y, z)
-        self._operations.append({'kind': 'translate', 'values': [x, y, z]})
-
-        for gId, source in self._meshes.items():
-            transformFilter = vtkTransformPolyDataFilter()
-            transformFilter.SetInputData(source)
-            transformFilter.SetTransform(transform)
-            transformFilter.Update()
-            self._meshes[gId] = transformFilter.GetOutput()
-
-        self.transformed.emit()
-
-        self._ui.translate.setEnabled(True)
+        self._push(self.tr('move {0} m').format(self._numbers((x, y, z))),
+                   [{'kind': 'translate', 'values': [x, y, z]}], transform)

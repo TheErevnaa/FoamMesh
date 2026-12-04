@@ -285,13 +285,38 @@ class _WindowRing(QObject):
     """Event filter: paints the ring, then the rounded panel, under a
     translucent top-level before its own paint runs."""
 
-    def __init__(self, widget, level, paint_panel):
+    def __init__(self, widget, level, paint_panel, contents=None):
         super().__init__(widget)
         self._level = level
         self._panel = paint_panel
         self._margins = level_margins(level)
+        #: DP-6602. The contents margins the window must keep (its own plus
+        #: the ring's), so its layout stays on the painted panel.
+        self._contents = contents
+
+    def keep_margins(self, watched) -> None:
+        """DP-6602. Put the ring back into the contents margins when a
+        style change took it out.
+
+        A ``QFrame`` recomputes its contents margins from its frame on every
+        style change; while the window is smaller than the ring (a parented
+        popup is 100 x 30 until it is first sized) that round trip comes
+        back as the bare frame, 0,0,0,0, and the layout then starts 20 px
+        left of the painted card. MEASURED live on the Save view popover.
+        """
+        if self._contents is None:
+            return
+        current = watched.contentsMargins()
+        wanted = self._contents
+        if (current.left(), current.top(), current.right(),
+                current.bottom()) != wanted:
+            watched.setContentsMargins(*wanted)
 
     def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Polish,
+                            QEvent.Type.LayoutRequest) \
+                and watched.isWidgetType():
+            self.keep_margins(watched)
         if event.type() == QEvent.Type.Paint and watched.isWidgetType():
             left, top, right, bottom = self._margins
             panel = QRectF(watched.rect()).adjusted(left, top, -right, -bottom)
@@ -392,10 +417,19 @@ def _elevate_window(widget, level, paint_panel):
     widget.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
     widget.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint, True)
     widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-    widget.setContentsMargins(
-        old_margins.left() + margins[0], old_margins.top() + margins[1],
-        old_margins.right() + margins[2], old_margins.bottom() + margins[3])
-    filt = _WindowRing(widget, level, paint_panel)
+    contents = (old_margins.left() + margins[0], old_margins.top() + margins[1],
+                old_margins.right() + margins[2],
+                old_margins.bottom() + margins[3])
+    # DP-6602. A window smaller than its margins has no contents rect, and a
+    # QFrame drops margins it cannot hold at its next style change: make it
+    # big enough to hold the ring first (its layout sizes it at the show).
+    least_w = contents[0] + contents[2] + 1
+    least_h = contents[1] + contents[3] + 1
+    if widget.width() < least_w or widget.height() < least_h:
+        widget.resize(max(widget.width(), least_w),
+                      max(widget.height(), least_h))
+    widget.setContentsMargins(*contents)
+    filt = _WindowRing(widget, level, paint_panel, contents)
     widget.installEventFilter(filt)
     handle._parts.append(filt)
 

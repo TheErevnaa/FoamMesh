@@ -6,7 +6,7 @@ from pathlib import Path
 from functools import partial
 
 import qasync
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import QDialog, QListWidgetItem
 
 from app_properties import meshAppProperties
@@ -19,6 +19,10 @@ from .project_dialog_ui import Ui_ProjectSelector
 from .project_widget import ProjectWidget
 
 RECENT_PROJECTS_NUMBER = 100
+#: DP-6595 (dialog review 2026-12-04). The start window was 400 px wide and
+#: every recent path ran off the right edge under a horizontal scroll bar.
+START_MIN_WIDTH = 560
+START_WIDTH = 640
 
 
 class ProjectDialog(QDialog):
@@ -43,6 +47,17 @@ class ProjectDialog(QDialog):
         self._ui.recentCaps.setFont(fonts.caps_font(10.5))  # a caps label, not a page heading (DP-219)
         self._refreshEmptyState()
 
+        # DP-6595. No horizontal scroll bar: the cards take the list's width
+        # and shorten their paths in the middle instead.
+        self.setMinimumWidth(START_MIN_WIDTH)
+        if self.width() < START_WIDTH:
+            self.resize(START_WIDTH, max(self.height(), 420))
+        recent = self._ui.recentCases
+        recent.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        recent.setResizeMode(recent.ResizeMode.Adjust)
+        recent.viewport().installEventFilter(self)
+
         self._dialog = None
         self._projectDirectory = None
 
@@ -51,6 +66,10 @@ class ProjectDialog(QDialog):
         geometry = app.settings.getLastStartWindowGeometry()
         display = app.qApplication.primaryScreen().availableVirtualGeometry()
         fit = getFit(geometry, display)
+        # DP-6595. A geometry saved by an older, narrower start window is
+        # widened rather than restored as it was.
+        if fit.width() < START_WIDTH:
+            fit.setWidth(min(START_WIDTH, max(display.width(), START_MIN_WIDTH)))
         self.setGeometry(fit)
 
     def setRecents(self, paths):
@@ -65,7 +84,32 @@ class ProjectDialog(QDialog):
             self._ui.recentCases.setItemWidget(item, widget)
             widget.removeClicked.connect(partial(self._remove, widget))
 
+        self._fitCards()
         self._refreshEmptyState()
+
+    def eventFilter(self, watched, event):
+        if (watched is self._ui.recentCases.viewport()
+                and event.type() == QEvent.Type.Resize):
+            self._fitCards()
+        return super().eventFilter(watched, event)
+
+    def _fitCards(self):
+        """Every card exactly as wide as the list (DP-6595).
+
+        A list item is as wide as its size hint, and the card's hint was the
+        width of its whole path; so the list scrolled sideways. The hint now
+        follows the viewport and the path label elides to fit.
+        """
+        recent = self._ui.recentCases
+        width = recent.viewport().width() - 2 * recent.spacing()
+        if width <= 0:
+            return
+        for row in range(recent.count()):
+            item = recent.item(row)
+            widget = recent.itemWidget(item)
+            height = widget.sizeHint().height() if widget else item.sizeHint().height()
+            if item.sizeHint() != QSize(width, height):
+                item.setSizeHint(QSize(width, height))
 
     @staticmethod
     def _styleCard(widget, path):

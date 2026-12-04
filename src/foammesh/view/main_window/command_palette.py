@@ -18,15 +18,17 @@ timed on every keystroke (``lastSearchMs``) because the budget is 50 ms.
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QObject, QTimer, Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, QTimer, Qt
+from PySide6.QtGui import QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QScrollArea, QVBoxLayout, QWidget)
+    QListWidget, QListWidgetItem, QScrollArea, QStyle, QStyledItemDelegate,
+    QStyleOptionViewItem, QVBoxLayout, QWidget)
 from foammesh.core.naming import humanise_option
 from foammesh.view.theming.metrics import FORM_MARGIN
 from foammesh.view.theming.status_colors import style_palette_flash
@@ -59,6 +61,10 @@ class PaletteEntry:
     #: Plan 44 FX3 (DP-2624). Added to the match score: the page on screen
     #: ranks its own entries above the same entry of another page.
     boost: float = 0.0
+    #: DP-6612. Where the entry stands in its own source: a step's place in
+    #: the workflow. Entries are listed in this order before their label, so
+    #: `10. Quality` follows `9. Generate` instead of `1. Geometry`.
+    order: int = 0
     _label: str = field(default='', repr=False)
     _hay: str = field(default='', repr=False)
 
@@ -130,6 +136,15 @@ def fuzzy_score(query: str, entry: PaletteEntry):
     return total
 
 
+def natural_key(text: str) -> tuple:
+    """``text`` as a sort key that reads numbers as numbers (DP-6612).
+
+    ``'10. Quality'`` sorts after ``'9. Generate'``, not after ``'1. Geometry'``.
+    """
+    return tuple((0, int(part), '') if part.isdigit() else (1, 0, part)
+                 for part in re.split(r'(\d+)', str(text).lower()) if part)
+
+
 class CommandIndex:
     """The entries, and the search over them."""
 
@@ -147,18 +162,18 @@ class CommandIndex:
             hits = sorted(
                 (entry for entry in self.entries
                  if entry.kind != KIND_FIELD),
-                key=lambda e: (_KIND_ORDER[e.kind], -e.boost,
-                               e.label.lower()))
+                key=lambda e: (_KIND_ORDER[e.kind], -e.boost, e.order,
+                               natural_key(e.label)))
         else:
             scored = []
             for entry in self.entries:
                 score = fuzzy_score(query, entry)
                 if score is not None:
                     scored.append((-(score + entry.boost),
-                                   _KIND_ORDER[entry.kind],
-                                   entry.label.lower(), entry))
-            scored.sort(key=lambda row: row[:3])
-            hits = [row[3] for row in scored]
+                                   _KIND_ORDER[entry.kind], entry.order,
+                                   natural_key(entry.label), entry))
+            scored.sort(key=lambda row: row[:4])
+            hits = [row[4] for row in scored]
         self.lastSearchMs = (time.perf_counter() - started) * 1000.0
         return hits[:limit]
 
@@ -245,19 +260,39 @@ def action_entries(menubar) -> list:
 
 
 def step_entries(navigation, *, open_row=None) -> list:
-    """Every outline row. ``open_row(index)`` opens one (default: the outline's own)."""
+    """Every outline row, in workflow order. ``open_row(index)`` opens one
+    (default: the outline's own).
+
+    DP-6612 (dialog review 2026-12-04). Each entry carries its place in the
+    outline, so the palette lists the steps 1 to 11 rather than as text
+    (1, 10, 11, 2 ...). The detail `Outline` said the same word on every row;
+    it is kept only where one step name stands in more than one place, and
+    then says which.
+    """
     if navigation is None:
         return []
     opener = open_row or navigation.activateRow
-    entries = []
-    import re
+    rows = []
     for text, enabled, index in navigation.outlineRows():
         # The row's state glyph is drawn into its text; the name is the rest.
         text = re.sub(r'^[^\w]+', '', text) or text
+        rows.append((text, enabled, index))
+    counts = {}
+    for text, _enabled, _index in rows:
+        counts[text] = counts.get(text, 0) + 1
+    seen = {}
+    entries = []
+    for order, (text, enabled, index) in enumerate(rows):
+        detail = ''
+        if counts[text] > 1:
+            seen[text] = seen.get(text, 0) + 1
+            detail = f'Outline, place {seen[text]} of {counts[text]}'
         entries.append(PaletteEntry(
-            KIND_STEP, text, 'Outline', enabled=enabled,
+            KIND_STEP, text, detail, keywords='outline step',
+            enabled=enabled,
             run=(lambda i=index: opener(i)) if enabled else None,
-            key='step:' + text))
+            key='step:' + text,
+            order=order))
     return entries
 
 
@@ -524,6 +559,64 @@ class _FieldNavigator(QObject):
 # the popup
 # --------------------------------------------------------------------------- #
 
+#: DP-6612. The item role holding a row's kind word ("Step", "Action").
+KIND_ROLE = Qt.ItemDataRole.UserRole + 1
+#: The palette's row height, the standard 24 px.
+PALETTE_ROW_HEIGHT = 24
+
+
+class _KindTagDelegate(QStyledItemDelegate):
+    """A palette row: the label, its detail, and the kind as a muted tag.
+
+    DP-6612. Every row began `Step   ` in the row's own colour, which made
+    the kind the loudest word on the line. It is now a small muted tag at the
+    right end of the row, said once.
+    """
+
+    def sizeHint(self, option, index):  # noqa: N802
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), PALETTE_ROW_HEIGHT)
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        tag = index.data(KIND_ROLE) or ''
+        text = opt.text
+        opt.text = ''
+        widget = opt.widget
+        if widget is not None:
+            widget.style().drawControl(
+                QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+        rect = opt.rect.adjusted(6, 0, -6, 0)
+        metrics = opt.fontMetrics
+        tagWidth = metrics.horizontalAdvance(tag) if tag else 0
+        enabled = bool(opt.state & QStyle.StateFlag.State_Enabled)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        group = (QPalette.ColorGroup.Normal if enabled
+                 else QPalette.ColorGroup.Disabled)
+        painter.save()
+        painter.setFont(opt.font)
+        painter.setPen(opt.palette.color(
+            group, QPalette.ColorRole.HighlightedText if selected
+            else QPalette.ColorRole.Text))
+        textRect = QRect(rect)
+        if tag:
+            textRect.setRight(rect.right() - tagWidth - 12)
+        painter.drawText(
+            textRect,
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            metrics.elidedText(text, Qt.TextElideMode.ElideRight,
+                               textRect.width()))
+        if tag:
+            painter.setPen(opt.palette.color(
+                group, QPalette.ColorRole.HighlightedText if selected
+                else QPalette.ColorRole.PlaceholderText))
+            painter.drawText(
+                rect, int(Qt.AlignmentFlag.AlignRight
+                          | Qt.AlignmentFlag.AlignVCenter), tag)
+        painter.restore()
+
+
 class CommandPalette(QDialog):
     """Ctrl+K. A search box over a list; Enter chooses."""
 
@@ -550,6 +643,7 @@ class CommandPalette(QDialog):
         self._list.setSelectionMode(
             QAbstractItemView.SelectionMode.SingleSelection)
         self._list.setUniformItemSizes(True)
+        self._list.setItemDelegate(_KindTagDelegate(self._list))
         layout.addWidget(self._list, 1)
         self._note = QLabel(self)
         self._note.setObjectName('commandPaletteNote')
@@ -585,9 +679,14 @@ class CommandPalette(QDialog):
         self._list.setUpdatesEnabled(False)
         self._list.clear()
         for entry in self._hits:
+            # DP-6612. The label and its detail are the row's text; the kind
+            # is a muted tag at its right end, drawn by the delegate.
             text = f'{entry.label}    {entry.detail}'.rstrip()
-            item = QListWidgetItem(
-                f'{_KIND_WORD[entry.kind]}   {text}', self._list)
+            kind = _KIND_WORD[entry.kind]
+            item = QListWidgetItem(text, self._list)
+            item.setData(KIND_ROLE, kind)
+            item.setData(Qt.ItemDataRole.AccessibleTextRole,
+                         f'{text}, {kind}')
             if not entry.enabled:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
                 item.setToolTip(self.tr('Not available now'))

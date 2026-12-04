@@ -31,11 +31,13 @@ from foammesh.view.theming.metrics import (
 from foammesh.view.widget_factory import make
 from widgets import async_dialog
 
-#: Plan 44 MF22 (mockup ``.snap``): the panel is 330 px wide, the label column
-#: 78 px, padding 10 12 12, gap 8, and it sits at clear-left + 16, top 56.
-PANEL_WIDTH = 330
+#: Plan 44 MF22 (mockup ``.snap``): the label column 78 px, gap 8, and it
+#: sits at clear-left + 16, top 56. DP-6602 (dialog review 2026-12-04): the
+#: card is sized to its content, 420 px, with 16 px inside it on every side,
+#: so the two Include columns and the Saved to row read whole on the card.
+PANEL_WIDTH = 420
 LABEL_WIDTH = 78
-PAD = (12, 10, 12, 12)
+PAD = (16, 16, 16, 16)
 LEFT_INSET = 16
 TOP_INSET = 56
 #: The "XL" the mockup prints for Extra large.

@@ -22,9 +22,12 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import posixpath
+import time
 
 import shiboken6
 from PySide6.QtCore import QCoreApplication
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QPlainTextEdit,
                                QPushButton, QVBoxLayout)
 
@@ -42,13 +45,33 @@ async def confirm(parent, title: str, text: str) -> bool:
     return await AsyncMessageBox().confirm(parent, title, text)
 
 
-def _clock(stamp) -> str:
+def _clock(stamp, monitor=None) -> str:
+    """A monitor time stamp as the local clock, ``HH:MM:SS``.
+
+    DP-6613 (live capture 2026-12-04). The monitor stamps its probes with
+    its own clock, ``time.monotonic()`` (seconds since the machine started),
+    and this read them as wall-clock times: 13:16 on screen at 20:16. The
+    stamp's age on the monitor's clock is taken off the wall clock now.
+    """
     if not isinstance(stamp, (int, float)) or stamp <= 0:
         return 'never'
     try:
-        return datetime.datetime.fromtimestamp(stamp).strftime('%H:%M:%S')
+        return datetime.datetime.fromtimestamp(
+            _wall_time(stamp, monitor)).strftime('%H:%M:%S')
     except (OverflowError, OSError, ValueError):
         return str(stamp)
+
+
+def _wall_time(stamp: float, monitor=None) -> float:
+    """The wall-clock (epoch) time of a monitor stamp."""
+    clock = getattr(monitor, '_clock', None)
+    if not callable(clock):
+        clock = time.monotonic
+    try:
+        now = float(clock())
+    except (TypeError, ValueError):
+        now = time.monotonic()
+    return time.time() - max(0.0, now - float(stamp))
 
 
 def profile_lines(payload: dict | None) -> list[str]:
@@ -72,9 +95,38 @@ def profile_lines(payload: dict | None) -> list[str]:
         f"MPI: {selected.get('mpi_identity', '')}",
         f"Fingerprint: {selected.get('fingerprint', '')}",
         '',
-        'Utilities:',
-        *(f"  {name}: {path}" for name, path in sorted(utilities.items())),
+        *utility_lines(utilities),
     ]
+
+
+#: DP-6613. How many utility names stand on one line.
+UTILITY_COLUMNS = 3
+
+
+def utility_lines(utilities: dict, columns: int = UTILITY_COLUMNS) -> list[str]:
+    """The utilities by folder: the folder once, then the names in columns.
+
+    DP-6613. The list repeated the same platform ``bin`` path on every line,
+    so the names were lost in it. A utility found elsewhere gets its own
+    folder heading; the text is shown in a fixed-width font, so the columns
+    line up.
+    """
+    if not utilities:
+        return ['Utilities: none found.']
+    folders: dict[str, list[str]] = {}
+    for name, path in sorted(utilities.items()):
+        folder = posixpath.dirname(str(path or '')) or '(no path)'
+        folders.setdefault(folder, []).append(str(name))
+    lines = []
+    for folder, names in sorted(folders.items(),
+                                key=lambda item: (-len(item[1]), item[0])):
+        lines.append(f'Utilities in {folder}:')
+        width = max(len(name) for name in names) + 2
+        for start in range(0, len(names), columns):
+            row = names[start:start + columns]
+            lines.append('  ' + ''.join(name.ljust(width)
+                                        for name in row).rstrip())
+    return lines
 
 
 def profile_from_result(result) -> list[str]:
@@ -111,13 +163,13 @@ def health_lines(monitor) -> list[str]:
         f'WSL health: {monitor.state}'
         + (f' ({monitor.reason})' if monitor.reason else ''),
         f'  Distribution: {monitor.distribution}',
-        f'  Last probe: {_clock(monitor.last_probe_at)}',
-        f'  Last answer: {_clock(monitor.last_alive_at)}',
+        f'  Last probe: {_clock(monitor.last_probe_at, monitor)}',
+        f'  Last answer: {_clock(monitor.last_alive_at, monitor)}',
     ]
     history = list(getattr(monitor, 'history', ()))[-8:]
     if history:
         lines.append('  Recent changes:')
-        lines.extend(f'    {_clock(when)}  {state}' + (f'  {reason}' if reason else '')
+        lines.extend(f'    {_clock(when, monitor)}  {state}' + (f'  {reason}' if reason else '')
                      for when, state, reason in history)
     return lines
 
@@ -159,6 +211,10 @@ class RuntimeDiagnosticsDialog(QDialog):
         self.text = QPlainTextEdit(self)
         self.text.setObjectName('runtimeDiagnosticsText')
         self.text.setReadOnly(True)
+        # DP-6613: the utility names stand in columns, so they need a
+        # fixed-width font to line up.
+        self.text.setFont(QFontDatabase.systemFont(
+            QFontDatabase.SystemFont.FixedFont))
         layout.addWidget(self.text, 1)
         warning = QLabel(self.tr(
             'Shutting WSL down stops every WSL distribution on this computer, '
@@ -166,12 +222,36 @@ class RuntimeDiagnosticsDialog(QDialog):
             self)
         warning.setWordWrap(True)
         layout.addWidget(warning)
+        self.shutdownNote = QLabel(self.tr(
+            'Shut down is not available: no WSL runtime is configured, so '
+            'FoamMesh is not watching one.'), self)
+        self.shutdownNote.setObjectName('wslShutdownNote')
+        self.shutdownNote.setWordWrap(True)
+        self.shutdownNote.setVisible(self._monitor() is None)
+        layout.addWidget(self.shutdownNote)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.shutdownButton = QPushButton(self.tr('Shut down WSL…'), self)
         self.shutdownButton.setObjectName('wslShutdown')
-        self.shutdownButton.setEnabled(self._monitor() is not None)
+        watched = self._monitor() is not None
+        self.shutdownButton.setEnabled(watched)
+        # DP-6613: a grey button says why it is grey.
+        self.shutdownButton.setToolTip(self.tr(
+            'Stops every WSL distribution on this computer. Asks first.')
+            if watched else self.tr(
+            'Not available: FoamMesh is not watching a WSL runtime here '
+            '(none is configured), so there is nothing to shut down from '
+            'this window.'))
         self.shutdownButton.clicked.connect(self._shutdownClicked)
         buttons.addButton(self.shutdownButton, QDialogButtonBox.ButtonRole.ActionRole)
+        # DP-6613 (live capture 2026-12-04). QDialog makes the first
+        # auto-default button its default when none is set, and that was
+        # "Shut down WSL…": blue, and pressed by Enter. A destructive action
+        # is never the default: Close is, and Shut down is never one.
+        self.shutdownButton.setAutoDefault(False)
+        self.shutdownButton.setDefault(False)
+        self.closeButton = buttons.button(QDialogButtonBox.StandardButton.Close)
+        self.closeButton.setAutoDefault(True)
+        self.closeButton.setDefault(True)
         buttons.rejected.connect(self.close)
         layout.addWidget(buttons)
         self.resize(620, 460)
