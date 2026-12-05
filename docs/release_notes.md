@@ -49,7 +49,16 @@
   `geometry.shape.check`, `geometry.transform.draft`,
   `geometry.construct.read`, `.apply`, `.add` and `.start_over`,
   `geometry.import.split_angle`, `window.camera_pose` and
-  `application.window.open_error`.
+  `application.window.open_error`. `snappy.region_seed.placement` gains
+  `open` (as Add, or as Edit on a region) and `close` (as Cancel), so the
+  seed editor's move, nudge and Section through the seed can be reached.
+- **Shell intersection check.** The installed FoamMesh now runs the check
+  for interpenetrating shells. It used to start a second FoamMesh instead,
+  which never ran the check and made the next start report that FoamMesh
+  had closed unexpectedly.
+- **Edit geometry.** "Unlock and discard" now unlocks the Geometry step on
+  a case with no meshing engine chosen yet. The step's lock was released,
+  but the page went on reading Locked until the footer's Unlock was pressed.
 
 ## 1.1.11 — 2026-12-02
 
