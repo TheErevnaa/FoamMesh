@@ -20,7 +20,7 @@ from foammesh.app import app
 from foammesh.db.configurations_schema import Shape, GeometryType, CFDType
 from foammesh.rendering.vtk_loader import (hexPolyData, cylinderPolyData, spherePolyData, polyDataToActor,
                                            planePolyData, diskPolyData, openPlatePolyData)
-from foammesh.view.theming.metrics import size_stack_to_current_page
+from foammesh.view.theming.metrics import size_stack_to_current_page, unit_cell
 from foammesh.view.theming.vtk_theme import rgb
 from .geometry import RESERVED_NAMES
 from .open_surface_page import LENGTH_DECIMALS, LengthMemory, OpenSurfacePage
@@ -366,7 +366,7 @@ class VolumeDialog(QDialog):
             box.setAccessibleName(label)
             box.valueChanged.connect(self._refreshValidity)
             setattr(self._ui, name, box)
-            form.addRow(label, box)
+            form.addRow(label, unit_cell(box, unit, form.parentWidget()))
             return box
 
         _, form = page('hex', self.tr(

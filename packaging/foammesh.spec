@@ -104,6 +104,10 @@ def crash_resilience_modules():
     wanted = {
         'foammesh.support.crash_helper': SRC / 'foammesh' / 'support' / 'crash_helper.py',
         'foammesh.support.native_capture': SRC / 'foammesh' / 'support' / 'native_capture.py',
+        # DP-6654: `FoamMesh.exe --intersect-worker`, reached only by argv.
+        'foammesh.core.geometry.diagnostics._intersect_worker': (
+            SRC / 'foammesh' / 'core' / 'geometry' / 'diagnostics'
+            / '_intersect_worker.py'),
     }
     found = [name for name, path in wanted.items() if path.is_file()]
     missing = [name for name, path in wanted.items() if not path.is_file()]

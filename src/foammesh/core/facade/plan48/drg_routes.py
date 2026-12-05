@@ -58,7 +58,7 @@ OPERATIONS = (
     OperationDescriptor(
         'geometry.shape.check', 'Check a volume shape\'s numbers', 'case',
         ImpactClass.READ,
-        summary='The rule the Add/Edit Volume dialog says under the fields '
+        summary='The rule the Add/Edit volume dialog says under the fields '
                 'for these numbers (and greys OK on), or an empty problem. '
                 'point1/point2 are the stored vectors: box minimum/maximum, '
                 'sphere centre, cylinder axis points, plane point/normal, '
@@ -84,10 +84,11 @@ OPERATIONS = (
     OperationDescriptor(
         'geometry.construct.read', 'Construct geometry window', 'case',
         ImpactClass.READ,
-        summary='Geometry > Construct as shown: the shapes with their Object '
-                'and Tool ticks, the operation and its form, the Keep and '
-                'Remove choices, the Result list and the status line. '
-                'open=true opens the window, as Geometry > Construct does.',
+        summary='The Construct window (Construct… on the Geometry page) '
+                'as shown: the shapes with their Object and Tool ticks, '
+                'the operation and its form, the Keep and Remove choices, '
+                'the Result list and the status line. '
+                'open=true opens the window, as that button does.',
         parameters_schema=_schema(open=_BOOL)),
     OperationDescriptor(
         'geometry.construct.apply', 'Apply a Construct operation', 'case',

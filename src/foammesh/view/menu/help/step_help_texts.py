@@ -68,7 +68,7 @@ SETUP_STEP_HELP = {
         ('Pick the solver preset under "Preset: mesh for".',
          'Pick the engine under "Meshing engine"; the line under each says '
          'whether its runtime was found.',
-         'Open Diagnostics to re-probe the runtimes or to see the OpenFOAM '
+         'Open diagnostics to re-probe the runtimes or to see the OpenFOAM '
          'runtime diagnostics.'),
         'Requires: Preparation'),
 }

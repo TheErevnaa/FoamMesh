@@ -37,6 +37,13 @@ def _subprocess_role(arguments):
                       '(foammesh.workers.mesh_worker)', file=sys.stderr)
             return 2
         return _run_role(lambda: mesh_worker.main(arguments[1:]), 2)
+    if arguments[0] == '--intersect-worker':
+        # DP-6654: the bounded shell-intersection check. A frozen build has no
+        # `-m`; started that way it opened a second window instead, which
+        # never wrote a result and left a session the next start reported
+        # as a crash.
+        from foammesh.core.geometry.diagnostics import _intersect_worker
+        return _run_role(lambda: _intersect_worker.main(arguments[1:]), 1)
     return None
 
 

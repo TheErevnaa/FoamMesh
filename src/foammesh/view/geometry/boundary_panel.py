@@ -39,7 +39,7 @@ from foammesh.db.configurations_schema import GeometryType
 from foammesh.view.facade_client import FailedResult, query, submit
 from foammesh.view.geometry.feature_angle_panel import (project_feature_angle,
                                                      seed_from_project)
-from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel
+from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel, unit_cell
 from foammesh.view.configuration_read import configuration_view
 from foammesh.view.widgets.limited_inputs import LimitedNumber
 from widgets.fit_to_text import FlowLayout, fit_to_text
@@ -102,7 +102,7 @@ class FeatureAngleDialog(QDialog):
                                    width=SPLIT_ANGLE_BOX_WIDTH)
         self.angle.setObjectName('featureAngle')
         self.angle.setToolTip(self.tr('From 1 to 179 deg'))
-        form.addRow(self.tr('Feature angle'), self.angle)
+        form.addRow(self.tr('Feature angle'), unit_cell(self.angle, 'deg', self))
         layout.addLayout(form)
         self.note = QLabel(note, self)
         self.note.setObjectName('featureAngleNote')

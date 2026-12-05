@@ -29,6 +29,7 @@ from PySide6.QtWidgets import QFormLayout, QLabel, QVBoxLayout, QWidget
 from foammesh.core import display_unit
 from foammesh.core.geometry import shape_rules
 from foammesh.db.configurations_schema import Shape
+from foammesh.view.theming.metrics import unit_cell
 from foammesh.view.widgets.limited_inputs import (TINY, DirectionPicker,
                                                   LimitedNumber, VectorRow)
 
@@ -179,7 +180,7 @@ class OpenSurfacePage(QWidget):
             self._radius.setObjectName(f'{shape.value}Radius')
             self._radius.setAccessibleName(self.tr('Radius'))
             self._radius.valueChanged.connect(self._emit)
-            form.addRow(self.tr('Radius'), self._radius)
+            form.addRow(self.tr('Radius'), unit_cell(self._radius, unit, self))
         layout.addLayout(form)
 
         self._problem = QLabel(self)

@@ -33,7 +33,8 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox,
                                QStyle, QStyleOptionSpinBox, QVBoxLayout,
                                QWidget)
 
-from foammesh.view.theming.metrics import GAP, GAP_TIGHT
+from foammesh.view.theming.metrics import (GAP, GAP_TIGHT, CompactDoubleSpinBox,
+                                           UnitLabel)
 
 #: The smallest value a ``positive`` box accepts.
 TINY = 1e-12
@@ -61,7 +62,7 @@ def coordinate_box_width(widget=None) -> int:
     probe = None
     box = widget if isinstance(widget, QAbstractSpinBox) else None
     if box is None:
-        probe = QDoubleSpinBox(widget)
+        probe = CompactDoubleSpinBox(widget)
         probe.setVisible(False)
         if widget is not None:
             probe.setFont(widget.font())
@@ -143,7 +144,11 @@ def tidy_time(value) -> str:
 
 
 class LimitedNumber(QDoubleSpinBox):
-    """A number box with a real range and a unit.
+    """A number box with a real range, measured in ``unit``.
+
+    DP-6660: the unit is not written into the box (DP-164: it would be part
+    of the number). It is kept as ``unit`` for the caller to stand beside the
+    box with ``metrics.unit_cell``, as every other unit in the app stands.
 
     ``positive=True`` sets the least value just above zero. The box shows
     trailing zeros trimmed, so ``1`` reads ``1`` and not ``1.000000``.
@@ -163,8 +168,7 @@ class LimitedNumber(QDoubleSpinBox):
         self.setSingleStep(step)
         self.setKeyboardTracking(False)
         self.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
-        if unit:
-            self.setSuffix(' ' + unit)
+        self.unit = unit
         if width:
             self.setFixedWidth(width)
         self.setValue(value)
@@ -342,6 +346,10 @@ class OptionalNumber(QWidget):
         self.off.setChecked(value is None)
         self.box.setEnabled(value is not None)
         layout.addWidget(self.box)
+        # DP-6660: the unit beside the box, not inside it.
+        self.unitLabel = UnitLabel(unit, self)
+        self.unitLabel.setVisible(bool(unit))
+        layout.addWidget(self.unitLabel)
         layout.addWidget(self.off)
         layout.addStretch(1)
         self.off.toggled.connect(self._toggled)

@@ -8,6 +8,8 @@ from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 
 from foammesh.core.geometry import transform as core_transform
+from foammesh.core.quantities import aligned
+from foammesh.view.theming.metrics import unit_cell
 from foammesh.view.widgets.limited_inputs import (DirectionPicker, LimitedNumber,
                                                   VectorRow, tidy_number)
 
@@ -125,7 +127,8 @@ class TransformWidget(QWidget):
                                          value=10.0, decimals=6, unit='deg')
         ui.rotationAngle.setObjectName('rotationAngle')
         ui.rotationAngle.setAccessibleName(self.tr('Rotation angle'))
-        form.addRow(self.tr('Rotation angle'), ui.rotationAngle)
+        form.addRow(self.tr('Rotation angle'),
+                    unit_cell(ui.rotationAngle, 'deg', ui.rotateTab))
         self._origin = VectorRow(ui.rotateTab, unit='m', box_width=90)
         self._origin.setObjectName('rotationOrigin')
         for axis, box in zip('XYZ', self._origin.boxes):
@@ -294,7 +297,9 @@ class TransformWidget(QWidget):
 
     @staticmethod
     def _numbers(values):
-        return ', '.join(tidy_number(v, digits=4) for v in values)
+        # DP-6660: one measurement, one rounding (DP-165), not each number
+        # tidied on its own.
+        return ', '.join(aligned(values))
 
     @qasync.asyncSlot()
     async def _scale(self):

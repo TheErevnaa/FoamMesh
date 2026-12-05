@@ -1286,10 +1286,8 @@ def _intersect_pair(left, right, budget):
         child_started = _time.monotonic()
         try:
             subprocess.run(
-                [sys.executable, '-m',
-                 'foammesh.core.geometry.diagnostics._intersect_worker',
-                 str(root / 'left.vtp'), str(root / 'right.vtp'),
-                 str(result_path)],
+                intersect_worker_command(root / 'left.vtp',
+                                         root / 'right.vtp', result_path),
                 timeout=max(remaining, 1.0), check=True,
                 capture_output=True, env=environment,
                 stdin=subprocess.DEVNULL,
@@ -1314,6 +1312,22 @@ def _intersect_pair(left, right, budget):
             return None
         document = json.loads(result_path.read_text(encoding='utf-8'))
         return int(document.get('cells', 0)), document.get('points') or []
+
+
+def intersect_worker_command(left, right, result) -> list[str]:
+    """How this build starts the shell-intersection child.
+
+    DP-6654: the packaged FoamMesh.exe has no `-m`. Given one it started a
+    second window, which wrote no result (so the check was never run) and
+    left a session the next start reported as a crash.
+    """
+    import sys
+
+    paths = [str(left), str(right), str(result)]
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--intersect-worker', *paths]
+    return [sys.executable, '-m',
+            'foammesh.core.geometry.diagnostics._intersect_worker', *paths]
 
 
 def small_features_vs_target(polydata, target_cell_size: float | None) -> Finding:

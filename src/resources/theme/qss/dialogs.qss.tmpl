@@ -61,6 +61,17 @@ QLabel[foammeshStatus="info"] { color: {{status.info}}; }
 *[foammeshInvalid="true"] { border: 1px solid {{status.error}}; }
 /* DP-6652. A surface chip the model does not have: the tool-button rules of the sheet outrank the outline above, so it is said again for the chip, in red words too. */
 QToolButton#gmshCvtSurfaceChip[unknownTag="true"] { color: {{status.error}}; border: 1px solid {{status.error}}; }
+/* DP-6660 (theme tokens: no screen styles itself). The dialog review's own
+   rules, moved here from the widgets. The quality verdict badge is filled
+   with its status colour and lettered in the surface colour, which reads in
+   both themes; a Gmsh tool fold has no card round it; the fit-to-screen
+   scroll host is see-through. */
+QLabel#qualityVerdictBadge { color: {{background.surface}}; background: {{foreground.secondary}}; border-radius: 6px; padding: 6px 18px; }
+QLabel#qualityVerdictBadge[verdict="pass"] { background: {{status.success}}; }
+QLabel#qualityVerdictBadge[verdict="warn"] { background: {{status.warning}}; }
+QLabel#qualityVerdictBadge[verdict="fail"] { background: {{status.error}}; }
+QGroupBox[gmshToolsFold="true"] { border: none; margin: 0px; padding: 0px; }
+QScrollArea#fitScreenScroll { background: transparent; border: none; }
 QLabel#inlineNote, QLabel#inlineBanner { padding: 1px 4px; }
 QLabel#inlineNote { background: {{background.surface}}; border: 1px solid {{border.default}}; }
 QLabel[foammeshTone="muted"] { color: {{foreground.muted}}; }

@@ -52,8 +52,6 @@ OPEN_AT_FIRST = ('model',)
 #: card. The rule names the fold itself, so a group box inside a panel the
 #: fold holds keeps its own card.
 FOLD_PROPERTY = 'gmshToolsFold'
-FOLD_STYLE = ('QGroupBox[gmshToolsFold="true"] { border: none; '
-              'margin: 0px; padding: 0px; }')
 #: The height the dock opens at must stay under this, with nothing to scroll
 #: (the rail popover's viewport was 476 px in the live capture).
 OPEN_HEIGHT_LIMIT = 476
@@ -227,7 +225,6 @@ class GmshToolsPanel(QWidget):
         # round its title). A fold is its title line, with the body under
         # it while open: no card round it.
         box.setProperty(FOLD_PROPERTY, True)
-        box.setStyleSheet(FOLD_STYLE)
         outer = QVBoxLayout(box)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(GAP_TIGHT)

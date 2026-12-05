@@ -106,10 +106,9 @@ class StepHelpDialog(QDialog):
         self._purpose.setObjectName('taskHelpPurpose')
         self._purpose.setProperty('noDescription', not paragraph)
         self._howToTitle = QLabel(self.tr('How to'), self)
+        # DP-6660: set in heading type by the theme's one heading rule
+        # (DP-219), not by a font of its own.
         self._howToTitle.setObjectName('taskHelpHowToTitle')
-        bold = QFont(self._howToTitle.font())
-        bold.setBold(True)
-        self._howToTitle.setFont(bold)
         self._howTo = QLabel('\n'.join('\u2022 ' + step for step in steps),
                              self)
         self._howTo.setObjectName('taskHelpHowTo')

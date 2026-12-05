@@ -95,7 +95,7 @@ KINDS = {k.id: k for k in (
     Kind('transfiniteCurve', 'Transfinite curve',
          'mesh.setTransfiniteCurve', (1,),
          'Give each of these curves its own number of elements and spacing '
-         '(Gmsh: Mesh → Define → Transfinite → Curve). It overrides a Curve '
+         '(as Gmsh\'s own Transfinite Curve does). It overrides a Curve '
          'control or the edge count of a surface row on the same curve. Opposite '
          'sides of a structured surface need the same count.',
          (Param('elements', 'int', 10, 'Elements along each curve.',

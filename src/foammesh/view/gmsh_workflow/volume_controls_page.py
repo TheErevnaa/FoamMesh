@@ -8,7 +8,7 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QHeaderView, QLabel, QWidget
 
 from foammesh.core import display_unit
-from foammesh.view.theming.metrics import GAP
+from foammesh.view.theming.metrics import GAP, UnitLabel
 from foammesh.view.widgets.limited_inputs import LimitedNumber
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 
@@ -44,7 +44,10 @@ class AutoSizeControl(QWidget):
         self.auto.setObjectName('volumeTargetSizeAuto')
         self.auto.setToolTip(self.tr(
             'Mesh this volume at the global target size'))
+        # DP-6660: the unit beside the box, not inside it (DP-164).
+        self.unitLabel = UnitLabel(display_unit.current(), self)
         row.addWidget(self.box, 1)
+        row.addWidget(self.unitLabel)
         row.addWidget(self.auto)
         self._metres = None
         self.auto.toggled.connect(self._autoToggled)
@@ -64,7 +67,7 @@ class AutoSizeControl(QWidget):
         *fallback* is shown, greyed, in the box while Auto is ticked: the
         global size the volume is meshed at.
         """
-        self.box.setSuffix(' ' + display_unit.current())
+        self.unitLabel.setText(display_unit.current())
         blocked = (self.auto.blockSignals(True), self.box.blockSignals(True))
         try:
             shown = metres if metres is not None else fallback

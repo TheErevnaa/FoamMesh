@@ -7895,7 +7895,7 @@ class MainWindow(QMainWindow):
         except CaseConflictError:
             self.statusBar().showMessage(self.tr(
                 'Not saved automatically: the case was changed outside '
-                'FoamMesh. Use File → Save to choose what to keep.'), 8000)
+                'FoamMesh. Use File → Save to choose what to keep.'), 8000)
             return False
 
         def saved(result):

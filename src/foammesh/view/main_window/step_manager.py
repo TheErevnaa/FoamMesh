@@ -431,11 +431,45 @@ class StepManager(QObject):
                     getattr(self, '_pendingSetupUnlocks', frozenset())
                     | {step_id})
             if branch is not None:
+                if step_id in StepManager._SETUP_STEP_IDS.values():
+                    StepManager._rereadLocksWhenLanded(self, branch)
                 branch.requestUnlock(step_id)
             else:
                 self._requestSetupUnlock(step_id)
             return
         self._navigation.requestBranch(METHOD_TOKEN)
+
+    def _rereadLocksWhenLanded(self, branch) -> None:
+        """Read the case's locks back once the branch's unlock lands.
+
+        DP-6662. MEASURED live 2026-12-05 on the Straight pipe example
+        standing at Mesh setup with no engine committed: Geometry > Edit
+        geometry... > "Unlock and discard" released the case lock, but the
+        page still read Locked. The window re-read the locks only on the
+        branch's ``resultLocksChanged``, and a branch with no engine reads
+        its own locks under ``unselected`` and never sees one go. The
+        branch's ``taskChanged`` says the unlock landed; the locks are read
+        here then, under the engine id they are stored by.
+        """
+        if getattr(self, '_setupUnlockWatch', None) is branch:
+            return
+
+        def landed(_task_id=None) -> None:
+            self._setupUnlockWatch = None
+            try:
+                branch.taskChanged.disconnect(landed)
+            except (RuntimeError, TypeError):
+                pass
+            self.refreshResultLock()
+            paint = getattr(self, '_paintSetupRows', None)
+            if callable(paint):
+                paint()
+
+        changed = getattr(branch, 'taskChanged', None)
+        if changed is None:
+            return
+        changed.connect(landed)
+        self._setupUnlockWatch = branch
 
     def _resultLockedTask(self, step) -> str | None:
         """The task a legacy snappy page stands for, when its result is locked.

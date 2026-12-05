@@ -17,8 +17,8 @@ from __future__ import annotations
 
 NO_TRANSFORM = ('the Edit surface or Edit volume dialog is not open: its '
                 'transform steps live in it')
-NO_CONSTRUCT = ('the Construct window is not open: open it from Geometry > '
-                'Construct (or geometry.construct.read with open true)')
+NO_CONSTRUCT = ('the Construct window is not open: open it with Construct… on '
+                'the Geometry page (or geometry.construct.read with open true)')
 NOTHING_TO_UNDO = 'Nothing applied yet, so there is no step to undo.'
 CONSTRUCT_BUSY = 'The Construct window is still working; wait for it.'
 

@@ -6,12 +6,13 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (QAbstractSpinBox, QDialog, QDialogButtonBox,
                                QFileDialog, QLabel, QListWidgetItem,
-                               QMessageBox, QSpinBox)
+                               QMessageBox)
 
 from foammesh.app import app
 from foammesh.core.facade import feature_angle
 from foammesh.core.geometry.measure import format_size, union_bounds
 from foammesh.core.geometry.units import UNIT_TO_M, suggest_unit
+from foammesh.view.theming.metrics import CompactSpinBox, unit_cell
 from .geometry_import_dialog_ui import Ui_ImportDialog
 from widgets import async_message_box as messages
 
@@ -133,7 +134,9 @@ class ImportDialog(QDialog):
         self._filesHint.setObjectName('filesHint')
         self._filesHint.setProperty('foammeshTone', 'muted')
         self._filesHint.setWordWrap(True)
-        self._filesHint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # DP-6660: a wrapping paragraph is ranged left (DP-220).
+        self._filesHint.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._filesHint.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._ui.files.viewport().installEventFilter(self)
@@ -144,10 +147,10 @@ class ImportDialog(QDialog):
 
     def _angleBox(self, old):
         """The whole-degree Feature angle box, put where the text box was."""
-        box = QSpinBox(old.parentWidget())
+        # DP-6660: the app's whole-number box, the unit beside it (DP-164).
+        box = CompactSpinBox(old.parentWidget())
         box.setObjectName(old.objectName())
         box.setRange(*FEATURE_ANGLE_BOX)
-        box.setSuffix(' deg')
         box.setValue(60)
         box.setKeyboardTracking(False)
         box.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
@@ -156,7 +159,8 @@ class ImportDialog(QDialog):
             'this angle. Whole degrees from {0} to {1}.').format(
                 *FEATURE_ANGLE_BOX))
         box.setAccessibleName(self.tr('Feature angle'))
-        self._ui.formLayout.replaceWidget(old, box)
+        self._ui.formLayout.replaceWidget(
+            old, unit_cell(box, 'deg', old.parentWidget()))
         self._ui.label_2.setBuddy(box)
         old.setObjectName('')
         old.setParent(None)

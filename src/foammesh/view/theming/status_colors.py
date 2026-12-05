@@ -158,6 +158,14 @@ def _overlay_sheet(name: str, kind: str, radius: int | None = 0) -> str:
                   ' min-height: 26px; }'
                   ' #%s QToolButton:checked { background: %s; color: %s; }'
                   % (name, glyph, name, tile, tile_text))
+        # DP-6660 (DP-6652). The rule above outranks the application
+        # theme for every tool button in the panel, so an entry the product
+        # will not take (the Gmsh CVT panel's chip for a surface the model
+        # does not have) is said in red here too, not by a sheet of its own.
+        error = _live_token('status.error')
+        if error:
+            sheet += (' #%s QToolButton[foammeshInvalid="true"] { color: %s;'
+                      ' border: 1px solid %s; }' % (name, error, error))
     return sheet
 
 

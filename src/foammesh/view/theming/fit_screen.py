@@ -58,8 +58,7 @@ class FitScrollArea(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.viewport().setAutoFillBackground(False)
-        self.setStyleSheet(
-            f'QScrollArea#{SCROLL_NAME} {{ background: transparent; border: none; }}')
+        # Transparent and borderless by the theme (dialogs.qss.tmpl, DP-6660).
 
     def sizeHint(self) -> QSize:
         body = self.widget()

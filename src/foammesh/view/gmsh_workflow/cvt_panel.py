@@ -37,7 +37,6 @@ from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import cvt_remesh
 from foammesh.core.quantities import count_text
 from foammesh.view.main_window.flow_layout import FlowLayout
-from foammesh.view.theming import elevation
 from foammesh.view.theming.metrics import (
     GAP_TIGHT, CompactDoubleSpinBox, CompactSpinBox)
 from foammesh.view.workflow_controls.length_box import ModelLengthBox
@@ -462,12 +461,9 @@ class CvtRemeshPanel(QWidget):
             chip.setAutoRaise(False)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             if tag in unknown:
-                # DP-6652 (third live capture). The theme's rule for this
-                # chip lost to a style sheet set higher up the dock, and 999
-                # was drawn like 1: the chip carries its own.
-                error = elevation.token('status.error', '#e5484d')
-                chip.setStyleSheet(
-                    f'color: {error}; border: 1px solid {error};')
+                # DP-6652, DP-6660. Red by the theme's rule for an unknown
+                # tag (dialogs.qss.tmpl); the fold's own style sheet that
+                # outranked it is in the theme now too.
                 chip.setToolTip(self.tr(
                     'The model has no surface %d. Press to remove it.') % tag)
             else:

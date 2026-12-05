@@ -53,7 +53,7 @@ def _schema(required=(), **properties) -> dict:
 OPERATIONS = (
     OperationDescriptor(
         'window.camera_pose', 'Camera pose window', 'case', ImpactClass.READ,
-        summary='View > Camera > Camera pose... as shown: whether it is '
+        summary='The Camera pose window as shown: whether it is '
                 'open, the seven pose fields and its status line. action '
                 'open opens it as the menu entry does; close presses its '
                 'Close button (refused when it is not open).',

@@ -37,6 +37,10 @@ TRANSFORM_DIALOG_WIDTH = 420
 AXES = ('X', 'Y', 'Z')
 
 
+#: DP-6660. The marks a recommendation's text may start with, stripped before
+#: it is listed; a set of characters, not words, so each stands alone.
+_LIST_MARKS = ''.join(('-', '→', '>', '*', ' '))
+
 def _readonly_text(text: str) -> QPlainTextEdit:
     widget = QPlainTextEdit(text)
     widget.setReadOnly(True)
@@ -410,11 +414,8 @@ class QualityDashboardDialog(QDialog):
         font.setPointSizeF(max(font.pointSizeF(), 9.0) * 2.2)
         font.setBold(True)
         badge.setFont(font)
-        colour = {'PASS': '#2e9d5b', 'WARN': '#c98a12',
-                  'FAIL': '#d04545'}.get(word, '#808080')
-        badge.setStyleSheet(
-            f'QLabel#qualityVerdictBadge {{ color: white; background: {colour};'
-            ' border-radius: 6px; padding: 6px 18px; }')
+        # DP-6660: its colours are the theme's (dialogs.qss.tmpl), keyed on
+        # the verdict property above.
         badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
         layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
         self._badge = badge
@@ -544,7 +545,7 @@ class QualityDashboardDialog(QDialog):
         if failed or warnings:
             shown = SimpleNamespace(failed_check_details=failed, warnings=warnings)
             for item in recommendations(shown):
-                failure = str(item['failure']).strip().lstrip('-→>* ').strip()
+                failure = str(item['failure']).strip().lstrip(_LIST_MARKS).strip()
                 lines.append(f'• {failure}')
                 lines.append(f"    What to do: {item['advice']}")
                 if item['actions']:
