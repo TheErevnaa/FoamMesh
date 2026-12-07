@@ -276,7 +276,7 @@ class RunFollower(QObject):
 class RunningStage(QObject):
     """Opens the outline row of the stage a meshing run is in (DP-6664).
 
-    MEASURED on the packaged 1.1.12 build (Erevnaa.ai MCP pass): a run's
+    MEASURED on the packaged 1.1.12 build, driven over the local API: a run's
     record is written when the run ends, so while it ran the row of the
     stage it was on read locked ("Base grid opens once Domain & regions is
     finished.") and neither a person nor `window.navigate` could open it.
