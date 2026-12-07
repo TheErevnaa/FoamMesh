@@ -1,5 +1,35 @@
 # FoamMesh Release Notes
 
+## 1.1.13 — 2026-12-07
+
+- **FoamCAD models open in FoamMesh.** A FoamCAD model (`.foamcad`) can be
+  opened from the import dialog, the Gmsh import panel, drag and drop,
+  `FoamMesh.exe --import <file>` or Windows' "Open with". When a FoamMesh
+  window is already open, the file goes to that window. The model is loaded
+  in one step, with nothing asked: surfaces with their boundary types,
+  bodies as fluid or solid regions with their inside points, periodic pairs
+  and region interfaces. Gmsh takes the model's BREP, snappyHexMesh its STL
+  set. FoamMesh checks each pair again and shows FoamCAD's result beside its
+  own. Loading the same model again updates it by FoamCAD id and asks only
+  where you and FoamCAD both changed a value. Changing the meshing method
+  later takes the other route's geometry from the same file. FoamCAD's size
+  values fill empty sizing fields as proposals, shown with `*` like
+  FoamMesh's own.
+- **FoamMesh file export.** The Export step can write the mesh as one
+  encrypted FoamMesh file (`.foammesh`) for FoamFlow, holding the OpenFOAM
+  mesh and its hand-off manifest.
+- **Region interfaces on snappyHexMesh.** A curved interface between two
+  regions (such as a rotating zone's cylinder) is now oriented by the cell
+  zone of one of its regions, so the export couples it. Free-standing zone
+  faces are switched off for such a mesh, and the change is shown with your
+  setting beside it. The Export note names region interfaces as such.
+- **Gmsh region interfaces.** A side of a non-conformal interface made of
+  several faces under one boundary name (a cylinder's side and two ends) is
+  coupled as one side.
+- **Runs and the window.** A run opens the rows it works on and settles
+  their confirmations; a command run inside another keeps the outer
+  command's identity in the event record.
+
 ## 1.1.12 — 2026-12-04
 
 - **Dialogs fit the screen.** Every dialog, pop-up and tool window is kept
