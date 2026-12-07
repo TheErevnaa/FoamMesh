@@ -47,8 +47,8 @@ READ_ONLY_FIELDS = {
                     'it is computed from the role and its relation when the '
                     'case is saved'),
     'intentOrigin': ('intent_origin',
-                     'every role edit stamps it "authored"; a migrated or '
-                     'inferred role says so until it is edited'),
+                     'every role edit stamps it "authored"; a migrated, '
+                     'inferred or imported role says so until it is edited'),
 }
 
 #: Storage name -> (API id, what replaced it).

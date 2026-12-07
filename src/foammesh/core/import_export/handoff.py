@@ -244,12 +244,14 @@ JSON_SCHEMA = {
 }
 
 
-def schema_problems(document) -> list[str]:
+def schema_problems(document, schema=None) -> list[str]:
     """Structural problems of *document* against :data:`JSON_SCHEMA`.
 
     A small reader of the schema's ``required``/``type``/``enum``/``const``
     keywords -- enough for this product's own tests and for a reader with no
-    JSON Schema library. It is not a general validator.
+    JSON Schema library. It is not a general validator. *schema* replaces
+    :data:`JSON_SCHEMA`: the version 2 manifest inside a ``.foammesh`` is
+    checked against its own (``handoff_v2.JSON_SCHEMA``).
     """
     problems: list[str] = []
 
@@ -259,6 +261,8 @@ def schema_problems(document) -> list[str]:
                   'array': lambda v: isinstance(v, list),
                   'string': lambda v: isinstance(v, str),
                   'integer': lambda v: isinstance(v, int)
+                  and not isinstance(v, bool),
+                  'number': lambda v: isinstance(v, (int, float))
                   and not isinstance(v, bool),
                   'boolean': lambda v: isinstance(v, bool),
                   'null': lambda v: v is None}
@@ -292,7 +296,7 @@ def schema_problems(document) -> list[str]:
             for index, item in enumerate(value):
                 walk(item, schema['items'], f'{where}[{index}]')
 
-    walk(document, JSON_SCHEMA, '$')
+    walk(document, JSON_SCHEMA if schema is None else schema, '$')
     return problems
 
 
@@ -545,6 +549,30 @@ def _text(value) -> str:
     return '' if value is None else str(value).strip()
 
 
+@dataclass(frozen=True)
+class ProjectSnapshot:
+    """What a manifest reads from the project, read once.
+
+    The builder reads the project in three places: its document, its region
+    table and the shared validation. An export that builds the manifest away
+    from the thread that owns the project (the ``.foammesh`` export measures
+    and packs a mesh of any size in a worker thread) reads the three here
+    first, on the owning thread, and passes the snapshot where *db* goes.
+    """
+
+    document: dict = field(default_factory=dict)
+    regions: dict = field(default_factory=dict)
+    validation: list | None = None
+
+
+def snapshot_project(db) -> ProjectSnapshot:
+    """The project as the manifest builder reads it, taken now."""
+    if isinstance(db, ProjectSnapshot):
+        return db
+    return ProjectSnapshot(project_document(db), _region_records(db),
+                           shared_validation(db))
+
+
 def project_document(db) -> dict:
     """The project document with its surface intent assessed, in memory.
 
@@ -552,6 +580,8 @@ def project_document(db) -> dict:
     migrated, so the project is not touched. ``{}`` for a database that
     holds no document (a test double, a project with no geometry).
     """
+    if isinstance(db, ProjectSnapshot):
+        return db.document
     content = getattr(db, 'data', None)
     if not callable(content):
         return {}
@@ -578,6 +608,8 @@ def shared_validation(db) -> list[dict] | None:
     ``[]`` when nothing is wrong, ``None`` when the case has no meshing
     route to judge (an imported mesh, no engine chosen).
     """
+    if isinstance(db, ProjectSnapshot):
+        return db.validation
     from foammesh.core.engine.surface_capabilities import export_verdict
     return export_verdict(db, 'openfoam')
 
@@ -585,6 +617,8 @@ def shared_validation(db) -> list[dict] | None:
 def _region_records(db) -> dict[str, dict]:
     """``{region name: {'id', 'type'}}`` of the regions the export split by:
     the project's region table, or on Gmsh its typed solids (DP-6058)."""
+    if isinstance(db, ProjectSnapshot):
+        return db.regions
     from foammesh.core.import_export.export_regions import export_regions
     try:
         elements = export_regions(db)

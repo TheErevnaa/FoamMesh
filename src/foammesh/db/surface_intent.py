@@ -76,6 +76,10 @@ UNRESOLVED = 'unresolved'
 AUTHORED = 'authored'
 MIGRATED = 'migrated'
 INFERRED = 'inferred'
+IMPORTED = 'imported'
+#: The origins whose role and type are the surface's own statement (a
+#: person's, or the model file's) rather than a reading of its name.
+STATED_ORIGINS = (AUTHORED, IMPORTED)
 
 #: The legacy pair coupling each relation kind is converted from.
 _KIND_FOR_COUPLING = {'conformal': CONFORMAL, 'non_conformal': NON_CONFORMAL,
@@ -680,7 +684,7 @@ def _convert_pair(document, geometry, relations, key, pair, source, sides,
         for side_key, row in ((owner_key, owner_row),
                               (neighbour_key, neighbour_row)):
             if (row is None or membership.get(side_key, 0) != 1
-                    or _text(row.get('intentOrigin')) == AUTHORED
+                    or _text(row.get('intentOrigin')) in STATED_ORIGINS
                     or _text(row.get('surfaceRole')) != EXTERNAL):
                 continue
             row['surfaceRole'] = kind
@@ -841,6 +845,11 @@ def _relation_problems(geometry, surfaces, relation, owner, neighbour,
             # has not typed its regions yet is not flagged.
             if name is not None and mesh_names and name not in mesh_names:
                 problems.append(f'region {name} no longer exists')
+        if _text(relation.get('verification')) == 'failed':
+            # Measured on the faces the case holds (FoamCAD hand-off R4).
+            problems.append('its two sides do not meet: '
+                            + (_text(relation.get('verificationReason'))
+                               or 'measured as failed'))
     return problems
 
 
@@ -968,6 +977,41 @@ def refresh_surface_intent(document) -> bool:
 # --------------------------------------------------------------------------- #
 # Reading the model
 # --------------------------------------------------------------------------- #
+
+def interface_geometry_pairs(document) -> set:
+    """``{frozenset((geometry id, geometry id))}`` of the geometries that
+    hold the two sides of a valid region interface measured to meet.
+
+    The two sides of a region interface are one surface, stated once for
+    each body it separates. Where each side is a closed surface in a
+    geometry of its own -- the cavity of a tank and the skin of the zone
+    that fills it -- the two geometries occupy the same space by design, and
+    the geometry check reads this before it calls them overlapping bodies.
+    Only a valid relation whose sides were measured to lie on each other
+    (``verification`` is ``verified``) counts: a closed surface that lies
+    on another closed surface is that surface. A relation nobody measured,
+    one whose sides do not meet, or one whose surface is gone excuses
+    nothing.
+    """
+    document = document if isinstance(document, dict) else {}
+    geometry = document.get('geometry') or {}
+    found = set()
+    for relation in (document.get('surfaceRelations') or {}).values():
+        if not isinstance(relation, dict):
+            continue
+        if _text(relation.get('kind')) not in (CONFORMAL, NON_CONFORMAL) \
+                or _text(relation.get('state')) != VALID \
+                or _text(relation.get('verification')) != 'verified':
+            continue
+        homes = []
+        for side in ('ownerSurface', 'neighbourSurface'):
+            row = geometry.get(_text(relation.get(side)))
+            homes.append(_text(row.get('geometryId'))
+                         if isinstance(row, dict) else '')
+        if all(homes) and homes[0] != homes[1]:
+            found.add(frozenset(homes))
+    return found
+
 
 def relations_of(document, key) -> list[tuple[str, dict]]:
     """The relations naming geometry row *key* on either side."""

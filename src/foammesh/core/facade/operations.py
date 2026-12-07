@@ -226,6 +226,26 @@ def _geometry_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('geometry.import', 'Import geometry', 'case', ImpactClass.MESH_MUTATION,
                             recovery='undo', summary='Import a surface/volume geometry file.'),
+        OperationDescriptor('geometry.import_foamcad', 'Load FoamCAD model', 'case',
+                            ImpactClass.MESH_MUTATION, recovery='undo',
+                            summary='Load a FoamCAD model (.foamcad): its geometry, surface '
+                                    'names and types, zones and pairs, in one step.',
+                            parameters_schema={
+                                'type': 'object',
+                                'properties': {
+                                    'file': {'type': 'string'},
+                                    'route': {'type': 'string', 'enum': ['gmsh', 'snappy']},
+                                    'resolve': {
+                                        'oneOf': [
+                                            {'type': 'string',
+                                             'enum': ['keep_mine', 'take_theirs']},
+                                            {'type': 'object', 'additionalProperties': {
+                                                'type': 'string',
+                                                'enum': ['keep_mine', 'take_theirs']}},
+                                        ]},
+                                },
+                                'required': ['file'],
+                            }),
         OperationDescriptor('geometry.primitive.create', 'Create geometry primitive', 'case',
                             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo'),
         OperationDescriptor('geometry.edit', 'Edit geometry', 'case',
@@ -819,6 +839,25 @@ _AUTHORED_EXPORT_SCHEMA = {
                       'items': {'type': 'string'}}}}}
 
 
+#: FOAMCAD_HANDOFF_2 R16. ``case.export.foammesh`` takes what the authored
+#: export takes; only what is written at the destination differs.
+_FOAMMESH_EXPORT_SCHEMA = {
+    **_AUTHORED_EXPORT_SCHEMA,
+    'properties': {
+        **_AUTHORED_EXPORT_SCHEMA['properties'],
+        'destination': {'type': 'string',
+                        'description': 'the FoamMesh file to write '
+                                       '(.foammesh); an existing one is '
+                                       'refused unless overwrite'}}}
+
+FOAMMESH_EXPORT_SUMMARY = (
+    'Writes the mesh as one encrypted FoamMesh file (.foammesh) for '
+    'FoamFlow: the authored OpenFOAM mesh with its manifest of regions, '
+    'patches, surfaces, relations, zones and mesh details. The Export '
+    'page\'s "FoamMesh file" entry. Nothing is written when the final check '
+    'of the exported mesh fails.')
+
+
 def _import_export_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('mesh.import.native', 'Import a native mesh', 'case',
@@ -889,6 +928,15 @@ def _import_export_operations() -> list[OperationDescriptor]:
                                           'mpirun'),
                             artifact_contract=('export',),
                             parameters_schema=_AUTHORED_EXPORT_SCHEMA),
+        OperationDescriptor('case.export.foammesh', 'Export FoamMesh file', 'case',
+                            ImpactClass.FILE_PRODUCING,
+                            capabilities=('splitMeshRegions', 'createZones',
+                                          'createPatch', 'extrudeMesh',
+                                          'collapseEdges', 'reconstructPar',
+                                          'mpirun'),
+                            artifact_contract=('export',),
+                            summary=FOAMMESH_EXPORT_SUMMARY,
+                            parameters_schema=_FOAMMESH_EXPORT_SCHEMA),
     ]
 
 

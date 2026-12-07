@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "foamcad-handoff",
+  "title": "FoamCAD to FoamMesh hand-off (FoamMesh/handoff.json), schemaVersion 1",
+  "description": "Lengths in metres, angles in degrees. No raw topology token (Face12, Edge3, ...) appears anywhere.",
+  "type": "object",
+  "required": ["schema", "schemaVersion", "producer", "units", "validation"],
+  "properties": {
+    "schema": {"const": "foamcad-handoff"},
+    "schemaVersion": {"const": 1},
+    "producer": {
+      "type": "object",
+      "required": ["application", "writtenAt"],
+      "properties": {
+        "application": {"const": "FoamCAD"},
+        "version": {"type": ["string", "null"]},
+        "writtenAt": {"type": "string"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["section"],
+      "properties": {
+        "document": {"type": ["string", "null"]},
+        "section": {"const": "FoamMesh/"},
+        "documentSha256": {"type": ["string", "null"]},
+        "revision": {"type": ["string", "null"]},
+        "publication": {"type": ["string", "null"]}
+      }
+    },
+    "units": {
+      "type": "object",
+      "required": ["length", "angle"],
+      "properties": {
+        "length": {"const": "m"},
+        "angle": {"const": "deg"},
+        "modelUnit": {"type": "string"},
+        "scaleToLength": {"type": "number"}
+      }
+    },
+    "frame": {"type": "object"},
+    "geometry": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["role", "format"],
+        "properties": {
+          "role": {"enum": ["gmsh", "snappy", "features"]},
+          "format": {"enum": ["brep", "step", "stl", "obj"]},
+          "file": {"type": "string"},
+          "directory": {"type": "string"},
+          "unit": {"const": "m"},
+          "brepFormatVersion": {"const": 1},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "sha256ByFile": {"type": "object", "additionalProperties": {"$ref": "#/$defs/sha256"}},
+          "encoding": {"const": "ascii"}
+        }
+      }
+    },
+    "bodies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "role"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^volreg_"},
+          "name": {"type": "string"},
+          "role": {"enum": ["stationary", "rotating", "porous"]},
+          "insidePoint": {"$ref": "#/$defs/pointOrNull"},
+          "boundarySurfaces": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "surfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "surfaceRole", "boundaryCategory", "meshPatchType", "in"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^surfreg_"},
+          "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+          "displayName": {"type": "string"},
+          "body": {"type": ["string", "null"]},
+          "foamcadRole": {"type": "string"},
+          "surfaceRole": {"enum": ["externalBoundary", "regionInterfaceConformal", "regionInterfaceNonConformal",
+                                   "blockingBaffle", "jumpSurface"]},
+          "boundaryCategory": {"enum": ["wall", "inlet", "outlet", "symmetry", "far_field", "interface", "wedge",
+                                        "unclassified"]},
+          "meshPatchType": {"enum": ["patch", "wall", "symmetry", "symmetryPlane", "empty", "wedge", null]},
+          "area": {"type": ["number", "null"]},
+          "faceCount": {"type": "integer", "minimum": 0},
+          "centroid": {"$ref": "#/$defs/pointOrNull"},
+          "bbox": {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "number"}, "minItems": 6,
+                                                 "maxItems": 6}]},
+          "in": {
+            "type": "object",
+            "properties": {
+              "brep": {
+                "type": "object",
+                "required": ["faces"],
+                "properties": {
+                  "faces": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["index", "area", "centroid", "surfaceType"],
+                      "properties": {
+                        "index": {"type": "integer", "minimum": 1},
+                        "area": {"type": "number"},
+                        "centroid": {"$ref": "#/$defs/point"},
+                        "surfaceType": {"type": "string"}
+                      }
+                    }
+                  }
+                }
+              },
+              "step": {"type": "object", "required": ["faceName"]},
+              "stl": {"type": "object", "required": ["solid", "file"]}
+            }
+          }
+        }
+      }
+    },
+    "pairs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "kind", "sideA", "sideB"],
+        "properties": {
+          "id": {"type": "string"},
+          "kind": {"enum": ["cyclic", "cyclicNonConformal", "slidingInterface", "mapped", "regionInterface", null]},
+          "relationKind": {"type": ["string", "null"]},
+          "sideA": {"type": "string"},
+          "sideB": {"type": "string"},
+          "transform": {"type": ["object", "null"]},
+          "matchTolerance": {"type": ["number", "null"]},
+          "check": {"type": "object"},
+          "sectorCount": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "unsupported": {"type": "array"},
+    "setup": {
+      "type": "object",
+      "required": ["version"],
+      "properties": {"version": {"const": 1}},
+      "propertyNames": {"not": {"pattern": "(?i)(speed|rpm|omega|gravity|velocity|pressure|temperature|solver)"}}
+    },
+    "validation": {
+      "type": "object",
+      "required": ["status", "findings"],
+      "properties": {
+        "status": {"enum": ["passed", "warnings", "failed"]},
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "severity", "message", "ids"],
+            "additionalProperties": false,
+            "properties": {
+              "code": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+              "severity": {"enum": ["blocking", "warning"]},
+              "message": {"type": "string"},
+              "ids": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "point": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "pointOrNull": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/point"}]}
+  }
+}

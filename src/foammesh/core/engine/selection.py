@@ -138,12 +138,25 @@ class EngineSelectionService:
         if not preview.changed:
             return preview, None
         editable = state.checkout()
-        editable.setValue('mesh/engine', MeshEngine(preview.requested_engine))
+        self.stage(editable, preview.requested_engine)
         transaction = state.commit(
             editable,
             action='select meshing engine', source=source,
             target='mesh/engine', reason=reason)
         return preview, transaction
+
+    def stage(self, editable, requested_engine: str) -> bool:
+        """Write the engine into *editable*, a working copy its caller commits.
+
+        For an operation that changes the engine inside its own transaction,
+        so that both land in one step. Nothing is checked here: the caller
+        has asked :meth:`preview`. Returns whether the engine changed.
+        """
+        requested = self._normalize(requested_engine)
+        if configured_engine_id(editable) == requested:
+            return False
+        editable.setValue('mesh/engine', MeshEngine(requested))
+        return True
 
     @staticmethod
     def _normalize(engine_id: str) -> str:

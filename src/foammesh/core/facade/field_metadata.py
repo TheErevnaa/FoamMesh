@@ -675,6 +675,33 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'invalidates': (),
         'ui_location': 'workflow.geometry',
     },
+    # FoamCAD hand-off part 2 (R10). The set-up data a FoamCAD model carries
+    # for the solver set-up. It is written when the model is loaded
+    # (geometry.import_foamcad), never by a control, so the local API reads
+    # it and refuses a write.
+    'setup_data.version': {
+        'title': 'Set-up data version',
+        'documentation': 'Which version of the set-up data block this case '
+                         'holds; not set when no FoamCAD model was loaded. '
+                         'Written when a FoamCAD model is loaded; never '
+                         'edited.',
+        'read_only': True,
+        'invalidates': (),
+        'ui_location': 'workflow.geometry',
+    },
+    'setup_data.document': {
+        'title': 'Set-up data',
+        'documentation': 'What a loaded FoamCAD model states for the solver '
+                         'set-up, in metres: the model it came from, its '
+                         'surfaces, bodies and pairs by FoamCAD id, rotating '
+                         'parts with their centre and axis, and what '
+                         'FoamMesh does not build. JSON text; empty when no '
+                         'FoamCAD model was loaded. Written when a FoamCAD '
+                         'model is loaded; never edited.',
+        'read_only': True,
+        'invalidates': (),
+        'ui_location': 'workflow.geometry',
+    },
     'surface_intent.conversion_report': {
         'title': 'Conversion report',
         'documentation': 'What the conversion did to an older case: one '
@@ -1130,7 +1157,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'geometry.surface_relations/{id}/verification_key': {'title': 'Verification key', 'read_only': True,
         'documentation': 'Fingerprint of the sides the last measurement was made on; a change of either side clears the verdict. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/origin': {'title': 'Origin', 'read_only': True,
-        'documentation': 'Authored in the window, migrated from an older case, or inferred. Read only: written by the surface tab and the periodic pair tables.'},
+        'documentation': 'Authored in the window, imported with a FoamCAD model, migrated from an older case, or inferred. Read only: written by the surface tab and the periodic pair tables.'},
+    'geometry.surface_relations/{id}/coupling_form': {'title': 'Coupling form', 'read_only': True,
+        'documentation': 'For a periodic pair loaded with a FoamCAD model: whether the model states it conformal (cyclic) or nonConformal; on the snappy method, which makes only that form, nonConformal. Empty for a region interface, whose form is its kind (the role of its two surfaces), and for a pair made in the window. Read only: written when a FoamCAD model is loaded.'},
     'geometry.surface_relations/{id}/legacy_source': {'title': 'Legacy source', 'read_only': True,
         'documentation': 'The older field this relation was converted from, if any. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/translation_x': {'title': 'Translation x', 'read_only': True,

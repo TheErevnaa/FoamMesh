@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 
 class FormatKind(str, Enum):
@@ -56,8 +57,39 @@ class FormatSpec:
         }
 
 
+#: The FoamCAD model file. It is a hand-off container, not a geometry file a
+#: reader is pointed at: the window and the facade load it whole (geometry,
+#: names, regions and pairs) with ``geometry.import_foamcad``.
+FOAMCAD_SUFFIX = '.foamcad'
+FOAMCAD_FORMAT_ID = 'geometry.foamcad.import'
+
+
+def is_foamcad(path) -> bool:
+    """Whether *path* names a FoamCAD model file (``.foamcad``)."""
+    return Path(str(path)).suffix.lower() == FOAMCAD_SUFFIX
+
+
+def foamcad_among(paths) -> Path | None:
+    """The FoamCAD model in a selection of files (the first one), or None.
+
+    A FoamCAD model is a whole model with its names, regions and pairs. It is
+    loaded on its own, never imported together with other files.
+    """
+    for path in paths:
+        if is_foamcad(path):
+            return Path(str(path))
+    return None
+
+
 _SPECS = (
-    # Geometry import
+    # Geometry import.  The FoamCAD model is the native CAD format and is
+    # listed first wherever the formats are shown.
+    FormatSpec(FOAMCAD_FORMAT_ID, 'FoamCAD model', (FOAMCAD_SUFFIX,),
+               FormatKind.GEOMETRY, 'FoamMesh core', 'core',
+               FormatMaturity.STABLE, False, 'geometry.import_foamcad',
+               FormatDirection.IMPORT,
+               'One encrypted file from FoamCAD holding the geometry and '
+               'what is known about it; loading it applies everything.'),
     FormatSpec('geometry.stl.import', 'STL surface', ('.stl',), FormatKind.GEOMETRY,
                'FoamMesh core', 'core', FormatMaturity.STABLE, False,
                'GeometryArtifactStore.import_file', FormatDirection.IMPORT),
@@ -107,6 +139,11 @@ _SPECS = (
                'Exact Plot3D dialect support is determined by the configured utility.'),
 
     # Mesh/case export
+    FormatSpec('mesh.foammesh.export', 'FoamMesh file (.foammesh)', ('.foammesh',),
+               FormatKind.MESH, 'FoamMesh core', 'core', FormatMaturity.STABLE, False,
+               'AuthoredExportService.run_foammesh', FormatDirection.EXPORT,
+               'One encrypted file holding the mesh and everything recorded '
+               'about it, for FoamFlow.'),
     FormatSpec('mesh.openfoam.export', 'OpenFOAM case (native)', (), FormatKind.MESH,
                'FoamMesh core', 'core', FormatMaturity.STABLE, False,
                'ImportExportService.export_native_case', FormatDirection.EXPORT,
@@ -209,6 +246,8 @@ def core_geometry_suffixes() -> tuple[str, ...]:
     """The surface-import suffixes handled by the built-in (non-CAD) importer."""
     suffixes: list[str] = []
     for spec in list_format_specs(kind=FormatKind.GEOMETRY, direction=FormatDirection.IMPORT):
-        if spec.capability == 'core':
+        # A FoamCAD model is neither a surface file for the built-in importer
+        # nor CAD text for Open CASCADE: neither reader is ever given one.
+        if spec.capability == 'core' and spec.id != FOAMCAD_FORMAT_ID:
             suffixes.extend(spec.extensions)
     return tuple(dict.fromkeys(suffixes))

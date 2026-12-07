@@ -10,6 +10,7 @@ same matrix as JSON.
 
 | Format | Provider | Availability |
 |---|---|---|
+| FoamCAD model `.foamcad` | FoamMesh | always |
 | STL (ASCII and binary) | core importer | always |
 | OBJ | core importer | always |
 | STEP/STP | OpenCASCADE | `[cad]` extra |
@@ -18,6 +19,16 @@ same matrix as JSON.
 
 ### What is read, and what is not
 
+- **FoamCAD model (`.foamcad`)** is the native CAD format, for both meshers.
+  One file holds the geometry and what FoamCAD knows about it: the surface
+  names and roles, the bodies and their regions, and the pairs between
+  surfaces. Loading it applies all of that at once, with nothing to confirm,
+  in a new case named after the file. It is loaded on its own, never together
+  with other files. It comes in by **File → Import**, by a drop on the
+  window, from the Gmsh import panel, from FoamCAD's **Publish to FoamMesh**,
+  from Windows' **Open with → FoamMesh**, or from the command line:
+  `FoamMesh.exe --import "<file>.foamcad"`. When FoamMesh is already running,
+  the open window loads the file; a second window is not opened.
 - **ASCII STL** carries its `solid` names, and each named block becomes a
   surface. **Binary STL carries no names at all**: its pieces are worked out
   from triangle connectivity and named `solid_<index>`, so two disconnected

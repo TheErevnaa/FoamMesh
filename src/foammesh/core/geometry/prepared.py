@@ -140,6 +140,30 @@ def _gmsh_shared_face_refusal(topology) -> str | None:
             'geometry with snappyHexMesh.')
 
 
+def _gmsh_repeated_surface_refusal(topology) -> str | None:
+    """Why Gmsh cannot take a closed surface given once per body, or
+    ``None``.
+
+    The host classifier reads a closed surface that is given twice -- the
+    cavity of one body and the skin of the body that fills it -- as one
+    shell (``domain_topology._read_repeated_surfaces_once``). The Gmsh
+    runner classifies the triangulation itself and still refuses the two
+    shells as touching, so that route is refused here, before the job, as
+    it was before the host read them as one.
+    """
+    repeated = (topology or {}).get('repeated_surfaces') or ()
+    if not repeated:
+        return None
+    first = repeated[0]
+    source = first.get('source') or 'the import'
+    return (f'{source} holds the same closed surface '
+            f'{count_text(int(first.get("copies", 0)), "time")}, once for '
+            'each body it separates. snappyHexMesh takes one of them as the '
+            'interface; Gmsh needs each body as a closed shell that shares '
+            'no surface with another, so import the bodies as a STEP of '
+            'solids, or mesh this geometry with snappyHexMesh.')
+
+
 def prepare_readiness(store, *, engine_id: str | None = None) -> dict:
     """Whether the case is ready to mesh, and if not, whether it can be.
 
@@ -170,7 +194,8 @@ def prepare_readiness(store, *, engine_id: str | None = None) -> dict:
             'the imported surfaces cannot bound a volume, so there is no '
             'domain to mesh')
     elif entries and engine_id == 'gmsh' and bounds:
-        gmsh_refusal = _gmsh_shared_face_refusal(topology)
+        gmsh_refusal = (_gmsh_shared_face_refusal(topology)
+                        or _gmsh_repeated_surface_refusal(topology))
         if gmsh_refusal:
             bounds, blocked = False, gmsh_refusal
     return {

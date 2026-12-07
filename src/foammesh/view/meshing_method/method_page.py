@@ -757,15 +757,28 @@ class MeshingMethodPage(QWidget):
         if confirmation_required and not await self._confirmMethodChange(document):
             self.refresh()
             return False, ''
-        result = await self._run('mesh.engine.select', {
+        parameters = {
             'engine_id': engine_id,
             'confirmed': confirmation_required,
             'retained_artifacts': document.get('retained_artifacts', []),
-        })
+        }
+        result = await self._run('mesh.engine.select', parameters)
+        from foammesh.view import foamcad_load
+        if foamcad_load.file_missing(result):
+            # A case made from a FoamCAD model takes the other method's
+            # geometry from that model's file; it has moved, so it is asked
+            # for. Cancel leaves the method as it was.
+            result = await foamcad_load.with_model_file(
+                self, self._run, 'mesh.engine.select', parameters, result)
+            if result is None:
+                self.refresh()
+                return False, ''
         if getattr(result, 'status', 'accepted') != 'accepted':
             message = str(getattr(result, 'message', ''))
             self._reasons[engine_id].setText(message)
             return False, message
+        foamcad_load.announce(
+            self.window(), (result.payload or {}).get('foamcad') or {})
         self.engineChanged.emit(engine_id)
         return True, ''
 

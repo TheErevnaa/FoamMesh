@@ -5772,21 +5772,30 @@ class GmshRun(StageRun):
     def _trace_non_conformal_pair(self, row, master, slave, described) -> dict:
         """Grade a non-conformal pair the job kept apart (Plan 42 SG22 Q2).
 
-        Each side must be exactly one surface bounding one volume: the two
+        Each side must be one boundary patch bounding one volume: the two
         copies of the contact face, now two boundary patches, which
-        createNonConformalCouples takes by name. The pair is ``non_conformal``
-        (coupled after the OpenFOAM conversion) for an OpenFOAM target, and
-        ``unmatched`` for any other output, which has no such coupling and is
-        never reported as coupled.
+        createNonConformalCouples takes by name. A side may be several
+        surfaces when they all carry one patch name -- the side and the two
+        ends of a rotating cylinder are three CAD faces and one patch. The
+        pair is ``non_conformal`` (coupled after the OpenFOAM conversion) for
+        an OpenFOAM target, and ``unmatched`` for any other output, which has
+        no such coupling and is never reported as coupled.
         """
-        if len(master) != 1 or len(slave) != 1 or master == slave:
+        patches = {
+            'master': sorted({self.surface_patch_name(tag)[0]
+                              for tag in master}),
+            'slave': sorted({self.surface_patch_name(tag)[0]
+                             for tag in slave})}
+        if (not master or not slave or set(master) & set(slave)
+                or len(patches['master']) != 1 or len(patches['slave']) != 1
+                or patches['master'] == patches['slave']):
             row['reason'] = (
                 'each side of a non-conformal pair must be exactly one '
                 f'boundary surface, but master is {described("master")} and '
                 f'slave is {described("slave")}; group the faces of a side '
                 'into one named boundary on the Geometry page')
             return row
-        sides = (master[0], slave[0])
+        sides = tuple(master) + tuple(slave)
         if any(self._bounds_two_volumes(tag) for tag in sides):
             row['reason'] = (
                 f'master is {described("master")} and slave is '

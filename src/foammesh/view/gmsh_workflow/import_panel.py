@@ -3,7 +3,9 @@
 Gmsh's ``File > Open`` and ``File > Merge`` with every format the build reads
 (``.geo``, STEP/IGES/BREP/XAO, STL/OBJ/PLY/OFF, ``.msh`` of any version, MED,
 CGNS, UNV, BDF, Medit, VTK, NIfTI), and ``Mesh > Reclassify 2D``, ``Create
-topology`` and ``Create geometry`` as actions on the model that is there:
+topology`` and ``Create geometry`` as actions on the model that is there.  A
+FoamCAD model (``.foamcad``) chosen here is handed to the window, which loads
+the whole file for the Gmsh route:
 
 * **File** and **Browse**; **Open** replaces the model, **Merge** adds to it.
 * **Unit** and **Scale** for STEP, IGES, BREP (the unit those formats carry is
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from foammesh.view.theming.metrics import (CompactDoubleSpinBox, GAP_TIGHT,
                                           unit_cell)
+from foammesh.core.format_registry import is_foamcad
 from foammesh.core.gmsh import import_formats as formats
 from widgets import async_dialog
 
@@ -296,6 +299,9 @@ class GmshImportPanel(QWidget):
         if self.busy():
             return
         path = self._path.text().strip()
+        if is_foamcad(path):
+            self._receiveFoamCad(path)
+            return
         options = {}
         try:
             carries_unit = (formats.classify(path).kind == 'cad'
@@ -317,6 +323,20 @@ class GmshImportPanel(QWidget):
             return
         self._start('open', lambda c: c.open_model(path, self.mode(),
                                                    **options))
+
+    def _receiveFoamCad(self, path: str) -> None:
+        """A FoamCAD model is not opened or merged on the session.
+
+        The window loads the whole file (geometry, names, regions and pairs)
+        for the Gmsh route, as File → Import and a drop on the window do.
+        """
+        from foammesh.app import app
+        window = getattr(app, 'window', None)
+        if window is None:
+            self._say(self.tr('A FoamCAD model is loaded by the FoamMesh '
+                              'window, and no window is open.'))
+            return
+        window.receiveFoamCad(path, route='gmsh')
 
     def reclassify(self) -> None:
         if self.busy():

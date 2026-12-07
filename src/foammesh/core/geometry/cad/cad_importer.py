@@ -77,6 +77,10 @@ class FaceData:
     neighbours: tuple[int, ...] = ()
     #: Flat-walk position of the coincident face in another solid, or -1.
     twin: int = -1
+    #: Centre of area, in the shape's unit. Unset where OCCT was not asked.
+    centroid: tuple[float, float, float] | None = None
+    #: 1-based index in ``TopExp::MapShapes`` over the whole shape, or 0.
+    map_index: int = 0
 
 
 @dataclass
@@ -99,7 +103,8 @@ def build_model_from_parts(parts: list[PartData], source_format: str,
             CadFace(id=f'body{i}_face{j}', name=f.name, color=f.color,
                     source_ref={'body_index': i, 'face_index': j,
                                 'xde_name': f.name or None},
-                    planar=f.planar, area=f.area, face_order=f.order)
+                    planar=f.planar, area=f.area, face_order=f.order,
+                    centroid=f.centroid, map_index=f.map_index)
             for j, f in enumerate(part.faces)
         ]
         bodies.append(CadBody(id=f'body{i}',
@@ -333,6 +338,10 @@ def _measure_faces(shape, walked) -> None:
 
     every_edge = TopTools_IndexedMapOfShape()
     topexp.MapShapes(shape, TopAbs_EDGE, every_edge)
+    # The index a face has in this map is the one another program that
+    # mapped the same shape names it by (a FoamCAD model does).
+    every_face = TopTools_IndexedMapOfShape()
+    topexp.MapShapes(shape, TopAbs_FACE, every_face)
 
     solids = []
     explorer = TopExp_Explorer(shape, TopAbs_SOLID)
@@ -351,6 +360,9 @@ def _measure_faces(shape, walked) -> None:
             centre = properties.CentreOfMass()
             data.planar = surface.GetType() == GeomAbs_Plane
             data.area = float(properties.Mass())
+            data.centroid = (float(centre.X()), float(centre.Y()),
+                             float(centre.Z()))
+            data.map_index = int(every_face.FindIndex(face))
         except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
             logger.debug('OCCT could not measure face %d: %s', index, error)
             continue
@@ -447,6 +459,36 @@ def _split_into_solids(shape, ordered, shape_tool, color_tool, label,
     return parts
 
 
+def _number_by_flat_walk(shape, walked) -> None:
+    """Give each walked face its position in one face walk over *shape*.
+
+    The solids were walked first and the faces beside them after, while the
+    tessellation numbers every face by one walk over the whole shape. Where
+    a loose face sits between two solids those two orders differ, so the
+    positions are read from the one walk and *walked* is put in that order.
+    Left as it was when the two walks cannot be laid over each other.
+    """
+    from OCC.Core.TopAbs import TopAbs_FACE
+    from OCC.Core.TopExp import TopExp_Explorer
+
+    pending = list(walked)
+    positions = []
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        current = explorer.Current()
+        found = next((index for index, (face, _data) in enumerate(pending)
+                      if face.IsSame(current)), None)
+        if found is None:
+            return
+        positions.append(pending.pop(found)[1])
+        explorer.Next()
+    if pending:
+        return
+    for position, data in enumerate(positions):
+        data.order = position
+    walked.sort(key=lambda item: item[1].order)
+
+
 def build_model(shape, source_format: str, unit_name: str | None = None,
                 declared: str = '') -> CadModel:
     """Basic topology walk (no names) — fallback for BREP / when XDE fails. Requires OCCT."""
@@ -467,6 +509,20 @@ def build_model(shape, source_format: str, unit_name: str | None = None,
             face_exp.Next()
         parts.append(part)
         solid_exp.Next()
+    if parts:
+        # Faces beside the solids (a baffle, a fan face) are part of the
+        # shape and are faceted with it, so they are kept as one part that
+        # bounds nothing.
+        part = PartData(solid=False)
+        face_exp = TopExp_Explorer(shape, TopAbs_FACE, TopAbs_SOLID)
+        while face_exp.More():
+            data = FaceData(order=len(walked))
+            walked.append((face_exp.Current(), data))
+            part.faces.append(data)
+            face_exp.Next()
+        if part.faces:
+            parts.append(part)
+            _number_by_flat_walk(shape, walked)
     if not parts:
         part = PartData(solid=False)
         face_exp = TopExp_Explorer(shape, TopAbs_FACE)

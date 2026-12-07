@@ -514,8 +514,13 @@ class ImportExportService:
             notes=note, source='native' if source is not None else 'derived',
             source_path=str((source or {}).get('path', '')))
 
-    def export_entries(self, *, case_path=None) -> tuple[ExportEntry, ...]:
-        """Every export format, visible with a truthful availability reason."""
+    def export_entries(self, *, case_path=None,
+                       target_solver: str = '') -> tuple[ExportEntry, ...]:
+        """Every export format, visible with a truthful availability reason.
+
+        *target_solver* is the solver the case is meshed for, when the caller
+        knows it: the FoamMesh file holds an OpenFOAM mesh only, for now.
+        """
         entries = []
         native_su2 = self.native_su2_artifact(case_path)
         # DP-5753. Asked only for a case: without one the list says which
@@ -531,6 +536,10 @@ class ImportExportService:
                 reason='; '.join(report.errors),
                 destination='directory' if fmt is ExportFormat.OPENFOAM else 'file',
                 suffix=spec.suffix, notes=spec.notes)
+            if fmt is ExportFormat.OPENFOAM:
+                # Listed first (FOAMCAD_HANDOFF_2 R16). It packs the same
+                # OpenFOAM mesh, so it is available exactly when that is.
+                entries.append(self._foammesh_entry(report, target_solver))
             if fmt is ExportFormat.SU2 and native_su2 is not None:
                 # The file exists. Whatever the polyMesh census says -- and on
                 # a second-order run there is no polyMesh to census -- the
@@ -580,6 +589,21 @@ class ImportExportService:
             FLUENT_EXPORT_UTILITY, destination='in_case', maturity='stable',
             notes='Writes fluentInterface/<case>.msh next to the case; documented Fluent limitations apply.'))
         return tuple(entries)
+
+    @staticmethod
+    def _foammesh_entry(report, target_solver: str) -> ExportEntry:
+        """The encrypted single-file export for the solver applications."""
+        spec = format_spec('mesh.foammesh.export')
+        reason = '; '.join(report.errors)
+        if str(target_solver or '') == 'su2':
+            # The SU2 mesh is not packed into a .foammesh yet; saying so is
+            # better than a file the case cannot fill.
+            reason = ('A FoamMesh file holds an OpenFOAM mesh, and this case '
+                      'is meshed for SU2. Export the SU2 mesh instead.')
+        return ExportEntry(
+            entry_id='foammesh', label=spec.display_name,
+            maturity=spec.maturity.value, available=not reason, reason=reason,
+            destination='file', suffix=spec.extensions[0], notes=spec.notes)
 
     def _utility_entry(self, entry_id, label, utility_name, *, destination, maturity,
                        notes) -> ExportEntry:

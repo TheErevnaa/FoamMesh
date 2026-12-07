@@ -369,6 +369,9 @@ class EngineBranchView(QWidget):
     engineChanged = Signal(str)
     #: A task page accepted or reverted an edit; listeners re-sync task labels.
     taskChanged = Signal(str)
+    #: DP-6664. The task of the stage a run is in changed ('' when the run
+    #: ended); the outline opens and repaints that stage's row.
+    runningRowChanged = Signal(str)
     #: Plan 37 UF5 DP-1084. The result-locked task set differs from the one
     #: last applied, so a page shown outside this branch can re-read it.
     resultLocksChanged = Signal()
@@ -517,6 +520,8 @@ class EngineBranchView(QWidget):
         self._checking: dict = {}
         self._checkFailures: dict = {}
         self._checkSubscription = None
+        #: DP-6664. The task of the stage a meshing run is in, '' for none.
+        self._runningTask = ''
         check_row = QHBoxLayout()
         self._checkNotice = QLabel(self)
         self._checkNotice.setObjectName('engineBranchCheckNotice')
@@ -1108,7 +1113,7 @@ class EngineBranchView(QWidget):
             base = item.text().split(_STATE_SEPARATOR)[0]
             item.setText(f'{base}{_STATE_SEPARATOR}{suffix}' if suffix else base)
             flags = item.flags()
-            if state is TaskState.LOCKED:
+            if state is TaskState.LOCKED and not self.isRunningRow(task_id):
                 item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
             else:
                 item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
@@ -3247,8 +3252,70 @@ class EngineBranchView(QWidget):
         Plan 32 §7.1. The lock is the graph's own `LOCKED` and nothing else:
         a second frontier kept beside it would be a second answer to drift
         out of step with the first.
+
+        DP-6664. Except the row of the stage a run is in: the run has
+        reached it, though the record says so only when the run ends.
         """
+        if self.isRunningRow(task_id):
+            return False
         return self.task_state(task_id) == TaskState.LOCKED.value
+
+    # -- DP-6664: the row of the stage a run is in ------------------------- #
+
+    #: The operations a whole Gmsh run executes as one job (its Generate).
+    GMSH_RUN_OPERATIONS = frozenset({'workflow.run_pipeline', 'mesh.gmsh.run'})
+    #: A snappy pipeline node that names no task's stage, read as the first
+    #: of the stages it runs (the all-in-one snappyHexMesh).
+    NODE_STAGES = {'snappyHexMesh': 'castellation'}
+
+    def runningTaskFor(self, operation: str) -> str:
+        """The task whose stage ``operation`` runs, or '' for none.
+
+        The executor names a snappy pipeline node `workflow.pipeline.<node>`
+        (the node is the stage: blockMesh, castellation, snap, layers,
+        checkMesh); a Gmsh run is one job, the Generate row's.
+        """
+        operation = str(operation or '')
+        if self._engine_id == 'gmsh' and operation in self.GMSH_RUN_OPERATIONS:
+            return 'gmsh.compute'
+        prefix = 'workflow.pipeline.'
+        if not operation.startswith(prefix):
+            return ''
+        node = operation[len(prefix):]
+        node = self.NODE_STAGES.get(node, node)
+        for task in self.workflow_tasks or ():
+            if task.get('engine_stage') == node:
+                return str(task.get('task_id') or '')
+        return ''
+
+    def runningTask(self) -> str:
+        return self._runningTask
+
+    def setRunningOperation(self, operation: str) -> None:
+        """A run started ``operation`` ('' when the run ended).
+
+        An operation that runs no task's stage (decomposePar, a gather)
+        keeps the row of the stage before it open.
+        """
+        task = self.runningTaskFor(operation) if operation else ''
+        if operation and not task:
+            return
+        if task == self._runningTask:
+            return
+        self._runningTask = task
+        self._apply_states()
+        self.runningRowChanged.emit(task)
+
+    def isRunningRow(self, task_id: str) -> bool:
+        """Whether ``task_id`` is settled by the row of the running stage."""
+        running = getattr(self, '_runningTask', '')
+        if not running or not task_id:
+            return False
+        from .meshing_method_branch import owning_row
+
+        engine = getattr(self, '_engine_id', '')
+        return ((owning_row(engine, task_id) or task_id)
+                == (owning_row(engine, running) or running))
 
     def lockRefusal(self, task_id: str) -> str:
         """Why ``task_id`` will not open, or ``''`` if it will.

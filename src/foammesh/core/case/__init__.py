@@ -30,7 +30,7 @@ from .model import (
     workflow_after_mesh_mutation,
 )
 from .summary import ExternalMeshSummary, external_mesh_summary
-from .launch import startup_case_path
+from .launch import startup_case_path, startup_import_path, without_import
 from .copying import CaseCopyResult, copy_case_directory
 from .scratch import (
     SCRATCH_DIRNAME, create_scratch_dir, discard_scratch_case, is_scratch_case,
@@ -73,7 +73,7 @@ __all__ = [
     'validate_poly_mesh_headers',
     'workflow_after_mesh_mutation',
     'external_mesh_summary',
-    'startup_case_path',
+    'startup_case_path', 'startup_import_path', 'without_import',
     'copy_case_directory',
     'SCRATCH_DIRNAME', 'create_scratch_dir', 'discard_scratch_case',
     'is_scratch_case', 'prune_stale', 'scratch_root', 'suggested_name',

@@ -194,6 +194,68 @@ def run_package_self_test(report_path):
     return run(report_path)
 
 
+def _startup_import(arguments):
+    """The FoamCAD model ``--import <file>`` names, and why not when it names none.
+
+    Returns ``(path, problem)``: the absolute path or None, and a sentence
+    when the option is there without a file. Read without Qt; a start
+    without the option imports nothing for it.
+    """
+    if not any(item.partition('=')[0] == '--import' for item in arguments):
+        return None, ''
+    from foammesh.core.case.launch import startup_import_path
+    try:
+        return startup_import_path(arguments), ''
+    except ValueError as error:
+        return None, str(error)
+
+
+def _hand_to_running_window(path) -> bool:
+    """Give the FoamCAD model to a FoamMesh window that is already running.
+
+    True when one took it: this process then has nothing left to do. False
+    when none is running (or none answered), and this start loads the file
+    in its own window.
+    """
+    try:
+        from foammesh.view import single_instance
+        return single_instance.forward(path)
+    except Exception:                                       # noqa: BLE001
+        logger.warning('The file could not be handed to a running FoamMesh '
+                       'window', exc_info=True)
+        return False
+
+
+def _take_later_imports(window):
+    """Have *window* load the FoamCAD models later ``--import`` starts send.
+
+    Returns the server, to be kept for the life of the window, or None when
+    another FoamMesh window already takes them or it could not be set up.
+    """
+    try:
+        from foammesh.view import single_instance
+        server = single_instance.ImportServer(
+            lambda path: window.receiveFoamCad(path), parent=window)
+        return server if server.listen() else None
+    except Exception:                                       # noqa: BLE001
+        logger.warning('This window will not take files from later FoamMesh '
+                       'starts', exc_info=True)
+        return None
+
+
+def _receive_startup_import(window, path, problem) -> None:
+    """Load the FoamCAD model this start was given with ``--import``.
+
+    Loading is the apply; nothing is asked first. An ``--import`` that named
+    no file is said on the status line, and the window is otherwise as any
+    other start leaves it.
+    """
+    if path is not None:
+        window.receiveFoamCad(path)
+    elif problem:
+        window.statusBar().showMessage(problem, 10000)
+
+
 def _describe_platform_aside():
     """Ask what Windows this is on a worker thread, before anything else does.
 
@@ -310,6 +372,13 @@ def main():
     if self_test_path is not None:
         report = run_package_self_test(self_test_path)
         return 0 if report['summary']['all_passed'] else 2
+    # FoamCAD hand-off: ``--import <file>`` names a FoamCAD model to load. A
+    # FoamMesh window that is already running takes it, and this process ends
+    # here, before anything of a second window is made. Without the option a
+    # start is what it always was: another window.
+    import_path, import_problem = _startup_import(sys.argv[1:])
+    if import_path is not None and _hand_to_running_window(import_path):
+        return 0
     # Plan 45 start-up: the cyclic collector's start-up threshold, before the
     # heavy imports rather than after the window (MEASURED live 18 October
     # 2026: 407 automatic collections, ~0.06 s, while the window was built).
@@ -470,6 +539,10 @@ def main():
             # anything the start may ask of the user.
             close_splash()
         await asyncio.sleep(0)
+        # FoamCAD hand-off: this window loads the model it was started with,
+        # and the ones later ``--import`` starts send it.
+        import_server.append(_take_later_imports(app.window))
+        _receive_startup_import(app.window, import_path, import_problem)
         # DP-2817: the modules pages import on first use are imported now, on
         # a worker, so a cold .pyc read never holds the GUI thread (measured
         # 11.15 s and 3.7 s holds in importlib's get_data).
@@ -520,6 +593,7 @@ def main():
             Analytics().init()
 
     background_tasks = set()
+    import_server = []
     task = loop.create_task(bootstrap())
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)

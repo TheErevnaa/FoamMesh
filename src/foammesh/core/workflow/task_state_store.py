@@ -535,6 +535,61 @@ class EngineTaskStateStore:
             configured=configured, waived=frozenset(waived),
             evidenced=frozenset(evidenced) & performed)
 
+    def settle_run_confirmations(self, performed) -> dict:
+        """Settle the plain confirmations of the rows a whole run went through.
+
+        DP-6664 (user, 2026-12-05). A finished whole-pipeline run settles
+        what Proceed on those rows settles. `stage_chain` keeps a readiness
+        confirmation out of a run's own record, and the outline's rows fold
+        it in (Plan 32: Reference readiness rides the Domain & regions row
+        on snappy and the Sizing row on Gmsh), so after an API run, or the
+        window's own Finish all steps, the row read unfinished and the
+        gates behind the confirmation stayed locked: Snap fidelity, Layers
+        and Quality on snappy, the native fidelity on Gmsh.
+
+        A plain confirmation is a task with no engine stage that is not run
+        gated, ordered before the last stage the run ``performed``. Proceed
+        accepts one (`StepManager._settleTask`), and skips an optional one
+        nobody configured. Only READY and CONFIGURED tasks are touched: a
+        task already settled, still locked, or reopened for editing is left
+        as it is. Returns ``{'accepted', 'skipped', 'tasks'}``.
+        """
+        ordered = list(self.descriptor.ordered_tasks())
+        position = {task.task_id: index for index, task in enumerate(ordered)}
+        staged = [position[task_id] for task_id in performed
+                  if task_id in position
+                  and self.descriptor.task(task_id).engine_stage]
+        accepted: list[str] = []
+        skipped: list[str] = []
+        if not staged:
+            return {'accepted': accepted, 'skipped': skipped,
+                    'tasks': self.snapshot()['tasks']}
+        last = max(staged)
+        graph = self.load_result().graph
+        changed = False
+        for task in ordered[:last]:
+            if task.engine_stage or task.run_gated:
+                continue
+            state = graph.state(task.task_id)
+            if state not in (TaskState.READY, TaskState.CONFIGURED):
+                continue
+            optional = task.cardinality is TaskCardinality.OPTIONAL
+            try:
+                if optional and state is TaskState.READY:
+                    graph.skip(task.task_id)
+                    skipped.append(task.task_id)
+                else:
+                    if state is not TaskState.CONFIGURED:
+                        graph.configure(task.task_id)
+                    graph.finish(task.task_id)
+                    accepted.append(task.task_id)
+            except ValueError:
+                continue
+            changed = True
+        tasks = (self.save(graph)['tasks'] if changed
+                 else self.snapshot()['tasks'])
+        return {'accepted': accepted, 'skipped': skipped, 'tasks': tasks}
+
     def record_check_result(self, task_id: str, *, evidence: dict,
                             warning: bool = False) -> dict:
         """Record one stage-less report task from a validated report.

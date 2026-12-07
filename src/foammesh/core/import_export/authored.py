@@ -10,6 +10,7 @@ import asyncio
 from dataclasses import dataclass
 import re
 import shutil
+import uuid
 from pathlib import Path
 
 from foammesh.support.openfoam.constants import CASE_DIRECTORY_NAME, Directory
@@ -40,6 +41,21 @@ from foammesh.settings.local_settings import LocalSettings
 from foammesh.core.gmsh.manifest import accepted_run_layout
 from foammesh.openfoam import decomposition
 from foammesh.openfoam.working_format import ascii_fixups, working_case_binary
+
+
+@dataclass(frozen=True)
+class _WrittenCase:
+    """What one authored export left at its destination.
+
+    ``handoff`` is the version 1 sidecar's summary, or ``None`` when the
+    caller writes the manifest itself; ``layout`` the four facts every
+    export files about the processor layout it reproduced.
+    """
+
+    handoff: dict | None
+    couplings: object
+    db: object
+    layout: dict
 
 
 @dataclass(frozen=True)
@@ -857,6 +873,108 @@ class AuthoredExportService:
     async def run(self, session, destination: str | Path, *, boundaries=(),
                   options=None, on_line=None, on_progress=None) -> dict:
         destination = Path(destination)
+        written = await self._writeCase(
+            session, destination, boundaries=boundaries, options=options,
+            on_line=on_line, on_progress=on_progress)
+        handoff = written.handoff
+        entry = record_export_event(
+            session.case_path, entry_id='openfoam', destination=destination,
+            total_bytes=path_bytes(destination),
+            details={'entry_point': 'authored_export_step',
+                     'two_dimensional': options is not None,
+                     # DP-229. Which run's layout this export was built
+                     # against, so a written case can be traced to the result
+                     # it came from rather than to a setting nobody recorded.
+                     # Through the shared helper, because the SU2 copy files
+                     # the same four facts and two spellings of one record is
+                     # what left the reader guessing.
+                     **written.layout,
+                     'handoff': handoff})
+        return {'destination': str(destination), 'history_entry_id': entry.entry_id,
+                'total_bytes': path_bytes(destination),
+                'two_dimensional': options is not None,
+                # Plan 49 SR6: the sidecar beside the mesh, and its verdict.
+                'handoff': handoff}
+
+    async def run_foammesh(self, session, destination: str | Path, *,
+                           boundaries=(), options=None, on_line=None,
+                           on_progress=None) -> dict:
+        """Write the mesh as one encrypted ``.foammesh`` at *destination*.
+
+        ``plans/FOAMCAD_HANDOFF_2_FOAMMESH_SIDE.md`` R16. The same authored
+        export as :meth:`run`, written into a folder beside the destination
+        that exists only while this runs, then packed into the one file with
+        the version 2 manifest. The folder is removed whatever happens; when
+        the final check fails, or anything else does, no file is left at the
+        destination and nothing is recorded as exported.
+
+        Measuring and packing a mesh of any size takes as long as the mesh
+        is large, so they run in a worker thread. The project is read once
+        here, on the thread that owns it, and the thread is given that
+        reading (``handoff.snapshot_project``).
+        """
+        from foammesh.core.import_export import foammesh_export
+        from foammesh.core.import_export.handoff import snapshot_project
+
+        destination = Path(destination)
+        progress = on_progress or (lambda _message: None)
+        if destination.suffix.lower() != foammesh_export.SUFFIX:
+            raise ValueError(
+                f'a FoamMesh file is named <name>{foammesh_export.SUFFIX}; '
+                f'{destination.name} is not. Nothing has been exported.')
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError(
+                f'export destination already exists: {destination}. '
+                f'Choose a new file name; nothing has been exported.')
+        if not destination.parent.is_dir():
+            raise RuntimeError(
+                f'the folder {destination.parent} does not exist, so '
+                f'{destination.name} cannot be written there. Nothing has '
+                f'been exported.')
+        # Beside the destination, so it is on the disk the person chose and
+        # the runtime is pointed at the folder it would be for a case export.
+        staging = destination.parent / (
+            f'.{destination.stem}.foammesh-staging-{uuid.uuid4().hex[:12]}')
+        try:
+            written = await self._writeCase(
+                session, staging, boundaries=boundaries, options=options,
+                on_line=on_line, on_progress=on_progress, sidecar=False)
+            progress('Writing the FoamMesh file')
+            project = snapshot_project(written.db)
+            packed = await asyncio.to_thread(
+                foammesh_export.pack_openfoam_case, staging, destination,
+                source_case=session.case_path, db=project,
+                couplings=written.couplings,
+                foamcad=foammesh_export.foamcad_origin(project))
+        finally:
+            _removeExportedCase(staging, keep_folder=False)
+        handoff = packed.summary()
+        entry = record_export_event(
+            session.case_path, entry_id=foammesh_export.ENTRY_ID,
+            destination=destination, total_bytes=packed.total_bytes,
+            warnings=handoff.get('warnings') or (),
+            details={'entry_point': 'authored_export_step',
+                     'two_dimensional': options is not None,
+                     **written.layout,
+                     'handoff': handoff})
+        return {'destination': str(destination),
+                'history_entry_id': entry.entry_id,
+                'total_bytes': packed.total_bytes,
+                'two_dimensional': options is not None,
+                # The manifest inside the file, and its verdict.
+                'handoff': handoff}
+
+    async def _writeCase(self, session, destination: Path, *, boundaries=(),
+                         options=None, on_line=None, on_progress=None,
+                         sidecar: bool = True) -> '_WrittenCase':
+        """Write the authored OpenFOAM case at *destination*; record nothing.
+
+        With *sidecar* the version 1 hand-off file is written beside the
+        mesh and checked (the folder export). Without it the case is left
+        for the caller to describe: the ``.foammesh`` export builds the
+        version 2 manifest from the same folder and makes the same check
+        there, once.
+        """
         # DP-6560. A 2-D export extrudes from the boundaries it is given;
         # with options and no boundaries ``boundaries[0]`` raised IndexError
         # after every OpenFOAM utility had run (HTTP 500 on the local API).
@@ -1050,29 +1168,14 @@ class AuthoredExportService:
             # authored roles and relations.
             handoff = write_openfoam_handoff(
                 exported.caseRoot(), source_case=session.case_path, db=db,
-                couplings=couplings).summary()
+                couplings=couplings).summary() if sidecar else None
         except HandoffVerificationError:
             raise
         except BaseException:
             _removeExportedCase(destination, keep_folder=existed)
             raise
-        entry = record_export_event(
-            session.case_path, entry_id='openfoam', destination=destination,
-            total_bytes=path_bytes(destination),
-            details={'entry_point': 'authored_export_step',
-                     'two_dimensional': options is not None,
-                     # DP-229. Which run's layout this export was built
-                     # against, so a written case can be traced to the result
-                     # it came from rather than to a setting nobody recorded.
-                     # Through the shared helper, because the SU2 copy files
-                     # the same four facts and two spellings of one record is
-                     # what left the reader guessing.
-                     **export_layout_details(
-                         parallel.source, parallel.run_id, parallel.np(),
-                         parallel.isParallelOn()),
-                     'handoff': handoff})
-        return {'destination': str(destination), 'history_entry_id': entry.entry_id,
-                'total_bytes': path_bytes(destination),
-                'two_dimensional': options is not None,
-                # Plan 49 SR6: the sidecar beside the mesh, and its verdict.
-                'handoff': handoff}
+        return _WrittenCase(
+            handoff=handoff, couplings=couplings, db=db,
+            layout=export_layout_details(
+                parallel.source, parallel.run_id, parallel.np(),
+                parallel.isParallelOn()))

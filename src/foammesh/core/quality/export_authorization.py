@@ -67,6 +67,7 @@ OUTBOUND_REGISTRY: Mapping[str, OutboundClass] = {
     'case.export.unv': OutboundClass.ENGINEERING,
     'case.export.fluent': OutboundClass.ENGINEERING,
     'case.export.authored': OutboundClass.ENGINEERING,
+    'case.export.foammesh': OutboundClass.ENGINEERING,
     # Republishes this case's own mesh; invalidates the fingerprint rather
     # than emitting an artifact anyone computes on elsewhere.
     'case.export.format_convert': OutboundClass.INTERNAL,

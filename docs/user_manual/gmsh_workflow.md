@@ -7,7 +7,8 @@ already a closed solid or a closed surface.
 
 It takes CAD (STEP, IGES, BREP) and tessellated surfaces (STL, OBJ) alike; the
 two arrive by different routes and behave differently, which the
-[Import](#import-stl-and-step) section sets out.
+[Import](#import-stl-and-step) section sets out. A FoamCAD model (`.foamcad`)
+is CAD too: Gmsh meshes the exact geometry the file holds.
 
 Choose it on the **Mesh setup** step. The workflow that appears is Gmsh's
 own; Snappy's settings are kept untouched in case you switch back.

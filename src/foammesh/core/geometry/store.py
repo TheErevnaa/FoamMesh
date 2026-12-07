@@ -433,7 +433,8 @@ def _open_edges(entry) -> frozenset:
     return value
 
 
-def _flag_overlapping_bodies(reports, entries, carried, engine) -> list[dict]:
+def _flag_overlapping_bodies(reports, entries, carried, engine,
+                             joined=()) -> list[dict]:
     """DP-6133. Two closed bodies that share volume are a fault of the pair.
 
     Each geometry is graded alone, so a cylinder standing in a channel with
@@ -441,6 +442,14 @@ def _flag_overlapping_bodies(reports, entries, carried, engine) -> list[dict]:
     only the volume mesher found out ("the surface mesh crosses itself").
     The pair is named on both, with the repair, before anything is generated.
     Touching bodies and a body strictly inside another are not reported.
+
+    *joined* is the pairs of geometries the case states are the two sides of
+    one region interface, measured to lie on each other
+    (``surface_intent.interface_geometry_pairs``): the
+    cavity of one body and the skin of the body that fills it are the same
+    closed surface, given once for each, and are not two bodies. Every other
+    pair -- the same file imported twice with no relation among them -- is
+    reported as before.
     """
     from .body_overlap import entry_label, overlapping_pairs
     from .diagnostics.checks import Finding, Severity
@@ -471,6 +480,8 @@ def _flag_overlapping_bodies(reports, entries, carried, engine) -> list[dict]:
         if len(_OVERLAP_CACHE) > 16:
             _OVERLAP_CACHE.clear()
         _OVERLAP_CACHE[key] = pairs
+    joined = {frozenset(pair) for pair in joined or ()}
+    pairs = [pair for pair in pairs if frozenset(pair) not in joined]
     if not pairs:
         return reports
     partners: dict = {}
@@ -1128,6 +1139,11 @@ class GeometryArtifactStore:
                        if face.area is not None else {}),
                     **({'face_order': int(face.face_order)}
                        if face.face_order >= 0 else {}),
+                    # In the reader's unit, like `area`.
+                    **({'centroid': [float(value) for value in face.centroid]}
+                       if face.centroid is not None else {}),
+                    **({'map_index': int(face.map_index)}
+                       if face.map_index else {}),
                     **({'adjacent_patch_uuids': [
                         uuid_of[other] for other in face.adjacent_ids
                         if other in uuid_of]}
@@ -1250,7 +1266,9 @@ class GeometryArtifactStore:
 
     def diagnose(self, geometry_id: str | None = None, *,
                  target_cell_size: float | None = None,
-                 engine: str | None = None) -> list[dict]:
+                 engine: str | None = None, joined=()) -> list[dict]:
+        # *joined*: the geometry pairs that are the two sides of one region
+        # interface of the case; see `_flag_overlapping_bodies`.
         selected = self.entries()
         if geometry_id:
             selected = [item for item in selected if item['geometry_id'] == geometry_id]
@@ -1348,7 +1366,8 @@ class GeometryArtifactStore:
         return _flag_overlapping_bodies(_excuse_cut_seams(
             _excuse_enclosed_seeds(
                 reports, active_entries, list(carried), engine),
-            active_entries, engine), active_entries, list(carried), engine)
+            active_entries, engine), active_entries, list(carried), engine,
+            joined)
 
     def _cached_readiness(self, target_cell_size: float | None,
                           engine: str | None) -> dict[str, dict]:
@@ -1467,9 +1486,9 @@ class GeometryArtifactStore:
 
     def readiness_report(self, geometry_id: str | None = None, *,
                          target_cell_size: float | None = None,
-                         engine: str | None = None) -> dict:
+                         engine: str | None = None, joined=()) -> dict:
         geometries = self.diagnose(geometry_id, target_cell_size=target_cell_size,
-                                   engine=engine)
+                                   engine=engine, joined=joined)
         return {
             'schema_version': 1,
             'geometry_fingerprint': self.geometry_fingerprint(),
@@ -3225,6 +3244,131 @@ class GeometryArtifactStore:
                            'original_name': name},
             'derived_from': list(derived_from), 'derivation': operation,
         }
+
+    def name_from_model(self, geometry_id: str, *, name: str, surfaces,
+                        bodies, provenance: dict | None = None) -> dict:
+        """Regroup one imported geometry by the model file it came from.
+
+        A FoamCAD model names its surfaces and bodies itself: a surface is
+        one or more of the faces (or solids) this store holds, and a body is
+        the surfaces that bound it. *surfaces* is ``[{'foamcad_id', 'name',
+        'patch_uuids'}]`` and *bodies* is ``[{'foamcad_id', 'name',
+        'region_type', 'surfaces', 'region_uuid'}]`` (``region_uuid`` names
+        the held region the body is, where the import found one).
+
+        Each surface becomes one patch record carrying
+        ``source_ref.foamcad_id``, the handle a surface keeps across both
+        mesh routes and across a later load of the same model. A surface of
+        several faces is a merged record whose members keep everything the
+        import measured. A face no surface claims stays as it was. Each body
+        becomes one region with the type the file states (fluid when it
+        states none). *provenance* is added to the current revision's.
+        Written in one save; returns the entry.
+        """
+        from .patches.manifest import merged_uuid, records
+
+        entries = self.entries()
+        index = next((position for position, item in enumerate(entries)
+                      if item.get('geometry_id') == geometry_id), None)
+        if index is None:
+            raise KeyError(geometry_id)
+        entry = dict(entries[index])
+        current = records(entry)
+        by_uuid = {str(item.get('patch_uuid')): item for item in current}
+        grouped: dict[str, dict] = {}
+        placed: dict[str, str] = {}
+        remap: dict[str, str] = {}
+        for surface in surfaces:
+            identity = str(surface['foamcad_id'])
+            wanted = [str(value) for value in surface['patch_uuids']]
+            missing = [value for value in wanted if value not in by_uuid]
+            if not wanted or missing or any(value in remap
+                                            for value in wanted):
+                raise ValueError(
+                    f'surface {surface.get("name")!r} names faces this '
+                    'geometry does not hold, or holds for another surface')
+            members = [dict(by_uuid[value]) for value in wanted]
+            if len(members) == 1:
+                record = members[0]
+                record['name'] = str(surface['name'])
+                record['source_ref'] = {
+                    **(record.get('source_ref') or {}),
+                    'foamcad_id': identity}
+            else:
+                record = {
+                    'patch_uuid': merged_uuid(wanted),
+                    'name': str(surface['name']),
+                    'members': members,
+                    'source_ref': {**(members[0].get('source_ref') or {}),
+                                   'foamcad_id': identity},
+                    'source_refs': [dict(item.get('source_ref') or {})
+                                    for item in members],
+                }
+                if all(isinstance(item.get('area'), (int, float))
+                       for item in members):
+                    record['area'] = float(sum(item['area']
+                                               for item in members))
+            grouped[identity] = record
+            placed[wanted[0]] = identity
+            for value in wanted:
+                remap[value] = str(record['patch_uuid'])
+        patches = []
+        for item in current:
+            token = str(item.get('patch_uuid'))
+            if token in placed:
+                patches.append(grouped[placed[token]])
+            elif token not in remap:
+                patches.append(item)
+
+        def boundary(values):
+            return list(dict.fromkeys(remap.get(str(value), str(value))
+                                      for value in values or ()))
+
+        held = [dict(item) for item in entry.get('regions') or ()]
+        regions, used = [], set()
+        for position, body in enumerate(bodies):
+            base = next((item for item in held
+                         if body.get('region_uuid')
+                         and item.get('region_uuid') == body['region_uuid']),
+                        None)
+            if base is not None:
+                used.add(base['region_uuid'])
+            base = dict(base or {})
+            own = [str(grouped[str(identity)]['patch_uuid'])
+                   for identity in body.get('surfaces') or ()
+                   if str(identity) in grouped]
+            regions.append({
+                **base,
+                'region_uuid': base.get('region_uuid') or str(uuid4()),
+                'name': str(body['name']),
+                'region_type': str(body.get('region_type') or 'fluid'),
+                'source_ref': {
+                    **(base.get('source_ref')
+                       or {'file': entry.get('source'),
+                           'body_index': position, 'solid_index': position}),
+                    'foamcad_id': str(body['foamcad_id'])},
+                'boundary_patch_uuids': list(dict.fromkeys(
+                    own + boundary(base.get('boundary_patch_uuids')))),
+            })
+        if bodies:
+            regions.extend(
+                {**item, 'boundary_patch_uuids': boundary(
+                    item.get('boundary_patch_uuids'))}
+                for item in held if item.get('region_uuid') not in used
+                and len(held) > 1)
+            entry['regions'] = regions
+        entry['patches'] = patches
+        entry['name'] = str(name or entry.get('name') or '')
+        if provenance:
+            revisions = [dict(item) for item in entry.get('revisions') or ()]
+            if revisions:
+                revisions[-1]['provenance'] = {
+                    **(revisions[-1].get('provenance') or {}), **provenance}
+                entry['revisions'] = revisions
+            entry['provenance'] = dict(provenance)
+        entries[index] = entry
+        self._save(entries)
+        return entry
 
     def save_entries(self, entries: list[dict]) -> None:
         """Persist an edited manifest.

@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from foammesh.core.format_registry import FOAMCAD_SUFFIX
+
 #: target units Open CASCADE accepts for STEP and IGES (measured: ``IN`` and
 #: arbitrary names are refused by this build).  ``''`` is Gmsh's own default,
 #: millimetre.
@@ -112,8 +114,20 @@ READER_FORMATS = (
            'show, and adds none'),
 )
 READER_EXTENSIONS = frozenset(item.extension for item in READER_FORMATS)
+
+#: The FoamCAD model, the native CAD format.  It is offered here and loaded by
+#: the window as a whole model (geometry, names, regions and pairs); the Gmsh
+#: route then reads the ``FoamMesh/geometry.brep`` the file holds.  The
+#: ``.foamcad`` itself is never sent to the session, so it is kept apart from
+#: ``FORMATS``, which the session's own table mirrors one to one.
+MODEL_FORMATS = (
+    Format(FOAMCAD_SUFFIX, 'FoamCAD model', 'cad',
+           'loaded as a whole model; the Gmsh route reads the geometry.brep '
+           'it holds, with the names, regions and pairs from FoamCAD'),
+)
+MODEL_EXTENSIONS = frozenset(item.extension for item in MODEL_FORMATS)
 BY_EXTENSION = {item.extension: item
-                for item in (*FORMATS, *READER_FORMATS)}
+                for item in (*MODEL_FORMATS, *FORMATS, *READER_FORMATS)}
 
 REFUSED = {
     '.inp': 'this Gmsh build (4.15.2) writes Abaqus INP but has no reader for '
@@ -195,11 +209,12 @@ def read_header(path, size: int = 128) -> str:
 
 def file_filter(mode: str = 'merge') -> str:
     """The open-file dialog's filter string for *mode*."""
-    names = list(open_extensions() if mode == 'open' else [
+    names = [item.extension for item in MODEL_FORMATS]
+    names += list(open_extensions() if mode == 'open' else [
         item.extension for item in FORMATS])
     names += [item.extension for item in READER_FORMATS]
     exts = ' '.join('*' + name for name in names) + ' *.gz'
-    return 'Gmsh-readable files (%s);;All files (*)' % exts
+    return 'FoamCAD and Gmsh-readable files (%s);;All files (*)' % exts
 
 
 def classify(path) -> Format:
@@ -280,6 +295,11 @@ def plan_open(path, mode: str = 'open', *, unit: str = '', scaling=1.0,
     if not str(path).strip():
         raise ImportRefusal('choose a file')
     item = classify(path)
+    if item.extension in MODEL_EXTENSIONS:
+        raise ImportRefusal(
+            f'{item.label} files are not opened or merged on the Gmsh '
+            'model: FoamMesh loads the whole file, with its names, regions '
+            'and pairs. Load it as a FoamCAD model instead')
     if item.extension == '.dat':
         # no .dat is one format: Gmsh reads the first bytes to choose
         dat_flavour(read_header(path))

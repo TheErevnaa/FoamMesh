@@ -217,6 +217,7 @@ SCHEMAS = {'artifact.report.generate': {'properties': {'name': {}}, 'type': 'obj
  'mesh.engine.select': {'properties': {'confirmed': {},
                                        'dry_run': {},
                                        'engine_id': {},
+                                       'file': {},
                                        'reason': {},
                                        'retained_artifacts': {}},
                         'type': 'object',

@@ -1162,7 +1162,7 @@ class FoamMeshFacade:
         # configuration cache is deliberately not refreshed here -- a query
         # writes no configuration, so there is nothing to rebuild.
         if self.bypasses_queue(command.operation):
-            session.set_event_context(command)
+            outer = session.set_event_context(command)
             try:
                 session.assert_revision(command.expected_revision)
                 # Measured like a queued command. Skipping the queue is not a
@@ -1177,11 +1177,11 @@ class FoamMeshFacade:
                 await session.flush_events()
                 return value
             finally:
-                session.clear_event_context()
+                session.clear_event_context(outer)
 
         async def invoke():
             session.assert_revision(command.expected_revision)
-            session.set_event_context(command)
+            outer = session.set_event_context(command)
             change_sets = len(getattr(session, 'change_sets', ()))
             # DP-6454. Whoever sent it, a window hears the command start and
             # end -- returned or raised -- and shows a run the same way.
@@ -1215,7 +1215,7 @@ class FoamMeshFacade:
                 raise
             finally:
                 session.notify_command_ended(command, *(ended or (None, None)))
-                session.clear_event_context()
+                session.clear_event_context(outer)
 
         return await session.scheduler.submit(invoke, human_priority=command.is_human_gui_command)
 
@@ -1235,7 +1235,9 @@ class FoamMeshFacade:
             return self._execute_presentation(command)
         session = self.case(command.case_id)
         session.assert_revision(command.expected_revision)
-        session.set_event_context(command)
+        # DP-6666. Put back the identity found here: a synchronous command
+        # made inside another command's work must not leave it with none.
+        outer = session.set_event_context(command)
         change_sets = len(getattr(session, 'change_sets', ()))
         try:
             value = self._operations[command.operation](session, command)
@@ -1248,7 +1250,7 @@ class FoamMeshFacade:
                 listener(session, command, value)
             return value
         finally:
-            session.clear_event_context()
+            session.clear_event_context(outer)
 
     def _normalize_patch(self, session: CaseSession, patch, *, read_only_check: bool):
         """Validate a scalar patch against the registry; return the changed diff."""
@@ -2041,7 +2043,7 @@ class FoamMeshFacade:
             self.presentation_ops.apply(
                 PresentationState(), command.operation, command.parameters)
             raise PresentationUnavailableError('no desktop rendering session is attached')
-        session.set_event_context(command)
+        outer = session.set_event_context(command)
         try:
             state = copy.deepcopy(session.presentation)
             renderer = session.presentation_renderer
@@ -2067,7 +2069,7 @@ class FoamMeshFacade:
             session.presentation = state
             session.bump_presentation(command.operation, **changed)
         finally:
-            session.clear_event_context()
+            session.clear_event_context(outer)
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={'presentation': changed,
                                         'state': session.presentation.to_dict()})

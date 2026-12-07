@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QDialog, QDialogButtonBox,
 
 from foammesh.app import app
 from foammesh.core.facade import feature_angle
+from foammesh.core.format_registry import foamcad_among
 from foammesh.core.geometry.measure import format_size, union_bounds
 from foammesh.core.geometry.units import UNIT_TO_M, suggest_unit
 from foammesh.view.theming.metrics import CompactSpinBox, unit_cell
@@ -44,8 +45,19 @@ FEATURE_ANGLE_RANGE = (0, 180)
 #: 180 at none, so neither is a split a person means to ask for.
 FEATURE_ANGLE_BOX = feature_angle.IMPORT_SPLIT_BOX
 
-#: Every geometry suffix the file picker offers, for a dropped file.
-GEOMETRY_SUFFIXES = ('.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep')
+#: Every geometry suffix the file picker offers, for a dropped file. A
+#: FoamCAD model, the native format, comes first.
+GEOMETRY_SUFFIXES = ('.foamcad', '.stl', '.obj', '.step', '.stp', '.iges',
+                     '.igs', '.brep')
+
+#: The file picker's filters. It opens on the first, which shows every format.
+FILE_FILTERS = (
+    'Geometry (*.foamcad *.stl *.obj *.step *.stp *.iges *.igs *.brep)',
+    'FoamCAD (*.foamcad)',
+    'Surface (*.stl *.obj)',
+    'CAD (*.step *.stp *.iges *.igs *.brep)',
+)
+
 
 
 def parseFeatureAngle(text) -> int:
@@ -129,8 +141,8 @@ class ImportDialog(QDialog):
 
         # DP-6596. The empty Files box said nothing about what goes in it.
         self._filesHint = QLabel(self.tr(
-            'No files chosen. Press Select, or drop STL, OBJ, STEP, IGES or '
-            'BREP files here.'), self._ui.files.viewport())
+            'No files chosen. Press Select, or drop FoamCAD, STL, OBJ, STEP, '
+            'IGES or BREP files here.'), self._ui.files.viewport())
         self._filesHint.setObjectName('filesHint')
         self._filesHint.setProperty('foammeshTone', 'muted')
         self._filesHint.setWordWrap(True)
@@ -247,13 +259,17 @@ class ImportDialog(QDialog):
         self._ui.unit.currentIndexChanged.connect(self._refreshHint)
 
     def _openFileDialog(self):
-        self._dialog = QFileDialog(self, self.tr('Select geometry file'), app.settings.getRecentImportDirectory(), 'Geometry (*.stl *.obj *.step *.stp *.iges *.igs *.brep);;Surface (*.stl *.obj);;CAD (*.step *.stp *.iges *.igs *.brep)')
+        self._dialog = QFileDialog(self, self.tr('Select geometry file'), app.settings.getRecentImportDirectory(), ';;'.join(FILE_FILTERS))
         self._dialog.setFileMode(QFileDialog.FileMode.ExistingFiles)
         self._dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
         self._dialog.filesSelected.connect(self._filesSelected)
         self._dialog.open()
 
     def _filesSelected(self, files):
+        model = foamcad_among(files)
+        if model is not None:
+            self._receiveFoamCad(model, len(files) - 1)
+            return
         self._ui.files.clear()
         for f in files:
             self._ui.files.addItem(QListWidgetItem(f))
@@ -266,6 +282,18 @@ class ImportDialog(QDialog):
                           if path.suffix.lower() in MEASURABLE}
         self._suggestUnit()
         self._showSize()
+
+    def _receiveFoamCad(self, path, leftOut=0):
+        """A FoamCAD model was chosen or dropped: the window loads it.
+
+        Loading the file is the apply, so there is no unit to ask for and
+        nothing to press OK on. This dialog closes without importing, and
+        the window loads the model on its own; any other file chosen with it
+        is left out, and the window says so.
+        """
+        app.settings.updateRecentImportDirectory(path.parent)
+        self.reject()
+        app.window.receiveFoamCad(path, leftOut=leftOut)
 
     def sizeText(self) -> str:
         """The chosen files' size in the chosen unit, or why it is not known.
@@ -308,6 +336,14 @@ class ImportDialog(QDialog):
 
     def refusal(self):
         """Why OK cannot import this selection, or ``None``."""
+        model = foamcad_among(self.files())
+        if model is not None:
+            # Choosing or dropping one never fills the list (it is handed to
+            # the window at once); this answers any other caller.
+            return self.tr(
+                '{0} is a FoamCAD model. It is loaded on its own, with its '
+                'names, regions and pairs, not imported as a geometry file.'
+            ).format(model.name)
         if self._ui.splitSurface.isChecked():
             try:
                 parseFeatureAngle(self.featureAngle())

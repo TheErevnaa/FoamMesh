@@ -28,7 +28,7 @@ import logging
 from functools import partial
 from pathlib import PurePath
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 
 from .run_narration import cell_limit_warnings, describe_result, newest_log
 
@@ -273,16 +273,96 @@ class RunFollower(QObject):
         window.statusBar().showMessage(sentence, END_MESSAGE_MS)
 
 
+class RunningStage(QObject):
+    """Opens the outline row of the stage a meshing run is in (DP-6664).
+
+    MEASURED on the packaged 1.1.12 build (Erevnaa.ai MCP pass): a run's
+    record is written when the run ends, so while it ran the row of the
+    stage it was on read locked ("Base grid opens once Domain & regions is
+    finished.") and neither a person nor `window.navigate` could open it.
+    The executor names each stage it starts (`operation.started`,
+    `workflow.pipeline.<stage>`; a Gmsh run is one job); while a run is in
+    flight, whoever started it, the engine branch holds that stage's row
+    open, and lets it go when the last run ends.
+    """
+
+    _relay = Signal(object)
+
+    def __init__(self, window_getter, parent=None):
+        super().__init__(parent)
+        self._window_getter = window_getter
+        self._runs: set[str] = set()
+        # Queued, even on the window's own thread: the executor announces a
+        # stage from inside the run's call, and the outline repaint makes
+        # facade calls of its own, which clear the event identity of the
+        # context they run in. Run there, they cleared the run's 'rest'
+        # identity before the stage's job copied it, and the Console dropped
+        # every line of the run as not the API's (measured, 0 lines).
+        self._relay.connect(self._call, Qt.ConnectionType.QueuedConnection)
+
+    def command_started(self, command) -> None:
+        if getattr(command, 'operation', '') in RUN_OPERATIONS:
+            self._relay.emit(partial(self._begun, str(command.command_id)))
+
+    def command_ended(self, command, result=None, error=None) -> None:
+        if getattr(command, 'operation', '') in RUN_OPERATIONS:
+            self._relay.emit(partial(self._ended, str(command.command_id)))
+
+    def operation_started(self, **payload) -> None:
+        operation = str(payload.get('operation') or '')
+        if operation:
+            self._relay.emit(partial(self._stage, operation))
+
+    def _call(self, function) -> None:
+        try:
+            function()
+        except RuntimeError:            # the window is being torn down
+            logger.debug('running stage: window gone', exc_info=True)
+
+    def _branch(self):
+        try:
+            window = self._window_getter()
+        except RuntimeError:
+            return None
+        method = getattr(getattr(window, '_stepManager', None),
+                         '_methodBranch', None)
+        branch = getattr(method, 'branch', None)
+        return branch if hasattr(branch, 'setRunningOperation') else None
+
+    def _begun(self, command_id: str) -> None:
+        self._runs.add(command_id)
+
+    def _stage(self, operation: str) -> None:
+        if not self._runs:
+            return
+        branch = self._branch()
+        if branch is not None:
+            branch.setRunningOperation(operation)
+
+    def _ended(self, command_id: str) -> None:
+        self._runs.discard(command_id)
+        if self._runs:
+            return
+        branch = self._branch()
+        if branch is not None:
+            branch.setRunningOperation('')
+
+
 def install_run_follower(session, window_getter):
     """Follow *session*'s meshing runs on the window; returns the undo."""
     from foammesh.core.project import Event
 
     follower = RunFollower(window_getter)
+    running = RunningStage(window_getter)
     undo = [
         session.observe_command_lifecycle(
             follower.command_started, follower.command_ended),
         session.state.bus.subscribe(Event.JOB_STARTED, follower.job_started),
         session.state.bus.subscribe(Event.JOB_PROGRESS, follower.job_progress),
+        session.observe_command_lifecycle(
+            running.command_started, running.command_ended),
+        session.state.bus.subscribe(
+            Event.OPERATION_STARTED, running.operation_started),
     ]
 
     def release():
@@ -293,6 +373,8 @@ def install_run_follower(session, window_getter):
                 logger.debug('run follower release', exc_info=True)
         undo.clear()
         follower.deleteLater()
+        running.deleteLater()
 
     release.follower = follower
+    release.running = running
     return release

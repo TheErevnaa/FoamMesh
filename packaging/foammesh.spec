@@ -62,6 +62,11 @@ datas = [
     (str(ROOT / 'LICENSE'), '.'),
     (str(ROOT / 'NOTICE'), '.'),
     (str(ROOT / 'THIRD_PARTY.md'), '.'),
+    # The .foamcad reader checks FoamCAD's hand-off against this schema,
+    # which it reads from beside its own module.
+    (str(ROOT / 'src' / 'foammesh' / 'core' / 'import_export'
+         / 'foamcad_handoff.schema.json'),
+     'foammesh/core/import_export'),
 ]
 hiddenimports = [
     'resource_rc', 'PySide6.QtSvg',
@@ -218,8 +223,8 @@ if sys.platform == 'darwin':
         info_plist={
             'CFBundleDisplayName': 'FoamMesh',
             'CFBundleName': 'FoamMesh',
-            'CFBundleShortVersionString': '1.1.12',
-            'CFBundleVersion': '1.1.12',
+            'CFBundleShortVersionString': '1.1.13',
+            'CFBundleVersion': '1.1.13',
             'NSHighResolutionCapable': True,
         },
     )

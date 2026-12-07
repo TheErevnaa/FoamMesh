@@ -48,8 +48,8 @@ from .export_2D_region_widgets import (
 #: the operation that writes each one. Both lists used to be attributes of the
 #: legacy page; they are here because the form is what reads them now and the
 #: page imports them back, so there is still exactly one of each.
-MESH_FORMATS = ('openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med', 'unv',
-                'fluent', 'openfoam_format')
+MESH_FORMATS = ('foammesh', 'openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
+                'unv', 'fluent', 'openfoam_format')
 
 #: Plan 43 LY13 (D10). The two entries that rewrite the case where it is and
 #: so ask for no destination: ``fluent`` writes ``fluentInterface/`` inside
@@ -62,9 +62,10 @@ IN_CASE = ('fluent', 'openfoam_format')
 WRITE_FORMATS = (('ascii', 'ASCII'), ('binary', 'Binary'))
 
 #: DP-680. The formats whose export can replace an existing destination.
-OVERWRITABLE = ('openfoam', 'su2')
+OVERWRITABLE = ('foammesh', 'openfoam', 'su2')
 
 EXPORT_OPERATIONS = {
+    'foammesh': 'case.export.foammesh',
     'openfoam': 'case.export.authored',
     'su2': 'case.export.su2',
     'gmsh': 'case.export.gmsh',
@@ -97,9 +98,13 @@ DIMENSIONALITIES = (
     (WEDGE, 'Two dimensional, a wedge about an axis'),
 )
 
-#: The entry whose destination an extrusion can be written into. Extrusion
-#: rewrites an OpenFOAM case; no single-file writer takes one.
-EXTRUDABLE = 'openfoam'
+#: The entries whose destination an extrusion can be written into. Extrusion
+#: rewrites an OpenFOAM case; the FoamMesh file is packed from one, and no
+#: other single-file writer takes one.
+EXTRUDABLE = ('openfoam', 'foammesh')
+
+#: The operations that write an extruded mesh, by entry.
+EXTRUDING_OPERATIONS = {'foammesh': 'case.export.foammesh'}
 
 #: EXPORT-02. A border above and below the text of a row. Qt draws a framed
 #: line edit with rather more than this, so it is a floor and not a size.
@@ -672,8 +677,10 @@ class ExportForm(QWidget):
     def operation(self) -> str:
         """The facade route that writes what this form describes."""
         if self.dimensionality():
-            # An extrusion rewrites an OpenFOAM case whatever the list says.
-            return 'case.export.authored'
+            # An extrusion rewrites an OpenFOAM case whatever the list says;
+            # the FoamMesh file is that case, packed.
+            return EXTRUDING_OPERATIONS.get(self.selectedFormat(),
+                                            'case.export.authored')
         return EXPORT_OPERATIONS.get(self.selectedFormat(),
                                      'case.export.authored')
 
@@ -714,7 +721,7 @@ class ExportForm(QWidget):
         """
         # UXA7 (#57). "Three dimensional" told nobody anything on a 3D case;
         # the row exists for a case that is a 2D or axisymmetric section.
-        offered = (entry.get('entry_id') == EXTRUDABLE
+        offered = (entry.get('entry_id') in EXTRUDABLE
                    and self._section)
         self._dimension.setVisible(offered)
         self._dimensionLabel.setVisible(offered)
@@ -734,9 +741,9 @@ class ExportForm(QWidget):
     def _offerOverwrite(self, entry) -> None:
         """Offer overwriting where the export can replace what is there.
 
-        DP-680. An OpenFOAM case folder and an SU2 file are replaced; any
-        other format is written under a free name only, so the box is
-        disabled there with the reason on it rather than taken away.
+        DP-680. A FoamMesh file, an OpenFOAM case folder and an SU2 file are
+        replaced; any other format is written under a free name only, so the
+        box is disabled there with the reason on it rather than taken away.
         """
         offered = entry.get('entry_id') in OVERWRITABLE
         if not offered and self._overwrite.isChecked():
@@ -746,16 +753,20 @@ class ExportForm(QWidget):
             self.tr('Write into the named destination even if it exists. '
                     'You are asked first, and only that folder or file is '
                     'replaced.') if offered else
-            self.tr('Only an OpenFOAM case folder or an SU2 file can be '
-                    'overwritten; this format is written under a new name.'))
+            self.tr('Only a FoamMesh file, an OpenFOAM case folder or an '
+                    'SU2 file can be overwritten; this format is written '
+                    'under a new name.'))
 
     def overwrite(self) -> bool:
         """Whether the reader asked to replace an existing destination."""
         return self._overwrite.isEnabled() and self._overwrite.isChecked()
 
     def overwriteKind(self) -> str:
-        """``'su2'`` for a file destination, ``'folder'`` for a case."""
+        """``'foammesh'`` for a FoamMesh file, ``'su2'`` for any other file
+        destination, ``'folder'`` for a case."""
         entry = self.selectedEntry() or {}
+        if entry.get('entry_id') == 'foammesh':
+            return 'foammesh'
         return 'su2' if entry.get('destination') == 'file' else 'folder'
 
     def dimensionality(self) -> str:

@@ -222,6 +222,7 @@ def _cmd_export(args) -> int:
         'su2': 'case.export.su2', 'fluent': 'case.export.fluent',
         'med': 'case.export.med', 'unv': 'case.export.unv',
         'openfoam_format': 'case.export.format_convert',
+        'foammesh': 'case.export.foammesh',
     }
     operation = operations.get(args.format)
     if operation is None:
@@ -236,11 +237,17 @@ def _cmd_export(args) -> int:
                   'commit_settings': args.commit_settings}
     if operation in {'case.export.native', 'case.export.vtk',
                      'case.export.gmsh', 'case.export.cgns', 'case.export.su2',
-                     'case.export.med', 'case.export.unv'}:
+                     'case.export.med', 'case.export.unv',
+                     'case.export.foammesh'}:
         if not args.dest:
             print(f'error: {args.format} export needs a destination', file=sys.stderr)
             return 1
         parameters = {'destination': str(args.dest)}
+        if operation == 'case.export.foammesh':
+            # The file is packed from a case OpenFOAM writes first, and the
+            # runtime is given whole paths only: a name typed in a shell is
+            # relative to where the shell stands.
+            parameters['destination'] = str(Path(args.dest).resolve())
     result = _execute(args.case, operation, parameters)
     if result is None:
         return 2
@@ -550,7 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument('case')
     p_exp.add_argument('format',
                        help='openfoam | vtk | gmsh | cgns | su2 | med | unv | '
-                            'fluent | openfoam_format')
+                            'fluent | openfoam_format | foammesh')
     p_exp.add_argument('dest', nargs='?', help='destination directory/file')
     p_exp.add_argument('--write-format', default='ascii', choices=('ascii', 'binary'))
     p_exp.add_argument('--compression', action='store_true')

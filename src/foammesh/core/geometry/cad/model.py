@@ -62,6 +62,13 @@ class CadFace:
     #: Position in the importer's flat face walk, which is the order the
     #: mesher reads the file in and so which twin survives the merge.
     face_order: int = -1
+    #: The face's centre of area, in the reader's unit like `area`. `None`
+    #: where OCCT was not asked.
+    centroid: tuple[float, float, float] | None = None
+    #: The face's 1-based index in ``TopExp::MapShapes`` over the whole
+    #: shape, which is how a FoamCAD model names a BREP face. 0 where OCCT
+    #: was not asked.
+    map_index: int = 0
 
     def __post_init__(self):
         if not self.patch:
@@ -129,6 +136,10 @@ class CadModel:
                     'adjacent_ids': list(face.adjacent_ids),
                     'interface_id': face.interface_id,
                     'face_order': face.face_order,
+                    **({'centroid': list(face.centroid)}
+                       if face.centroid is not None else {}),
+                    **({'map_index': face.map_index}
+                       if face.map_index else {}),
                 } for face in body.faces],
             } for body in self.bodies],
         }
@@ -156,6 +167,9 @@ class CadModel:
                                    face.get('adjacent_ids') or ()),
                 interface_id=str(face.get('interface_id') or ''),
                 face_order=int(face.get('face_order', -1)),
+                centroid=(tuple(float(value) for value in face['centroid'])
+                          if face.get('centroid') else None),
+                map_index=int(face.get('map_index') or 0),
             ) for face in body.get('faces') or ()]
             bodies.append(CadBody(
                 id=str(body['id']), name=str(body.get('name') or ''),

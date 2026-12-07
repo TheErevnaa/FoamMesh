@@ -26,10 +26,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from foammesh.core.format_registry import FOAMCAD_SUFFIX, is_foamcad
 from foammesh.core.gmsh import geometry_build as gb
 
-#: Files the OpenCASCADE kernel can read as solids.
-SOLID_SUFFIXES = ('.step', '.stp', '.iges', '.igs', '.brep')
+#: Files that hold solids. STEP, IGES and BREP are read by the OpenCASCADE
+#: kernel as they are. A FoamCAD model holds solids too, but the file itself
+#: is an encrypted container: the kernel is given the BREP FoamMesh unpacked
+#: from it on load, never the ``.foamcad`` (see ``Construction.add_source``).
+SOLID_SUFFIXES = (FOAMCAD_SUFFIX, '.step', '.stp', '.iges', '.igs', '.brep')
 
 #: The operations offered, by kind.  Each is a Plan 41 GN3 operation id.
 BOOLEANS = ('fuse', 'cut', 'intersect', 'fragment')
@@ -128,6 +132,13 @@ class Construction:
             raise ConstructRefusal(
                 '%s is a mesh, which cannot be combined; construction works '
                 'on STEP, IGES or BREP solids and on primitives'
+                % Path(str(path)).name)
+        if is_foamcad(path):
+            # The kernel would read the container's bytes as CAD text.
+            raise ConstructRefusal(
+                '%s is a FoamCAD model file, which the geometry kernel '
+                'cannot read as it is; construction works on the solid '
+                'model FoamMesh unpacked when the file was loaded'
                 % Path(str(path)).name)
         session = self._live()
         before = self._volumes(session)

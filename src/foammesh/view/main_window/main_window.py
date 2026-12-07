@@ -43,6 +43,7 @@ from foammesh.view.configuration_read import case_configuration
 from foammesh.core.facade import FacadeError
 from foammesh.core.documentation import tutorial_url
 from foammesh.core.case import CaseConflictError, WorkflowMode
+from foammesh.core.format_registry import foamcad_among
 from foammesh.core.shell import (
     ACTION_OBJECT_NAMES, ActionId, ActionPolicy, AppSnapshot, Capability,
     ContentState, JobState, job_state_from_manager, mesh_quality_capability,
@@ -4898,7 +4899,8 @@ class MainWindow(QMainWindow):
     def meshManager(self):
         return self._meshManager
 
-    _DROP_SUFFIXES = ('.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep')
+    _DROP_SUFFIXES = ('.foamcad', '.stl', '.obj', '.step', '.stp', '.iges',
+                      '.igs', '.brep')
 
     @staticmethod
     def droppedGeometryFiles(mime):
@@ -4934,6 +4936,12 @@ class MainWindow(QMainWindow):
     @qasync.asyncSlot()
     async def _importDropped(self, files):
         """Import dropped model files as the Import dialog's OK would."""
+        model = foamcad_among(files)
+        if model is not None:
+            # A FoamCAD model is loaded on its own, and its load decides
+            # which case it goes into: no case is started for it here.
+            await self.receiveFoamCad(model, leftOut=len(files) - 1)
+            return
         if app.project is None and not await self._startScratchCase(
                 files[0].stem):
             return
@@ -4942,6 +4950,49 @@ class MainWindow(QMainWindow):
         except (OSError, RuntimeError, ValueError) as error:
             await AsyncMessageBox().warning(
                 self, self.tr('Geometry import error'), str(error))
+
+    @qasync.asyncSlot()
+    async def receiveFoamCad(self, path, route=None, leftOut=0):
+        """Load a FoamCAD model (``.foamcad``) into this window.
+
+        The one door for it: File → Import, a drop on the window, the Gmsh
+        import panel, ``FoamMesh.exe --import <file>`` and a second process
+        handing its file to this window all come through here. Loading the
+        file is the apply: nothing is asked before it. ``route`` is the
+        mesher to load it for (``gmsh`` or ``snappy``); left out, the load
+        chooses. ``leftOut`` is how many other files were chosen or dropped
+        with it; a FoamCAD model is loaded on its own, and the status line
+        says they were not imported.
+
+        Calling it starts the load and returns its task, which a caller on
+        the loop can await: True when the model was applied.
+        """
+        self._bringToFront()
+        opening = self.__dict__.pop('_startupOpening', None)
+        if asyncio.isfuture(opening) and not opening.done():
+            # Started with a case and a model: the case is open first.
+            await asyncio.wait([opening])
+        from foammesh.view import foamcad_receive
+        try:
+            applied = await foamcad_receive.receive_foamcad(
+                self, Path(path), route=route)
+        except (OSError, RuntimeError, ValueError) as error:
+            await AsyncMessageBox().warning(
+                self, self.tr('FoamCAD model'), str(error))
+            return False
+        if applied and leftOut:
+            self.statusBar().showMessage(self.tr(
+                'The FoamCAD model was loaded on its own; the other files '
+                'chosen with it were not imported.'), 12000)
+        return bool(applied)
+
+    def _bringToFront(self):
+        """Put this window in front of the others, restored if minimised."""
+        if self.isMinimized():
+            self.setWindowState(
+                self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
 
     def closeEvent(self, event):
         if not self._readyToQuit:
@@ -5085,6 +5136,8 @@ class MainWindow(QMainWindow):
             # DP-6590: an open that fails says "the last case".
             self._startupCasePath = str(initial_case)
             opening = self._openProject(str(initial_case))
+            # A FoamCAD model given at the same start waits for this open.
+            self._startupOpening = opening
             release = self.__dict__.get('_releaseStartupOpen')
             if release is not None and hasattr(opening, 'add_done_callback'):
                 opening.add_done_callback(lambda _done: release())
@@ -6701,6 +6754,7 @@ class MainWindow(QMainWindow):
         # and "Workflow generate dictionaries finished".
         'workflow.run_stage': 'Mesh stage run',
         'workflow.generate_dictionaries': 'Case file update',
+        'export:foammesh': 'FoamMesh file export',
         'edit': 'Settings changed', 'undo': 'Undo', 'redo': 'Redo'}
 
     def historyLine(self, item: dict) -> str:

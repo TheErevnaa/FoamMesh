@@ -3,6 +3,11 @@
 FoamMesh imports native CAD via OpenCASCADE while retaining the exact CAD
 shape as the source for controlled tessellation and prepared face groups.
 
+A model published from FoamCAD (`.foamcad`) is the native CAD format and
+needs none of the steps below: it carries its own names, regions and pairs,
+and loading it applies them. See
+[Supported formats](supported_formats.md#geometry-import-file--import--geometry).
+
 ## Enable
 
 ```bash

@@ -782,6 +782,10 @@ class IntentOrigin(Enum):
     #: Read from the surface's name or the project default, as the meshers
     #: always did, and stored so a rename no longer changes it. For review.
     INFERRED = 'inferred'
+    #: Stated by the file the surface was loaded from (a FoamCAD model). It
+    #: is read as the surface's own type, like an authored one, and becomes
+    #: ``authored`` the first time a person edits it.
+    IMPORTED = 'imported'
 
 
 class IntentState(Enum):
@@ -1404,6 +1408,11 @@ surfaceRelation = {
     # row's sides and transform into the relation
     # (`surface_intent.sync_periodic_relations`).
     'legacySource': TextType().setOptional().setDefault(''),
+    # FoamCAD hand-off (R3). The form a loaded periodic pair was given in
+    # the file: ``conformal`` or ``nonConformal`` (on the snappy route, which
+    # makes only that form, ``nonConformal``). Empty on a region interface,
+    # whose form is its kind, and on a relation made in FoamMesh.
+    'couplingForm': TextType().setOptional().setDefault(''),
 }
 
 
@@ -1738,6 +1747,17 @@ schema = {
         'conversionReport': TextType().setOptional().setDefault(''),
     },
     'region': IntKeyList(region),
+    # FoamCAD hand-off (R10). What a loaded model said about the set-up, in
+    # metres: region names and types, rotating parts' centre and axis, fan
+    # and porous surfaces, symmetry, datums and the meshing facts. `document`
+    # is JSON; every item in it carries ``source: foamcad`` and ``edited``,
+    # and ``origin: imported`` unless ``origin`` is the item's own centre
+    # (a rotating part). No speed or motion is kept here: the model does
+    # not state any.
+    'setupData': {
+        'version': IntType().setOptional().setDefault(None),
+        'document': TextType().setOptional().setDefault(''),
+    },
     'gmsh': {
         # FC-E. How many dimensions this case is meshed in. It is the first
         # thing the runner reads, because it decides which `generate` call

@@ -1,5 +1,5 @@
 #define AppName "FoamMesh"
-#define AppVersion "1.1.12"
+#define AppVersion "1.1.13"
 #define AppPublisher "Erevnaa"
 #define AppExeName "FoamMesh.exe"
 
@@ -19,6 +19,17 @@
 ; build (python.exe) is never affected.
 #define LocalDumpsKey "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\" + AppExeName
 
+; FoamCAD hand-off. FoamCAD's "Publish to FoamMesh" finds FoamMesh.exe from
+; Software\FoamMesh (value InstallDir), then from App Paths, and starts it as
+;   FoamMesh.exe --import "<file>.foamcad"
+; FoamMesh is also offered under "Open with" for a .foamcad. It does not take
+; the file type: the default value of .foamcad is left alone, so a double
+; click stays with FoamCAD, which owns the format.
+#define InstallKey "SOFTWARE\FoamMesh"
+#define AppPathsKey "SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + AppExeName
+#define FoamCadExtension ".foamcad"
+#define FoamCadProgId "FoamMesh.foamcad"
+
 [Setup]
 AppId={{95AE446A-08C9-48DB-B4F1-9FF5B170920F}
 AppName={#AppName}
@@ -34,6 +45,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; HKLM LocalDumps and the VC++ runtime both need an elevated install.
 PrivilegesRequired=admin
+; The "Open with" entry for .foamcad: tell the shell the list changed.
+ChangesAssociations=yes
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -58,6 +71,18 @@ Root: HKLM64; Subkey: "{#LocalDumpsKey}"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "{#LocalDumpsKey}"; ValueType: expandsz; ValueName: "DumpFolder"; ValueData: "%LOCALAPPDATA%\FoamMesh\CrashDumps"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "{#LocalDumpsKey}"; ValueType: dword; ValueName: "DumpType"; ValueData: "1"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "{#LocalDumpsKey}"; ValueType: dword; ValueName: "DumpCount"; ValueData: "5"; Flags: uninsdeletekey
+; Where FoamMesh is installed, for FoamCAD.
+Root: HKLM64; Subkey: "{#InstallKey}"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM64; Subkey: "{#AppPathsKey}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "{#AppPathsKey}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
+; "Open with" for a FoamCAD model. Only FoamMesh's own value is written under
+; .foamcad, and only that value is removed on uninstall; the keys go with it
+; only when nothing else (FoamCAD's own registration) is left in them.
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}"; Flags: uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithProgids"; ValueType: string; ValueName: "{#FoamCadProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}"; ValueType: string; ValueName: ""; ValueData: "FoamCAD model"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" --import ""%1"""; Flags: uninsdeletekey
 
 [Icons]
 Name: "{autoprograms}\FoamMesh"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"

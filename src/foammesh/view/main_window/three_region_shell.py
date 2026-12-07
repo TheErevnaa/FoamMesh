@@ -1187,7 +1187,14 @@ class _ClearOverView(QObject):
                 rect = child.geometry().translated(offset)
                 if not exposed.intersects(rect):
                     continue
-                child.update()
+                try:
+                    child.update()
+                except TypeError:
+                    # DP-6665. An item view's update(QModelIndex) hides
+                    # QWidget.update() in PySide6 6.9: the raise left the
+                    # rest of the walk undone and logged an uncaught
+                    # exception from the event filter on every run.
+                    QWidget.update(child)
                 walk(child, rect.topLeft())
 
         walk(self._splitter, QPoint(0, 0))

@@ -522,6 +522,10 @@ class MeshingMethodBranch(QObject):
             # state; without this the navigation goes stale until an engine
             # switch or full reload.
             self._branch.taskChanged.connect(lambda _tid: self._syncChildren())
+            # DP-6664. The row of the stage a run is in opens while it runs.
+            running = getattr(self._branch, 'runningRowChanged', None)
+            if running is not None:
+                running.connect(lambda _tid: self._syncChildren())
             self._branch.resultLocksChanged.connect(self.resultLocksChanged)
         else:
             # force=False: a runtime probe is a fact about the machine and
@@ -666,6 +670,12 @@ class MeshingMethodBranch(QObject):
                         row_state = folded
                         rank = ROW_STATE_FOLD_RANK[folded]
             enabled = state is not TaskState.LOCKED
+            # DP-6664. The run is on this row's stage: it opens, and says
+            # running, though the record settles it only when the run ends.
+            running = getattr(self._branch, 'isRunningRow', None)
+            if callable(running) and running(task_id):
+                enabled = True
+                row_state = WorkflowRowState.RUNNING
             # Plan 40 UXA5 (F8e). The row repeats the cell count of the step
             # it stands for and carries the strip in its tooltip.
             strip = self._branch.resultStrip(task_id)

@@ -1243,7 +1243,8 @@ class DomainOperations:
     #: on disk (not a working copy the lock could diff), refused up front on a
     #: case whose mesh was made from that geometry. A ``preview`` asks only.
     _GEOMETRY_REWRITES = frozenset({
-        'geometry.import', 'geometry.split', 'geometry.combine',
+        'geometry.import', 'geometry.import_foamcad', 'geometry.split',
+        'geometry.combine',
         'geometry.transform', 'geometry.repair', 'geometry.repair.apply',
         'geometry.repair.rollback', 'geometry.wrap.apply',
         'geometry.patches.merge', 'geometry.patches.split',
@@ -1256,7 +1257,7 @@ class DomainOperations:
     #: can say which of them describe the mesh it discards. DP-6561:
     #: ``case.export.authored`` is the Export page's OpenFOAM route.
     _PROVENANCE_EXPORTS = frozenset({
-        'case.export.authored',
+        'case.export.authored', 'case.export.foammesh',
         'case.export.native', 'case.export.vtk', 'case.export.cgns',
         'case.export.gmsh', 'case.export.su2', 'case.export.med',
         'case.export.unv', 'case.export.fluent',
@@ -1384,6 +1385,7 @@ class DomainOperations:
             'history.query': self._history_query,
             # Slice 2: geometry
             'geometry.import': self._geometry_import,
+            'geometry.import_foamcad': self._geometry_import_foamcad,
             'geometry.diagnostics': self._geometry_diagnostics,
             'geometry.readiness': self._geometry_readiness,
             'geometry.fluid_seed.suggest': self._geometry_fluid_seed_suggest,
@@ -1522,6 +1524,7 @@ class DomainOperations:
             'case.export.fluent': self._export_fluent,
             'case.export.format_convert': self._export_format_convert,
             'case.export.authored': self._export_authored,
+            'case.export.foammesh': self._export_foammesh,
         }
         # Plan 48 seam: handlers declared in core/facade/plan48/*_routes.py.
         from .plan48 import discover_handlers
@@ -2491,20 +2494,33 @@ class DomainOperations:
         snappyHexMesh meshes the two faces as walls; the cyclic or periodic
         pair is made at Export (createNonConformalCouples). Nothing said so,
         and the run's mesh looked as if the pair had been dropped.
+
+        DP-6683. A region interface (``non_conformal``) is coupled the same
+        way, and was counted as a "cyclic or periodic pair"; each is named
+        as what it is, and the faces are called boundaries, since an
+        interface's sides are plain patches, not walls.
         """
         try:
             from foammesh.core.import_export.couplings import (
-                pairs_left_for_export)
-            count = pairs_left_for_export(session.case_path)
+                couplings_left_for_export)
+            found = couplings_left_for_export(session.case_path)
         except Exception:                                    # noqa: BLE001
             return {}
-        if not count:
+        if not found:
             return {}
+        interfaces = sum(1 for item in found
+                         if str(item.get('kind') or '') == 'non_conformal')
+        pairs = len(found) - interfaces
+        parts = []
+        if interfaces:
+            parts.append(count_text(interfaces, 'region interface'))
+        if pairs:
+            parts.append(count_text(pairs, 'cyclic or periodic pair'))
+        count = len(found)
         return {'common.export': [
-            f'{count_text(count, "cyclic or periodic pair")} '
-            f'{agreeing(count, "is", "are")} set. The mesh holds '
-            'those faces as plain walls; the '
-            f'{agreeing(count, "pair is", "pairs are")} joined when you '
+            f'{" and ".join(parts)} {agreeing(count, "is", "are")} set. '
+            'The mesh holds those faces as plain boundaries; '
+            f'{agreeing(count, "it is", "they are")} joined when you '
             'export.']}
 
     @staticmethod
@@ -4958,6 +4974,18 @@ class DomainOperations:
                     **({'evidenced': tuple(
                         task for task in evidenced if task in covered)}
                        if evidenced else {})))
+            # DP-6664 (user, 2026-12-05). The plain confirmations of the rows
+            # this run went through, settled as Proceed on those rows settles
+            # them (Reference readiness; an untouched optional Edit geometry
+            # is skipped), so the rows read finished and the check gates
+            # behind them may run.
+            settle = getattr(store, 'settle_run_confirmations', None)
+            settled = settle(covered) if callable(settle) else {}
+            if (settled.get('accepted') or settled.get('skipped')) and isinstance(
+                    recorded, dict):
+                recorded = dict(recorded, tasks=settled['tasks'],
+                                confirmed=list(settled['accepted']),
+                                confirmed_skipped=list(settled['skipped']))
             # Plan 40 UXA5. The run wrote one mesh, the last mesh-writing
             # step's; the steps before it are not given its numbers.
             writers = [task.task_id for task in
@@ -6361,6 +6389,14 @@ runTimeModifiable true;
             raise PreconditionFailedError(
                 'engine switch requires retained-artifact confirmation',
                 details=preview.to_dict())
+        if preview.changed:
+            from foammesh.core.import_export import foamcad_apply
+            made = foamcad_apply.stored_setup(
+                session.state.db.data()).get('model') or {}
+            if made.get('document'):
+                return await self._engine_from_foamcad(
+                    session, command, engine_id, made, preview,
+                    command.parameters.get('file'))
         source_map = {'gui': 'GUI', 'rest': 'API', 'cli': 'CLI',
                       'automation': 'AUTOMATION', 'system': 'SYSTEM'}
         from foammesh.core.project import Source
@@ -6376,6 +6412,47 @@ runTimeModifiable true;
                      'transaction': transaction.to_dict() if transaction else None,
                      # Plan 49 SR7. The surface intent judged for the new
                      # route; the mesh built on the old one is stale.
+                     'surface_intent_issues': self._surface_intent_issues(
+                         session, engine_id)})
+
+    async def _engine_from_foamcad(self, session: CaseSession,
+                                   command: Command, engine_id: str,
+                                   made: dict, preview,
+                                   given=None) -> OperationResult:
+        """Change the engine of a case made from a FoamCAD model.
+
+        The model's file carries a geometry for each mesher, so the change
+        loads the other one from the same ``.foamcad``: a re-import for the
+        new route, in which every value a person edited stays theirs. The
+        engine is written in the load's transaction, so one Undo takes both
+        back. The file is the one the case was loaded from, or *given* (the
+        command's ``file``) when the caller names one; with neither there
+        the change is refused with ``file_missing`` and the path it looked
+        at.
+        """
+        from foammesh.core.import_export import foamcad_apply
+
+        stored = str(made.get('file') or '')
+        raw = given if isinstance(given, str) and given else stored
+        if not raw or not Path(raw).is_file():
+            raise PreconditionFailedError(
+                'The FoamCAD model this case was made from is not at '
+                f'{raw or "the place it was loaded from"}. Choose the file '
+                f'to load its geometry for the {engine_id} method.',
+                details={'error': 'file_missing', 'code': 'file_missing',
+                         'file': raw, 'stored_file': stored,
+                         'model': str(made.get('document') or ''),
+                         'engine_id': engine_id})
+        loaded = await self._load_foamcad(
+            session, command, Path(raw), route=engine_id,
+            resolve=foamcad_apply.KEEP_MINE)
+        return OperationResult(
+            'accepted', command.operation, session.revisions,
+            changed_fields=('mesh.engine',),
+            invalidated_outputs=tuple(dict.fromkeys(
+                (*preview.invalidated_tasks, *loaded.invalidated_outputs))),
+            payload={'preview': preview.to_dict(), 'transaction': None,
+                     'foamcad': loaded.payload,
                      'surface_intent_issues': self._surface_intent_issues(
                          session, engine_id)})
 
@@ -7130,7 +7207,8 @@ runTimeModifiable true;
 
     # -- Slice 2: geometry ------------------------------------------------- #
 
-    _GEOMETRY_EXTENSIONS = {'.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep'}
+    _GEOMETRY_EXTENSIONS = {'.stl', '.obj', '.step', '.stp', '.iges', '.igs', '.brep',
+                            '.foamcad'}
 
     @staticmethod
     def _import_split_reading(session: CaseSession) -> dict:
@@ -7147,6 +7225,10 @@ runTimeModifiable true;
         import asyncio
         session.require_writable()
         source = self._source(command)
+        if source.suffix.lower() == '.foamcad':
+            # A FoamCAD model is more than a geometry file: the one load
+            # of geometry.import_foamcad takes it.
+            return await self._load_foamcad(session, command, source)
         if source.suffix.lower() not in self._GEOMETRY_EXTENSIONS:
             raise ValidationFailedError('unsupported geometry format', details={
                 'suffix': source.suffix,
@@ -7260,6 +7342,135 @@ runTimeModifiable true;
             'accepted', command.operation, session.revisions,
             invalidated_outputs=('mesh', 'quality'), payload=imported)
 
+    async def _geometry_import_foamcad(self, session: CaseSession,
+                                       command: Command) -> OperationResult:
+        """Load a FoamCAD model (``.foamcad``) into the case in one step."""
+        raw = command.parameters.get('file')
+        if not isinstance(raw, str) or not raw:
+            raise ValidationFailedError('file path is required')
+        path = Path(raw)
+        if not path.exists():
+            raise PreconditionFailedError(
+                'file does not exist', details={'file': raw})
+        return await self._load_foamcad(session, command, path)
+
+    async def _load_foamcad(self, session: CaseSession, command: Command,
+                            path: Path, *, route=None,
+                            resolve=None) -> OperationResult:
+        """The one load of a ``.foamcad``, for ``geometry.import_foamcad``,
+        for ``geometry.import`` handed a ``.foamcad`` and for an engine
+        change in a case made from one (which gives *route* and *resolve*
+        itself; elsewhere they are the command's).
+
+        The file is opened and checked first, and a refusal writes nothing.
+        The geometry goes into the store off the owner loop; every row is
+        then written in one transaction, and the settings the load commits on
+        the way fold into the same undo step. A failure at any point puts the
+        geometry store back as it was.
+        """
+        import asyncio
+
+        from foammesh.core.geometry.diagnostics import budget as budget_module
+        from foammesh.core.import_export import foamcad_apply
+        from foammesh.core.import_export.foamcad_file import FoamCadRefusal
+
+        session.require_writable()
+
+        def refused(error) -> ValidationFailedError:
+            return ValidationFailedError(error.message, details={
+                'error': error.code, 'code': error.code,
+                'message': error.message, 'ids': list(error.ids)})
+
+        job = foamcad_apply.FoamCadApply(
+            session, path,
+            route=route or command.parameters.get('route'),
+            resolve=resolve or command.parameters.get('resolve'))
+        try:
+            pending = job.open()
+        except (FoamCadRefusal, foamcad_apply.ApplyRefusal) as error:
+            raise refused(error) from error
+        from foammesh.core.engine.registry import configured_engine_id
+        if job.route != configured_engine_id(session.state.db):
+            # The load makes its route the case's meshing method; what that
+            # method cannot build is refused as the method's own choice is.
+            self._refuse_farfield_for_engine(session, job.route)
+        if pending is not None:
+            # A re-import with values a person edited: nothing is written
+            # until the caller says which value each of them keeps.
+            return OperationResult(
+                'accepted', command.operation, session.revisions,
+                payload=pending)
+        mark = session.state.history_mark()
+        job_id = f'foamcad-load-{uuid.uuid4().hex[:12]}'
+        loop = asyncio.get_running_loop()
+
+        def progress(check, fraction, message):
+            # Reported from the worker thread; the bus belongs to the loop.
+            loop.call_soon_threadsafe(lambda: session.state.bus.publish(
+                Event.JOB_PROGRESS, job_id=job_id, name=command.operation,
+                stage=check, fraction=fraction, message=message))
+
+        budget = budget_module.budget_from_settings(
+            'geometry.import', on_progress=progress)
+        budget_module.register(job_id, budget)
+        session.state.bus.publish(
+            Event.JOB_STARTED, job_id=job_id, name=command.operation,
+            argv=[], cwd=str(session.case_path), mutation=True,
+            environment_fingerprint='in-process',
+            message=f'loading {path.name}')
+
+        def failed(message: str) -> None:
+            job.rollback()
+            session.state.bus.publish(
+                Event.JOB_FAILED, job_id=job_id, name=command.operation,
+                error=message)
+
+        try:
+            await asyncio.to_thread(job.stage, budget)
+            report = job.write()
+        except budget_module.Cancelled as error:
+            job.rollback()
+            session.state.bus.publish(
+                Event.JOB_CANCELLED, job_id=job_id, name=command.operation)
+            raise PreconditionFailedError(
+                str(error), details={'error': 'import_cancelled'}) from error
+        except (FoamCadRefusal, foamcad_apply.ApplyRefusal) as error:
+            failed(error.message)
+            raise refused(error) from error
+        except MemoryError as error:
+            message = out_of_memory_message(path.name)
+            failed(message)
+            raise ValidationFailedError(message, details={
+                'error': 'out_of_memory'}) from error
+        except Exception as error:  # noqa: BLE001 - the job must end
+            message = f'{path.name} could not be loaded: {error}'
+            logger.exception('FoamCAD load of %s failed', path)
+            failed(message)
+            raise ValidationFailedError(message, details={
+                'error': 'import_failed'}) from error
+        except BaseException:
+            job.rollback()
+            raise
+        finally:
+            budget_module.unregister(job_id)
+        session.state.bus.publish(
+            Event.JOB_FINISHED, job_id=job_id, name=command.operation,
+            returncode=0)
+        if budget.warnings:
+            report['diagnostic_warnings'] = list(budget.warnings)
+        self._invalidate_geometry_preparation(session)
+        # One step of the history: the rows and the reopened preparation
+        # decision. The geometry store follows the rows on undo and redo.
+        session.state.record_step(foamcad_apply.STEP_LABEL, None, mark)
+        session.state.bus.publish(
+            Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
+            geometry_id=report['geometry_id'], artifact=report['artifact'])
+        return OperationResult(
+            'accepted', command.operation, session.revisions,
+            changed_fields=(('mesh.engine',) if report.get('engine_changed')
+                            else ()),
+            invalidated_outputs=('mesh', 'quality'), payload=report)
+
     async def _geometry_diagnostics(self, session: CaseSession, command: Command) -> OperationResult:
         import asyncio
 
@@ -7273,6 +7484,7 @@ runTimeModifiable true;
             reports = await asyncio.to_thread(
                 GeometryArtifactStore(session.case_path).diagnose,
                 command.parameters.get('geometry_id'),
+                joined=self._interface_geometries(session),
                 target_cell_size=self._readiness_target_cell_size(session),
                 engine=self._readiness_engine(session))
         except KeyError as error:
@@ -7316,6 +7528,21 @@ runTimeModifiable true;
         engine = configured_engine_id(session.state.db)
         return engine if engine in ('snappy', 'gmsh') else None
 
+    @staticmethod
+    def _interface_geometries(session: CaseSession) -> set:
+        """The geometry pairs that are the two sides of one region
+        interface of the case, which the readiness report does not call
+        overlapping bodies. Read with the two inputs above by every caller
+        that asks for the verdict, so they still ask the same question; a
+        case that holds no document states no interface."""
+        from foammesh.db import surface_intent
+
+        try:
+            document = session.state.db.data()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return set()
+        return surface_intent.interface_geometry_pairs(document)
+
     async def _geometry_readiness(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.geometry import GeometryArtifactStore
         # Read on the loop (the db belongs to it); the diagnosis, which reads
@@ -7323,12 +7550,14 @@ runTimeModifiable true;
         # 1,250 and 1,386 ms on the Gmsh import).
         target = self._readiness_target_cell_size(session)
         engine = self._readiness_engine(session)
+        joined = self._interface_geometries(session)
         geometry_id = command.parameters.get('geometry_id')
         destination = command.parameters.get('destination')
 
         def work():
             report = GeometryArtifactStore(session.case_path).readiness_report(
-                geometry_id, target_cell_size=target, engine=engine)
+                geometry_id, joined=joined, target_cell_size=target,
+                engine=engine)
             if destination:
                 path = Path(str(destination))
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -7366,7 +7595,8 @@ runTimeModifiable true;
 
         report = GeometryArtifactStore(session.case_path).readiness_report(
             target_cell_size=self._readiness_target_cell_size(session),
-            engine=self._readiness_engine(session))
+            engine=self._readiness_engine(session),
+            joined=self._interface_geometries(session))
         states = {
             item['diagnostics']['readiness']['state']
             for item in report['geometries']
@@ -8743,7 +8973,8 @@ runTimeModifiable true;
         report = store.readiness_report(
             geometry_id,
             target_cell_size=self._readiness_target_cell_size(session),
-            engine=self._readiness_engine(session))
+            engine=self._readiness_engine(session),
+            joined=self._interface_geometries(session))
         selected = report.get('geometries', ())
         inferred_route = ('cad' if len(selected) == 1 and is_cad_entry(selected[0])
                           else 'tessellated')
@@ -17149,9 +17380,9 @@ runTimeModifiable true;
             capability = self._utility_without_waiting(registry, name)
             if capability is not None and capability.available:
                 utilities[name] = capability.executable
-        entries = ImportExportService(utilities).export_entries(
-            case_path=session.case_path)
         target = configured_target_solver(session.state.db)
+        entries = ImportExportService(utilities).export_entries(
+            case_path=session.case_path, target_solver=target)
         recommended = 'su2' if target == 'su2' else 'openfoam'
         return self._read_result(session, command, {
             'entries': [entry.to_dict() for entry in entries],
@@ -17281,13 +17512,14 @@ runTimeModifiable true;
         format it is refused rather than ignored.
         """
         from foammesh.core.import_export.overwrite import (
-            FOLDER, SU2, replacing)
+            FOAMMESH, FOLDER, SU2, replacing)
         overwrite = bool(command.parameters.get('overwrite', False))
-        kind = {'openfoam': FOLDER, 'su2': SU2}.get(entry_id)
+        kind = {'openfoam': FOLDER, 'su2': SU2,
+                'foammesh': FOAMMESH}.get(entry_id)
         if overwrite and kind is None:
             raise ValidationFailedError(
-                f'overwrite is offered for OpenFOAM case folders and SU2 '
-                f'files only, not {entry_id}')
+                f'overwrite is offered for FoamMesh files, OpenFOAM case '
+                f'folders and SU2 files only, not {entry_id}')
         return replacing(destination, kind or FOLDER, overwrite=overwrite,
                          protected=(session.case_path,))
 
@@ -17347,6 +17579,29 @@ runTimeModifiable true;
             session.revisions, invalidated_outputs=('quality',), payload=result.to_dict())
 
     async def _export_authored(self, session: CaseSession, command: Command) -> OperationResult:
+        return await self._export_authored_as(session, command, 'openfoam')
+
+    async def _export_foammesh(self, session: CaseSession, command: Command) -> OperationResult:
+        """FOAMCAD_HANDOFF_2 R16. The authored export, written as one
+        encrypted ``.foammesh`` instead of a case folder: the same gates,
+        the same inputs, the same refusals."""
+        if self._target_solver(session) == 'su2':
+            raise PreconditionFailedError(
+                'A FoamMesh file holds an OpenFOAM mesh, and this case is '
+                'meshed for SU2. Export the SU2 mesh instead; nothing has '
+                'been exported.', details={'error': 'foammesh_su2_not_built'})
+        return await self._export_authored_as(session, command, 'foammesh')
+
+    @staticmethod
+    def _target_solver(session: CaseSession) -> str:
+        from foammesh.core.engine.registry import configured_target_solver
+        try:
+            return str(configured_target_solver(session.state.db) or '')
+        except Exception:  # noqa: BLE001 - no target chosen is not SU2
+            return ''
+
+    async def _export_authored_as(self, session: CaseSession, command: Command,
+                                  entry_id: str) -> OperationResult:
         # Dialog review API parity: the wedge dialog keeps OK grey on an
         # axis of 0, 0, 0 and says so under Direction; refuse it the same.
         raw = command.parameters.get('options')
@@ -17359,7 +17614,10 @@ runTimeModifiable true;
                     'axis': list(raw.get('axis'))})
         self._export_intent_gate(session, 'openfoam')   # Plan 49 SR7
         qualification = self._require_export_authorization(session, command)
-        destination = self._destination(session, command)
+        foammesh = entry_id == 'foammesh'
+        destination = (self._destination(session, command,
+                                         required_suffix='.foammesh')
+                       if foammesh else self._destination(session, command))
         raw_options = command.parameters.get('options')
         options = None
         if raw_options is not None:
@@ -17373,12 +17631,16 @@ runTimeModifiable true;
             except (KeyError, TypeError, ValueError) as error:
                 raise ValidationFailedError('invalid authored extrusion options') from error
         from foammesh.core.import_export.authored import AuthoredExportService
+        from foammesh.core.import_export.foammesh_export import (
+            FoamMeshExportError)
         from foammesh.core.import_export.handoff import (
             HandoffVerificationError)
+        service = AuthoredExportService(
+            capabilities=self._capabilities_registry())
         try:
-            with self._replacing(session, command, destination, 'openfoam'):
-                payload = await AuthoredExportService(
-                    capabilities=self._capabilities_registry()).run(
+            with self._replacing(session, command, destination, entry_id):
+                payload = await (service.run_foammesh if foammesh
+                                 else service.run)(
                     session, destination,
                     boundaries=command.parameters.get('boundaries', ()),
                     options=options,
@@ -17391,6 +17653,21 @@ runTimeModifiable true;
             raise ValidationFailedError(str(error), details={
                 'error': 'handoff_check_failed',
                 'handoff': error.result.summary()}) from error
+        except FoamMeshExportError as error:
+            # The same verdict for the one-file export: the final check's
+            # codes when that is why nothing was written, else the packer's.
+            failed = error.code == 'verification_failed'
+            raise ValidationFailedError(error.message, details={
+                'error': 'handoff_check_failed' if failed else error.code,
+                'handoff': {
+                    'status': 'failed' if failed else '',
+                    'failures': [item.get('message', '')
+                                 for item in error.failures],
+                    'failure_codes': [item.get('code', '')
+                                      for item in error.failures],
+                    'failure_items': [dict(item)
+                                      for item in error.failures]},
+            }) from error
         except (OSError, ValueError, RuntimeError) as error:
             raise ValidationFailedError(
                 self._su2_target_openfoam_refusal(session) or str(error)

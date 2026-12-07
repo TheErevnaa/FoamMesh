@@ -195,7 +195,7 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
         # by its prepared category exactly as before; one the user typed is
         # lowered only when the type differs from what that category writes.
         plain = (role == si.EXTERNAL and state != si.UNRESOLVED
-                 and (_text(found.get('origin')) != si.AUTHORED
+                 and (_text(found.get('origin')) not in si.STATED_ORIGINS
                       or not mesh_type
                       or mesh_type == si.legacy_patch_type(category)))
         if plain:

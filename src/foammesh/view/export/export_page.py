@@ -255,10 +255,12 @@ class ExportPage(StepPage):
         console = app.consoleView
         console.clear()
         try:
-            if operation == 'case.export.authored':
+            if operation in ('case.export.authored',
+                             'case.export.foammesh'):
                 # The authored pipeline runs OpenFOAM utilities and has
-                # progress to report. The single-file writers do not run
-                # anything, and a callback they never call is only noise.
+                # progress to report, and the FoamMesh file is packed from
+                # it. The other single-file writers do not run anything, and
+                # a callback they never call is only noise.
                 parameters = dict(parameters,
                                   on_line=console.append,
                                   on_progress=progress.setLabelText)

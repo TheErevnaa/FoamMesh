@@ -2602,14 +2602,17 @@ class CaseBuilder:
             # The owner side is cut as a baffle; the side snappy names
             # ``<owner>_slave`` is the neighbour side, renamed after the
             # split. The zone each side's region takes, where the
-            # relation names a body, says which side is which.
+            # relation names a body, says which side is which. A side named
+            # by a region of the mesh itself (a seeded region) takes that
+            # region's name: the export names the zone it makes around the
+            # region's point after the region.
             record['baffle_patch'] = f'{owner}_slave'
             for side in ('owner', 'neighbour'):
-                volume_key = model.region_key(
-                    model._text(relation.get(f'{side}Region')))
+                reference = model._text(relation.get(f'{side}Region'))
+                volume_key = model.region_key(reference)
                 volume = (None if volume_key is None else
                           self._collection_item('geometry', volume_key))
-                zone = None
+                zone = model.region_name(reference)
                 if volume is not None:
                     try:
                         zone = self._zone_name(volume)
@@ -3293,7 +3296,7 @@ class CaseBuilder:
             # A purpose read from the name (at migration, or here for a row
             # never assessed) is the one the preparation recorded on the
             # group; an authored one is the row's own.
-            inferred = (intent.origin(key) != model.AUTHORED
+            inferred = (intent.origin(key) not in model.STATED_ORIGINS
                         or str(key) in intent.assessed_here)
             category = (group.get('category') if inferred else
                         model._text(row.get('boundaryCategory'))
@@ -3330,11 +3333,89 @@ class CaseBuilder:
             # patch; the export couples the two with
             # createNonConformalCouples, owner and neighbour each named with
             # their region.
-            return {'faceZone': name, 'faceType': 'baffle',
-                    'patchInfo': {'type': 'patch'}}
+            entry = {'faceZone': name, 'faceType': 'baffle',
+                     'patchInfo': {'type': 'patch'}}
+            entry.update(self._interface_region_zone(relation))
+            return entry
         raise SurfaceRoleRefusal(
             label, f'its role "{role}" is not one snappyHexMesh can build',
             'Choose another role.')
+
+    def _interfaces_without_free_standing_faces(self, castellated) -> None:
+        """No free-standing zone faces where a region interface is cut.
+
+        DP-6682. MEASURED on the FoamCAD rotor (walk t8): with the interface
+        zoned from the tank's point, snappyHexMesh still kept 48 "free-standing"
+        face-zone faces, cut by the surface but with tank cells on both sides
+        (at the cylinder's edges). Each became a baffle pair inside the tank,
+        so after the split the neighbour side's patch held faces in both
+        regions and the export refused the interface. An interface between
+        two regions has no faces inside one region, which is what
+        ``allowFreeStandingZoneFaces false`` tells snappy.
+
+        The switch is case-wide, and a sheet with no cell zone (an internal
+        face or a blocking baffle) needs it on. So it is turned off only
+        when every face zone written bounds a cell zone and at least one is
+        a region interface. When the person's setting was on, the change is
+        recorded with both values.
+        """
+        surfaces = castellated.get('refinementSurfaces') or {}
+        zoned = [entry for entry in surfaces.values()
+                 if isinstance(entry, dict) and 'faceZone' in entry]
+        if not zoned or not all('cellZone' in entry for entry in zoned):
+            return
+        if not any(entry.get('faceType') == 'baffle' for entry in zoned):
+            return
+        requested = castellated.get('allowFreeStandingZoneFaces')
+        castellated['allowFreeStandingZoneFaces'] = False
+        if str(requested).strip().lower() not in ('false', '0', 'no', 'off'):
+            self.warn(
+                'snappy.interface_free_standing_faces_off',
+                'Free-standing zone faces are switched off for this mesh: '
+                'every face zone bounds a cell zone and one of them is a '
+                'region interface, whose faces must all lie between its two '
+                'regions. Left on, snappyHexMesh keeps faces it cut inside '
+                'one region, and the export cannot couple the interface.',
+                field_id='castellation/allowFreeStandingZoneFaces',
+                requested=True, applied=False)
+
+    def _interface_region_zone(self, relation) -> dict:
+        """The cell zone that orients a non-conformal interface's faces.
+
+        DP-6682. MEASURED on the FoamCAD rotor (a closed cylinder around a
+        rotating region, walk t7): with ``faceZone`` alone, snappyHexMesh
+        orients the interface faces as "free-standing" zone faces. It splits
+        them into pieces wherever the hex mesh meets the cylinder's sharp
+        edges, 33 of them here, and turns each piece by a vote of the nearby
+        surface normals. Pieces of one or two faces went the wrong way, so
+        after the region split the owner side's patch held faces in both
+        regions and the export refused the interface ("does not hold its two
+        sides once each"). A flat interface lined up with the grid hid this.
+
+        Faces on the edge of a cell zone are instead oriented out of that zone
+        (``meshRefinementBaffles.C``, "faces on the outside of a cellZone"),
+        every one of them. So the first side named by a mesh region with a
+        material point is zoned from that point (``mode insidePoint``), under
+        the region's name. The export completes the other regions around it
+        (``region_zones.complete_region_zones``). A side with no such region
+        writes nothing here, as before.
+        """
+        from foammesh.db import surface_intent as model
+
+        regions = list(self._elements('region').values())
+        names = [str(region.value('name') or '') for region in regions]
+        for side in ('ownerRegion', 'neighbourRegion'):
+            name = model.region_name(relation.get(side))
+            if not name or name not in names:
+                continue
+            # The point snappy is seeded with, moved off a face as it is.
+            seeds = self._seeds_off_faces(self._fluid_seeds())
+            index = names.index(name)
+            if index >= len(seeds):
+                continue
+            return {'cellZone': name, 'mode': 'insidePoint',
+                    'insidePoint': [float(value) for value in seeds[index]]}
+        return {}
 
     def _lower_conformal(self, group, geometry, refinement, label, row,
                          relation) -> dict:
@@ -3384,7 +3465,8 @@ class CaseBuilder:
         # by a point inside the body; a closed zone boundary encloses it.
         legacy = model._text(row.get('cfdType'))
         carving = (legacy == 'interface'
-                   or model._text(row.get('intentOrigin')) == model.AUTHORED)
+                   or model._text(row.get('intentOrigin'))
+                   in model.STATED_ORIGINS)
         seed = None
         if mode == 'inside' and carving:
             seed = self._interface_seed(geometry, refinement, volume=volume)
@@ -5160,6 +5242,7 @@ class CaseBuilder:
                 'castellation/allowFreeStandingZoneFaces', True),
         }
         self._warn_local_cells_above_global(castellated)  # DP-585
+        self._interfaces_without_free_standing_faces(castellated)  # DP-6682
         # F-06. One seed is written singular, several are written as the
         # ``List<point>`` v13 reads; nothing is dropped and nothing is warned
         # about, because Foundation 13 keeps every region the list names.

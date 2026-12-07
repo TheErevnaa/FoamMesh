@@ -480,10 +480,19 @@ class CaseSession:
             held[self.session_id] = identity
         return _EVENT_CONTEXT.set(held)
 
-    def set_event_context(self, command) -> None:
+    def set_event_context(self, command) -> tuple:
+        """Raise this command's events as its own; returns what it replaced.
+
+        DP-6666. Hand the returned identity to :meth:`clear_event_context`
+        when the command ends, so a command run inside another (a facade
+        call made from a subscriber the executor calls directly) puts the
+        outer command's source back instead of leaving it with none.
+        """
+        previous = self._event_identity()
         self._set_event_identity((
             {'id': command.actor.id, 'kind': command.actor.kind.value},
             command.source.value, command.correlation_id or command.command_id))
+        return previous
 
     def event_source(self) -> str | None:
         """The source of the command whose events are being raised now.
@@ -493,8 +502,13 @@ class CaseSession:
         """
         return self._event_identity()[1]
 
-    def clear_event_context(self) -> None:
-        self._set_event_identity(_NO_EVENT_IDENTITY)
+    def clear_event_context(self, previous: tuple = _NO_EVENT_IDENTITY) -> None:
+        """End a command's identity, restoring ``previous`` (DP-6666).
+
+        Called bare it clears: the window's draw tasks hand back an identity
+        they inherited from an API command on purpose.
+        """
+        self._set_event_identity(previous)
 
     def emit_as(self, event: str, *, actor: dict | None, source: str | None,
                 correlation_id: str | None, **payload) -> None:

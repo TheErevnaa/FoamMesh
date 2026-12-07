@@ -548,6 +548,71 @@ def _open_surface_groups(surfaces, triangles):
 
 
 # --------------------------------------------------------------------------- #
+# A closed surface given once per body
+# --------------------------------------------------------------------------- #
+
+def _read_repeated_surfaces_once(surfaces, triangles, sources):
+    """Each closed surface that is given more than once, kept once.
+
+    A body that fills a cavity of another -- a rotating zone inside a tank --
+    arrives with the surface between them twice: once as the cavity of the
+    outer body, once as the skin of the inner one. The two shells are the
+    same triangles, so neither lies inside the other and the nesting cannot
+    be decided (MEASURED on a tank with a cylindrical rotor zone: "cannot
+    decide whether shell 'rotor#2' lies inside shell 'rotor#3': the two
+    surfaces touch or intersect"). It is the closed form of the face two
+    regions share (DP-860): one surface, written once per region.
+
+    Two surfaces are the same only when every triangle of one is a triangle
+    of the other, on the welded nodes, whichever way each is wound; a
+    surface that merely touches another is left to the classifier. Returns
+    ``(surfaces, triangles, sources, kept, repeated)``: *kept* is the tags
+    that stand for more than one copy, *repeated* one ``{'source',
+    'copies'}`` record for each of them.
+    """
+    def signature(tag):
+        owned = triangles.get(tag, ())
+        return len(owned), sum(sum(face) for face in owned)
+
+    def faces(tag):
+        return {tuple(sorted(face)) for face in triangles.get(tag, ())}
+
+    def closed(tag):
+        counts: dict = {}
+        for face in triangles.get(tag, ()):
+            for corner in range(3):
+                key = _edge_key(face[corner], face[(corner + 1) % 3])
+                counts[key] = counts.get(key, 0) + 1
+        return bool(counts) and all(uses == 2 for uses in counts.values())
+
+    alike: dict = {}
+    for tag in surfaces:
+        alike.setdefault(signature(tag), []).append(tag)
+    copies: dict = {}
+    dropped = set()
+    for group in alike.values():
+        if len(group) < 2 or not triangles.get(group[0]):
+            continue
+        read = {tag: faces(tag) for tag in group}
+        for position, first in enumerate(group):
+            if first in dropped or not closed(first):
+                continue
+            for other in group[position + 1:]:
+                if other not in dropped and read[other] == read[first]:
+                    dropped.add(other)
+                    copies.setdefault(first, [first]).append(other)
+    if not dropped:
+        return surfaces, triangles, sources, set(), []
+    repeated = [{'source': '+'.join(dict.fromkeys(
+        str(sources.get(tag, '')) for tag in tags)), 'copies': len(tags)}
+        for tags in copies.values()]
+    kept = [tag for tag in surfaces if tag not in dropped]
+    return (kept, {tag: triangles[tag] for tag in kept},
+            {tag: sources.get(tag, '') for tag in kept}, set(copies),
+            repeated)
+
+
+# --------------------------------------------------------------------------- #
 # The report
 # --------------------------------------------------------------------------- #
 
@@ -598,10 +663,25 @@ def classify_files(paths, *, roles=None, seed=None, labels=None) -> dict:
         surfaces, triangles, coordinates, sources)
     if shared:
         report['shared_face_regions'] = shared
+    # A closed surface given once per body is one shell, and a body.
+    surfaces, triangles, sources, twice, repeated = (
+        _read_repeated_surfaces_once(surfaces, triangles, sources))
+    if repeated:
+        report['repeated_surfaces'] = repeated
     try:
         resolved = topology.resolve_topology(
             surfaces, triangles, coordinates, sources=sources, roles=roles,
             seed=seed)
+        # The second copy says a body fills the cavity: where the nesting
+        # alone would read the shell as a void, it is that body.
+        bodies = {shell.name: topology.SOLID for shell in resolved.shells
+                  if twice.intersection(shell.surfaces)
+                  and shell.role == topology.VOID
+                  and shell.role_source == 'nesting'}
+        if bodies:
+            resolved = topology.resolve_topology(
+                surfaces, triangles, coordinates, sources=sources,
+                roles={**bodies, **dict(roles or {})}, seed=seed)
     except topology.ShellTopologyError as error:
         # The classifier refuses before it can name every shell, so measure
         # what can still be said: which shells are closed and which are not.

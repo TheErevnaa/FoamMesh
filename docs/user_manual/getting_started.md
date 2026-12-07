@@ -29,7 +29,8 @@ PYTHONPATH="src:vendor" python -m foammesh.main
 FoamMesh wraps the OpenFOAM meshing pipeline. Three rows are shared by both
 meshers:
 
-1. **Geometry** — import STL/OBJ (or STEP/IGES/BREP with `[cad]`); set units, scale,
+1. **Geometry** — import a FoamCAD model (`.foamcad`), STL/OBJ, or
+   STEP/IGES/BREP with `[cad]`; set units, scale,
    rotate, translate; run diagnostics (open edges, watertightness).
 2. **Mesh setup** — choose the mesher, and the settings the run is executed with.
 3. **Preparation** — repair, wrap, or accept the geometry as-is. The meshers read
