@@ -1,7 +1,27 @@
 # FoamMesh Release Notes
 
-## 1.1.13 — 2026-12-07
+## 1.1.13 — 2026-12-09
 
+- **Choose the route when a project starts.** The new-project dialog asks
+  for the target solver and the meshing method; both can still be changed
+  later from the Mesh settings sheet.
+- **Mesh settings sheet.** The Mesh setup step is now a settings sheet with
+  its own toolbar header. Mesh size sits on the sizing step behind a fold,
+  and the run diagnostics moved to Help → Diagnostics.
+- **CAD facet error per body.** FoamMesh measures how far each CAD body's
+  facets lie from the true surface, warns when they are coarse, and lets you
+  edit each body's deflection and tessellate again.
+- **One project file per saved version.** A saved version is a single
+  `.foammesh` project file under `<project>/FoamMesh/<model>-vN.foammesh`,
+  holding the state, geometry, mesh and the last exported hand-off.
+  Double-clicking a `.foammesh` file opens it in FoamMesh.
+- **Zones and region interfaces.** Cell zones, sliding interfaces, jump
+  surfaces (fans, porous sheets) and periodic pairs are carried to the
+  OpenFOAM and SU2 exports; on SU2 each pair is checked face for face and
+  the result is written in the hand-off.
+- **Windows logoff and shutdown.** Ending the Windows session with FoamMesh
+  open is an orderly end, not a crash; unsaved changes stay in the autosave
+  journal and are offered at the next start.
 - **FoamCAD models open in FoamMesh.** A FoamCAD model (`.foamcad`) can be
   opened from the import dialog, the Gmsh import panel, drag and drop,
   `FoamMesh.exe --import <file>` or Windows' "Open with". When a FoamMesh
