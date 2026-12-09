@@ -25,6 +25,7 @@ from foammesh.support.vtk_threads import (
 from foammesh.support.mesh import Bounds
 from foammesh.support import colour_standard
 from foammesh.rendering import quality_scale
+from foammesh.rendering import filter_process
 from foammesh.app import app
 from foammesh.view.theming.tokens import PALETTE_FAMILIES, PATCH_TOKENS
 from foammesh.view.theming.patch_palette import palette_colours, slot_colour
@@ -1549,12 +1550,40 @@ def _updateBoth(surface, outline) -> None:
     outline.Update()
 
 
+def cellStage(spec):
+    """The volume's cell stage: a quality band ``(low, high, array name)``
+    as a threshold, or a pass-through for ``None``.
+
+    DP-6690. One builder for the window and the filter process
+    (``filter_process``), so both keep the same cells.
+    """
+    if spec is None:
+        return vtkPassThrough()
+    low, high, name = spec
+    cell = vtkThreshold()
+    cell.AllScalarsOff()
+    cell.SetThresholdFunction(vtkThreshold.THRESHOLD_BETWEEN)
+    cell.SetLowerThreshold(low)
+    cell.SetUpperThreshold(high)
+    cell.SetInputArrayToProcess(
+        0, 0, 0, vtkDataObject.FIELD_ASSOCIATION_CELLS, name)
+    return cell
+
+
 def _releaseStages(stages) -> None:
     for stage in reversed(stages):
         try:
             stage.RemoveAllInputConnections(0)
         except Exception:                                   # noqa: BLE001
             pass
+
+
+def _holding(data):
+    """A pass-through whose output is *data*, already run."""
+    holder = vtkPassThrough()
+    holder.SetInputData(data)
+    holder.Update()
+    return holder
 
 
 class _ShadowCut:
@@ -1576,9 +1605,16 @@ class _ShadowCut:
         self.precomputed = precomputed
         #: No cut and no band: the whole volume's exterior (Plan 39 VI16).
         self.uncut = False
+        #: DP-6690. Worked out in the filter process: the cells the last
+        #: cut stage kept (the stages here never ran), the filters the
+        #: results replaced, and the cancel that reaches the process.
+        self.count = None
+        self.chain = ()
+        self.ticket = None
 
     def _all(self):
-        return [self.cell, *self.cuts, self.surface, self.outline]
+        return [self.cell, *self.cuts, self.surface, self.outline,
+                *self.chain]
 
     def update(self):
         if self.precomputed:
@@ -1586,7 +1622,21 @@ class _ShadowCut:
         self.surface.Update()
         self.outline.Update()
 
+    def adopt(self, surface, outline, count):
+        """Take the filter process's results in place of running here.
+
+        The surface and outline stand in pass-throughs over the results, so
+        the mapper draws them and nothing upstream is pulled; the filters
+        that would have made them are kept (``chain``) for a reload.
+        """
+        self.chain = (self.surface, self.outline)
+        self.surface = _holding(surface)
+        self.outline = _holding(outline)
+        self.count = int(count)
+
     def abort(self):
+        if self.ticket is not None:
+            self.ticket.abort()
         for stage in self._all():
             try:
                 stage.SetAbortExecute(1)
@@ -1614,6 +1664,10 @@ class MeshActor(ActorInfo):
     _cutRunning = None
     _cutTask = None
     _cutGeneration = 0
+    #: DP-6690. The pipeline on screen was worked out in the filter process:
+    #: the cells its last cut stage kept, and the filters it stands in for.
+    _shownCount = None
+    _shownChain = ()
 
     def __init__(self, dataSet, id_, name):
         super().__init__(dataSet, id_, name, ActorType.MESH)
@@ -1926,16 +1980,10 @@ class MeshActor(ActorInfo):
     def _buildShadow(self) -> _ShadowCut:
         """The pipeline the specs ask for, as filters nothing has run yet."""
         if self._cellSpec is None:
-            cell = vtkPassThrough()
+            cell = cellStage(None)
         else:
             low, high, index = self._cellSpec
-            cell = vtkThreshold()
-            cell.AllScalarsOff()
-            cell.SetThresholdFunction(vtkThreshold.THRESHOLD_BETWEEN)
-            cell.SetLowerThreshold(low)
-            cell.SetUpperThreshold(high)
-            cell.SetInputArrayToProcess(
-                0, 0, 0, vtkDataObject.FIELD_ASSOCIATION_CELLS, index.value)
+            cell = cellStage((low, high, index.value))
         cell.SetInputData(self._dataWithOriginalIds())
         base = vtkPassThrough()
         base.SetInputConnection(cell.GetOutputPort())
@@ -1995,7 +2043,11 @@ class MeshActor(ActorInfo):
                 shadow = self._buildShadow()
                 self._cutRunning = shadow
                 try:
-                    await vtk_run_in_thread(shadow.update)
+                    if not await self._cutInProcess(shadow, specs):
+                        await vtk_run_in_thread(shadow.update)
+                except filter_process.Aborted:
+                    shadow.release()
+                    continue
                 except Exception:                           # noqa: BLE001
                     logging.getLogger(__name__).exception(
                         'cut of %s not worked out', self._id)
@@ -2014,14 +2066,43 @@ class MeshActor(ActorInfo):
             if not self._disposed:
                 self.cutBusy.emit(False)
 
+    async def _cutInProcess(self, shadow: _ShadowCut, specs) -> bool:
+        """DP-6690. Work *shadow* out in the filter process.
+
+        This VTK holds the GIL for the whole of a filter's ``Update()``, so
+        on the VTK thread a large volume's clip or band froze the window for
+        as long as it ran. False when it is to run here as before: a small
+        volume, nothing to run, or data or planes the process is not sent.
+        """
+        if shadow.precomputed or not filter_process.wanted_for(self._dataSet):
+            return False
+        cut, cell = specs
+        try:
+            spec = filter_process.cut_request(self, cut, cell)
+        except filter_process.Unsupported:
+            return False
+        ticket = shadow.ticket = filter_process.Ticket()
+        data = self._dataSet
+        try:
+            result = await asyncio.to_thread(
+                filter_process.cut_volume, data, spec, ticket)
+        except filter_process.Unsupported:
+            return False
+        if result is None:
+            return False
+        shadow.adopt(*result)
+        return True
+
     def _installShadow(self, shadow: _ShadowCut, specs=None):
         """Put a finished pipeline on screen in place of the old one."""
         old = [self._cellFilter, *self._cutFilters, self._surfaceFilter,
-               self._silhouetteFilter]
+               self._silhouetteFilter, *self._shownChain]
         self._cellFilter = shadow.cell
         self._cutFilters = shadow.cuts
         self._surfaceFilter = shadow.surface
         self._silhouetteFilter = shadow.outline
+        self._shownCount = shadow.count
+        self._shownChain = shadow.chain
         self._shownSpecs = specs or (self._cutSpec, self._cellSpec)
         if shadow.uncut and not shadow.precomputed                 and self._precomputedSurface is None:
             # Plan 39 VI16 (I9). Worked out here once; every later clear and
@@ -2132,6 +2213,16 @@ class MeshActor(ActorInfo):
         self._originalIds = None
         if self._cutRunning is not None:
             self._cutRunning.abort()
+        if self._shownChain:
+            # DP-6690. The results of the filter process are of the old
+            # data: the filters they stood in for go back on, and the new
+            # data runs through them as it always did.
+            self._surfaceFilter, self._silhouetteFilter = self._shownChain
+            self._shownChain = ()
+            self._shownCount = None
+            self._mapper.SetInputConnection(self._surfaceFilter.GetOutputPort())
+            self._silhouetteMapper.SetInputConnection(
+                self._silhouetteFilter.GetOutputPort())
         super().setDataSet(dataSet, like=like)
 
     def _createActor(self):
@@ -2186,6 +2277,11 @@ class MeshActor(ActorInfo):
         # `0 cells` and only came right after the *next* stage forced a
         # render. Pull on the filter here rather than trust that someone
         # else already did.
+        shown = getattr(self, '_shownCount', None)
+        if shown is not None:
+            # DP-6690. Worked out in the filter process: these stages never
+            # ran, and pulling them would run the cut here.
+            return shown
         cut = self._cutFilters[-1]
         cut.Update()
         # WALK-2. A Python algorithm (the Cut cells filter) has no
@@ -2333,11 +2429,18 @@ class BoundaryActor(ActorInfo):
     #: 6.6 M-cell impeller held the GUI thread for about 100 ms, and a
     #: section plane moved it once per step.
     CUT_OFF_THREAD_CELLS = 20000
+    #: DP-6692. What the filter process builds this actor's stages from.
+    FILTER_KIND = 'boundary'
 
     _boundarySpec = None
     _boundaryRunning = None
     _boundaryTask = None
     _boundaryGeneration = 0
+    #: DP-6692. Whether the cut on screen was worked out in the filter
+    #: process, and the outline it sent (drawn in place of the outline
+    #: filter, which stays wired to the cut for a later re-cut here).
+    _boundaryInProcess = False
+    _boundaryEdges = None
 
     def __init__(self, dataSet, id_, name):
         super().__init__(dataSet, id_, name, ActorType.BOUNDARY)
@@ -2377,27 +2480,30 @@ class BoundaryActor(ActorInfo):
         """Whether a cut of this patch is still being worked out."""
         return self._boundaryRunning is not None or self._boundarySpec is not None
 
+    def _abortBoundaryRunning(self) -> bool:
+        """Stop the cut being worked out, here or in the filter process."""
+        running = self._boundaryRunning
+        if running is None:
+            return False
+        stages, ticket = running[0], running[-1]
+        if ticket is not None:
+            ticket.abort()
+        for stage in stages:
+            try:
+                stage.SetAbortExecute(1)
+            except Exception:                               # noqa: BLE001
+                pass
+        return True
+
     def _boundaryCancel(self) -> None:
         self._boundarySpec = None
         self._boundaryGeneration += 1
-        running = self._boundaryRunning
-        if running is not None:
-            for stage in running[0]:
-                try:
-                    stage.SetAbortExecute(1)
-                except Exception:                           # noqa: BLE001
-                    pass
+        self._abortBoundaryRunning()
 
     def _boundarySubmit(self, spec) -> None:
         self._boundarySpec = spec
         self._boundaryGeneration += 1
-        running = self._boundaryRunning
-        if running is not None:
-            for stage in running[0]:
-                try:
-                    stage.SetAbortExecute(1)
-                except Exception:                           # noqa: BLE001
-                    pass
+        if self._abortBoundaryRunning():
             return
         if self._boundaryTask is None or self._boundaryTask.done():
             self._boundaryTask = asyncio.get_running_loop().create_task(
@@ -2415,10 +2521,34 @@ class BoundaryActor(ActorInfo):
             outline = self._newSilhouetteFilter()
             outline.SetInputConnection(last.GetOutputPort())
             stages = [base, *built, outline]
-            self._boundaryRunning = (stages, base, built, last, outline)
+            ticket = filter_process.Ticket()
+            self._boundaryRunning = (stages, base, built, last, outline,
+                                     ticket)
+            inProcess = False
             try:
-                await vtk_run_in_thread(_updateBoth, last, outline)
+                result = await self._boundaryCutInProcess(
+                    (kind, planes), ticket)
+                edges = None
+                if result is not None:
+                    # A pass-through over the process's answer stands in for
+                    # the stages, which never ran here; the outline it sent
+                    # is drawn, and a fresh outline filter hangs on the cut
+                    # for whatever wires the outline anew later.
+                    surface, sent, _count = result
+                    _releaseStages(stages)
+                    last = _holding(surface)
+                    edges = _holding(sent)
+                    outline = self._newSilhouetteFilter()
+                    outline.SetInputConnection(last.GetOutputPort())
+                    base, built = last, []
+                    stages = [last, outline, edges]
+                    inProcess = True
+                else:
+                    await vtk_run_in_thread(_updateBoth, last, outline)
                 await _installsAllowed()
+            except filter_process.Aborted:
+                _releaseStages(stages)
+                continue
             except Exception:                               # noqa: BLE001
                 logging.getLogger(__name__).exception(
                     'cut of %s not worked out', self._id)
@@ -2430,19 +2560,57 @@ class BoundaryActor(ActorInfo):
                     or generation != self._boundaryGeneration):
                 _releaseStages(stages)
                 continue
-            self._installBoundaryCut(base, built, last, outline)
+            self._installBoundaryCut(base, built, last, outline, edges)
+            self._boundaryInProcess = inProcess
 
-    def _installBoundaryCut(self, base, built, last, outline) -> None:
+    async def _boundaryCutInProcess(self, cut, ticket):
+        """DP-6692. ``(surface, outline, count)`` worked out in the filter
+        process, or ``None`` to cut on the VTK thread as before.
+
+        This VTK holds the GIL for the whole of a filter's ``Update()``, so a
+        large patch cut on the VTK thread held the window's loop as long as
+        it ran (MEASURED: 1,000,000 faces, 280 ms median, 965 ms worst).
+        """
+        data = self._dataSet
+        if not filter_process.wanted_for(
+                data, min_cells=filter_process.PATCH_MIN_CELLS):
+            return None
+        try:
+            spec = filter_process.cut_request(self, cut, None)
+        except filter_process.Unsupported:
+            return None
+        try:
+            return await asyncio.to_thread(
+                filter_process.cut_patch, data, spec, ticket)
+        except filter_process.Unsupported:
+            return None
+
+    def _installBoundaryCut(self, base, built, last, outline,
+                            edges=None) -> None:
         """Put a cut that has been worked out on screen in place of the old."""
         oldOutline = self._silhouetteFilter
         self._dropCutFilters()
         self._cutFilters.extend([base, *built])
         self._silhouetteFilter = outline
+        self._boundaryEdges = edges
         self._mapper.SetInputConnection(last.GetOutputPort())
         self._wirePrecomputed()
         oldOutline.RemoveAllInputConnections(0)
         self._mapper.Update()
         self.appearanceChanged.emit()
+
+    def _dropCutFilters(self):
+        # DP-6692. The outline the process sent belongs to the cut going.
+        self._boundaryEdges = None
+        self._boundaryInProcess = False
+        super()._dropCutFilters()
+
+    def _wirePrecomputed(self):
+        edges = self._boundaryEdges
+        if edges is not None and not self._precomputedActive():
+            self._silhouetteMapper.SetInputConnection(edges.GetOutputPort())
+            return
+        super()._wirePrecomputed()
 
     def _initMapper(self) -> vtkPolyDataMapper:
         return vtkPolyDataMapper()

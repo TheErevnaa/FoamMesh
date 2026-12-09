@@ -69,6 +69,20 @@ def is_foamcad(path) -> bool:
     return Path(str(path)).suffix.lower() == FOAMCAD_SUFFIX
 
 
+#: The FoamMesh file (``.foammesh``). Since Plan 54 it is either a FoamMesh
+#: project (a double-click opens it, DP-6970) or a mesh hand-off for FoamFlow
+#: and SU2Flow, which Load mesh brings back as a case's mesh
+#: (``mesh.import.foammesh``).
+FOAMMESH_SUFFIX = '.foammesh'
+FOAMMESH_IMPORT_FORMAT_ID = 'mesh.foammesh.import'
+FOAMMESH_EXPORT_FORMAT_ID = 'mesh.foammesh.export'
+
+
+def is_foammesh(path) -> bool:
+    """Whether *path* names a FoamMesh file (``.foammesh``), by its name."""
+    return Path(str(path)).suffix.lower() == FOAMMESH_SUFFIX
+
+
 def foamcad_among(paths) -> Path | None:
     """The FoamCAD model in a selection of files (the first one), or None.
 
@@ -111,6 +125,14 @@ _SPECS = (
     FormatSpec('mesh.native.import', 'Native OpenFOAM case/polyMesh directory', (),
                FormatKind.MESH, 'FoamMesh core', 'core', FormatMaturity.STABLE, True,
                'NativeMeshImportService', FormatDirection.IMPORT),
+    # DP-6667 (FM-1). Load mesh → FoamMesh hand-off (.foammesh).
+    FormatSpec(FOAMMESH_IMPORT_FORMAT_ID, 'FoamMesh hand-off (.foammesh)',
+               (FOAMMESH_SUFFIX,), FormatKind.MESH, 'FoamMesh core', 'core',
+               FormatMaturity.STABLE, True,
+               'foammesh.core.import_export.foammesh_import.import_handoff',
+               FormatDirection.IMPORT,
+               'The OpenFOAM mesh of a FoamMesh hand-off replaces the case '
+               "mesh, which is kept as a recovery copy (mesh.import.foammesh)."),
     FormatSpec('mesh.fluent.import', 'Fluent mesh (.msh)', ('.msh',), FormatKind.MESH,
                'OpenFOAM', 'utility:fluentMeshToFoam', FormatMaturity.EXPERIMENTAL, True,
                'ConverterImportService', FormatDirection.IMPORT),
@@ -139,7 +161,8 @@ _SPECS = (
                'Exact Plot3D dialect support is determined by the configured utility.'),
 
     # Mesh/case export
-    FormatSpec('mesh.foammesh.export', 'FoamMesh file (.foammesh)', ('.foammesh',),
+    FormatSpec(FOAMMESH_EXPORT_FORMAT_ID, 'FoamMesh file (.foammesh)',
+               (FOAMMESH_SUFFIX,),
                FormatKind.MESH, 'FoamMesh core', 'core', FormatMaturity.STABLE, False,
                'AuthoredExportService.run_foammesh', FormatDirection.EXPORT,
                'One encrypted file holding the mesh and everything recorded '

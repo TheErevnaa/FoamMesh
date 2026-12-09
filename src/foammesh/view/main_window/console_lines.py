@@ -18,6 +18,28 @@ _ERROR = re.compile(
     r'\b(error|fatal|(?<!0 )failed|failure|exception|traceback|aborting)\b', re.I)
 _WARNING = re.compile(r'\bwarning\b|^\s*\*\*\*|\bskipped\b', re.I)
 
+#: DP-6678. Lines that hold an error word and report no error. MEASURED on
+#: every export of a non-conformal couple: the Console painted three lines of
+#: ``createNonConformalCouples`` in the error colour on a run that ended with
+#: exit code 0.
+#:
+#: * ``sigFpe : Enabling floating point exception trapping (FOAM_SIGFPE).``
+#:   is a line of the banner every OpenFOAM utility prints as it starts. It
+#:   says a trap is set, not that anything was caught. A caught one reads
+#:   ``Floating point exception (core dumped)`` and does not begin with the
+#:   banner's ``sigFpe :``.
+#: * ``Source average openness/error/depth/angle = ...`` and its ``max`` row
+#:   are rows of the couple's own report: ``error`` there names a column of
+#:   numbers.
+#:
+#: Each is matched whole, from the start of the line to its end, so a line
+#: that only quotes one of them (a failure that names it) keeps its colour.
+_PLAIN = re.compile(
+    r'^\s*sigFpe\s*:\s*Enabling floating point exception trapping'
+    r'(?:\s*\(FOAM_SIGFPE\))?\.?\s*$'
+    r'|^\s*(?:Source|Target)\s+(?:min|average|max)\s+'
+    r'openness/error/depth/angle\s*=\s*[\d.eE+\-/]*\s*$')
+
 #: A line that opens a stage of a run. The OpenFOAM utilities print ``Exec :``
 #: once per run, snappyHexMesh names each phase, and the runners print their
 #: own ``Stage`` / ``Running`` lines and ``=== title ===`` rules.
@@ -34,6 +56,8 @@ _WSL_MOUNT = re.compile(r'^/mnt/([a-zA-Z])(?:/(.*))?$')
 
 
 def line_level(text: str) -> int:
+    if _PLAIN.match(text):
+        return INFO
     if _ERROR.search(text):
         return ERROR
     if _WARNING.search(text):

@@ -127,7 +127,8 @@ def mismatch_text(payload) -> str:
         # field is a box, sphere or cylinder, so the fallback names the
         # shape when the payload carries it and no shape when it does not.
         shape = str(payload.get('farfield_shape') or '').strip()
-        field = f'far-field {shape}' if shape else 'far field'
+        # Plan 54 W5 (glossary): the outer domain, not "far field".
+        field = f'outer domain {shape}' if shape else 'outer domain'
         return str(payload.get('note') or
                    f'The {field} is on: the bodies are cut out of it, '
                    'and the fluid is the one space around them.')

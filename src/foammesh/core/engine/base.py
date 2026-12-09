@@ -124,6 +124,14 @@ class MeshingEngine(Protocol):
     #: it stages; the Gmsh job imports one kind or the other (DP-638).
     mixes_cad_and_surfaces: bool = True
 
+    # Plan 54 T2/T3. An engine that meshes the facets a CAD import is
+    # tessellated into (snappy) sets ``meshes_cad_facets = True`` and answers
+    # ``base_cell_size(db, bounds=, hex_bounds=)`` and
+    # ``surface_refinement_levels(db)``; the tessellation readout and its
+    # coarse-facet warning then apply. Gmsh reads the CAD itself. It is read
+    # with ``getattr(engine, 'meshes_cad_facets', False)`` and is not a member
+    # here, so engines without it still satisfy ``isinstance`` checks.
+
     #: Whether a non-conformal (NCC) interface pair is built by this engine.
     #: snappy stages it for OpenFOAM's NCC; Gmsh has no such coupling
     #: (DP-641), so the Geometry page disables the choice for it.

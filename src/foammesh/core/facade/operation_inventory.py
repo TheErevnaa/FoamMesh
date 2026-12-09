@@ -118,7 +118,12 @@ SERVICE_TO_OPERATIONS: dict[str, tuple[str, ...]] = {
                               'geometry.wrap.estimate',
                               'geometry.patches.split_by_angle',
                               'geometry.split_interfaces',
-                              'geometry.cad.convert_to_surface'),
+                              'geometry.cad.convert_to_surface',
+                              # Plan 54 T2/T3.
+                              'geometry.cad.tessellation_readout',
+                              'geometry.cad.retessellate',
+                              # Plan 54 T4.
+                              'geometry.cad.tessellation_override'),
     'MeshTransformService': ('mesh.transform.rotate', 'mesh.transform.translate',
                              'mesh.transform.scale'),
     'MeshCheckService': ('mesh.check', 'quality.su2_readiness',
@@ -168,6 +173,14 @@ SUPPLEMENTAL_TO_OPERATION: dict[str, str] = {
     'consoleMinimiseMirror': CLIENT_SHELL,
     'farfieldEdit': CLIENT_SHELL,
     'farfieldRemove': 'configuration.patch',
+    # Plan 54 W1: Help > Diagnostics carries the three diagnostics the Mesh
+    # setup page had. Runtime diagnostics reads openfoam.runtime.diagnostics;
+    # Effective meshing setup reads workflow.effective_dictionaries (snappy)
+    # or mesh.plan.derive (other meshers); Re-probe runs mesh.engine.probe
+    # for every mesher.
+    'runtime': 'openfoam.runtime.diagnostics',
+    'effective': 'workflow.effective_dictionaries',
+    'reprobe': 'mesh.engine.probe',
 }
 
 

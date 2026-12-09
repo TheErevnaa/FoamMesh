@@ -233,10 +233,30 @@ class CaseSession:
             Event.JOB_CANCELLED, Event.OPERATION_STARTED, Event.OPERATION_SUCCEEDED,
             Event.OPERATION_FAILED, Event.OPERATION_RECOVERED,
         )]
+        # DP-6676. The sizes a FoamCAD model filled follow the case: a level
+        # is counted again inside the commit that moves the base cell, and
+        # the record is read again after an Undo or a Redo.
+        from foammesh.core.sizing.foamcad_fill import FillFollower
+        self.sizing_fills = FillFollower(self.case_path, self.state)
+        follow = getattr(self.state, 'follow_commits', None)
+        if follow is not None:
+            self._unsubscribers.append(follow(self.sizing_fills.after_commit))
+        self._unsubscribers += [
+            self.state.bus.subscribe(event, self.sizing_fills.after_restore)
+            for event in (Event.UNDONE, Event.REDONE)]
+        # DP-6678. A case with a cell-zone body: the modules its Export note
+        # reads with are loaded now, at open, not in the page's first read
+        # on the window's thread. A case with no such body loads nothing.
+        try:
+            from foammesh.core.geometry import zone_bodies
+            if zone_bodies.has_zone_volume(self.state.db.data()):
+                zone_bodies.warm()
+        except Exception:                                    # noqa: BLE001
+            pass
 
     @classmethod
     def open(cls, path: str | Path, *, create: bool = False,
-             read_only_on_lock: bool = True) -> 'CaseSession':
+             read_only_on_lock: bool = True, route=None) -> 'CaseSession':
         case_path = Path(path).resolve()
         from foammesh.db.configurations import Configurations, FILE_NAME
         sidecar = case_path / 'foammesh'
@@ -258,6 +278,11 @@ class CaseSession:
             db.load(storage_path)
         elif create:
             db.create(storage_path)
+            if route is not None:
+                # Plan 54 R1. The mesher and the target are in the first
+                # configuration a session reads: the case is made with them.
+                from foammesh.core.case import route as case_route
+                case_route.write_new(db, route)
         else:
             raise FileNotFoundError(f'FoamMesh configuration does not exist: {config_path}')
         bus = EventBus()

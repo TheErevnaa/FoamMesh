@@ -18,7 +18,7 @@ from foammesh.support.simple_db.simple_db import ConcurrentEditError
 
 from .errors import (CaseNotFoundError, OperationNotFoundError,
                      RevisionConflictError, UndoNotAllowedError,
-                     ValidationFailedError)
+                     PreconditionFailedError, ValidationFailedError)
 from .field_adapters import build_entity_adapters, coerce_for_apply, read_value, values_equal
 from .field_metadata import (MESH_FINGERPRINT, MESH_STAGE_ENGINE_STAGES, earliest_stage,
                              expand_fingerprints, stales)
@@ -29,7 +29,8 @@ from .results import OperationResult
 from .session import CaseSession
 from .vertical_slice import VerticalSliceOperations
 from .surface_intent_api import (pop_intent_fields, read_only_operation,
-                                 screen_cfd_type, screen_pair_coupling)
+                                 screen_cfd_type, screen_pair_coupling,
+                                 screen_pair_form)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,18 @@ _SCOPED_COLLECTIONS = frozenset({
 
 #: The subset of those scoped to volume regions rather than surface groups.
 _REGION_SCOPED_COLLECTIONS = frozenset({'gmsh.volume_controls.controls'})
+
+
+#: DP-6678. What the undo history calls a row of these tables, as the Edit
+#: menu reads it ("Undo edit periodic pair", beside "Undo edit surface"). A
+#: collection not named here is still called by its id.
+_ROW_WORDS = {'gmsh.periodic_pairs.controls': 'periodic pair',
+              'geometry.interface_pairs': 'pair'}
+
+
+def row_action(verb: str, collection_id: str) -> str:
+    """The history label of a row created, edited or removed."""
+    return f'{verb} {_ROW_WORDS.get(collection_id, collection_id)}'
 
 
 #: Plan 49 SR3. The two forms a periodic pair is edited through; each
@@ -211,6 +224,43 @@ def _item_lock_task(engine_id: str, changed: str, locked):
 
 
 _UNMATCHED = object()
+
+#: DP-6678. A relation kept in step with a pair of the Gmsh Periodic page
+#: (its ``legacySource`` is under this root) is that page's input, as the
+#: pair is. MEASURED live 2026-12-08, fixture ``sector`` walked to Periodic:
+#: OK on the pair's row answered "Describe geometry is locked because it has
+#: run", because Proceed had locked Geometry seven steps earlier (Plan 43
+#: LY9) and the relation fell back to it (DP-6539). The page could change no
+#: pair in any walk. Such a relation locks with the Periodic step, or with
+#: the mesh that was made from it.
+_PERIODIC_PAGE_SOURCE = 'gmsh/periodicPairs/'
+_PERIODIC_PAGE_TASKS = ('gmsh.periodic', 'gmsh.compute')
+
+
+def _periodic_page_relation(descriptor, changed: str, data) -> bool:
+    """Whether *changed* is in a relation that mirrors a Periodic page pair
+    (on both sides of the edit, where the relation is on both).
+
+    Asked of the workflow, not of the engine's name: only a workflow that has
+    the Periodic page's step locks a pair with it."""
+    parts = str(changed).strip('/').split('/')
+    steps = {getattr(task, 'task_id', None)
+             for task in (getattr(descriptor, 'tasks', None) or ())}
+    if (not steps.intersection(_PERIODIC_PAGE_TASKS) or len(parts) < 2
+            or parts[0] != 'surfaceRelations'
+            or str(getattr(data, '_base', '') or '').strip('/')):
+        return False
+    sources = []
+    for held in (getattr(data, '_baseline', None),
+                 getattr(data, '_content', None)):
+        rows = held.get('surfaceRelations') if isinstance(held, dict) else None
+        if not isinstance(rows, dict):
+            continue
+        for key, row in rows.items():
+            if str(key) == parts[1] and isinstance(row, dict):
+                sources.append(str(row.get('legacySource') or ''))
+    return bool(sources) and all(
+        source.startswith(_PERIODIC_PAGE_SOURCE) for source in sources)
 
 
 def _changed_geometry_files(session, data) -> list:
@@ -380,6 +430,10 @@ def refuse_locked_edit(session, data) -> None:
     hits: dict = {}
     for changed in _changed_paths(data):
         item_task = _item_lock_task(engine_id, changed, locked)
+        if (item_task not in (None, _UNMATCHED)
+                and _periodic_page_relation(descriptor, changed, data)):
+            item_task = next((task for task in _PERIODIC_PAGE_TASKS
+                              if task in locked), None)
         if item_task is not _UNMATCHED:
             if item_task is not None:
                 hits.setdefault(item_task, []).append(changed)
@@ -414,6 +468,23 @@ def refuse_locked_items(session, root: str, *, operation: str = '') -> None:
         return
     _raise_locked(engine_id, descriptor,
                   {task_id: [f'{root} ({operation})' if operation else root]})
+
+
+def item_lock_task(session, root: str) -> str | None:
+    """DP-6730. The locked task that refuses edits under ``root`` (``geometry``
+    or ``region``), or ``None``.
+
+    The Geometry page locks itself for its own step; a later step that holds
+    the geometry (Domain & regions on snappyHexMesh, Describe geometry on
+    Gmsh) refused the edit only once it was made. The page reads this to show
+    the lock, and the unlock, before the edit.
+    """
+    found = _locked_tasks_of(session)
+    if found is None:
+        return None
+    engine_id, _descriptor, locked = found
+    task_id = _item_lock_task(engine_id, root, locked)
+    return None if task_id in (None, _UNMATCHED) else str(task_id)
 
 
 def _locked_tasks_of(session):
@@ -957,6 +1028,12 @@ class FoamMeshFacade:
             from foammesh.core.jobs import stage_snapshots
             stage_snapshots.register_gatherer(session.case_path, None)
             session.close(save=save)
+            # Plan 54 Addendum A (AA4). A case opened from a .foammesh file
+            # has its changed parts packed into it and its working folder
+            # removed (after save=False the file keeps what was saved).
+            from foammesh.core.case import project_files
+            project_files.close_file(session.case_path, save=save,
+                                     remove=True)
 
     def case(self, case_id: str) -> CaseSession:
         try:
@@ -969,16 +1046,51 @@ class FoamMeshFacade:
 
     # -- case lifecycle (session ownership, not case-scoped commands) ------- #
 
-    def create_case(self, path, *, attach_presentation: bool = False) -> CaseSession:
-        """Create a new case and attach a persistent session (new_case)."""
-        session = CaseSession.open(path, create=True)
+    def create_case(self, path, *, attach_presentation: bool = False,
+                    engine_id=None, target_solver=None) -> CaseSession:
+        """Create a new case and attach a persistent session (new_case).
+
+        Plan 54 R1. *engine_id* and *target_solver* are the mesher and the
+        target the case is written with (``core.case.route.resolve`` fills
+        the one left out and refuses a pair that cannot work, as a
+        ``ValueError``). With neither, the case is written as before; the
+        doors people and clients use (``POST /cases:create``, the window)
+        always resolve a pair first.
+        """
+        route = None
+        if engine_id is not None or target_solver is not None:
+            from foammesh.core.case import route as case_route
+            route = case_route.resolve(engine_id, target_solver)
+        session = CaseSession.open(path, create=True, route=route)
         if attach_presentation:
             session.attach_presentation(PresentationState())
         return self.attach(session)
 
     def open_case(self, path, *, read_only_on_lock: bool = True,
                   attach_presentation: bool = False) -> CaseSession:
-        """Open an existing case and attach a persistent session (open_project)."""
+        """Open an existing case and attach a persistent session (open_project).
+
+        Plan 54 Addendum A (AA4). *path* may be a ``.foammesh`` version
+        file: it is opened into its working folder, which is the case the
+        session works on (``case_path``); a refusal (open in another
+        FoamMesh, a leftover working folder, a hand-off, a damaged file) is
+        a ``PreconditionFailedError`` with the reason.
+        """
+        from foammesh.core.case import project_files
+        if project_files.is_project_file_path(path):
+            from foammesh.core.case.project_file import ProjectFileError
+            try:
+                held = project_files.open_file(path)
+            except ProjectFileError as error:
+                raise PreconditionFailedError(error.message, details={
+                    'path': str(path), 'code': error.code}) from error
+            try:
+                return self.open_case(
+                    held.working, read_only_on_lock=read_only_on_lock,
+                    attach_presentation=attach_presentation)
+            except BaseException:
+                held.close(save=False, remove=True)
+                raise
         session = CaseSession.open(path, read_only_on_lock=read_only_on_lock)
         if not session.read_only:
             # Plan 31 CP-05 item 7. A run that was publishing when the
@@ -1400,6 +1512,8 @@ class FoamMeshFacade:
                 session, collection_id, normalized)
             self._stamp_surface_reference(session, collection_id, normalized)
             data = session.state.checkout()
+            # DP-6678. A form the method or the target cannot make.
+            screen_pair_form(collection_id, data.data(), normalized)
             key, _element = data.addNewElement(adapter.storage_path)
             for relative_path, value in normalized.items():
                 data.setValue(f'{adapter.storage_path}/{key}/{relative_path}', value, relative_path)
@@ -1420,7 +1534,7 @@ class FoamMeshFacade:
                                   f'{adapter.storage_path}/{key}')
             refuse_locked_edit(session, data)
             transaction = session.state.commit(
-                data, action=f'create {collection_id}', source=_source(command.source),
+                data, action=row_action('create', collection_id), source=_source(command.source),
                 target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
             # DP-16. The entity id handed back has to be the one the element
             # ended up under: a merge that found the allocated key already
@@ -1448,6 +1562,11 @@ class FoamMeshFacade:
                            if collection_id == 'geometry.items' else None)
             screen_pair_coupling(collection_id, data, adapter.storage_path,
                                  key, normalized, created=False)  # DP-6008
+            if 'form' in normalized:                             # DP-6678
+                screen_pair_form(
+                    collection_id, data.data(), normalized, key,
+                    stored=data.getValue(
+                        f'{adapter.storage_path}/{key}/form'))
             self._validate_collection_scope(
                 session, collection_id, normalized)
             self._stamp_surface_reference(session, collection_id, normalized)
@@ -1468,7 +1587,7 @@ class FoamMeshFacade:
                                   f'{adapter.storage_path}/{key}')
             refuse_locked_edit(session, data)
             transaction = session.state.commit(
-                data, action=f'edit {collection_id}', source=_source(command.source),
+                data, action=row_action('edit', collection_id), source=_source(command.source),
                 target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
             result = self._collection_result(session, command, collection_id, key, transaction)
             return _with_surface_issues(session, result, surface_issues)
@@ -1978,7 +2097,7 @@ class FoamMeshFacade:
             refuse_locked_edit(session, data)
             before = _referenced_geometry_ids(session)
             transaction = session.state.commit(
-                data, action=f'remove {collection_id}', source=_source(command.source),
+                data, action=row_action('remove', collection_id), source=_source(command.source),
                 target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
             # DP-1211. `geometry.delete` is this handler, and the tree is not
             # the only place a geometry lives.

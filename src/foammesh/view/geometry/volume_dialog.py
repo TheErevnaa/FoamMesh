@@ -165,6 +165,11 @@ class VolumeDialog(QDialog):
         self._ui.cancel.setText(self.tr('Close'))
         self._editable = False
 
+    def showLockedNote(self, text, unlock=None):
+        """DP-6733. Say why the editor is read-only, and offer the unlock."""
+        from .locked_note import show_locked_note
+        return show_locked_note(self, self._ui.verticalLayout_6, text, unlock)
+
     def event(self, ev):
         if ev.type() == QEvent.Type.LayoutRequest:
             QTimer.singleShot(0, self._adjustLater)

@@ -199,6 +199,12 @@ class ExportPage(StepPage):
 
     async def _runExport(self, to2d=False) -> bool:
         """Write what the open dialog asked for."""
+        # Plan 54 Addendum A (A1). Export waits for a background pack of
+        # the mesh into the project file that is still running.
+        project = getattr(app, 'project', None)
+        if project is not None:
+            from foammesh.core.case import project_files
+            await asyncio.to_thread(project_files.wait_for_pack, project.path)
         operation = self._chosenOperation(to2d)
         parameters = {'destination': str(self._dialog.projectPath())}
         # The 2D dialogs are an extrusion by construction; the shared form
@@ -266,7 +272,11 @@ class ExportPage(StepPage):
                                   on_progress=progress.setLabelText)
             result = await app.facadeClient.run(operation, parameters)
             if result.status != 'accepted':
-                raise RuntimeError(result.payload.get('error', 'export operation failed'))
+                payload = result.payload or {}
+                raise RuntimeError(next(
+                    (str(payload[key]) for key in ('error', 'message', 'reason')
+                     if str(payload.get(key) or '').strip()),
+                    self.tr('the export operation failed and gave no reason')))
             progress.finish(self.tr('Export completed'))
             # R104/R162. The one moment at which the Export task is finished,
             # whichever button opened the dialog. It used to be announced only
@@ -286,12 +296,17 @@ class ExportPage(StepPage):
             # optional export is a statement about the export. The accepted
             # native result stays inspectable; the pre-write clear above is
             # the only clear this method performs.
-            console.appendError(str(error))
+            # DP-6684. An error with no text of its own still says what
+            # stopped the export, in the console and in the dialog alike.
+            reason = str(error).strip() or self.tr(
+                'the export stopped with no message ({0})').format(
+                    type(error).__name__)
+            console.appendError(reason)
             if cancelRequested:
                 console.appendError(self.tr('Export cancelled.'))
                 progress.finish(self.tr('Export cancelled'))
             else:
-                progress.finish(self.tr('Export failed: {0}').format(error))
+                progress.finish(self.tr('Export failed: {0}').format(reason))
             return False
         finally:
             self.unlock()

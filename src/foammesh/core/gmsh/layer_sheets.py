@@ -41,7 +41,8 @@ from foammesh.db import surface_intent as model
 #: must be to a wall, as a fraction of the model diagonal, to stand on it.
 IMPRINT_TOLERANCE = 1e-6
 
-_SHEET_ROLES = (model.INTERNAL, model.BAFFLE)
+#: DP-6678 (R19): a jump surface is embedded as an internal face is.
+_SHEET_ROLES = (model.INTERNAL, model.BAFFLE, model.JUMP)
 
 
 def refusal_text(sheet: str, walls) -> tuple[str, str]:

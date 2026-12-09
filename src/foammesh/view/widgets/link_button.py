@@ -29,6 +29,33 @@ def as_link(button: QPushButton) -> QPushButton:
     return button
 
 
+#: DP-6737. The role of a secondary action drawn with its icon.
+TOOL_ACTION_ROLE = 'toolAction'
+#: The height of a tool action: the 20 px link row plus room for a frame.
+TOOL_ACTION_HEIGHT = 24
+
+
+def as_tool_action(button: QPushButton, icon_path: str) -> QPushButton:
+    """DP-6737. Make *button* a flat icon-and-words action; return it.
+
+    The Geometry page's Construct, Convert CAD to surface and Farfield were
+    blue text links, read as links to somewhere else rather than as tools
+    that make something. Same button, object name and signal; the icon is
+    the theme's tinted one, so it follows light and dark.
+    """
+    from PySide6.QtCore import QSize
+
+    from foammesh.view.theming.icons import apply_tinted_icon
+
+    button.setFlat(True)
+    button.setProperty('foammeshRole', TOOL_ACTION_ROLE)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.setFixedHeight(TOOL_ACTION_HEIGHT)
+    button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    apply_tinted_icon(button, icon_path, QSize(16, 16))
+    return button
+
+
 def link_row(parent: QWidget, name: str, *buttons: QPushButton) -> QWidget:
     """One row holding *buttons* as links, packed to the left."""
     row = QWidget(parent)

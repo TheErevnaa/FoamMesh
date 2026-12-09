@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from foammesh.app import app
 from foammesh.core.import_export.authored import (
     export_destination_missing, export_record)
+from foammesh.core.import_export.couplings import LAST_EXPORT
 from foammesh.view.export.export_form import (
     MESH_FORMATS, ExportForm, extrude_payload, register_inline_export)
 from foammesh.view.facade_client import query
@@ -128,10 +129,29 @@ class ExportTaskPage(EngineTaskPage):
         self._quality.setObjectName('exportQualityFailedChecks')
         self._quality.setWordWrap(True)
         self._quality.setProperty('foammeshStatus', 'warning')
+        # DP-6712. The line grew: it holds the thin-region line, the failed
+        # mesh checks, the boundary layers not grown and what the last
+        # export said of its coverage, so its name says what it holds.
         self._quality.setAccessibleName(self.tr(
-            'Checks the last mesh check of this mesh failed'))
+            'Warnings about this mesh before export'))
+        self._quality.setAccessibleDescription(self.tr(
+            'Thin regions, failed mesh checks, boundary layers not grown, '
+            'and what the last export said of its coverage.'))
         self._quality.setVisible(False)
         layout.addWidget(self._quality)
+
+        # DP-6683. What the Export task itself notes (a region interface or
+        # a cyclic pair joined only when you export) went to the status
+        # line's tooltip, and the status line is hidden on a ready step: the
+        # note was in the window and no one could read it. It is a note, not
+        # a warning, so it is not in the warning colour.
+        self._notes = QLabel('', self)
+        self._notes.setObjectName('exportTaskNotes')
+        self._notes.setWordWrap(True)
+        self._notes.setAccessibleName(self.tr(
+            'What the export does with this mesh'))
+        self._notes.setVisible(False)
+        layout.addWidget(self._notes)
 
         entries, recommended = self.exportEntries()
         # Plan 40 UXB8 (#6). The target solver is chosen once, on Mesh setup.
@@ -141,7 +161,9 @@ class ExportTaskPage(EngineTaskPage):
         self._targetRow.setObjectName('exportTargetRow')
         targetLayout = QHBoxLayout(self._targetRow)
         targetLayout.setContentsMargins(0, 0, 0, 0)
-        caption = QLabel(self.tr('Target solver'), self._targetRow)
+        # Plan 54 W5 (glossary, rule 2): "Target", shown read-only here; it
+        # is set in Mesh settings, and the link opens it.
+        caption = QLabel(self.tr('Target'), self._targetRow)
         targetLayout.addWidget(caption)
         self._target = QLabel('', self._targetRow)
         self._target.setObjectName('exportTarget')
@@ -149,12 +171,12 @@ class ExportTaskPage(EngineTaskPage):
         # row to 274 px in the 241 px a 1280 px window's sheet gives it; the
         # words wrap beside the caption instead.
         self._target.setWordWrap(True)
-        self._target.setAccessibleName(self.tr('Target solver'))
+        self._target.setAccessibleName(self.tr('Target'))
         self._target.setAccessibleDescription(self.tr(
-            'The solver this mesh is for, as chosen on Mesh setup.'))
+            'The solver this mesh is for, as set in Mesh settings.'))
         caption.setBuddy(self._target)
         targetLayout.addWidget(self._target, 1)
-        self._changeTarget = QPushButton(self.tr('Change target'),
+        self._changeTarget = QPushButton(self.tr('Mesh settings…'),
                                          self._targetRow)
         self._changeTarget.setObjectName('exportChangeTarget')
         self._changeTarget.setFlat(True)
@@ -164,7 +186,9 @@ class ExportTaskPage(EngineTaskPage):
         from foammesh.view.widgets.link_button import as_link
         as_link(self._changeTarget)
         self._changeTarget.setToolTip(self.tr(
-            'The target solver is set on Mesh setup. Go there to change it.'))
+            'The target is set in Mesh settings, from the header at the '
+            'right of the step bar. Press to open it; Change mesher… there '
+            'changes the target.'))
         self._changeTarget.clicked.connect(self.changeTarget)
         targetLayout.addWidget(self._changeTarget)
         layout.addWidget(self._targetRow)
@@ -290,9 +314,9 @@ class ExportTaskPage(EngineTaskPage):
         return form.forms() if form is not None else ()
 
     def targetText(self) -> str:
-        """The target solver as Mesh setup chose it, in words."""
+        """The target as Mesh settings holds it, in words."""
         return getattr(self, '_targetName', '') or self.tr(
-            'Not chosen: Mesh setup sets it')
+            'Not chosen: set it in Mesh settings')
 
     def _showTarget(self) -> None:
         label = getattr(self, '_target', None)
@@ -300,17 +324,16 @@ class ExportTaskPage(EngineTaskPage):
             label.setText(self.targetText())
 
     def changeTarget(self) -> bool:
-        """Stand on Mesh setup, the one place the target is set (UXB8)."""
-        from foammesh.view.main_window.meshing_method_branch import (
-            METHOD_TOKEN)
+        """Open Mesh settings…, the one place the target is set (UXB8).
+
+        Plan 54 W1/R5: Mesh setup is no longer a step; the target lives on
+        the Mesh settings sheet, opened from the step bar's header.
+        """
         window = getattr(app, 'window', None)
-        manager = getattr(window, '_stepManager', None)
-        navigation = getattr(manager, '_navigation', None)
-        request = getattr(navigation, 'requestBranch', None)
-        if request is None:
+        show = getattr(window, 'showMeshSettings', None)
+        if not callable(show):
             return False
-        request(METHOD_TOKEN)
-        return True
+        return show() is not None
 
     def refresh(self) -> None:
         super().refresh()
@@ -613,6 +636,8 @@ class ExportTaskPage(EngineTaskPage):
         return {
             'readiness': label(getattr(self, '_readiness', None)),
             'failed_checks': label(getattr(self, '_quality', None)),
+            # DP-6683. The Export task's own notes, as the line shows them.
+            'notes': label(getattr(self, '_notes', None)),
             'target': label(getattr(self, '_target', None)),
             'record': {**label(getattr(self, '_record', None), plain=True),
                        'html': getattr(self, '_record', None).text()
@@ -676,10 +701,21 @@ class ExportTaskPage(EngineTaskPage):
         self._say('' if exportable else nothing + reason,
                   self.tr(FORMATS_UNREADABLE)
                   if getattr(self, '_entriesFailure', '') else '')
+        # DP-6678. What the last export said of a couple it joined with low
+        # coverage is a warning (the task carries it in ``warnings``), and
+        # it stood in the plain note colour among the notes. It is shown
+        # with the page's other warnings, in the warning colour; what is
+        # only a note stays in the note line.
+        texts = tuple(self.warningTexts())
+        last = [line for line in texts if line.startswith(LAST_EXPORT)]
         warnings = [line for line in (self.thinRegionLine(),
                                       self.failedCheckLine(),
-                                      self.layerShortfallLine()) if line]
+                                      self.layerShortfallLine(),
+                                      *last) if line]
         self._showFailedChecks('\n'.join(warnings) if exportable else '')
+        self._showTaskNotes('\n'.join(
+            line for line in texts if line not in last) if exportable
+                            else '')
         self._refreshRecord()
 
     def _reportVerdict(self) -> dict:
@@ -758,6 +794,14 @@ class ExportTaskPage(EngineTaskPage):
             return
         label.setText(line)
         label.setVisible(bool(line))
+
+    def _showTaskNotes(self, text: str) -> None:
+        """DP-6683. The Export task's own notes, on the page, not a tooltip."""
+        label = getattr(self, '_notes', None)
+        if label is None:
+            return
+        label.setText(text)
+        label.setVisible(bool(text))
 
 
 class SnappyExportPage(ExportTaskPage):

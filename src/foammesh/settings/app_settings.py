@@ -36,6 +36,12 @@ class SettingKey(Enum):
     RECENT_CASES = 'recent_cases'
     RECENT_IMPORT_DIRECTORY = 'recent_import_directory'
     RECENT_IMPORT_UNIT = 'recent_import_unit'
+    # Plan 54 R1. The target and mesher of the last case made: the default
+    # of the next project sheet ({engine_id, target_solver}).
+    LAST_ROUTE = 'last_route'
+    # Plan 54 Addendum A (A3). Where a project file is unpacked while it is
+    # open; '' is %LOCALAPPDATA%\FoamMesh\work.
+    WORK_FOLDER = 'work_folder'
     LAST_START_WINDOW_GEOMETRY = 'LAST_START_WINDOW_GEOMETRY'
     LAST_MAIN_WINDOW_GEOMETRY = 'LAST_MAIN_WINDOW_GEOMETRY'
     THEME = 'theme'
@@ -82,6 +88,11 @@ class SettingKey(Enum):
     # Plan 43 LY12. The colour standard: scale, reverse, bands, range, legend,
     # label font and size. Absent means the app standard (Rainbow, Jet).
     COLOUR_STANDARD = 'colour_standard'
+    # Plan 54 W1 (R0 decision 3, Q13 a). The header's mode and cores: this
+    # machine's, not the case's; written into the case when a run starts.
+    MESH_RESOURCES = 'mesh_resources'
+    # Plan 54 W1 (Q13 a). Show the Mesh settings sheet when a project opens.
+    SHOW_MESH_SETTINGS_ON_OPEN = 'show_mesh_settings_on_open'
 
 
 from types import SimpleNamespace  # noqa: E402
@@ -220,6 +231,63 @@ class AppSettings:
 
     def updateRecentImportUnit(self, unit):
         self._set(SettingKey.RECENT_IMPORT_UNIT, str(unit))
+
+    def getLastRoute(self):
+        """Plan 54 R1. ``{engine_id, target_solver}`` of the last case made,
+        or None before any was (the sheet then offers OpenFOAM +
+        snappyHexMesh; ``core.case.route.resolve`` decides)."""
+        held = self._get(SettingKey.LAST_ROUTE, None)
+        if not isinstance(held, dict):
+            return None
+        return {'engine_id': str(held.get('engine_id') or ''),
+                'target_solver': str(held.get('target_solver') or '')}
+
+    def updateLastRoute(self, engine_id, target_solver):
+        self._set(SettingKey.LAST_ROUTE, {
+            'engine_id': str(engine_id), 'target_solver': str(target_solver)})
+
+    def getWorkFolder(self) -> str:
+        """Plan 54 Addendum A (A3). The working-folder root the user chose
+        in Preferences; '' for the default (``core.case.project_files
+        .work_root`` turns it into a folder)."""
+        held = self._get(SettingKey.WORK_FOLDER, '')
+        return held if isinstance(held, str) else ''
+
+    def setWorkFolder(self, path) -> None:
+        self._set(SettingKey.WORK_FOLDER, str(path or '').strip())
+
+    #: Plan 54 W1. The modes a run can be asked for (``mesh/execution/mode``).
+    MESH_RESOURCE_MODES = ('auto', 'serial', 'parallel')
+
+    def getMeshResources(self):
+        """Plan 54 W1 (R0 decision 3). ``{mode, cores}`` this machine runs
+        with, or None before any was set (the case's own values are then
+        the first suggestion). ``cores`` 0 means no ceiling (Auto)."""
+        held = self._get(SettingKey.MESH_RESOURCES, None)
+        if not isinstance(held, dict):
+            return None
+        mode = str(held.get('mode') or 'auto').lower()
+        if mode not in self.MESH_RESOURCE_MODES:
+            mode = 'auto'
+        try:
+            cores = max(0, int(held.get('cores') or 0))
+        except (TypeError, ValueError):
+            cores = 0
+        return {'mode': mode, 'cores': cores}
+
+    def setMeshResources(self, mode, cores):
+        mode = str(mode or 'auto').lower()
+        if mode not in self.MESH_RESOURCE_MODES:
+            raise ValueError(f'mode is one of {self.MESH_RESOURCE_MODES}')
+        return self._set(SettingKey.MESH_RESOURCES, {
+            'mode': mode, 'cores': max(0, int(cores or 0))})
+
+    def getShowMeshSettingsOnOpen(self) -> bool:
+        """Plan 54 W1 (Q13 a). Off by default: no sheet blocks an open."""
+        return bool(self._get(SettingKey.SHOW_MESH_SETTINGS_ON_OPEN, False))
+
+    def setShowMeshSettingsOnOpen(self, shown) -> bool:
+        return self._set(SettingKey.SHOW_MESH_SETTINGS_ON_OPEN, bool(shown))
 
     def getLastStartWindowGeometry(self) -> QRect:
         x, y, width, height = self._get(SettingKey.LAST_START_WINDOW_GEOMETRY, [200, 100, 400, 300])

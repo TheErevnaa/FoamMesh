@@ -57,8 +57,17 @@ FALLBACK = {
 }
 
 
-def theme_name(configured: str | None, application=None) -> str:
-    """'light' or 'dark': the stored choice, else the system's scheme."""
+def theme_name(configured: str | None, application=None, environ=None) -> str:
+    """'light' or 'dark': the host's theme (DP-6971, ``EREVNAA_THEME`` when
+    Erevnaa_AI started FoamMesh), else the stored choice, else the system's
+    scheme."""
+    try:
+        from foammesh.view.theming.host_theme_watch import host_theme
+        host = host_theme(environ)
+    except Exception:                                       # noqa: BLE001
+        host = None
+    if host is not None:
+        return host
     if configured in ('light', 'dark'):
         return configured
     try:
@@ -130,6 +139,25 @@ class StartupSplash(QWidget):
     def mousePressEvent(self, event):
         if self._link.contains(event.position().toPoint()):
             QDesktopServices.openUrl(QUrl(LINK))
+
+    #: DP-6663. Set by `close()` below, the start's own way of taking the
+    #: splash down; any other close is somebody asking the program to stop.
+    closingByStart = False
+    #: DP-6663. A close asked of the splash (WM_CLOSE, Alt+F4) while the
+    #: window was still being built; `foammesh.main` hands it on to the window.
+    closeRequested = False
+
+    def closeEvent(self, event):
+        # DP-6663. Until the window is shown the splash is the program's only
+        # window, so a WM_CLOSE sent to "the FoamMesh window" during start-up
+        # lands here. It used to close the splash alone (it never quits on
+        # close) and the window opened afterwards and stayed: measured on the
+        # dev tree, a WM_CLOSE posted 3 s into a start was lost and the
+        # program ran on. The request is kept instead, and the start closes
+        # the window once it is up.
+        if not self.closingByStart:
+            self.closeRequested = True
+        super().closeEvent(event)
 
 
 def paint_text(painter, name, version, mark, family) -> QRect:
@@ -211,11 +239,17 @@ def _present(splash, application):
     return splash
 
 
+def close_requested(splash) -> bool:
+    """Whether someone asked the splash to close before the start did (DP-6663)."""
+    return bool(getattr(splash, 'closeRequested', False))
+
+
 def close(splash) -> None:
     """Close the splash, if there is one; never raises."""
     if splash is None:
         return
     try:
+        splash.closingByStart = True
         splash.close()
         splash.deleteLater()
     except Exception:                                       # noqa: BLE001

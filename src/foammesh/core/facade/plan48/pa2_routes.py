@@ -216,8 +216,10 @@ OPERATIONS = (
                                   dim={'type': 'integer'},
                                   tag={'type': 'integer'},
                                   name={'type': 'string'}),
-        summary='Rename a group; a shared surface name is renamed in the '
-                'shared surface names, as the button does.'),
+        summary='Rename a group made on the Gmsh model. A group that is a '
+                'surface of the model is refused, as the button is: it is '
+                'named in one place, the surface table on Geometry '
+                '(geometry.patches.rename).'),
     OperationDescriptor(
         'gmsh.groups.remove', 'Remove a physical group', 'case',
         ImpactClass.REVERSIBLE_EDIT,

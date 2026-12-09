@@ -624,7 +624,7 @@ class ViewportOverlay(QFrame):
         layout = QVBoxLayout(self)
         # DP-191. The overlay had two more pixels under its content than
         # over it, so what it painted sat above its own centre.
-        apply_bar_metrics(self, layout)
+        self._takeInset()
         layout.setSpacing(GAP_TIGHT)
 
         header = QHBoxLayout()
@@ -906,12 +906,24 @@ class ViewportOverlay(QFrame):
         if says == self.isHidden():
             self.setVisible(says)
 
+    def _takeInset(self):
+        """The shell bar inset, counting the frame the card draws now."""
+        if self.layout() is not None:
+            apply_bar_metrics(self)
+
     def event(self, event):
         # UXB5. The card is Fixed and sized by hand, so a line that grows
         # after the size was taken -- the style bolds the chip once it is
         # polished -- would be squeezed into the old width and elide. A
         # layout request is the card learning its lines changed.
         result = super().event(event)
+        # DP-6635. The inset counts the frame, and the frame is only known
+        # once the style sheet has polished the card: the constructor reads
+        # the unpolished 2 px panel, the sheet then draws 1 px, and the card
+        # started its content 7 px in and sat 3 px over and under. Take the
+        # inset again whenever the style changes what the frame is.
+        if event.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
+            self._takeInset()
         if (event.type() == QEvent.Type.LayoutRequest
                 and not getattr(self, '_adjusting', False)):
             self._adjusting = True

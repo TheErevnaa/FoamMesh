@@ -66,6 +66,9 @@ GEOMETRY_STEPS = {
     'geometry.split_interfaces': 'Split interfaces',
     'geometry.surface_intent.auto_pair': 'Pair touching walls',
     'geometry.cad.convert_to_surface': 'Convert CAD to surface',
+    'geometry.cad.retessellate': 'Re-tessellate CAD',  # Plan 54 T3
+    # Plan 54 T4.
+    'geometry.cad.tessellation_override': 'Set body deflection',
 }
 
 

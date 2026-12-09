@@ -284,8 +284,8 @@ FIELD_HELP: dict[str, str] = {
         'The typical cell edge length, in metres, away from refined '
         'regions. Every other size is measured against it.'),
     'gmsh.global_sizing.threads': (
-        'How many threads Gmsh uses to mesh. The Mesh setup page sets '
-        'the default for the whole run.'),
+        'How many threads Gmsh uses to mesh. The cores setting (the step '
+        "bar's \"N cores\" control) sets the default for the whole run."),
     'gmsh.global_sizing.curve_threads': (
         'Threads for meshing the curves. Auto (0) uses the Threads count.'),
     'gmsh.global_sizing.surface_threads': (

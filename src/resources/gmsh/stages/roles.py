@@ -118,10 +118,23 @@ class RolesStage:
                 signatures = {key: value for key, value
                               in self._entity_signatures((2, 3)).items()
                               if key != (2, int(tag))}
+                # DP-6678. A face of this volume that lies on a face of the
+                # volume beside it (a pair kept apart) has that face's
+                # signature, so the renumbered face had two candidates and
+                # lost its name (MEASURED live: a duct with two sheets beside
+                # a block, 'block_to_duct and face_17'). The volume it
+                # bounded tells the two apart, as in the fusion (DP-5880).
+                owners = {int(face): set(self._face_volumes(face))
+                          for _dim, face in gmsh.model.getEntities(2)}
                 _out, out_map = gmsh.model.occ.fragment(
                     [(3, volume)], [(2, int(tag))])
                 gmsh.model.occ.synchronize()
-                self._follow_duplicate_fusion(signatures)
+                kept = {int(child) for d, child in
+                        (out_map[0] if len(out_map) else ()) if int(d) == 3}
+                self._follow_duplicate_fusion(signatures, owners={
+                    face: ((found - {int(volume)}) | kept
+                           if int(volume) in found else found)
+                    for face, found in owners.items()})
                 pieces = [int(child) for d, child in
                           (out_map[1] if len(out_map) > 1 else ())
                           if int(d) == 2]
@@ -394,9 +407,19 @@ class RolesStage:
         group keeps the name, Crack's new group -- which it leaves unnamed --
         is named ``<name>_slave``. A baffle Crack duplicated no node of is
         refused: its two sides would be one face and nothing would block.
+
+        DP-6710. A jump surface of an SU2 job (an internal face whose entry
+        carries ``jump``) is cracked the same way, into the two markers SU2
+        puts a jump on, named as the entry says (``<name>_0``, ``<name>_1``,
+        the OpenFOAM export's pair). Where its rim lies on the domain
+        boundary the crack is left open there (``OpenBoundaryPhysicalGroup``),
+        so the two sides share no node; a rim inside the fluid stays sealed,
+        as a mesh with no hole in it must.
         """
-        surfaces = self.role_surfaces(BAFFLE)
-        if not surfaces:
+        baffles = self.role_surfaces(BAFFLE)
+        jumps = [surface for surface in self.role_surfaces(INTERNAL)
+                 if isinstance(surface.get('jump'), dict)]
+        if not baffles and not jumps:
             return
         gmsh = self.gmsh
         groups = {gmsh.model.getPhysicalName(dim, tag): tag
@@ -406,7 +429,7 @@ class RolesStage:
             # yet, and the groups stage's mesh is the one that is cracked.
             return
         cracked = []
-        for surface in surfaces:
+        for surface in baffles:
             tags = sorted({int(tag) for tag in self.scope_surfaces.get(
                 str(surface.get('scope') or '')) or ()})
             if not tags:
@@ -422,35 +445,133 @@ class RolesStage:
                 raise MeshFailure(
                     f'the blocking baffle {name!r} has no physical group to '
                     'crack')
-            before = len(gmsh.model.mesh.getNodes()[0])
-            new_tag = max(tag for _dim, tag
-                          in gmsh.model.getPhysicalGroups()) + 1
-            gmsh.plugin.setNumber('Crack', 'Dimension', 2)
-            gmsh.plugin.setNumber('Crack', 'PhysicalGroup', int(physical))
-            gmsh.plugin.setNumber('Crack', 'NewPhysicalGroup', int(new_tag))
-            gmsh.plugin.run('Crack')
-            after = len(gmsh.model.mesh.getNodes()[0])
-            if after <= before:
+            duplicated, _open = self._crack(physical, None)
+            if duplicated <= 0:
                 raise MeshFailure(
                     f'the blocking baffle {name!r} was cracked and no node '
                     'was duplicated, so its two sides are still one face. '
                     'Check that the surface lies inside the volume.')
+            new_tag = self._last_crack_group
             slave = f'{name}{BAFFLE_SLAVE_SUFFIX}'
             gmsh.model.setPhysicalName(2, int(new_tag), slave)
             cracked.append({'name': name, 'slave': slave,
-                            'duplicatedNodes': after - before})
-        self.statistics['surfaceRoles'] = {
-            **dict(self.statistics.get('surfaceRoles') or {}),
-            'baffles': cracked}
-        self.ledger.record('surfaceRoles/baffles',
-                           [item['name'] for item in cracked],
-                           [item['slave'] for item in cracked],
-                           note='each baffle cracked into two wall sides')
+                            'duplicatedNodes': duplicated})
+        split = []
+        for surface in jumps:
+            tags = sorted({int(tag) for tag in self.scope_surfaces.get(
+                str(surface.get('scope') or '')) or ()})
+            if not tags:
+                raise MeshFailure(
+                    f'the jump surface {surface.get("name")!r} reached no '
+                    'surface of the meshed model')
+            name = self.surface_patch_name(tags[0])[0]
+            first, second = (str(side) for side in surface['jump']['sides'])
+            if second in groups:
+                continue                                # cracked once
+            physical = groups.get(name)
+            if physical is None:
+                raise MeshFailure(
+                    f'the jump surface {name!r} has no physical group to '
+                    'crack into its two sides')
+            members = [int(tag) for tag in
+                       gmsh.model.getEntitiesForPhysicalGroup(2, physical)]
+            duplicated, opened = self._crack(physical, members)
+            if duplicated <= 0:
+                raise MeshFailure(
+                    f'the jump surface {name!r} was cracked and no node was '
+                    'duplicated, so its two sides are still one face. Check '
+                    'that the surface lies inside the volume.')
+            new_tag = self._last_crack_group
+            # Gmsh keeps one name per group and will not rename a named
+            # one: the old name is removed first.
+            gmsh.model.removePhysicalName(name)
+            gmsh.model.setPhysicalName(2, int(physical), first)
+            gmsh.model.setPhysicalName(2, int(new_tag), second)
+            split.append({'name': name, 'sides': [first, second],
+                          'kind': str(surface['jump'].get('kind') or ''),
+                          'duplicatedNodes': duplicated,
+                          'openRimCurves': opened})
+        roles = dict(self.statistics.get('surfaceRoles') or {})
+        if baffles:
+            roles['baffles'] = cracked
+        if split:
+            roles['jumps'] = split
+        if baffles or split:
+            self.statistics['surfaceRoles'] = roles
+        if baffles:
+            self.ledger.record('surfaceRoles/baffles',
+                               [item['name'] for item in cracked],
+                               [item['slave'] for item in cracked],
+                               note='each baffle cracked into two wall sides')
+        if split:
+            self.ledger.record(
+                'surfaceRoles/jumps', [item['name'] for item in split],
+                [item['sides'] for item in split],
+                note='each jump surface cracked into its two SU2 markers')
+
+    def _rim_on_boundary(self, members) -> list[int]:
+        """DP-6710. The curves of the rim of surfaces *members* that lie on
+        the domain boundary: each is a curve of a surface, not one of them,
+        that bounds one volume only."""
+        gmsh = self.gmsh
+        members = set(int(tag) for tag in members)
+        try:
+            rim = gmsh.model.getBoundary([(2, tag) for tag in sorted(members)],
+                                         combined=True, oriented=False)
+        except Exception:  # noqa: BLE001 - no topology: kept sealed
+            return []
+        found = set()
+        for _dim, curve in rim:
+            curve = abs(int(curve))
+            try:
+                surfaces, _points = gmsh.model.getAdjacencies(1, curve)
+            except Exception:  # noqa: BLE001
+                continue
+            for other in surfaces:
+                if int(other) in members:
+                    continue
+                volumes, _curves = gmsh.model.getAdjacencies(2, int(other))
+                if len(volumes) == 1:
+                    found.add(curve)
+                    break
+        return sorted(found)
+
+    def _crack(self, physical, members):
+        """Run Plugin(Crack) on surface group *physical*; return the nodes
+        it duplicated and the rim curves it left open.
+
+        *members* ``None`` (a baffle) seals the whole rim, as before. For a
+        jump surface the rim curves on the domain boundary are opened.
+        """
+        gmsh = self.gmsh
+        before = len(gmsh.model.mesh.getNodes()[0])
+        opened = self._rim_on_boundary(members) if members else []
+        rim_group = (gmsh.model.addPhysicalGroup(1, opened) if opened else 0)
+        new_tag = max(tag for _dim, tag
+                      in gmsh.model.getPhysicalGroups()) + 1
+        try:
+            gmsh.plugin.setNumber('Crack', 'Dimension', 2)
+            gmsh.plugin.setNumber('Crack', 'PhysicalGroup', int(physical))
+            gmsh.plugin.setNumber('Crack', 'NewPhysicalGroup', int(new_tag))
+            # Always set: the plugin keeps the last value it was given.
+            gmsh.plugin.setNumber('Crack', 'OpenBoundaryPhysicalGroup',
+                                  int(rim_group))
+            gmsh.plugin.run('Crack')
+        finally:
+            if rim_group:
+                # Only for the plugin: no marker, no patch.
+                gmsh.model.removePhysicalGroups([(1, int(rim_group))])
+        self._last_crack_group = new_tag
+        after = len(gmsh.model.mesh.getNodes()[0])
+        return after - before, opened
 
     def record_internal_faces(self):
         """Say which internal faces the mesh holds, for the publisher."""
         internal = []
         for surface in self.role_surfaces(INTERNAL):
+            if isinstance(surface.get('jump'), dict):
+                # DP-6710. Cracked into two markers: no internal face.
+                continue
             tags = sorted({int(tag) for tag in self.scope_surfaces.get(
                 str(surface.get('scope') or '')) or ()})
             if tags:

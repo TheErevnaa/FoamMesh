@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QMessageBox
 from foammesh.core.geometry.periodic_match import periodic_match
 from foammesh.view.facade_client import query
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
+from foammesh.view.workflow_controls.pair_form import PairFormMixin
 from widgets import async_message_box as messages
 
 _MASTER, _SLAVE = 'master_scope_token', 'slave_scope_token'
@@ -67,8 +68,13 @@ def _is_zero(values: dict, base: str) -> bool:
                for axis in 'xyz')
 
 
-class GmshPeriodicPairPanel(ChildControlPanel):
-    """``gmsh.periodic_pairs.controls``, with the pair measured on OK."""
+class GmshPeriodicPairPanel(PairFormMixin, ChildControlPanel):
+    """``gmsh.periodic_pairs.controls``, with the pair measured on OK.
+
+    DP-6678. A pair's Form (conformal or non-conformal) is the shared
+    ``PairFormMixin`` field, the same control the Geometry page's pair
+    table has.
+    """
 
     #: DP-6620 (dialog review 2026-12-04): labels beside fields, Translation
     #: X, Y and Z on one row, no chips repeating the two faces.

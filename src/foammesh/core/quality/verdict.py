@@ -193,7 +193,8 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
         # marginal` on the strip and as nothing at all on Export.
         'failedChecks': failed_checks,
         'failedCheckNames': names,
-        'failedCheckLine': failed_check_line(failed_checks, names),
+        'failedCheckLine': failed_check_line(
+            failed_checks, names, only_extra_checks_failed(result)),
     }
     # Plan 37 F-2. A snappy mesh in more pieces than its seeds ask for is
     # carried as its own fact, with the sentence the QA page and the summary
@@ -348,15 +349,44 @@ def failed_check_names(result: Any) -> list[str]:
     return names
 
 
-def failed_check_line(count, names=()) -> str:
+def only_extra_checks_failed(result: Any) -> bool:
+    """Whether every check checkMesh counted as failed is an extra check.
+
+    DP-6678. The Quality step runs ``checkMesh -allTopology -allGeometry``;
+    a mesh that fails only what those options add (concave cells and the
+    like) is one plain ``checkMesh`` calls ``Mesh OK``.
+    """
+    from foammesh.core.quality.checkmesh_parser import (
+        empty_mesh_finding, plain_checks)
+
+    try:
+        ours = empty_mesh_finding(result)
+    except AttributeError:
+        ours = None
+    if ours:
+        return False
+    plain = plain_checks(getattr(result, 'failed_checks', None),
+                         getattr(result, 'mesh_ok', None),
+                         getattr(result, 'failed_check_details', None))
+    return bool(plain['extra']) and plain['mesh_ok'] is True
+
+
+def failed_check_line(count, names=(), extra: bool = False) -> str:
     """``1 checkMesh check failed: concave cells``, or ``''`` for none.
 
     One spelling for the strip, the Mesh quality tab and the Export page, so
     the same tally is never said two ways.
+
+    DP-6678. With *extra* (:func:`only_extra_checks_failed`) the line says
+    which kind of check it was: ``1 extra checkMesh check failed (the plain
+    checks pass): concave cells``. Read bare, "1 checkMesh check failed"
+    said the mesh had failed checkMesh, and plain checkMesh calls it OK.
     """
     if not count:
         return ''
-    line = f'{count_text(count, "checkMesh check")} failed'
+    line = (f'{count_text(count, "extra checkMesh check")} failed '
+            '(the plain checks pass)' if extra
+            else f'{count_text(count, "checkMesh check")} failed')
     names = [str(item) for item in (names or ()) if item]
     return f'{line}: {", ".join(names)}' if names else line
 

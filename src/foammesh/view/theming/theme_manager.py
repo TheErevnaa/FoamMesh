@@ -16,6 +16,7 @@ from .icons import clear_icon_cache
 from .qss_renderer import render_qss
 from .status_colors import dock_application_rules
 from . import window_frame
+from .host_theme_watch import HOST_THEMES, HostThemeWatch, host_theme  # noqa: F401
 from .tokens import ThemeTokens, load_theme_tokens
 
 
@@ -73,7 +74,13 @@ def _repolish(widget) -> None:
     if not shiboken6.isValid(widget):
         return
     try:
-        widget.style().polish(widget)
+        style = widget.style()
+        # DP-6661. Qt's own re-polish unpolishes first, and the style sheet
+        # style's unpolish is what gives back what the last sheet took: a
+        # scroll area's viewport its autoFillBackground, a widget its font.
+        # Polishing alone left the old sheet's values in place.
+        style.unpolish(widget)
+        style.polish(widget)
         QApplication.sendEvent(widget, QEvent(QEvent.Type.StyleChange))
         QWidget.update(widget)
     except RuntimeError:                                # deleted meanwhile
@@ -90,12 +97,18 @@ class ThemeManager(QObject):
     themeChanged = Signal(str)
 
     def __init__(self, application, *, configured_mode: ThemeMode = ThemeMode.SYSTEM,
-                 persist=None, theme_directory: Path | None = None):
+                 persist=None, theme_directory: Path | None = None,
+                 host: str | None = None):
         super().__init__()
         self._application = application
         self._persist = persist
         self._directory = theme_directory or Path(__file__).parents[3] / 'resources' / 'theme'
         self._mode = ThemeMode(configured_mode)
+        #: DP-6971. The theme of the program that started FoamMesh
+        #: (EREVNAA_THEME), in force over the configured mode for this run
+        #: only and never persisted; None when started on its own.
+        self._host = host if host in HOST_THEMES else None
+        self._hostWatch = None
         self._resolved = None
         self._tokens = None
         self._applying = False
@@ -119,6 +132,51 @@ class ThemeManager(QObject):
     @property
     def resolved_name(self) -> str | None:
         return self._resolved
+
+    @property
+    def host(self) -> str | None:
+        """The host's theme in force ('light' or 'dark'), else None."""
+        return self._host
+
+    @property
+    def following_host(self) -> bool:
+        """Whether the host's theme file is being followed."""
+        return self._hostWatch is not None and self._hostWatch.active
+
+    def follow_host_file(self, path) -> None:
+        """DP-6971. Follow the host's theme file for as long as it is hosted."""
+        if self._host is None or path is None:
+            return
+        self._stop_following()
+        self._hostWatch = HostThemeWatch(path, self.set_host, self)
+        # A change written while FoamMesh was starting; the same theme is a
+        # no-op (set_host re-applies only a different one).
+        self._hostWatch.check_now()
+
+    def _stop_following(self) -> None:
+        watch, self._hostWatch = self._hostWatch, None
+        if watch is not None:
+            watch.stop()
+            watch.deleteLater()
+
+    def set_host(self, theme) -> None:
+        """DP-6971. The host's theme changed. Never persisted.
+
+        Anything but 'light' or 'dark' is ignored. Plan 45 W1: nothing is
+        re-applied when the theme on screen is already that one."""
+        theme = str(theme or '').strip().lower()
+        if theme not in HOST_THEMES:
+            return
+        was_hosted = self._host is not None
+        self._host = theme
+        if self._resolved is None:
+            return                      # not applied yet: apply() takes it
+        if theme == self._resolved:
+            if not was_hosted:
+                # Native parts follow the host from now on, not the desktop.
+                self._follow_scheme(theme)
+            return
+        self.apply()
 
     @property
     def tokens(self) -> ThemeTokens | None:
@@ -204,7 +262,39 @@ class ThemeManager(QObject):
                 widget.setAttribute(set_style_flag, False)
         for widget in sorted(now, key=_depth):
             _repolish(widget)
+        self._reinherit_internal_fonts({_key(widget) for widget in later})
         self._defer(later)
+
+    @staticmethod
+    def _reinherit_internal_fonts(deferred: set) -> None:
+        """DP-6661. Give Qt's internal children their parent's font back.
+
+        The style sheet style resolves the font of a child named ``qt_*``
+        (a menu bar's overflow button, a scroll area's viewport) against the
+        application font, not its parent's, and only a later font change on
+        the parent hands the parent's family down. Whether that comes after
+        depends on the order Qt walks its widgets in, which is the order of
+        their addresses: the title row's overflow button came out of a
+        switch in Pretendard half the time while its menu bar and a full
+        restyle said Segoe UI. Polishing such a child again, now that its
+        parent is settled, gives what the full restyle gives.
+        """
+        from PySide6.QtWidgets import QApplication
+        family_bits = 0x0001 | 0x10000      # QFont FamilyResolved, FamiliesResolved
+        for widget in QApplication.allWidgets():
+            try:
+                if (not widget.objectName().startswith('qt_')
+                        or widget.isWindow() or _key(widget) in deferred):
+                    continue
+                if widget.parentWidget() is None:
+                    continue
+                font = widget.font()
+                if font.resolveMask() & family_bits:
+                    continue                            # its own family
+                if font.family() != widget.parentWidget().font().family():
+                    _repolish(widget)
+            except RuntimeError:                        # deleted meanwhile
+                continue
 
     # -- the hidden widgets, polished when first shown ---------------------
 
@@ -301,15 +391,26 @@ class ThemeManager(QObject):
 
     def set_mode(self, mode: ThemeMode | str):
         requested = ThemeMode(mode)
-        if requested is self._mode and self._resolved is not None:
+        hosted = self._host is not None
+        if requested is self._mode and self._resolved is not None and not hosted:
             # Plan 45 W1. The mode in force is asked for again (the settings
             # combo re-selected, a probe, a restore): the theme on screen is
             # already that one, and re-applying it re-polished every widget
             # for nothing (light -> light measured 15.2 s live).
             return
         self._mode = requested
+        if hosted:
+            # DP-6971. The user's own pick while hosted ends following the
+            # host for the rest of this run.
+            self._host = None
+            self._stop_following()
         if self._persist is not None:
             self._persist(self._mode.value)
+        if hosted and self._resolved is not None:
+            self._follow_scheme(None if self._mode is ThemeMode.SYSTEM
+                                else self._mode.value)
+            if self._resolve_mode() == self._resolved:
+                return                  # Plan 45 W1: the same theme on screen
         self.apply()
 
     def _follow_scheme(self, resolved: str | None) -> None:
@@ -331,7 +432,7 @@ class ThemeManager(QObject):
         if self._applying:
             return
         self._applying = True
-        if self._mode is ThemeMode.SYSTEM:
+        if self._mode is ThemeMode.SYSTEM and self._host is None:
             # Read the system's own answer, not one this manager forced.
             self._follow_scheme(None)
         resolved = self._resolve_mode()
@@ -356,7 +457,7 @@ class ThemeManager(QObject):
             install_application_fonts(self._application)
             install_house_style(self._application)
             install_control_metrics(self._application)
-            if self._mode is not ThemeMode.SYSTEM:
+            if self._mode is not ThemeMode.SYSTEM or self._host is not None:
                 self._follow_scheme(resolved)
             self._install(tokens, sheet)
             clear_icon_cache()
@@ -373,6 +474,8 @@ class ThemeManager(QObject):
             heartbeat.restore_last_op(operation, previous_op)
 
     def _resolve_mode(self) -> str:
+        if self._host is not None:
+            return self._host
         if self._mode is ThemeMode.LIGHT:
             return ThemeMode.LIGHT.value
         if self._mode is ThemeMode.DARK:
@@ -380,5 +483,6 @@ class ThemeManager(QObject):
         return ThemeMode.DARK.value if self._application.styleHints().colorScheme() is Qt.ColorScheme.Dark else ThemeMode.LIGHT.value
 
     def _onSystemSchemeChanged(self, _scheme):
-        if self._mode is ThemeMode.SYSTEM:
+        # DP-6971. While hosted the host decides, not the desktop.
+        if self._mode is ThemeMode.SYSTEM and self._host is None:
             self.apply()

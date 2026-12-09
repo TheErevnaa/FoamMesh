@@ -159,6 +159,9 @@ class GmshEntityPanel(QWidget):
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        # Plan 54 W2. A surface of the model is named in one place, the
+        # surface table on Geometry: Rename is off on such a row.
+        self._table.itemSelectionChanged.connect(self._syncRename)
         layout.addWidget(self._table)
 
         tools = QHBoxLayout()
@@ -246,6 +249,7 @@ class GmshEntityPanel(QWidget):
         for button in (self._add, self._members, self._rename, self._remove,
                        self._coherence):
             button.setEnabled(ready)
+        self._syncRename()
         self._labels.setEnabled(ready)
         for name, button in self._filterButtons.items():
             button.setEnabled(ready)
@@ -567,10 +571,20 @@ class GmshEntityPanel(QWidget):
         return (group is not None and group.dim == 2
                 and group.tag in self._origins)
 
+    #: Plan 54 W2. Where a surface of the model is named.
+    SHARED_NAME_NOTE = ('This group is a surface of the model. It is named, '
+                        'split, merged and removed in the surface table on '
+                        'Geometry; its name is shown here read-only.')
+
     def _refuseShared(self) -> None:
-        self._refuse(self.tr('This group is a shared surface name. Change '
-                             'its members or remove it in the Geometry '
-                             'step (Boundaries); rename works here.'))
+        self._refuse(self.tr(self.SHARED_NAME_NOTE))
+
+    def _syncRename(self) -> None:
+        """Rename is for the groups made here, not for the model's surfaces."""
+        shared = self.isShared(self._selectedGroup())
+        self._rename.setEnabled(self._picker is not None and not shared)
+        self._rename.setToolTip(self.tr(self.SHARED_NAME_NOTE)
+                                if shared else '')
 
     def setMembers(self) -> None:
         group, picked = self._selectedGroup(), self.pickedEntities()
@@ -589,7 +603,8 @@ class GmshEntityPanel(QWidget):
             self._refuse(self.tr('Select a group in the table first.'))
             return
         if self.isShared(group):
-            self.renameShared(self._origins[group.tag], name)
+            # Plan 54 W2. One place names a surface: Geometry.
+            self._refuseShared()
             return
         self._edit(lambda editor: editor.rename(group.dim, group.tag, name))
 

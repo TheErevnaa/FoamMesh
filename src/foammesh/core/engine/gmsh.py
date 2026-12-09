@@ -86,7 +86,7 @@ GMSH_WORKFLOW = WorkflowDescriptor(
             'gmsh.describe_geometry', 'Describe geometry', 10,
             description=(
                 'Confirm the prepared geometry Gmsh will import, and the '
-                'healing options applied on import.'),
+                'healing options applied on import (asked on Preparation).'),
             fields=_fields(
                 'gmsh/healing/importTolerance', 'gmsh/healing/sewFaces',
                 'gmsh/healing/fixDegenerated', 'gmsh/healing/makeSolids',
@@ -103,11 +103,16 @@ GMSH_WORKFLOW = WorkflowDescriptor(
                 'gmsh/healing/booleanTolerance',
                 'gmsh/healing/importScaling', 'gmsh/healing/importLabels',
                 'gmsh/healing/occParallel')),
-        # Plan 41 GN18 (section 4.1). The Geometry row: pick, build and open
-        # on the resident session. Optional, so a case that never touches the
-        # model by hand is not asked to.
+        # Plan 41 GN18 (section 4.1). Pick, build and open on the resident
+        # session. Optional, so a case that never touches the model by hand
+        # is not asked to.
+        #
+        # Plan 54 W2 (Q8). No longer a row: its panels are Gmsh-only sections
+        # of `1. Geometry` (and of Build solid... and Import file...), and the
+        # task is settled by Preparation's press with `gmsh.describe_geometry`
+        # (`HOSTED_TASKS`). The id stays: it is in saved task state.
         WorkflowTask(
-            'gmsh.geometry', 'Edit geometry', 12,
+            'gmsh.geometry', 'Geometry', 12,
             cardinality=TaskCardinality.OPTIONAL,
             depends_on=('gmsh.describe_geometry',),
             description=(
@@ -378,6 +383,10 @@ _STAGES = MappingProxyType({
 
 class GmshMeshingEngine:
     engine_id = 'gmsh'
+    #: DP-6678. Its runner reads a sheet inside a region (an internal face,
+    #: a baffle, a jump surface) itself and says so in its own words, so the
+    #: run seams never ask whether such a sheet bounds a domain.
+    reads_role_sheets_itself = True
     #: What one ``mesh.gmsh.run`` actually performs, in order.
     #:
     #: The run computes, publishes and checks in a single process, so it is

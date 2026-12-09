@@ -30,6 +30,17 @@
 #define FoamCadExtension ".foamcad"
 #define FoamCadProgId "FoamMesh.foamcad"
 
+; DP-6970 (user, 2026-12-09). FoamMesh owns the double-click on a .foammesh:
+; the default of .foammesh is FoamMesh's ProgID, whose open verb is
+;   FoamMesh.exe "<file>.foammesh"
+; A project file opens; a hand-off's mesh is loaded into the open case (or the
+; start says how to). A window already running takes the file and the new
+; process exits. FoamFlow is offered under "Open with" by its own installer,
+; which adds its own ProgID under .foammesh\OpenWithProgids; nothing here
+; writes a FoamFlow key.
+#define FoamMeshExtension ".foammesh"
+#define FoamMeshProgId "FoamMesh.foammesh"
+
 [Setup]
 AppId={{95AE446A-08C9-48DB-B4F1-9FF5B170920F}
 AppName={#AppName}
@@ -45,7 +56,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; HKLM LocalDumps and the VC++ runtime both need an elevated install.
 PrivilegesRequired=admin
-; The "Open with" entry for .foamcad: tell the shell the list changed.
+; The "Open with" entry for .foamcad and the .foammesh file type: tell the
+; shell the associations changed.
 ChangesAssociations=yes
 Compression=lzma2
 SolidCompression=yes
@@ -83,6 +95,15 @@ Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithProgids"; Va
 Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}"; ValueType: string; ValueName: ""; ValueData: "FoamCAD model"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" --import ""%1"""; Flags: uninsdeletekey
+; The .foammesh file type (DP-6970). FoamMesh's ProgID is the default, so a
+; double click opens FoamMesh, and is in "Open with" too. Only FoamMesh's
+; values are removed on uninstall; the .foammesh keys go only when nothing
+; else (FoamFlow's "Open with" entry) is left in them.
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamMeshExtension}"; ValueType: string; ValueName: ""; ValueData: "{#FoamMeshProgId}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamMeshExtension}\OpenWithProgids"; ValueType: string; ValueName: "{#FoamMeshProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamMeshProgId}"; ValueType: string; ValueName: ""; ValueData: "FoamMesh file"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamMeshProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamMeshProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 [Icons]
 Name: "{autoprograms}\FoamMesh"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"

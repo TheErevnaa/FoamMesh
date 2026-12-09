@@ -70,6 +70,9 @@ SOLID_IMPORT = 'solid_import'
 CONFORMAL_SEPARATE = 'regionInterfaceConformal:separate'
 TYPE_PREFIX = 'type:'
 PERIODIC_PREFIX = 'periodic:'
+#: DP-6678. ``pairForm:conformal`` and ``pairForm:nonConformal``: the form of
+#: a pair (periodic today), whatever its transform.
+FORM_PREFIX = 'pairForm:'
 
 _TESSELLATED = ('.stl', '.obj', '.ply')
 
@@ -104,6 +107,16 @@ _AFFINE = ('an affine periodic pair is a native Gmsh control: {target} '
            'periodic patches take only a translation or a rotation')
 _AFFINE_REMEDY = ('Give the pair a translation or a rotation, or export only '
                   'the native Gmsh mesh.')
+#: DP-6678. The two forms a method or a target cannot make, each in one
+#: sentence. The window shows the sentence under the greyed value and the
+#: local API returns it with ``pair_form_unsupported``.
+_SNAPPY_CONFORMAL = ('snappyHexMesh cuts and snaps each side of the pair on '
+                     'its own, so the faces of the two sides do not match')
+_SNAPPY_CONFORMAL_REMEDY = ('Set the form to non-conformal, or mesh the case '
+                            'with Gmsh.')
+_SU2_NON_CONFORMAL = ('SU2 joins a periodic pair node to node '
+                      '(MARKER_PERIODIC), so the two sides must match')
+_SU2_NON_CONFORMAL_REMEDY = 'Set the form to conformal, or export OpenFOAM.'
 
 
 def _table() -> dict:
@@ -148,6 +161,33 @@ def _table() -> dict:
             'marker inside the domain', 'Export OpenFOAM to keep it as a face '
             'zone, or make it a blocking baffle or an external boundary.')
             if su2 else _YES)
+        # DP-6678 (R19). Jump surface (a fan, a porous sheet): meshed as an
+        # internal face; the OpenFOAM export splits its faces into a pair
+        # of patches. DP-6710. SU2 needs the two sides as two markers on
+        # duplicated nodes: an SU2 run cracks the sheet after the volume
+        # mesh (Gmsh's Crack plugin, as a blocking baffle is) and names
+        # the sides <name>_0 and <name>_1, the OpenFOAM pair's names.
+        if su2:
+            put(model.JUMP, route, target, Capability(
+                True, note=('two markers on duplicated nodes, <name>_0 and '
+                            '<name>_1')))
+        else:
+            put(model.JUMP, route, target, Capability(
+                True, note=('split into a coupled pair of patches when the '
+                            'case is exported' if target == TARGET_OPENFOAM
+                            else 'an internal surface group, not split')))
+        # Its form. Conformal on every method: the faces are internal faces
+        # of one mesh, so the two sides match (a cyclic pair).
+        put(f'{FORM_PREFIX}{model.JUMP}:{model.FORM_CONFORMAL}', route,
+            target, _YES)
+        put(f'{FORM_PREFIX}{model.JUMP}:{model.FORM_NON_CONFORMAL}', route,
+            target, Capability(
+                False, 'SU2 has no non-conformal pair of markers',
+                'Set the form to conformal, or export OpenFOAM.',
+                note='not written for SU2') if su2 else Capability(
+                True, note=('coupled by createNonConformalCouples when the '
+                            'case is exported' if target == TARGET_OPENFOAM
+                            else 'an internal surface group, not split')))
         # Blocking baffle: two walls (snappy faceType baffle; Gmsh Crack).
         put(model.BAFFLE, route, target, Capability(
             True, note='two markers on duplicated nodes') if su2 else _YES)
@@ -190,6 +230,25 @@ def _table() -> dict:
                 True, note='two markers; the MARKER_PERIODIC line is in '
                 'the export notes and the SU2 configuration is not written '
                 '(Plan 49 SR6)') if su2 else _YES)
+        # DP-6678. The form of a pair. Conformal: one mesh on both sides
+        # (Gmsh's periodic constraint, a cyclic pair). Non-conformal: the two
+        # sides meshed apart and coupled at export.
+        # A refused form's ``note`` is the few words its greyed value
+        # carries in the picker; ``reason`` is the sentence under it.
+        put(FORM_PREFIX + model.FORM_CONFORMAL, route, target, Capability(
+            False, _SNAPPY_CONFORMAL, _SNAPPY_CONFORMAL_REMEDY,
+            note='not made by snappyHexMesh') if snappy else _YES)
+        if su2:
+            put(FORM_PREFIX + model.FORM_NON_CONFORMAL, route, target,
+                Capability(False, _SU2_NON_CONFORMAL,
+                           _SU2_NON_CONFORMAL_REMEDY,
+                           note='not written for SU2'))
+        else:
+            put(FORM_PREFIX + model.FORM_NON_CONFORMAL, route, target,
+                Capability(True, note=(
+                    'coupled by createNonConformalCouples when the case is '
+                    'exported' if target == TARGET_OPENFOAM else
+                    'two boundary groups, not coupled')))
         affine_ok = route == ROUTE_GMSH and target == TARGET_NATIVE
         put(PERIODIC_PREFIX + 'affine', route, target, _YES if affine_ok else
             Capability(False, _AFFINE.format(
@@ -220,6 +279,244 @@ def capability(subject: str, route: str, target: str) -> Capability:
                                  f'{ROUTE_NAMES.get(route, route)} route '
                                  'knows', 'Choose another role or type.')
     return found
+
+
+#: DP-6678. What the local API answers a form it will not store.
+FORM_UNSUPPORTED = 'pair_form_unsupported'
+FORM_LABELS = {model.FORM_CONFORMAL: 'Conformal',
+               model.FORM_NON_CONFORMAL: 'Non-conformal'}
+
+
+def form_capability(form: str, route: str, target: str,
+                    kind: str = model.PERIODIC) -> Capability:
+    """Can a pair of *kind* be built in *form* on *route* for *target*?
+
+    A kind with a rule of its own is listed as ``pairForm:<kind>:<form>``;
+    every other kind reads the general ``pairForm:<form>`` entry, so a new
+    kind of pair needs no entry until it differs.
+    """
+    route, target = normalise_route(route), normalise_target(target)
+    own = CAPABILITIES.get((f'{FORM_PREFIX}{kind}:{form}', route, target))
+    if own is not None:
+        return ROUTE_REFUSALS.get((route, target)) or own
+    return capability(FORM_PREFIX + str(form), route, target)
+
+
+def form_choices(route: str, target: str,
+                 kind: str = model.PERIODIC) -> list[dict]:
+    """The two forms of a pair, as *route* and *target* offer them.
+
+    One row per form, conformal first: ``value``, ``label``, ``supported``,
+    ``reason`` (one sentence, for a form that is not offered), ``short``
+    (the few words its greyed value carries), ``remedy`` and ``default``
+    (the form the method makes when the pair states none). With
+    no meshing method chosen both are offered: the pair is judged when one
+    is.
+    """
+    route = normalise_route(route)
+    rows = []
+    for form in model.PAIR_FORMS:
+        entry = (form_capability(form, route, target, kind)
+                 if route in ROUTES else _YES)
+        reason = entry.reason.rstrip('. ')
+        rows.append({
+            'value': form, 'label': FORM_LABELS[form],
+            'supported': bool(entry.supported),
+            'reason': (reason + '.' if reason and not entry.supported
+                       else ''),
+            'short': '' if entry.supported else entry.note,
+            'remedy': '' if entry.supported else entry.remedy,
+            'default': form == model.default_form(kind, route)})
+    return rows
+
+
+def form_refusal(form, route: str, target: str,
+                 kind: str = model.PERIODIC) -> dict | None:
+    """Why *form* cannot be stored for a pair on *route* and *target*.
+
+    ``None`` when it can (and for no form, which is the method's own). The
+    dictionary is the refusal's details: ``error`` = ``pair_form_unsupported``,
+    the form, route and target, and the reason and remedy sentences.
+    """
+    form = model.stated_form(form)
+    route = normalise_route(route)
+    if not form or route not in ROUTES:
+        return None
+    entry = form_capability(form, route, target, kind)
+    if entry.supported:
+        return None
+    reason = entry.reason.rstrip('. ')
+    return {'error': FORM_UNSUPPORTED, 'form': form, 'kind': kind,
+            'route': route, 'target': normalise_target(target),
+            'reason': reason + '.', 'remedy': entry.remedy}
+
+
+# --------------------------------------------------------------------------- #
+# Plan 54 R3: the forms of a region interface, per mesher (plan section 4.3)
+# --------------------------------------------------------------------------- #
+
+#: What the authoring layer and the local API answer an interface form the
+#: case's mesher and target cannot build (``surface_edit_refused`` with this
+#: code).
+INTERFACE_FORM_UNSUPPORTED = 'interface_form_unsupported'
+
+#: The four forms: conformal or non-conformal, on one surface that is both
+#: sides ("This surface (both sides)") or between two surfaces.
+CONFORMAL_SHARED_FORM = 'conformalShared'
+CONFORMAL_SEPARATE_FORM = 'conformalSeparate'
+NON_CONFORMAL_SHARED_FORM = 'nonConformalShared'
+NON_CONFORMAL_SEPARATE_FORM = 'nonConformalSeparate'
+INTERFACE_FORMS = (CONFORMAL_SHARED_FORM, CONFORMAL_SEPARATE_FORM,
+                   NON_CONFORMAL_SHARED_FORM, NON_CONFORMAL_SEPARATE_FORM)
+INTERFACE_FORM_LABELS = {
+    CONFORMAL_SHARED_FORM: 'Conformal, one shared surface',
+    CONFORMAL_SEPARATE_FORM: 'Conformal, two surfaces',
+    NON_CONFORMAL_SHARED_FORM: 'Non-conformal, one surface around a cell zone',
+    NON_CONFORMAL_SEPARATE_FORM: 'Non-conformal, two surfaces',
+}
+_FORM_PARTS = {
+    CONFORMAL_SHARED_FORM: (model.CONFORMAL, True),
+    CONFORMAL_SEPARATE_FORM: (model.CONFORMAL, False),
+    NON_CONFORMAL_SHARED_FORM: (model.NON_CONFORMAL, True),
+    NON_CONFORMAL_SEPARATE_FORM: (model.NON_CONFORMAL, False),
+}
+#: When a form that is refused in general is still built, and what a form
+#: that is offered needs of the case.
+_FORM_UNLESS = {
+    CONFORMAL_SEPARATE_FORM: (
+        'Built when the two surfaces lie on the same faces, as the pair of '
+        'a FoamCAD model does, or when one side is a cell zone.'),
+}
+_FORM_NEEDS = {
+    NON_CONFORMAL_SHARED_FORM: (
+        'One side must be a cell zone: its cells are split from the region '
+        'around them when the case is exported.'),
+}
+
+
+def interface_form(role, shared) -> str:
+    """The form of an interface of *role* on one surface (*shared*) or two;
+    ``''`` for a role that is not a region interface."""
+    for form, parts in _FORM_PARTS.items():
+        if parts == (model._text(role), bool(shared)):
+            return form
+    return ''
+
+
+def _form_subject(form: str) -> str:
+    role, shared = _FORM_PARTS[form]
+    if role == model.CONFORMAL and not shared:
+        return CONFORMAL_SEPARATE
+    return role
+
+
+def _short(route: str, target: str) -> str:
+    """The few words a greyed value carries."""
+    if target == TARGET_SU2:
+        return 'not written for SU2'
+    return f'not built by {ROUTE_NAMES.get(route, route)}'
+
+
+def interface_form_capability(form: str, route: str,
+                              target: str) -> Capability:
+    """The table's verdict on an interface *form* (:data:`INTERFACE_FORMS`)."""
+    return capability(_form_subject(form), route, target)
+
+
+def interface_form_choices(route: str, target: str) -> list[dict]:
+    """The four interface forms, as *route* and *target* build them.
+
+    One row per form, in the order of plan section 4.3: ``value``,
+    ``label``, ``role`` and ``partner`` (``shared`` or ``surface``: how the
+    surface tab says it), ``supported``, ``reason`` (one sentence, for a
+    form that is not built), ``short`` (the few words its greyed value
+    carries), ``remedy``, ``unless`` (when a refused form is built all the
+    same), ``needs`` (what an offered form needs of the case) and
+    ``condition`` (a condition judged when the mesh is made, e.g.
+    ``solid_import``). With no mesher chosen every form is offered: the
+    surface is judged when one is.
+    """
+    route = normalise_route(route)
+    target = normalise_target(target, route)
+    rows = []
+    for form in INTERFACE_FORMS:
+        role, shared = _FORM_PARTS[form]
+        entry = (interface_form_capability(form, route, target)
+                 if route in ROUTES else _YES)
+        reason = entry.reason.rstrip('. ')
+        refused = not entry.supported
+        rows.append({
+            'value': form, 'label': INTERFACE_FORM_LABELS[form],
+            'role': role, 'partner': 'shared' if shared else 'surface',
+            'supported': bool(entry.supported),
+            'reason': reason + '.' if reason and refused else '',
+            'short': _short(route, target) if refused else '',
+            'remedy': entry.remedy if refused else '',
+            'unless': _FORM_UNLESS.get(form, '') if refused else '',
+            'needs': '' if refused else _FORM_NEEDS.get(form, ''),
+            'condition': '' if refused else entry.condition})
+    return rows
+
+
+def interface_role_refusal(role, route: str, target: str) -> dict | None:
+    """Why no form of the interface *role* is built on *route* for *target*
+    (the role itself is greyed), or ``None``."""
+    route = normalise_route(route)
+    if route not in ROUTES or model._text(role) not in model.INTERFACE_ROLES:
+        return None
+    target = normalise_target(target, route)
+    forms = [form for form, parts in _FORM_PARTS.items()
+             if parts[0] == model._text(role)]
+    entries = [interface_form_capability(form, route, target)
+               for form in forms]
+    if any(entry.supported for entry in entries):
+        return None
+    entry = entries[0]
+    return {'reason': entry.reason.rstrip('. ') + '.',
+            'short': _short(route, target), 'remedy': entry.remedy}
+
+
+def interface_form_refusal(document, key, route=None,
+                           target=None) -> dict | None:
+    """Why the interface surface *key* of *document* cannot be built in the
+    form it has, or ``None`` when it can.
+
+    Plan 54 R3. Judged by :func:`validate`, the judge of the run and the
+    export, so a form is refused where it is made for the reason Generate
+    would refuse it, and for no other. The dictionary is the refusal's
+    details: ``code`` (:data:`INTERFACE_FORM_UNSUPPORTED`), ``form``,
+    ``role``, ``route``, ``target``, ``surface``, ``reason`` and ``remedy``.
+    """
+    document = document if isinstance(document, dict) else {}
+    configured = route_target_of(document)
+    route = normalise_route(route if route is not None else configured[0])
+    if route not in ROUTES:
+        return None
+    target = normalise_target(target if target is not None
+                              else configured[1], route)
+    rows = document.get('geometry')
+    row = rows.get(str(key)) if isinstance(rows, dict) else None
+    if not isinstance(row, dict):
+        try:
+            row = rows.get(int(key)) if isinstance(rows, dict) else None
+        except (TypeError, ValueError):
+            row = None
+    role = model._text((row or {}).get('surfaceRole'))
+    if role not in model.INTERFACE_ROLES:
+        return None
+    for issue in validate(document, route, target, stage='edit',
+                          keys=[str(key)]):
+        if issue.code != UNSUPPORTED or issue.kind != 'surface':
+            continue
+        shared = any(model._flag(relation.get('sharedSurface'))
+                     for _key, relation in model.relations_of(document, key)
+                     if model._text(relation.get('kind')) == role)
+        return {'code': INTERFACE_FORM_UNSUPPORTED,
+                'form': interface_form(role, shared), 'role': role,
+                'route': route, 'target': target, 'surface': issue.subject,
+                'reason': issue.reason.rstrip('. ') + '.',
+                'remedy': issue.remedy}
+    return None
 
 
 def capability_table() -> list[dict]:
@@ -448,6 +745,41 @@ def validate(document, route, target, *, stage: str = 'edit',
     if not isinstance(relations, dict):
         relations = {}
     shown_relations = set()
+    zone_relations: list = []
+
+    def of_a_cell_zone(relation_key) -> bool:
+        # DP-6678. The interface of a cell-zone body inside a region (a
+        # porous or a rotating body) is two surfaces by nature, and every
+        # route builds it: the zone's side becomes the face zone around
+        # the cell zone and the region's side is left out.
+        if not zone_relations:
+            from foammesh.core.geometry.zone_bodies import zone_interfaces
+            try:
+                found = {str(item.relation_key): item
+                         for item in zone_interfaces(document)}
+            except Exception:  # noqa: BLE001 - judged as a plain interface
+                found = {}
+            zone_relations.append(found)
+        return str(relation_key) in zone_relations[0]
+
+    def su2_cell_zones(subject, mine) -> bool:
+        # DP-6678. SU2 has no cell zone inside a zone: the interface of a
+        # cell-zone body is said as that, not as a region interface whose
+        # two volumes would merge.
+        if target != TARGET_SU2:
+            return False
+        zoned = [zone_relations[0][str(relation_key)]
+                 for relation_key, _relation in mine
+                 if of_a_cell_zone(relation_key)]
+        if not zoned:
+            return False
+        from foammesh.core.geometry.zone_bodies import ROTATING, su2_refusal
+        reason, remedy = su2_refusal(
+            list(dict.fromkeys(item.zone_name for item in zoned)),
+            rotating=any(item.purpose == ROTATING for item in zoned))
+        add(subject, reason, remedy, UNSUPPORTED)
+        return True
+
     for key, row in model._sorted_items(geometry_rows):
         key = str(key)
         if not model._is_surface(row) or not _in_scope(row, scope):
@@ -478,12 +810,25 @@ def validate(document, route, target, *, stage: str = 'edit',
             patch_type = model._text(row.get('meshPatchType'))
             if patch_type:
                 judge(TYPE_PREFIX + patch_type, name, 'surface')
+        elif role in model.INTERFACE_ROLES and su2_cell_zones(name, mine):
+            pass
         elif role in (model.INTERNAL, model.BAFFLE, model.NON_CONFORMAL):
             judge(role, name, 'surface')
+        elif role == model.JUMP:
+            judge(role, name, 'surface')
+            # DP-6678 (R19). The form its pair is exported in, on this
+            # target; a refused role is said once, not twice.
+            if capability(role, route, target).supported:
+                judge(f'{FORM_PREFIX}{role}:{model.jump_form(row)}', name,
+                      'surface')
         elif role == model.CONFORMAL:
             separate = any(
                 model._text(relation.get('kind')) == model.CONFORMAL
                 and not model._flag(relation.get('sharedSurface'))
+                and not of_a_cell_zone(_relation_key)
+                # DP-6718: a FoamCAD pair's two sides lie on the same faces;
+                # DP-6810: read from its coincidence marker, not its origin.
+                and not model.coincident_sides(relation)
                 for _relation_key, relation in mine)
             judge(CONFORMAL_SEPARATE if separate else model.CONFORMAL, name,
                   'surface')
@@ -516,6 +861,10 @@ def validate(document, route, target, *, stage: str = 'edit',
             continue
         transform = model._text(relation.get('transform'))
         judge(PERIODIC_PREFIX + transform, label, what)
+        # DP-6678. The form the pair is set to, on this method and target.
+        form = model.relation_form(relation, route)
+        if form and route in ROUTES:
+            judge(FORM_PREFIX + form, label, what)
         verification = model._text(relation.get('verification')) or \
             'unverified'
         if verification == 'failed':
@@ -853,12 +1202,21 @@ def intent_digest(document, *, assessed: bool = False) -> str:
     intent and the geometry, and are checked again by every gate.
     """
     document = document if assessed else assessed_document(document)
+    su2 = route_target_of(document)[1] == TARGET_SU2
     surfaces = []
     for key, row in model._sorted_items(document.get('geometry')):
         if not model._is_surface(row):
             continue
+        role = model._text(row.get('surfaceRole'))
+        # DP-6678 (R19). A jump surface is meshed exactly as an internal
+        # face, and its kind and form are read when the case is exported:
+        # changing an internal face into a jump surface (or back) leaves
+        # the mesh what the project asks for. DP-6710: not on an SU2
+        # target, whose run cracks a jump surface into its two markers.
+        if role == model.JUMP and not su2:
+            role = model.INTERNAL
         surfaces.append([str(key), model._text(row.get('patchUuid')),
-                         model._text(row.get('surfaceRole')),
+                         role,
                          model._text(row.get('boundaryCategory')),
                          model._text(row.get('meshPatchType'))])
     relations = []
@@ -876,6 +1234,14 @@ def intent_digest(document, *, assessed: bool = False) -> str:
         for field in DIGEST_NUMBERS:
             row[field] = repr(model._number(
                 relation.get(field), model._NUMBER_DEFAULTS.get(field, 0.0)))
+        # DP-6678. A pair set to the form its method does not make by itself
+        # is a different mesh; one left at the method's own form digests as
+        # it always did.
+        built = model.route_of(document)
+        form = model.relation_form(relation, built)
+        if (row['kind'] == model.PERIODIC and form
+                and form != model.method_form(built)):
+            row['couplingForm'] = form
         relations.append(row)
     affine = [[source, model._text(pair.get('masterScopeToken')),
                model._text(pair.get('slaveScopeToken'))]
@@ -1066,6 +1432,9 @@ def stage_report(document, route, target, *, case_path=None,
 
 __all__ = (
     'AXISYMMETRIC', 'CAPABILITIES', 'Capability', 'IntentIssue',
+    'INTERFACE_FORMS', 'INTERFACE_FORM_UNSUPPORTED', 'interface_form',
+    'interface_form_choices', 'interface_form_refusal',
+    'interface_role_refusal',
     'ROUTES', 'ROUTE_GMSH', 'ROUTE_SNAPPY', 'SOLID_IMPORT', 'TARGETS',
     'TARGET_NATIVE', 'TARGET_OPENFOAM', 'TARGET_SU2', 'TWO_D',
     'ISSUE_CODES', 'NOT_BUILDABLE',

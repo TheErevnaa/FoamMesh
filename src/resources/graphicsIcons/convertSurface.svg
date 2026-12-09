@@ -1,0 +1,10 @@
+<svg id="icons"
+     viewBox="0 0 512 512"
+     xmlns="http://www.w3.org/2000/svg">
+	<path id="surface"
+	      style="fill:#000000;fill-opacity:0.8;stroke:#ffffff;stroke-width:16;stroke-linejoin:round"
+	      d="M 32,448 L 256,64 L 480,448 Z"/>
+	<path id="facets"
+	      style="fill:none;stroke:#ffffff;stroke-width:24;stroke-linecap:round;stroke-linejoin:round"
+	      d="M 144,256 L 368,256 L 256,448 Z M 144,256 L 32,448 M 368,256 L 480,448"/>
+</svg>

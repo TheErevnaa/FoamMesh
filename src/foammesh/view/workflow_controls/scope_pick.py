@@ -192,6 +192,7 @@ def addScopePickers(panel) -> None:
     for key in tuple(panel._editors):
         if not (panel._is_scope_field(key) or key in panel._choices):
             continue
-        if key in panel._annotations:
-            continue
+        if key in panel._annotations or key in getattr(
+                panel, 'PLAIN_CHOICE_FIELDS', ()):
+            continue                   # DP-6678: a list of plain values
         panel._annotations[key] = ScopePickRow(panel, key, panel.editorHost())

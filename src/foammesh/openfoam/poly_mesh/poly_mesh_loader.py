@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import threading
 import numpy as np
 from vtkmodules.vtkIOParallel import vtkPOpenFOAMReader
 from vtkmodules.vtkFiltersCore import vtkFeatureEdges
@@ -216,6 +217,10 @@ class PolyMeshLoader(QObject):
         self._reader.SkipZeroTimeOff()
 
         self._progress_range = [0, 100]
+        # DP-6691. The thread this loader belongs to (its Qt thread), and the
+        # last percent a read on the VTK thread reached.
+        self._ownerThread = threading.get_ident()
+        self._offThreadPercent = None
 
         self._reader.AddObserver(vtkCommand.ProgressEvent, self._readerProgressed)
         disposal.track(self, 'PolyMeshLoader')
@@ -315,9 +320,19 @@ class PolyMeshLoader(QObject):
         # This should  be protected by modal dialog to prohibit users from interacting with rendering window
         # Only one VTK can be allowed to keep integrity
         await vtk_run_in_thread(self._reader.Update)
+        self._emitOffThreadProgress()
         self._progress_range = [50, 100]
-        return await vtk_run_in_thread(
-            self._getVtkMesh, self._buildPatchArrayStatus())
+        try:
+            return await vtk_run_in_thread(
+                self._getVtkMesh, self._buildPatchArrayStatus())
+        finally:
+            self._emitOffThreadProgress()
+
+    def _emitOffThreadProgress(self) -> None:
+        """DP-6691. Say, on this thread, how far the VTK thread got."""
+        percent, self._offThreadPercent = self._offThreadPercent, None
+        if percent is not None:
+            self._emitProgress(percent)
 
     def readNow(self, time, *, boundaryOnly=False):
         """The same scene as :meth:`loadMesh`, read on the calling thread.
@@ -520,4 +535,22 @@ class PolyMeshLoader(QObject):
     def _readerProgressed(self, caller: vtkPOpenFOAMReader, ev):
         percent = int(self._progress_range[0] + (float(caller.GetProgress())
                       * (self._progress_range[1] - self._progress_range[0])))
+        if threading.get_ident() == self._ownerThread:
+            self._emitProgress(percent)
+            return
+        # DP-6691. On the VTK thread, inside the reader's ``Update()``,
+        # nothing may give up the GIL: a Qt emit there crashed the process
+        # now and then with an access violation in ``Update()`` (MEASURED:
+        # 3 of 3 loops of 40 reads), and so did handing the percent to the
+        # event loop with ``call_soon_threadsafe`` (its socket write lets the
+        # GIL go; 5 of 5 loops, in the first round). With no observer, an
+        # observer that only computes, or the read on one thread: 0 of 12.
+        # The percent is kept; ``loadMesh`` emits it on this loader's thread
+        # (the window's thread cannot run during ``Update()`` anyway: this
+        # VTK holds the GIL throughout, DP-6690).
+        self._offThreadPercent = percent
+
+    def _emitProgress(self, percent: int) -> None:
+        if self._reader is None:
+            return
         self.progress.emit(self.tr('Loading mesh… {0}%').format(percent))

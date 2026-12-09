@@ -431,9 +431,25 @@ _INPUT_EVENTS = frozenset({
 _FOCUS_KEY = '_foammeshLockedFocusPolicy'
 
 
+def _is_a(widget: QWidget, types) -> bool:
+    """``isinstance`` that also reads the C++ type.
+
+    DP-6639. A widget's ``ChildAdded`` is sent from inside its constructor,
+    before PySide has bound its Python wrapper, so PySide makes a plain
+    ``QWidget`` wrapper for it there and hands that same wrapper back in the
+    later ``ChildPolished`` and to the event filter. ``isinstance`` on it says
+    a ``QLineEdit`` added to a locked page is not an editor, and it never got
+    the read-only look. The meta-object knows the real class.
+    """
+    if isinstance(widget, types):
+        return True
+    return any(widget.inherits(kind.staticMetaObject.className())
+               for kind in types)
+
+
 def is_editor(widget: QWidget) -> bool:
     """Whether *widget* holds a value the read-only look dashes."""
-    if isinstance(widget, _EDITOR_TYPES):
+    if _is_a(widget, _EDITOR_TYPES):
         return True
     return widget.property('foammeshRole') == 'segmentGroup'
 
@@ -441,10 +457,10 @@ def is_editor(widget: QWidget) -> bool:
 def _changes_value_on_wheel(widget: QWidget, stop: QWidget) -> bool:
     node = widget
     while node is not None and node is not stop:
-        if isinstance(node, (QAbstractSpinBox, QComboBox, QTabBar)):
+        if _is_a(node, (QAbstractSpinBox, QComboBox, QTabBar)):
             return True
-        if isinstance(node, QAbstractSlider) and not isinstance(
-                node, QScrollBar):
+        if _is_a(node, (QAbstractSlider,)) and not _is_a(
+                node, (QScrollBar,)):
             return True
         node = node.parentWidget()
     return False
@@ -476,6 +492,7 @@ class ReadOnlyGuard(QObject):
         self._wheel_target = wheel_target or (lambda: None)
         self._locked = False
         self._held: list = []
+        self._rescan_queued = False
 
     def isLocked(self) -> bool:
         return self._locked
@@ -536,10 +553,10 @@ class ReadOnlyGuard(QObject):
                 widget.setProperty(READ_ONLY_PROPERTY, None)
                 repolish(widget)
 
-    def _late(self, child) -> None:
-        if self._locked and _alive(child) and _alive(self._root) and (
-                child is self._root or self._root.isAncestorOf(child)):
-            self._take_in(child)
+    def _late(self) -> None:
+        self._rescan_queued = False
+        if self._locked and _alive(self._root):
+            self._take_in(self._root)
 
     def _hand_focus_on(self) -> None:
         target = self._focus_target()
@@ -556,16 +573,23 @@ class ReadOnlyGuard(QObject):
         if not self._locked:
             return False
         kind = event.type()
-        if kind in (QEvent.Type.ChildAdded, QEvent.Type.ChildPolished):
+        if kind == QEvent.Type.ChildPolished:
             child = event.child()
             if isinstance(child, QWidget):
-                if kind == QEvent.Type.ChildPolished:
-                    self._take_in(child)
-                else:
-                    # A child announces itself from inside its constructor,
-                    # before its own type is complete: take it in once the
-                    # constructor has returned.
-                    QTimer.singleShot(0, lambda c=child: self._late(c))
+                self._take_in(child)
+            return False
+        if kind == QEvent.Type.ChildAdded:
+            # A child announces itself from inside its constructor, before
+            # its own type is complete: take it in once the constructor has
+            # returned. DP-6639: ``event.child()`` is not read here. Read
+            # this early it makes PySide bind a second, plain ``QWidget``
+            # wrapper to the half-built child; that wrapper was then held
+            # in place of the real one (no read-only look on a late editor)
+            # and deleting the page left it pointing at freed memory (an
+            # access violation). The tree is walked again instead.
+            if not self._rescan_queued:
+                self._rescan_queued = True
+                QTimer.singleShot(0, self, self._late)
             return False
         if kind == QEvent.Type.FocusIn:
             self._hand_focus_on()

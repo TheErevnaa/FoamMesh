@@ -47,6 +47,29 @@ def rename_retrying(source, target, *, seconds=None, sleep=time.sleep,
             delay = min(delay * 2, 0.5)
 
 
+def replace_retrying(source, target, *, seconds=None, sleep=time.sleep,
+                     clock=time.monotonic):
+    """``os.replace(source, target)``, retried briefly on a sharing refusal.
+
+    DP-6721. On Windows a reader that has *target* open (the window reading
+    a Gmsh run's manifest while the run rewrites it) makes the replace fail
+    with ``[WinError 5]``; the reader lets go within milliseconds. Same rule
+    as :func:`rename_retrying`: only ``PermissionError`` is retried, and one
+    that outlasts ``seconds`` is raised as it came.
+    """
+    limit = RENAME_RETRY_SECONDS if seconds is None else seconds
+    began = clock()
+    delay = RENAME_RETRY_FIRST_DELAY
+    while True:
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            if clock() - began + delay > limit:
+                raise
+            sleep(delay)
+            delay = min(delay * 2, 0.5)
+
+
 #: The prefix of a folder renamed out of the way and deleted afterwards.
 DEFERRED_DELETE_PREFIX = 'delete_me_'
 #: Plan 50 CX1 (DP-6202). How often the delete of a renamed folder is tried,

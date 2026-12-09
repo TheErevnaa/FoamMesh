@@ -1872,7 +1872,8 @@ def publish(msh_path: str | Path, destination: str | Path, *,
     """
     from .role_publication import (
         RolePublicationError, apply_role_metadata, internal_face_keys,
-        internal_face_zones, non_conformal_couplings, role_publication, write_face_zones)
+        internal_face_zones, non_conformal_couplings, periodic_couplings,
+        role_publication, write_face_zones)
 
     # Plan 49 SR5. The surface roles' types win over the prepared category,
     # and an authored empty/wedge is declared (and so held to its contract).
@@ -1922,6 +1923,8 @@ def publish(msh_path: str | Path, destination: str | Path, *,
                  if roles.internal else [])
         couplings = non_conformal_couplings(
             mesh, roles.non_conformal, topology)
+        # DP-6678. Periodic pairs meshed non-conformal, coupled at export.
+        couplings = couplings + periodic_couplings(mesh, roles.periodic)
     except RolePublicationError as error:
         raise PublishError(str(error)) from error
     try:

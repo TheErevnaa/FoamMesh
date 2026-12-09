@@ -721,7 +721,11 @@ class ExportForm(QWidget):
         """
         # UXA7 (#57). "Three dimensional" told nobody anything on a 3D case;
         # the row exists for a case that is a 2D or axisymmetric section.
+        # R16. A FoamMesh file of a case meshed for SU2 holds the SU2 mesh
+        # the run wrote: nothing to extrude, as for the SU2 file itself.
+        from foammesh.core.import_export.service import FOAMMESH_SU2_NOTE
         offered = (entry.get('entry_id') in EXTRUDABLE
+                   and entry.get('notes') != FOAMMESH_SU2_NOTE
                    and self._section)
         self._dimension.setVisible(offered)
         self._dimensionLabel.setVisible(offered)
@@ -864,8 +868,13 @@ class ExportForm(QWidget):
             if not is_scratch_case(case):
                 # A scratch case lives in a folder the application throws
                 # away; an export put there would go with it.
-                if location is not None and location.text() != str(case):
-                    location.setText(str(case))
+                # Plan 54 Addendum A (A4). A version file's case lives in a
+                # working folder removed at Close, so its exports are
+                # offered in <project>/FoamMesh/exports/<model>-vN/.
+                from foammesh.core.case import project as projects
+                offered = projects.exports_folder(case) or case
+                if location is not None and location.text() != str(offered):
+                    location.setText(str(offered))
             name = self._unusedName(
                 Path(location.text()) if location is not None else case,
                 self._offeredStem(stem))

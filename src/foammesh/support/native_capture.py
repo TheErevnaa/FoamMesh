@@ -90,14 +90,26 @@ def _set_std_handles(fd: int) -> None:
         pass
 
 
-def _redirect_legacy_crt(fd: int) -> None:
+def _redirect_legacy_crt(fd: int, shared=None) -> None:
     """Give ``msvcrt.dll``'s own fds 1/2 the file too.
 
     ``msvcrt.dll`` (the pre-UCRT runtime some third-party DLLs still link) has
     its own descriptor table, initialised from the standard handles when it
     loaded -- usually before this ran -- so ``dup2`` on Python's runtime never
-    reaches it. Its ``_open_osfhandle``/``_dup2`` do. Other runtimes (a static
-    CRT inside a DLL) remain the documented gap.
+    reaches it. Other runtimes (a static CRT inside a DLL) remain the
+    documented gap.
+
+    DP-6661. Both runtimes take the *same* OS handle from ``GetStdHandle``
+    without duplicating it, so by the time this runs ``os.dup2`` has already
+    closed the handle ``msvcrt``'s fd 1/2 still names (``shared``: the handles
+    Python's fds 1/2 held before). Handing that stale fd to ``msvcrt._dup2``
+    closed whatever owned the value by then -- measured: the duplicate of the
+    file made one line earlier, so ``_dup2`` failed, fd 2 was left closed and
+    nothing ``msvcrt`` wrote reached the log. Windows hands a freed handle
+    value out again, so the stale value is filled with a duplicate of the file
+    instead, which ``msvcrt``'s fd keeps for the life of the process. Nothing
+    is closed that this did not make, and a value someone else owns again is
+    left alone.
     """
     if sys.platform != 'win32':
         return
@@ -111,21 +123,75 @@ def _redirect_legacy_crt(fd: int) -> None:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_int,
             ctypes.c_uint32)
+        kernel32.GetHandleInformation.argtypes = (
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
         legacy = ctypes.CDLL('msvcrt')
+        legacy._get_osfhandle.argtypes = (ctypes.c_int,)
+        legacy._get_osfhandle.restype = ctypes.c_ssize_t
         legacy._open_osfhandle.argtypes = (ctypes.c_void_p, ctypes.c_int)
         process = kernel32.GetCurrentProcess()
-        for target in (1, 2):
-            duplicate = ctypes.c_void_p()
+        source = msvcrt.get_osfhandle(fd)
+        shared = dict(shared or {})
+
+        def duplicate():
+            made = ctypes.c_void_p()
             if not kernel32.DuplicateHandle(
-                    process, msvcrt.get_osfhandle(fd), process,
-                    ctypes.byref(duplicate), 0, False, 2):  # SAME_ACCESS
+                    process, source, process, ctypes.byref(made), 0, False,
+                    2):  # DUPLICATE_SAME_ACCESS
+                return None
+            return made.value
+
+        def alive(handle) -> bool:
+            flags = ctypes.c_uint32()
+            return bool(kernel32.GetHandleInformation(
+                ctypes.c_void_p(handle), ctypes.byref(flags)))
+
+        for target in (1, 2):
+            held = legacy._get_osfhandle(target)
+            if held in (-1, -2):
+                # No stream there (a console=False build): nothing to close.
+                made = duplicate()
+                if made is None:
+                    continue
+                legacy_fd = legacy._open_osfhandle(made, 0)
+                if legacy_fd < 0:
+                    kernel32.CloseHandle(made)
+                elif legacy_fd != target:
+                    legacy._dup2(legacy_fd, target)
+                    legacy._close(legacy_fd)
                 continue
-            legacy_fd = legacy._open_osfhandle(duplicate, 0)
-            if legacy_fd >= 0 and legacy_fd != target:
-                legacy._dup2(legacy_fd, target)
-                legacy._close(legacy_fd)
+            if held != shared.get(target) or alive(held):
+                # Not the handle Python's runtime closed, or a value that is
+                # owned again (Python's own fd 2, say): not ours to close.
+                continue
+            spare = []
+            for _attempt in range(64):
+                made = duplicate()
+                if made is None or made == held:
+                    break
+                spare.append(made)
+            for made in spare:
+                kernel32.CloseHandle(made)
     except Exception:                                      # noqa: BLE001
         pass
+
+
+def _std_handles_before() -> dict:
+    """``{1: handle, 2: handle}`` Python's runtime holds before the redirect."""
+    if sys.platform != 'win32':
+        return {}
+    try:
+        import msvcrt
+    except ImportError:                                  # pragma: no cover
+        return {}
+    handles = {}
+    for target in (1, 2):
+        try:
+            handles[target] = msvcrt.get_osfhandle(target)
+        except OSError:
+            pass
+    return handles
 
 
 def install(log_dir: Path | None = None) -> None:
@@ -147,13 +213,14 @@ def install(log_dir: Path | None = None) -> None:
     except OSError:
         return
     os.write(fd, f'--- native output of pid={os.getpid()} ---\n'.encode())
+    shared = _std_handles_before()
     for target in (1, 2):
         try:
             os.dup2(fd, target)
         except OSError:
             pass
     _set_std_handles(fd)
-    _redirect_legacy_crt(fd)
+    _redirect_legacy_crt(fd, shared)
     _state['path'] = path
     _state['fd'] = fd
     for name, target in (('stdout', 1), ('stderr', 2)):

@@ -37,6 +37,11 @@ def _subprocess_role(arguments):
                       '(foammesh.workers.mesh_worker)', file=sys.stderr)
             return 2
         return _run_role(lambda: mesh_worker.main(arguments[1:]), 2)
+    if arguments[0] == '--filter-process':
+        # DP-6690: the viewport's heavy VTK filters (a volume's cut and band,
+        # the interaction copies), out of the window's GIL.
+        from foammesh.rendering import filter_process
+        return _run_role(lambda: filter_process.serve(arguments[1:]), 1)
     if arguments[0] == '--intersect-worker':
         # DP-6654: the bounded shell-intersection check. A frozen build has no
         # `-m`; started that way it opened a second window instead, which
@@ -210,16 +215,28 @@ def _startup_import(arguments):
         return None, str(error)
 
 
-def _hand_to_running_window(path) -> bool:
-    """Give the FoamCAD model to a FoamMesh window that is already running.
+def _startup_foammesh_file(arguments):
+    """DP-6970. The ``.foammesh`` a double-click started FoamMesh with, or None."""
+    from foammesh.core.case.launch import startup_foammesh_file
+    try:
+        return startup_foammesh_file(arguments)
+    except (OSError, ValueError):
+        return None
 
-    True when one took it: this process then has nothing left to do. False
-    when none is running (or none answered), and this start loads the file
-    in its own window.
+
+def _hand_to_running_window(path, kind='import') -> bool:
+    """Give the file to a FoamMesh window that is already running.
+
+    *kind* is ``import`` (a FoamCAD model, ``--import``) or ``open`` (a
+    ``.foammesh`` double-clicked, DP-6970). True when one took it: this
+    process then has nothing left to do. False when none is running (or none
+    answered), and this start loads the file in its own window.
     """
     try:
         from foammesh.view import single_instance
-        return single_instance.forward(path)
+        if kind == 'import':
+            return single_instance.forward(path)
+        return single_instance.forward(path, kind=kind)
     except Exception:                                       # noqa: BLE001
         logger.warning('The file could not be handed to a running FoamMesh '
                        'window', exc_info=True)
@@ -227,7 +244,8 @@ def _hand_to_running_window(path) -> bool:
 
 
 def _take_later_imports(window):
-    """Have *window* load the FoamCAD models later ``--import`` starts send.
+    """Have *window* load the FoamCAD models later ``--import`` starts send,
+    and open the ``.foammesh`` files later double-clicks send (DP-6970).
 
     Returns the server, to be kept for the life of the window, or None when
     another FoamMesh window already takes them or it could not be set up.
@@ -235,7 +253,8 @@ def _take_later_imports(window):
     try:
         from foammesh.view import single_instance
         server = single_instance.ImportServer(
-            lambda path: window.receiveFoamCad(path), parent=window)
+            lambda path: window.receiveFoamCad(path), parent=window,
+            openCallback=lambda path: window.receiveFoamMeshFile(path))
         return server if server.listen() else None
     except Exception:                                       # noqa: BLE001
         logger.warning('This window will not take files from later FoamMesh '
@@ -379,6 +398,14 @@ def main():
     import_path, import_problem = _startup_import(sys.argv[1:])
     if import_path is not None and _hand_to_running_window(import_path):
         return 0
+    # DP-6970. A double-click on a ``.foammesh`` starts ``FoamMesh.exe
+    # "<file>"``. A window that is already running opens it (a project) or
+    # loads its mesh (a hand-off), and this process ends here too.
+    if import_path is None:
+        opened_file = _startup_foammesh_file(sys.argv[1:])
+        if opened_file is not None and _hand_to_running_window(
+                opened_file, kind='open'):
+            return 0
     # Plan 45 start-up: the cyclic collector's start-up threshold, before the
     # heavy imports rather than after the window (MEASURED live 18 October
     # 2026: 407 automatic collections, ~0.06 s, while the window was built).
@@ -450,6 +477,10 @@ def main():
         lambda: lifecycle.record('Qt lastWindowClosed'))
     application.aboutToQuit.connect(
         lambda: lifecycle.record('Qt aboutToQuit'))
+    # DP-6972. A logoff, shutdown or restart ends the process without atexit;
+    # it is recorded as an orderly end, never blocked and never asked about.
+    from foammesh.support import session_end
+    session_end.install(application)
     # Plan 45 splash: on screen and painted before the heavy imports. It is
     # closed once the window is shown, before the crash note, and on any
     # failure from here on.
@@ -461,7 +492,12 @@ def main():
     from foammesh.view.theming import font_population
     font_population.start()
 
+    #: DP-6663. A close asked of the splash during start-up, for the window.
+    quit_asked = [False]
+
     def close_splash():
+        if splash[0] is not None and startup_splash.close_requested(splash[0]):
+            quit_asked[0] = True
         startup_splash.close(splash[0])
         splash[0] = None
 
@@ -538,6 +574,20 @@ def main():
             # Plan 45 splash: the window is shown; the splash goes before
             # anything the start may ask of the user.
             close_splash()
+        if quit_asked[0]:
+            # DP-6663. The program was asked to close while only the splash
+            # was up. The case it was started on finishes opening first (a
+            # half-open case is not closed), then the window takes the close
+            # as if it had been sent to it, questions and all.
+            lifecycle.record('a close asked during start-up is passed to the window')
+            opening = getattr(app.window, '_startupOpening', None)
+            if opening is not None:
+                try:
+                    await opening
+                except Exception:                           # noqa: BLE001
+                    logger.debug('the start-up open failed', exc_info=True)
+            app.window.close()
+            return
         await asyncio.sleep(0)
         # FoamCAD hand-off: this window loads the model it was started with,
         # and the ones later ``--import`` starts send it.

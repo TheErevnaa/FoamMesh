@@ -54,7 +54,6 @@ WARM_MODULES: tuple[str, ...] = (
     'foammesh.core.geometry.interface_contact',
     'foammesh.view.geometry.interface_pair_panel',
     'foammesh.view.meshing_method',
-    'foammesh.view.meshing_method.method_page',
     'foammesh.view.meshing_method.size_page',
     'foammesh.view.workflow_controls.field_group_page',
     'foammesh.view.workflow_controls.warning_text',

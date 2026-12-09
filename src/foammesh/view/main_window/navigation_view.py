@@ -3,7 +3,7 @@
 
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 
 from PySide6.QtCore import (
@@ -446,8 +446,9 @@ class RibbonEntry:
     state: str
     enabled: bool
     current: bool
-    #: The top-level token row (Mesh setup) that heads the engine's steps:
-    #: the ribbon's chapter mark.
+    #: Plan 54 R5. Always False now: Mesh setup, the chapter that headed
+    #: the engine's steps, is no longer a step. Kept for the ribbon's
+    #: drawing code and its callers.
     chapter: bool
     token: str
     step: int | None
@@ -464,6 +465,9 @@ class NavigationView(QObject):
     currentStepReactivated = Signal(int)
     #: A non-Step branch route was chosen; carries its token.
     branchRequested = Signal(str)
+    #: DP-6729. The padlock of a locked step was pressed: (label, token,
+    #: step or -1). The step has been opened; the window asks to unlock it.
+    lockUnlockRequested = Signal(str, str, int)
     #: The outline now needs a different Region A width; carries that width.
     paneWidthChanged = Signal(int)
     #: Plan 40 UXC1. The rail button was pressed; the window owns the state.
@@ -1214,6 +1218,13 @@ class NavigationView(QObject):
             width + _ROW_CHROME_PX,
             max(metrics.height() + _ROW_CHROME_V_PX, CONTROL_HEIGHT)))
 
+    def isBand(self, item) -> bool:
+        """Plan 54 R5. Whether ``item`` is a branch band (the mesher's rows'
+        container), which is not a step of its own."""
+        token = item.data(TOKEN_ROLE) if item is not None else None
+        return bool(token) and getattr(self, '_branchNodes', {}).get(
+            str(token)) is item
+
     def outlineRows(self) -> list:
         """Plan 40 UXD2. Every outline row as ``(text, enabled, index)``.
 
@@ -1227,6 +1238,11 @@ class NavigationView(QObject):
             for row in range(model.rowCount(parent)):
                 index = model.index(row, 0, parent)
                 text = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+                item = self._model.itemFromIndex(index)
+                if item is not None and self.isBand(item):
+                    # Plan 54 R5. The mesher's band is not a step.
+                    walk(index)
+                    continue
                 if text.strip():
                     rows.append((text.strip(),
                                  bool(index.flags()
@@ -1248,7 +1264,8 @@ class NavigationView(QObject):
         current = self._tree.currentIndex()
 
         def walk(parent, depth):
-            parent_index = (parent.index() if depth
+            parent_index = (parent.index()
+                            if parent is not self._model.invisibleRootItem()
                             else self._tree.rootIndex())
             for row in range(parent.rowCount()):
                 item = parent.child(row)
@@ -1258,6 +1275,13 @@ class NavigationView(QObject):
                     hidden.append(row)
                     continue
                 step_data = item.data(Qt.ItemDataRole.UserRole)
+                if (depth == 0 and step_data is None
+                        and item.data(TOKEN_ROLE) and self.isBand(item)):
+                    # Plan 54 W1/R5. Mesh setup is no longer a step: the
+                    # mesher's band is a container, and its rows are steps
+                    # of the line like Geometry and Preparation.
+                    walk(item, 0)
+                    continue
                 label = str(item.data(BASE_LABEL_ROLE) or item.text()).strip()
                 entries.append(RibbonEntry(
                     label=label,
@@ -1265,7 +1289,7 @@ class NavigationView(QObject):
                     enabled=bool(item.isEnabled()),
                     current=bool(current.isValid()
                                  and current == item.index()),
-                    chapter=bool(depth == 0 and item.data(TOKEN_ROLE)),
+                    chapter=False,
                     token=str(item.data(TOKEN_ROLE) or ''),
                     step=None if step_data is None else int(step_data),
                     tooltip=str(item.toolTip() or label),
@@ -1280,102 +1304,6 @@ class NavigationView(QObject):
                             in self._lockedTokens))))
                 walk(item, depth + 1)
         walk(self._model.invisibleRootItem(), 0)
-        if not hidden and not any(entry.chapter for entry in entries):
-            entries = self._staticRibbonEntries(entries)
-        elif not hidden and not self._chapterHasEngineSteps(entries):
-            # Plan 44 F3. A case is open but no mesher is chosen yet: Mesh
-            # setup has no engine rows under it, and the ribbon used to stop
-            # at `3. Mesh setup`. The full step shape stays on the line; the
-            # steps an engine has not published are placeholders.
-            entries = self._placeholderRibbonEntries(entries)
-        return entries
-
-    @staticmethod
-    def _chapterHasEngineSteps(entries) -> bool:
-        """Plan 44 F3. Whether a token row sits under the chapter.
-
-        The engine publishes its steps as token-routed children of Mesh
-        setup; a numbered stage nested into the band is not one of them.
-        """
-        under = False
-        for entry in entries:
-            if entry.chapter:
-                under = True
-                continue
-            if under and entry.depth == 0:
-                under = False
-            if under and entry.token:
-                return True
-        return False
-
-    def _placeholder(self, position: int, label: str, chapter: bool, *,
-                     current: bool = False, tooltip: str = '') -> RibbonEntry:
-        """A step the outline has no row for yet: never activated, ``na``."""
-        return RibbonEntry(
-            label=label, state='', enabled=False, current=current,
-            chapter=chapter, token='', step=None,
-            tooltip=tooltip or label, cells='',
-            depth=1 if 3 <= position <= 7 else 0,
-            index=QPersistentModelIndex(), locked=False)
-
-    def _placeholderRibbonEntries(self, live: list) -> list:
-        """Plan 44 F3. The live rows, then the steps no engine has filled in.
-
-        The rows the outline has keep their live entries (and stay
-        clickable). Every static step after the chapter whose number no live
-        row carries is a placeholder telling the user what opens it. Engines
-        name these steps differently, and there is no engine-neutral set of
-        names in the engine context, so the placeholders carry the names the
-        ribbon shows before a case exists (``STATIC_RIBBON_STEPS``).
-        """
-        numbers = {rail_label(entry.label) for entry in live}
-        chapter_at = next(position for position, (_label, chapter)
-                          in enumerate(self.STATIC_RIBBON_STEPS) if chapter)
-        chapter_label = self.tr(self.STATIC_RIBBON_STEPS[chapter_at][0])
-        entries = list(live)
-        for position, (label, chapter) in enumerate(self.STATIC_RIBBON_STEPS):
-            if position <= chapter_at:
-                continue
-            label = self.tr(label)
-            if rail_label(label) in numbers:
-                continue
-            entries.append(self._placeholder(
-                position, label, chapter,
-                tooltip=self.tr('{0}: pick a mesher in {1} first').format(
-                    label, chapter_label)))
-        return entries
-
-    #: Plan 44 MF4. The eleven steps of the guided workflow, as the ribbon
-    #: shows them before a case exists (and before an engine has filled in the
-    #: steps under Mesh setup): ``(label, chapter)``.
-    STATIC_RIBBON_STEPS = (
-        ('1. Geometry', False), ('2. Preparation', False),
-        ('3. Mesh setup', True), ('4. Edit geometry', False),
-        ('5. Sizing', False), ('6. Structure', False), ('7. Layers', False),
-        ('8. Periodic', False), ('9. Generate', False),
-        ('10. Quality', False), ('11. Export', False))
-
-    def _staticRibbonEntries(self, live: list) -> list:
-        """All eleven steps; step 1 current, the rest cannot be used yet.
-
-        The rows the outline does have (Geometry, Preparation) keep their live
-        entry, so a click on them still opens the page. The rest carry an
-        invalid index, which the ribbon never activates, and are painted
-        ``na``: the band is never empty.
-        """
-        by_number = {rail_label(entry.label): entry for entry in live}
-        have_current = any(entry.current for entry in live)
-        entries = []
-        for position, (label, chapter) in enumerate(self.STATIC_RIBBON_STEPS):
-            number = rail_label(self.tr(label))
-            if number in by_number and not chapter:
-                entry = by_number[number]
-                if position == 0 and not have_current:
-                    entry = replace(entry, current=True)
-                entries.append(entry)
-                continue
-            entries.append(self._placeholder(
-                position, self.tr(label), chapter, current=position == 0))
         return entries
 
     _lockedSteps: frozenset = frozenset()
@@ -1406,6 +1334,35 @@ class NavigationView(QObject):
             return False
         self._treeClicked(item.index())
         return True
+
+    def currentRowLabel(self) -> str:
+        """Plan 54 R0 C1 #34. The label of the row the reader stands on
+        (``3. Sizing``), '' when none is current."""
+        index = self._tree.currentIndex()
+        if not index.isValid():
+            return ''
+        item = self._model.itemFromIndex(index)
+        if item is None:
+            return ''
+        return str(item.data(BASE_LABEL_ROLE) or item.text()).strip()
+
+    def currentRowId(self) -> str:
+        """Plan 54 W5. The id of the row the reader stands on:
+        ``setup.geometry``, ``setup.preparation``, or the task id of a
+        mesher's row (``snappy.base_grid``); '' when none is current."""
+        index = self._tree.currentIndex()
+        if not index.isValid():
+            return ''
+        step_data = index.data(Qt.ItemDataRole.UserRole)
+        if step_data is not None:
+            from .step_questions import SETUP_ROW_IDS
+            try:
+                return SETUP_ROW_IDS.get(Step(int(step_data)), '')
+            except ValueError:
+                return ''
+        token = str(index.data(TOKEN_ROLE) or '')
+        prefix = 'engine_task:'
+        return token[len(prefix):] if token.startswith(prefix) else ''
 
     def currentStep(self):
         return self._currentStep

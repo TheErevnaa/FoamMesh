@@ -38,6 +38,8 @@ from foammesh.view.theming.sheet_form import (LabelWidthWatcher, SheetForm,
                                                elide_combos,
                                                share_label_width)
 from foammesh.view.widgets.folder_header import FolderHeader
+from foammesh.view.workflow_controls.lock_chip import (
+    CONFIRM, LOCKED, LockChip, ReadOnlyGuard, unlock_ask_text)
 from foammesh.view.widgets.segmented_control import SegmentedControl
 from foammesh.view.workflow_controls.field_widgets import LengthDoubleSpinBox
 from foammesh.view.widgets.justification_dialog import JustificationDialog
@@ -309,6 +311,25 @@ class GeometryRepairPage(StepPage):
         self._details = {}
 
         layout = QVBoxLayout(widget)
+        # DP-6736. A locked Preparation greyed the whole page (`setEnabled`
+        # on its widget) and nothing on it unlocked it. The page now stays
+        # readable and read-only, with the lock chip a task page has at its
+        # head: a first press asks, naming what goes, a second unlocks.
+        self._lockChip = LockChip(widget, chip_name='preparationUnlock',
+                                  ask_provider=self._unlockAsk)
+        self._lockChip.setObjectName('preparationLock')
+        self._lockChip.setDescription(LOCKED, self.tr(
+            'Locked: this step is finished, so the prepared geometry stays '
+            'as it was meshed. Unlocking discards the prepared geometry and '
+            'everything meshed from it; later steps keep their values but '
+            'go back to not done.'))
+        self._lockChip.chip.setAccessibleName(self.tr('Unlock to edit'))
+        self._lockChip.unlockConfirmed.connect(self._unlockFromChip)
+        self._lockChip.setVisible(False)
+        layout.addWidget(self._lockChip)
+        self._readOnly = ReadOnlyGuard(
+            widget, exempt=lambda w: w is self._lockChip,
+            focus_target=lambda: self._lockChip.chip)
         # Plan 32 section 4.1. The outline row is `3. Preparation` and the
         # page says the same word at its head. It is everything that has to
         # be true of the geometry before the chosen method can mesh it --
@@ -440,9 +461,37 @@ class GeometryRepairPage(StepPage):
         self._cancelButton.setVisible(False)
         layout.addWidget(self._cancelButton, 0, Qt.AlignmentFlag.AlignLeft)
 
-        # Plan 42 SG11 (D4). The Gmsh import and healing values are not asked
-        # here: Preparation is the same page for both engines, and the values
-        # belong to the Gmsh page that follows the engine choice.
+        # Plan 54 W2 (Q8). The Gmsh import and healing values are asked
+        # here again, on a Gmsh case only: the mesher is known before this
+        # step now, and the Gmsh row they had moved to (Plan 42 SG11) is
+        # merged away. On Gmsh this step asks whether the CAD is fit to mesh
+        # (heal, fuse contacts); snappyHexMesh has no import stage and shows
+        # no such section.
+        #
+        # The panel is built on the first showing rather than here: it is
+        # sixteen editors, and a case meshed with snappyHexMesh never needs
+        # them.
+        self._engineId = ''
+        self._healingPanel = None
+        self._healingBody = QWidget(widget)
+        self._healingBody.setObjectName('gmshHealingBody')
+        self._healingLayout = QVBoxLayout(self._healingBody)
+        self._healingLayout.setContentsMargins(0, 0, 0, 0)
+        self._healingHeader = FolderHeader(
+            self.tr('Import and healing'), widget)
+        self._healingHeader.setObjectName('gmshHealingHeader')
+        self._healingHeader.setAccessibleName(
+            self.tr('Import and healing settings for Gmsh'))
+        self._healingHeader.setToolTip(self.tr(
+            'How Gmsh reads the geometry when it meshes it: the tolerances, '
+            'the sewing, the fixes its CAD importer applies, and how '
+            'touching solids are fused'))
+        self._healingHeader.setChecked(False)
+        layout.addWidget(self._healingHeader)
+        layout.addWidget(self._healingBody)
+        self._healingHeader.setContents(self._healingBody)
+        self._healingHeader.setVisible(False)
+        self._healingBody.setVisible(False)
 
         # DP-534 (audit 0924, S5/S6). The strip, the combo and the button
         # share one row, and each used to be at least as wide as its own
@@ -991,6 +1040,42 @@ class GeometryRepairPage(StepPage):
         engine = engines.pop() if len(engines) == 1 else None
         return sorted(kinds), engine
 
+    def _toldFindings(self, fatal=None):
+        """What the findings say themselves gets the geometry through.
+
+        DP-6678. A finding with a ``remedy`` is not a fault of the surface
+        to repair or wrap: its message says what it is and what to do (a
+        sheet in the same CAD file as its solid, on Gmsh: "import each
+        surface inside a region as a file of its own"). MEASURED: that
+        message was the tooltip of the finding's row and nothing else, and
+        the page said "Repair or wrap it on the tabs to the left".
+
+        The messages, each once, in the table's order. With *fatal* (the
+        kinds the mesher cannot read past): ``None`` unless, geometry by
+        geometry, every finding the mesher cannot read past is such a
+        finding. A hole in one geometry is not excused by the sheet of
+        another.
+        """
+        messages, every = [], True
+        for item in (self._report or {}).get('geometries', ()):
+            diagnostics = item.get('diagnostics', {})
+            told = set()
+            for finding in diagnostics.get('findings', ()):
+                if not (finding.get('count') and finding.get('remedy')
+                        and finding.get('message')):
+                    continue
+                told.add(str(finding.get('kind')))
+                text = str(finding['message'])
+                if text not in messages:
+                    messages.append(text)
+            stopped = (diagnostics.get('readiness') or {}).get(
+                'engine_fatal') or ()
+            if not set(stopped) <= told:
+                every = False
+        if fatal is not None and not (every and messages):
+            return None
+        return messages
+
     def _engineFatalSentence(self, fatal, engine):
         """The one sentence said about a mesher that cannot read this at all.
 
@@ -999,6 +1084,11 @@ class GeometryRepairPage(StepPage):
         true, and the reader who meets one and then the other has to work out
         whether they mean the same.
         """
+        told = self._toldFindings(fatal)
+        if told:
+            # DP-6678. Nothing to repair and nothing to wrap: the findings
+            # say what to do.
+            return ' '.join(told)
         return self.tr(
             'This geometry cannot be meshed by {0} as it is: {1}. No '
             'acknowledgement changes that. Repair or wrap it on the tabs '
@@ -1077,6 +1167,119 @@ class GeometryRepairPage(StepPage):
                 label.setText(display_unit.current())
         except RuntimeError:
             pass  # the widgets went with their page
+
+    # -- DP-6736: the lock, read-only and with its unlock on the page ------- #
+
+    STEP_ID = 'setup.preparation'
+
+    def _disableStep(self):
+        self._readOnly.setLocked(True)
+        if self._lockChip.state() != CONFIRM:
+            self._lockChip.setState(LOCKED)
+        self._lockChip.setVisible(True)
+
+    def _enableStep(self):
+        self._readOnly.setLocked(False)
+        self._lockChip.setState(LOCKED)
+        self._lockChip.setVisible(False)
+        self._widget.setEnabled(True)
+
+    def isReadOnly(self) -> bool:
+        return self._readOnly.isLocked()
+
+    def lockChip(self):
+        return self._lockChip
+
+    def _unlockAsk(self) -> tuple:
+        manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+        engine_of = getattr(manager, '_lockEngineId', None)
+        engine = (engine_of() if callable(engine_of) else None) or 'snappy'
+        try:
+            preview = query(app.facadeClient, 'mesh.workflow.unlock_preview',
+                            {'engine_id': engine,
+                             'task_id': self.STEP_ID}).payload or {}
+        except Exception:                                    # noqa: BLE001
+            preview = {}
+        return unlock_ask_text(preview, self.STEP_ID)
+
+    def _unlockFromChip(self) -> bool:
+        manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+        unlock = getattr(manager, '_unlockFromChip', None)
+        return bool(unlock(self.STEP_ID)) if callable(unlock) else False
+
+    # -- the Gmsh import and healing section (Plan 54 W2) ------------------- #
+
+    def setEngine(self, engine_id) -> None:
+        """Show the import and healing section on the mesher that asks.
+
+        Only Gmsh has an import stage; snappyHexMesh is handed a surface and
+        starts from it.
+        """
+        from foammesh.view.engine_context import WHEN_GMSH, engine_holds
+
+        engine_id = str(engine_id or '')
+        if engine_id == self._engineId:
+            return
+        self._engineId = engine_id
+        wanted = engine_holds(engine_id, *WHEN_GMSH)
+        if wanted and self._healingPanel is None:
+            from foammesh.view.workflow_controls.field_group_page import (
+                GmshHealingPanel)
+
+            panel = GmshHealingPanel(app.facadeClient, self._healingBody)
+            # DP-155/157. A section of a page does not scroll itself and
+            # carries no commit pair of its own.
+            panel.setEmbedded(True)
+            self._healingLayout.addWidget(panel)
+            self._healingPanel = panel
+        elif wanted:
+            # DP-339. A refresh keeps an uncommitted edit.
+            self._healingPanel.reload(discard_pending=False)
+        self._healingHeader.setVisible(wanted)
+        self._healingBody.setVisible(
+            wanted and self._healingHeader.isChecked())
+
+    def healingPanel(self):
+        """The import and healing editors, or None while none are needed."""
+        return self._healingPanel
+
+    def healingHeader(self):
+        """The disclosure that opens the import and healing section."""
+        return self._healingHeader
+
+    def hasPendingHealingEdits(self) -> bool:
+        """True when the section holds an edit nobody has committed."""
+        return self._healingPanel is not None and self._healingPanel.is_dirty
+
+    async def savePendingHealing(self) -> bool:
+        """Commit that section and say whether the case took it.
+
+        DP-251. A section with no Apply of its own (DP-157) is committed by
+        the press that leaves the page, and the press has to know the answer
+        before it moves. True when there is nothing to write: no Gmsh, no
+        section, no pending edit.
+        """
+        if self._healingPanel is None or not self._healingPanel.is_dirty:
+            return True
+        return bool(await self._healingPanel.save())
+
+    async def save(self):
+        """The page's own save writes the section (the footer awaits it)."""
+        return await self.savePendingHealing()
+
+    def _syncEngine(self) -> None:
+        """Ask which mesher the case has and follow it.
+
+        A page that has no session, or a client that does not answer, leaves
+        the section as it is rather than guessing.
+        """
+        from foammesh.view.engine_context import configured_engine
+
+        try:
+            engine_id = configured_engine(app)
+        except Exception:  # noqa: BLE001 - the page must still draw
+            return
+        self.setEngine(str(engine_id or ''))
 
     def load(self):
         self._loaded = True
@@ -1387,6 +1590,7 @@ class GeometryRepairPage(StepPage):
         # report is computed and written, which is the slowest thing this
         # page asks for. The report is fetched, and the redraw below happens
         # when it arrives, in the same order as before.
+        self._syncEngine()
         self._featureAnglePanel.reload()
         if self._boundaryPanel.isVisibleTo(self._widget):
             self._boundaryPanel.refresh()
@@ -1468,6 +1672,10 @@ class GeometryRepairPage(StepPage):
             note = self.tr(
                 'Readiness: {0}. No mesher is chosen yet, so this verdict '
                 'is advisory for both.').format(humanise_option(state))
+        # DP-6678. A finding that says what gets the geometry through says
+        # it here, beside the table, not only in its row's tooltip.
+        for told in self._toldFindings() or ():
+            note += ' ' + told
         self._readinessNote.setText(note)
         # DP-78. A finding used to arrive with no geometry attached, so on a
         # two-geometry case the row carrying `dropped_facets` and `tess.weld`

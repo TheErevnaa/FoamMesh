@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (QAbstractSpinBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QLabel, QListWidgetItem,
-                               QMessageBox)
+                               QFileDialog, QFormLayout, QLabel,
+                               QListWidgetItem, QMessageBox, QWidget)
 
 from foammesh.app import app
 from foammesh.core.facade import feature_angle
@@ -94,7 +94,9 @@ class ImportDialog(QDialog):
     for exactly this dialog, which nothing ever called.
     """
 
-    def __init__(self, parent):
+    def __init__(self, parent, routeProbe=None):
+        # Plan 54 R1. *routeProbe* is the runtime probe of the Target and
+        # Mesher rows (a test gives its own; False leaves the rows out).
         super().__init__(parent)
         self._ui = Ui_ImportDialog()
         self._ui.setupUi(self)
@@ -155,7 +157,54 @@ class ImportDialog(QDialog):
         self.setAcceptDrops(True)
         self._refreshFilesHint()
 
+        #: Plan 54 R1. The Target and Mesher rows, on a sheet whose import
+        #: makes the case; None when the case already has geometry (its pair
+        #: was chosen when it was made).
+        self._routeRows = None
+        self._routeWriting = False
+        if routeProbe is not False and self._importMakesTheCase():
+            self._addRouteRows(routeProbe)
+
         self._connectSignalsSlots()
+
+    @staticmethod
+    def _importMakesTheCase() -> bool:
+        """Whether the open case is the untitled, empty one made for this
+        import (File → Import with nothing open)."""
+        try:
+            from foammesh.view import foamcad_load
+            return foamcad_load.open_case_is_empty()
+        except Exception:                                    # noqa: BLE001
+            return False
+
+    def _addRouteRows(self, probe=None):
+        from widgets.new_project_route import ProjectRouteRows
+        from foammesh.core.case import route as case_route
+        try:
+            held = case_route.of_configuration(app.db)
+        except Exception:                                    # noqa: BLE001
+            held = None
+        holder = QWidget(self)
+        holder.setObjectName('importRoute')
+        form = QFormLayout(holder)
+        form.setContentsMargins(0, 0, 0, 0)
+        self._routeRows = ProjectRouteRows(form, 0, held, probe=probe)
+        layout = self._ui.verticalLayout
+        layout.insertWidget(layout.indexOf(self._ui.splitSurface), holder)
+
+    def routeRows(self):
+        """Plan 54 R1. The Target and Mesher rows, or None."""
+        return self._routeRows
+
+    def route(self):
+        """Plan 54 R1. The pair chosen on the sheet, or None when the
+        sheet does not ask."""
+        return None if self._routeRows is None else self._routeRows.route()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._routeRows is not None and not self._routeRows._probeStarted:
+            self._routeRows.startProbes()
 
     def _angleBox(self, old):
         """The whole-degree Feature angle box, put where the text box was."""
@@ -363,7 +412,48 @@ class ImportDialog(QDialog):
         # Remembered so the next import opens on what this one used; the
         # measured suggestion still overrides it once files are chosen.
         app.settings.updateRecentImportUnit(self._ui.unit.currentData() or 'mm')
-        super().accept()
+        if self._routeRows is None:
+            super().accept()
+            return
+        self._writeRouteThenAccept()
+
+    def _writeRouteThenAccept(self):
+        """Plan 54 R1. Write the target and the mesher chosen, in one
+        transaction, and only then let the import start. A refusal is shown
+        and the sheet stays open."""
+        from foammesh.core.case import route as case_route
+        from foammesh.view.facade_client import submit
+        if self._routeWriting:
+            return
+        route = self._routeRows.route()
+        try:
+            held = case_route.of_configuration(app.db)
+        except Exception:                                    # noqa: BLE001
+            held = None
+        if held == route.to_dict():
+            self._routeAccepted(route)
+            return
+        self._routeWriting = True
+
+        def done(_result):
+            self._routeWriting = False
+            self._routeAccepted(route)
+
+        def failed(error):
+            self._routeWriting = False
+            messages.warning(self, self.tr('Import geometry'),
+                             str(getattr(error, 'message', '') or error))
+
+        submit(app.facadeClient, 'mesh.target_solver.set',
+               {'target_solver': route.target_solver,
+                'engine_id': route.engine_id}, then=done, on_error=failed)
+
+    def _routeAccepted(self, route):
+        try:
+            app.settings.updateLastRoute(route.engine_id, route.target_solver)
+        except Exception:                                    # noqa: BLE001
+            pass
+        QDialog.accept(self)
 
     def _suggestUnit(self):
         """Read the model's size and propose the unit that makes it plausible.

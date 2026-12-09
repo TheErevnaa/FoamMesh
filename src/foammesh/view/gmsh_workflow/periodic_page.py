@@ -10,6 +10,37 @@ from .periodic_arrow import PeriodicArrowView, scope_centre
 from .periodic_pair_panel import GmshPeriodicPairPanel
 
 
+def periodic_step_needed(document) -> bool:
+    """Plan 54 W3 (Q9). Does the model hold a periodic pair?
+
+    The Periodic step is a row only then: a Gmsh periodic pair
+    (``gmsh/periodicPairs``), a cyclic pair made on Geometry
+    (``interfacePairs`` with coupling ``cyclic``) or a periodic surface
+    relation. "Add periodic pair…" on Geometry makes the second, which
+    brings the row back.
+    """
+    if not isinstance(document, dict):
+        return True
+
+    def rows(node):
+        if isinstance(node, dict):
+            return [row for row in node.values() if isinstance(row, dict)]
+        if isinstance(node, (list, tuple)):
+            return [row for row in node if isinstance(row, dict)]
+        return []
+
+    def text(value):
+        return str(getattr(value, 'value', value) or '')
+
+    if rows((document.get('gmsh') or {}).get('periodicPairs')):
+        return True
+    if any(text(row.get('coupling')) == 'cyclic'
+           for row in rows(document.get('interfacePairs'))):
+        return True
+    return any(text(row.get('kind')) == 'periodic'
+               for row in rows(document.get('surfaceRelations')))
+
+
 class GmshPeriodicPage(GmshTaskPage):
     """Periodic pairs, published as matched OpenFOAM cyclic patches."""
 
@@ -19,7 +50,9 @@ class GmshPeriodicPage(GmshTaskPage):
     #: columns scrolled 282 px sideways. A pair is read as which surface maps
     #: onto which and how; the switch, the rotation angle and the match
     #: tolerance are in the editor the row opens.
-    COLUMNS = ('name', 'master_scope_token', 'slave_scope_token', 'transform')
+    #: DP-6678. And in which form: conformal (cyclic) or non-conformal.
+    COLUMNS = ('name', 'master_scope_token', 'slave_scope_token', 'transform',
+               'form')
 
     #: DP-560. The transform maps the source surface onto the target, as the
     #: note below says; `Master geometry scope` named the store, not that.

@@ -254,6 +254,22 @@ class _LeftPageWatcher(QObject):
         return False
 
 
+def _stepManager():
+    return getattr(getattr(app, 'window', None), '_stepManager', None)
+
+
+def _taskTitle(task_id: str) -> str:
+    """The step name a task id is shown by (``snappy.domain_regions`` ->
+    Domain & regions), falling back to the id."""
+    try:
+        from foammesh.core.engine.registry import ENGINE_REGISTRY
+        engine = str(task_id).split('.', 1)[0]
+        return ENGINE_REGISTRY.get(engine).workflow_descriptor().task(
+            task_id).title
+    except Exception:                                        # noqa: BLE001
+        return str(task_id)
+
+
 class GeometryPage(StepPage):
     geometryRemoved = Signal()
 
@@ -275,8 +291,11 @@ class GeometryPage(StepPage):
         self._selectionEcho = False
         self._interfacePairs = None
         self._interfacePairsFolder = None
+        #: DP-6678. The pairs the section held when its fold was last set.
+        self._pairRowsSeen = 0
         self._boundaries = None
         self._cad = None
+        self._tessReadout = None
         self._cadFolder = None
         self._lockBanner = None
         #: Plan 44 MF20. The one row of secondary actions under Import / Add.
@@ -294,6 +313,15 @@ class GeometryPage(StepPage):
         self._farfieldActors = ()
         #: DP-1183. One line under the tree: how big the whole model is.
         self._modelSize = None
+        #: Plan 54 W4: Geometry > Rotating or porous zone…
+        self._zoneButton = None
+        self._zoneSheet = None
+        #: Plan 54 W3: Geometry > Add periodic pair… (Gmsh).
+        self._periodicButton = None
+        #: Plan 54 W2: the Gmsh picking section, and whether the page
+        #: follows the mesher yet.
+        self._gmshSection = None
+        self._followsMesher = False
 
         #: VA1. True while this page has put a drawn mesh out of sight to
         #: show the geometry, so leaving the page can draw it again.
@@ -341,6 +369,7 @@ class GeometryPage(StepPage):
             self._ensureCadPanel()
             self._updateNextStepAvailable()
         self._ensureFarfieldButton()
+        self._updatePeriodicEntry()
 
         restore, self._meshRestore = self._meshRestore, None
         if restore is not None:
@@ -371,7 +400,11 @@ class GeometryPage(StepPage):
         self._ensureInterfacePairPanel()
         self._ensureFarfieldButton()
         self._ensureConstructButton()
+        self._ensureZoneButton()
+        self._ensurePeriodicButton()
         self._ensureModelSize()
+        self._ensureGmshSection()
+        self._followMesher()
 
         # Whatever selected the geometry - a viewport pick, the display
         # control, an operation - the tree shows it.
@@ -521,7 +554,11 @@ class GeometryPage(StepPage):
         about why. The only sentence that mentioned unlocking came from a
         double-click and named `Unlock`, which is a footer button that is not
         on this page at all. The banner is the page saying what state it is
-        in, next to the one control that changes it.
+        in.
+
+        Plan 54 W2. The banner had an "Edit geometry…" button, named like the
+        Gmsh step that is merged away. The padlock on the step's tab unlocks
+        (DP-6729), and the banner says so; the button is gone.
         """
         if self._lockBanner is not None:
             return
@@ -534,14 +571,12 @@ class GeometryPage(StepPage):
         row.setContentsMargins(0, 0, 0, 0)
         indicator = QLabel(self.tr('Locked'), banner)
         indicator.setObjectName('geometryLockedIndicator')
-        edit = QPushButton(self.tr('Edit geometry\u2026'), banner)
-        edit.setObjectName('editLockedGeometry')
-        edit.setToolTip(self.tr(
-            'Unlock this step so the surfaces can be edited again'))
-        edit.clicked.connect(self._editLockedGeometry)
+        # DP-6730. Which step holds the geometry, and what unlocking does.
+        reason = QLabel(banner)
+        reason.setObjectName('geometryLockedReason')
+        reason.setWordWrap(True)
         row.addWidget(indicator)
-        row.addWidget(edit)
-        row.addStretch(1)
+        row.addWidget(reason, 1)
         index = layout.indexOf(self._ui.geometryList)
         layout.insertWidget(index if index > -1 else 0, banner)
         self._lockBanner = banner
@@ -602,7 +637,7 @@ class GeometryPage(StepPage):
             return False
 
     def _editLockedGeometry(self):
-        """Press, from this page, the footer button that unlocks the step.
+        """Unlock the step from one of this page's read-only editors.
 
         DP-6114. Since Plan 43 LY9 Proceed locks Geometry in the case
         (``setup.geometry``), and the footer's unlock only cleared the
@@ -611,7 +646,15 @@ class GeometryPage(StepPage):
         locked is unlocked by the banner link's route, which asks once,
         naming what goes, and releases the lock.
         """
-        manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+        manager = _stepManager()
+        # DP-6730. The lock may be a later step's (Domain & regions on
+        # snappyHexMesh, Describe geometry on Gmsh): that step is unlocked.
+        held = getattr(manager, 'geometryLockTask', None)
+        task = held() if callable(held) else None
+        if task:
+            request = getattr(manager, 'requestTaskUnlock', None)
+            if callable(request) and request(task):
+                return
         request = getattr(manager, 'requestStepUnlock', None)
         if callable(request) and request('setup.geometry'):
             return
@@ -631,10 +674,10 @@ class GeometryPage(StepPage):
                 unlock.click()
 
         messages.askQuestion(
-            self._widget, self.tr('Edit geometry'),
-            self.tr('Editing the geometry discards {0}. Everything after this '
-                    'step has to be made again from the edited geometry.\n\n'
-                    'Edit it anyway?').format(what),
+            self._widget, self.tr('Unlock geometry'),
+            self.tr('Unlocking the geometry discards {0}. Everything after '
+                    'this step has to be made again from the changed '
+                    'geometry.\n\nUnlock it anyway?').format(what),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No, then=answered)
 
@@ -664,6 +707,10 @@ class GeometryPage(StepPage):
         anywhere, so a STEP file was always faceted at 0.1 whatever its size.
         The panel shows only when the case holds a solid model -- an STL is
         already faceted and has nothing to re-tessellate.
+
+        Plan 54 R2. And only off Gmsh: snappyHexMesh meshes the facets, so
+        the deflection is its question; Gmsh meshes the CAD itself and reads
+        no facets, so the section is not there on a Gmsh case.
         """
         entries = self._cadEntries()
         self._ensureConvertCadButton(entries)
@@ -691,11 +738,56 @@ class GeometryPage(StepPage):
             layout.addWidget(self._cadFolder)
             layout.addWidget(self._cad)
             self._cadFolder.setContents(self._cad)
+            # Plan 54 T2/T3: what the facets are against the cells.
+            from foammesh.view.geometry.tessellation_readout import (
+                TessellationReadout)
+            self._tessReadout = TessellationReadout(self._widget)
+            self._tessReadout.setObjectName('geometryCadTessellationReadout')
+            self._tessReadout.retessellateRequested.connect(
+                self._retessellateToMatch)
+            # Plan 54 T4: a body's own deflection.
+            self._tessReadout.overrideRequested.connect(
+                self._setBodyDeflection)
+            self._tessReadout.overrideCleared.connect(
+                self._clearBodyDeflection)
+            layout.addWidget(self._tessReadout)
         self._cad.setStoreEntries(entries)
         # The case says whether there is anything to re-facet; the fold says
         # whether the user has asked to see it.
-        self._cadFolder.setVisible(bool(entries))
-        self._cad.setVisible(bool(entries) and self._cadFolder.isChecked())
+        shown = bool(entries) and not self._onGmsh()
+        self._cadFolder.setVisible(shown)
+        self._cad.setVisible(shown and self._cadFolder.isChecked())
+        if self._tessReadout is not None:
+            self._tessReadout.setVisible(shown)
+            self._refreshTessReadout()
+
+    @staticmethod
+    def _onGmsh() -> bool:
+        """Whether the case is meshed by Gmsh (Plan 54 R2)."""
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, configured_engine, engine_holds)
+        try:
+            return engine_holds(configured_engine(), *WHEN_GMSH)
+        except Exception:                                    # noqa: BLE001
+            return False
+
+    def _followMesher(self) -> None:
+        """Plan 54 R2. Re-read what the page shows when the mesher changes."""
+        if self._followsMesher:
+            return
+        from foammesh.view.engine_context import engine_context
+        try:
+            engine_context().engineChanged.connect(self._mesherChanged)
+        except Exception:                                    # noqa: BLE001
+            return
+        self._followsMesher = True
+
+    def _mesherChanged(self, *_args) -> None:
+        if not self._loaded or not shiboken6.isValid(self._widget):
+            return
+        self._ensureCadPanel()
+        self._updateConstructEntry()
+        self._updatePeriodicEntry()
 
     def _cadTessellation(self):
         """What the panel says a CAD import should be faceted at, if mounted."""
@@ -703,7 +795,9 @@ class GeometryPage(StepPage):
             return None
         import dataclasses
 
-        return dataclasses.asdict(self._cad.params())
+        # Plan 54 T1 (DP-6853): each file's own size decides the linear
+        # deflection unless a person typed one.
+        return dataclasses.asdict(self._cad.importParams())
 
     @qasync.asyncSlot(object)
     async def _retessellateCad(self, params):
@@ -717,7 +811,11 @@ class GeometryPage(StepPage):
 
         from foammesh.core.facade.errors import FacadeError
 
-        ids = [entry['geometry_id'] for entry in self._cadEntries()]
+        # Plan 54 T4. A body with its own deflection keeps it: the panel's
+        # deflection is for the bodies that have none.
+        from foammesh.core.geometry.store import tessellation_override
+        ids = [entry['geometry_id'] for entry in self._cadEntries()
+               if tessellation_override(entry) is None]
         if not ids:
             return
         settings = dataclasses.asdict(params)
@@ -732,6 +830,87 @@ class GeometryPage(StepPage):
                 messages.warning,
                 self._widget, self.tr('Re-tessellate'), str(ex))
             return
+        self._ensureCadPanel()         # reads the readout again as well
+        self._reloadFromDatabase()
+
+    @qasync.asyncSlot()
+    async def _refreshTessReadout(self):
+        """Plan 54 T2: read what the facets are against the cells."""
+        from foammesh.core.facade.errors import FacadeError
+
+        if self._tessReadout is None:
+            return
+        # A passive read fired from every panel refresh (lock, unlock,
+        # reload): it must never raise into the event loop. With no case
+        # open there is no client (or one without `run`), as
+        # StepManager._lockStep already allows for; a read that fails
+        # leaves the readout as it was.
+        runner = getattr(app.facadeClient, 'run', None)
+        if runner is None:
+            return
+        try:
+            answer = await runner('geometry.cad.tessellation_readout', {})
+        except (RuntimeError, OSError, ValueError, FacadeError):
+            return
+        if shiboken6.isValid(self._tessReadout):
+            self._tessReadout.setReadout(answer.payload)
+
+    @qasync.asyncSlot(list)
+    async def _retessellateToMatch(self, ids):
+        """Plan 54 T3: re-facet the sources the readout says are coarse."""
+        from foammesh.core.facade.errors import FacadeError
+
+        try:
+            answer = await app.facadeClient.run(
+                'geometry.cad.retessellate', {'geometry_ids': list(ids)})
+        except (RuntimeError, OSError, ValueError, FacadeError) as ex:
+            await modal(
+                messages.warning,
+                self._widget, self.tr('Re-tessellate'), str(ex))
+            return
+        if self._tessReadout is not None:
+            self._tessReadout.setReadout((answer.payload or {}).get('readout'))
+        self._ensureCadPanel()
+        self._reloadFromDatabase()
+
+    @qasync.asyncSlot(str, float, float)
+    async def _setBodyDeflection(self, geometryId, linear, angular):
+        """Plan 54 T4: give one body its own deflection and re-facet it."""
+        await self._runBodyDeflection({
+            'geometry_id': str(geometryId),
+            'linear_deflection': float(linear),
+            'angular_deflection_deg': float(angular)})
+
+    @qasync.asyncSlot(str)
+    async def _clearBodyDeflection(self, geometryId):
+        """Plan 54 T4: drop a body's own deflection.
+
+        The body goes back to what the CAD tessellation box says: its
+        linear deflection where a person typed one, else the part's size.
+        """
+        parameters = {'geometry_id': str(geometryId), 'clear': True}
+        if self._cad is not None:
+            params = self._cad.importParams()
+            if params.linear_deflection is not None and not params.relative:
+                parameters['linear_deflection'] = float(
+                    params.linear_deflection)
+            parameters['angular_deflection_deg'] = float(
+                params.angular_deflection_deg)
+        await self._runBodyDeflection(parameters)
+
+    async def _runBodyDeflection(self, parameters):
+        from foammesh.core.facade.errors import FacadeError
+
+        try:
+            answer = await app.facadeClient.run(
+                'geometry.cad.tessellation_override', parameters)
+        except (RuntimeError, OSError, ValueError, FacadeError) as ex:
+            await modal(
+                messages.warning,
+                self._widget, self.tr('Body deflection'), str(ex))
+            return
+        if self._tessReadout is not None:
+            self._tessReadout.setReadout((answer.payload or {}).get('readout'))
         self._ensureCadPanel()
         self._reloadFromDatabase()
 
@@ -750,6 +929,7 @@ class GeometryPage(StepPage):
         """
         if self._interfacePairs is not None:
             self._interfacePairs.refresh()
+            self._followPairRows()
             return
         layout = self._widget.layout()
         if layout is None:
@@ -776,10 +956,12 @@ class GeometryPage(StepPage):
         # saving a coincident pair whose faces do not.
         # DP-6008. Periodic pairs only; a conformal or non-conformal
         # interface is the surface's Role and Partner.
+        # DP-6678. A fourth short column: the pair's form (conformal or
+        # non-conformal), which is what the person chooses on a pair.
         pairsTitle = self.tr('Periodic (cyclic) interface pairs')
         self._interfacePairs = InterfacePairPanel(
             app.facadeClient, 'geometry.interface_pairs', pairsTitle,
-            ('name', 'enabled', 'coupling'), self._widget,
+            ('name', 'enabled', 'coupling', 'form'), self._widget,
             unscoped_note=self.tr(
                 'A pair joins two prepared surfaces. Prepare the geometry '
                 'first, then come back here and add the pair: adding it '
@@ -815,8 +997,46 @@ class GeometryPage(StepPage):
         rows = (table.rowCount() if table is not None else 1)
         if rows == 0:
             self._interfacePairsFolder.setChecked(False)
+        self._pairRowsSeen = rows
+        changed = getattr(self._interfacePairs, 'childrenChanged', None)
+        if changed is not None:
+            changed.connect(self._notePairRows)
         self._interfacePairsFolder.setProperty('foammeshSectionFold', True)
         self._interfacePairsFolder.setContents(self._interfacePairs)
+
+    def _pairRows(self) -> int:
+        table = getattr(self._interfacePairs, 'table', None)
+        return table.rowCount() if table is not None else 0
+
+    def _notePairRows(self):
+        """A row the person added or removed here leaves the fold as it is."""
+        self._pairRowsSeen = self._pairRows()
+        self._syncPeriodicStep()
+
+    def _followPairRows(self):
+        """Open the section when it comes to hold a pair; close it at none.
+
+        DP-6678. The rule above (closed with no pair, open with one) was
+        read once, when the section was made, and the section is made on
+        the empty case a FoamCAD model is then loaded into. MEASURED on the
+        snappy sector: the load brought the periodic pair and the section
+        stayed closed, so the page showed no sign of it.
+
+        It is read again wherever the rows are read again from the case: a
+        load, an undo, a redo, a return to this page. Only a change between
+        none and some moves the fold, so a section the person opened or
+        closed themselves stays as they left it.
+        """
+        folder = self._interfacePairsFolder
+        if folder is None or getattr(self._interfacePairs, 'table',
+                                     None) is None:
+            return
+        rows = self._pairRows()
+        before, self._pairRowsSeen = self._pairRowsSeen, rows
+        if bool(rows) != bool(before) and folder.isChecked() != bool(rows):
+            folder.setChecked(bool(rows))
+        if bool(rows) != bool(before):
+            self._syncPeriodicStep()
 
     def retranslate(self):
         self._list.retranslate()
@@ -880,11 +1100,7 @@ class GeometryPage(StepPage):
             # prepared or that Unlock is the way back in.
             messages.warning(
                 self._widget, self.tr('Geometry locked'),
-                self.tr('This geometry has been prepared, so its surfaces '
-                        'can no longer be edited here. Edit geometry\u2026 at '
-                        'the top of this page unlocks the step; unlocking '
-                        'discards the prepared geometry and everything meshed '
-                        'from it.'))
+                self.lockReason())
             return
         if self._list.selectedItems():
             self._openEditDialog()
@@ -1037,6 +1253,13 @@ class GeometryPage(StepPage):
         wanted = header + rows * row_height + 2 * tree.frameWidth() + 6
         return max(self.EMPTY_LIST_HEIGHT, min(wanted, self._listNormalMinimum))
 
+    #: DP-6737. The icon of each secondary action, by its MF20 rank.
+    _TOOL_ICONS = {0: ':/graphicsIcons/construct.svg',
+                   1: ':/graphicsIcons/convertSurface.svg',
+                   2: ':/graphicsIcons/outerDomain.svg',
+                   3: ':/graphicsIcons/volume.svg',
+                   4: ':/graphicsIcons/face.svg'}
+
     def _mountToolLink(self, importButton, link, rank):
         """Plan 44 MF20. Put a secondary Geometry action in the link row.
 
@@ -1045,7 +1268,8 @@ class GeometryPage(StepPage):
         them, so six buttons never share a row narrower than they are. The
         links are the same buttons, in the order *rank* gives.
         """
-        from foammesh.view.widgets.link_button import as_link, link_row
+        from foammesh.view.widgets.link_button import (
+            as_tool_action, link_row)
 
         buttonsRow = importButton.parentWidget()
         pageLayout = self._widget.layout() if self._widget is not None else None
@@ -1066,7 +1290,8 @@ class GeometryPage(StepPage):
         box = row.layout()
         link.setParent(row)
         link.setProperty('mf20Rank', rank)
-        as_link(link)
+        # DP-6737. Tools with an icon each, not blue links.
+        as_tool_action(link, self._TOOL_ICONS.get(rank, ''))
         position = 0
         for index in range(box.count()):
             other = box.itemAt(index).widget()
@@ -1083,9 +1308,12 @@ class GeometryPage(StepPage):
 
         A case that mixes a solid model with a surface mesh is refused by
         Gmsh, which imports one kind per job. This is the way out, and it is a
-        button: nothing converts a CAD source behind the user's back. It shows
-        while the case holds a solid model, on the one shared Geometry page,
-        for both engines.
+        button: nothing converts a CAD source behind the user's back.
+
+        Plan 54 R2. It shows on a Gmsh case that mixes a solid model with a
+        surface mesh, which is the one case that needs it. snappyHexMesh
+        reads the facets of a CAD source as they are (CAD tessellation sets
+        them), so the button is not there.
         """
         button = getattr(getattr(self, '_ui', None), 'import_', None)
         if button is None:
@@ -1106,8 +1334,10 @@ class GeometryPage(StepPage):
         if cadEntries is None:
             cadEntries = self._cadEntries()
         from foammesh.core.geometry.store import is_cad_entry
-        self._convertCad.setVisible(
-            any(is_cad_entry(entry) for entry in cadEntries))
+        cad = any(is_cad_entry(entry) for entry in cadEntries)
+        meshes = any(not is_cad_entry(entry)
+                     for entry in self._storeEntries())
+        self._convertCad.setVisible(cad and meshes and self._onGmsh())
 
     @qasync.asyncSlot()
     async def _convertCadClicked(self):
@@ -1176,8 +1406,10 @@ class GeometryPage(StepPage):
         if layout is None:
             return
         if self._constructButton is None:
+            # Plan 54 W4 (Q10). "Construct…" reads Build solid…; the
+            # object name and the operations keep their ids.
             self._constructButton = QPushButton(
-                self.tr('Construct…'), button.parentWidget())
+                self.tr('Build solid…'), button.parentWidget())
             self._constructButton.setObjectName('geometryConstruct')
             self._constructButton.setToolTip(self.tr(
                 'Combine the imported solids (union, difference, '
@@ -1186,6 +1418,189 @@ class GeometryPage(StepPage):
             self._constructButton.clicked.connect(self.openConstruct)
             self._mountToolLink(button, self._constructButton, 0)
         self._updateAddEntry()
+
+    # -- Geometry > Rotating or porous zone… (Plan 54 W4, Q10) -------------- #
+
+    def _ensureZoneButton(self):
+        """Mount the entry that makes the zone a propeller or a filter needs.
+
+        One sheet writes the solid, its Type Cell zone and its interface in
+        the form the kind needs (``zone_sheet.ZoneSheet``,
+        ``geometry.zone.create``). It is in the row of named adds, after
+        Outer domain….
+        """
+        button = getattr(getattr(self, '_ui', None), 'import_', None)
+        if button is None or self._zoneButton is not None:
+            return
+        if button.parentWidget().layout() is None:
+            return
+        self._zoneButton = QPushButton(
+            self.tr('Rotating or porous zone\u2026'), button.parentWidget())
+        self._zoneButton.setObjectName('geometryZone')
+        self._zoneButton.setToolTip(self.tr(
+            'Make the zone a propeller, a fan or a filter needs: the solid, '
+            'its type Cell zone and its interface (a frame of reference, a '
+            'sliding interface or a porous zone), in one step'))
+        self._zoneButton.clicked.connect(self.openZoneSheet)
+        self._mountToolLink(button, self._zoneButton, 3)
+
+    def zoneButton(self):
+        return self._zoneButton
+
+    def zoneSheet(self):
+        return self._zoneSheet
+
+    def _selectedSolid(self):
+        """The solid selected in the tree, or of the selected surface."""
+        view = configuration_view(app.facadeClient)
+        for gId in self._selectedGeometryIds() or ():
+            try:
+                kind = view.getValue(f'geometry/{gId}/gType')
+                volume = view.getValue(f'geometry/{gId}/volume')
+            except Exception:                                # noqa: BLE001
+                continue
+            if str(getattr(kind, 'value', kind)) == GeometryType.VOLUME.value:
+                return str(gId)
+            if volume not in (None, ''):
+                return str(volume)
+        return None
+
+    def openZoneSheet(self, *_args):
+        """Open the zone sheet on the selected solid, if one is selected."""
+        from .zone_sheet import ZoneSheet
+
+        if self._zoneSheet is not None:
+            self._zoneSheet.raise_()
+            return self._zoneSheet
+        try:
+            selected = self._selectedSolid()
+        except Exception:                                    # noqa: BLE001
+            selected = None
+        sheet = ZoneSheet(app.facadeClient, self._widget, selected=selected,
+                          bounds=self._modelBounds())
+        sheet.zoneAdded.connect(self._zoneAdded)
+        sheet.finished.connect(self._zoneSheetClosed)
+        self._zoneSheet = sheet
+        sheet.open()
+        return sheet
+
+    def _zoneSheetClosed(self, _result=None):
+        sheet, self._zoneSheet = self._zoneSheet, None
+        if sheet is not None:
+            sheet.deleteLater()
+
+    def _zoneAdded(self, _geometryId=None):
+        """The zone is in the case: the tree and the viewport follow."""
+        self._reloadFromDatabase()
+
+    # -- Geometry > Add periodic pair… (Plan 54 W3, Q9) ---------------------- #
+
+    def _ensurePeriodicButton(self):
+        """Mount the entry that brings the Gmsh Periodic step back.
+
+        On Gmsh the Periodic step is a row only while the model holds a
+        periodic pair. A model that has none shows no such step, so the way
+        to one is here, where the surfaces are: the press opens the Periodic
+        pairs section and its Add. snappyHexMesh has no Periodic step and
+        makes its pairs in the same section, so the entry is Gmsh's.
+        """
+        button = getattr(getattr(self, '_ui', None), 'import_', None)
+        if button is None or self._periodicButton is not None:
+            return
+        if button.parentWidget().layout() is None:
+            return
+        self._periodicButton = QPushButton(
+            self.tr('Add periodic pair\u2026'), button.parentWidget())
+        self._periodicButton.setObjectName('geometryAddPeriodicPair')
+        self._periodicButton.setToolTip(self.tr(
+            'Pair two surfaces that repeat. With a pair in the model the '
+            'Periodic step is shown after Layers.'))
+        self._periodicButton.clicked.connect(self.addPeriodicPair)
+        self._mountToolLink(button, self._periodicButton, 4)
+        self._updatePeriodicEntry()
+
+    def periodicButton(self):
+        return self._periodicButton
+
+    def _updatePeriodicEntry(self):
+        if self._periodicButton is not None:
+            self._periodicButton.setVisible(self._onGmsh())
+
+    def addPeriodicPair(self, *_args):
+        """Open the Periodic pairs section and its Add."""
+        self._ensureInterfacePairPanel()
+        if self._interfacePairsFolder is not None:
+            self._interfacePairsFolder.setChecked(True)
+        panel = self._interfacePairs
+        if panel is None:
+            return
+        panel.open_add_dialog()
+
+    def _syncPeriodicStep(self):
+        """Plan 54 W3. The Periodic row follows the pairs of the model."""
+        branch = getattr(_stepManager(), '_methodBranch', None)
+        refresh = getattr(branch, 'refreshConditionalRows', None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:                                # noqa: BLE001
+                pass
+
+    # -- the Gmsh geometry tools (Plan 54 W2) -------------------------------- #
+
+    def _ensureGmshSection(self):
+        """Show the Gmsh picking section on this page while Gmsh offers it.
+
+        The Gmsh step "Edit geometry" is merged away: picking, physical
+        groups and the Gmsh geometry options are a section of this page
+        (``gmsh_workflow.geometry_sections``). The page of the task builds
+        them; they are put in here when it does, and leave with it.
+        """
+        if self._gmshSection is not None or self._widget.layout() is None:
+            return
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        self._gmshSection = sections
+        sections.host(sections.GEOMETRY, self._attachGmshSection,
+                      self._widget)
+
+    def _attachGmshSection(self, section) -> None:
+        layout = self._widget.layout()
+        index = (layout.indexOf(self._interfacePairsFolder)
+                 if self._interfacePairsFolder is not None else -1)
+        if index < 0:
+            layout.addWidget(section)
+        else:
+            layout.insertWidget(index, section)
+        section.setVisible(True)
+        section.setEnabled(not self._locked)
+        self._updateConstructEntry()
+
+    def gmshSection(self):
+        """The Gmsh picking section shown on this page, or ``None``."""
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        section = sections.section(sections.GEOMETRY)
+        return section if (section is not None and section.parent()
+                           is self._widget) else None
+
+    def _gmshGeometryTask(self):
+        """The page of the Gmsh geometry task, whose options are here."""
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        return sections.owner(sections.GEOMETRY)
+
+    async def save(self):
+        """Write what the Gmsh section holds unsaved (its geometry options).
+
+        Plan 54 W2. The options were committed by the Update of the row
+        that is merged away; here they go with the page, as its other
+        edits do.
+        """
+        task = self._gmshGeometryTask()
+        if task is not None and getattr(task, 'is_dirty', False):
+            return bool(await task.save())
+        return True
 
     def _updateAddEntry(self):
         """Add shape is on the page for both engines (SG22).
@@ -1210,13 +1625,24 @@ class GeometryPage(StepPage):
         meshes = [entry for entry in entries if not entry.get('cad_artifact')]
         if not getattr(button, '_plainTip', None):
             button._plainTip = button.toolTip()
-        button.setEnabled(not meshes)
+        # Plan 54 W2. On Gmsh the window also carries the Gmsh session
+        # builder, which works on whatever model the session holds.
+        builder = self._gmshBuilderOffered()
+        button.setEnabled(not meshes or builder)
         button.setToolTip(self.tr(
-            'Construct works on solid models (STEP, IGES, BREP). This case '
-            'holds surface meshes ({0}), which cannot be combined, and a '
-            'solid added beside them makes a mixed case Gmsh refuses.').format(
+            'Build solid works on solid models (STEP, IGES, BREP). This '
+            'case holds surface meshes ({0}), which cannot be combined, and '
+            'a solid added beside them makes a mixed case Gmsh '
+            'refuses.').format(
                 ', '.join(str(entry.get('name') or '') for entry in meshes))
-            if meshes else button._plainTip)
+            if meshes and not builder else button._plainTip)
+
+    def _gmshBuilderOffered(self) -> bool:
+        """Whether a Gmsh case offers its session builder (Plan 54 W2)."""
+        if not self._onGmsh():
+            return False
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+        return sections.section(sections.BUILD) is not None
 
     @staticmethod
     def _storeEntries():
@@ -1233,7 +1659,7 @@ class GeometryPage(StepPage):
         return self._constructDialog
 
     def openConstruct(self):
-        """Open the Construct window (built once, kept for the page)."""
+        """Open the Build solid window (built once, kept for the page)."""
         from pathlib import Path
 
         from .construct_panel import ConstructDialog, ConstructPanel
@@ -1311,8 +1737,10 @@ class GeometryPage(StepPage):
             # Isolated widget tests do not build the generated page.
             return
         if self._farfieldButton is None:
+            # Plan 54 W4 (Q10). "Farfield…" reads Outer domain…; the
+            # object name, the fields and the record keep their ids.
             self._farfieldButton = QPushButton(
-                self.tr('Farfield\u2026'), button.parentWidget())
+                self.tr('Outer domain\u2026'), button.parentWidget())
             self._farfieldButton.setObjectName('geometryFarfield')
             self._farfieldButton.clicked.connect(self._openFarfield)
             self._mountToolLink(button, self._farfieldButton, 2)
@@ -1332,8 +1760,9 @@ class GeometryPage(StepPage):
             spec = readFarfield(configuration_view(app.facadeClient))
         except Exception:                                    # noqa: BLE001
             spec = None
-        button.setText(self.tr('Edit farfield\u2026') if spec is not None
-                       else self.tr('Farfield\u2026'))
+        button.setText(self.tr('Edit outer domain\u2026')
+                       if spec is not None
+                       else self.tr('Outer domain\u2026'))
         # SG22b: the farfield is an intent stored with the case; it is
         # authored here with any engine or none, and built by the engine
         # chosen after the fork.
@@ -1341,7 +1770,7 @@ class GeometryPage(StepPage):
         button.setToolTip(self.tr(
             'The outer boundary of an external-flow domain: a box, sphere or '
             'cylinder around the geometry, with the bodies cut out of it. '
-            'The meshing engine you choose later builds it.'))
+            'The mesher builds it.'))
 
     def _modelBounds(self):
         """The model's extent in Gmsh order, or ``None`` with no geometry."""
@@ -1365,11 +1794,10 @@ class GeometryPage(StepPage):
         if self._locked:
             messages.warning(
                 self._widget, self.tr('Geometry locked'),
-                self.tr('The farfield is part of the prepared geometry, so it '
-                        'can no longer be changed here. Edit geometry\u2026 '
-                        'at the top of this page unlocks the step; unlocking '
-                        'discards the prepared geometry and everything meshed '
-                        'from it.'))
+                self.tr('The outer domain is part of the prepared geometry, '
+                        'so it can no longer be changed here. The padlock on '
+                        'this step\'s tab unlocks it; unlocking discards the '
+                        'prepared geometry and everything meshed from it.'))
             return None
         if self._farfieldDialog is not None:
             self._farfieldDialog.raise_()
@@ -1402,14 +1830,14 @@ class GeometryPage(StepPage):
         if self._farfieldMenu is None:
             menu = QMenu(self._widget)
             menu.setObjectName('geometryFarfieldMenu')
-            farfieldEdit = QAction(self.tr('Edit farfield\u2026'), menu)
+            farfieldEdit = QAction(self.tr('Edit outer domain\u2026'), menu)
             farfieldEdit.setObjectName('geometryFarfieldEdit')
             farfieldEdit.triggered.connect(self._openFarfield)
-            farfieldRemove = QAction(self.tr('Remove farfield'), menu)
+            farfieldRemove = QAction(self.tr('Remove outer domain'), menu)
             farfieldRemove.setObjectName('geometryFarfieldRemove')
             farfieldRemove.setToolTip(self.tr(
-                'Switch the farfield off; its shape and size are kept for '
-                'when it is switched on again'))
+                'Switch the outer domain off; its shape and size are kept '
+                'for when it is switched on again'))
             farfieldRemove.triggered.connect(self._removeFarfield)
             menu.addAction(farfieldEdit)
             menu.addAction(farfieldRemove)
@@ -1435,14 +1863,15 @@ class GeometryPage(StepPage):
         except TaskLockedError as error:
             await modal(
                 messages.warning,
-                self._widget, self.tr('Farfield locked'),
+                self._widget, self.tr('Outer domain locked'),
                 self.tr(lock_text(error)))
             return False
         except FacadeError as error:
             await modal(
                 messages.warning,
-                self._widget, self.tr('Farfield'),
-                self.tr('The farfield was not switched off: {0}').format(error))
+                self._widget, self.tr('Outer domain'),
+                self.tr('The outer domain was not switched off: '
+                        '{0}').format(error))
             return False
         self._farfieldEdited()
         return True
@@ -1494,7 +1923,26 @@ class GeometryPage(StepPage):
     async def _importClicked(self):
         self._dialog = ImportDialog(self._widget)
         self._dialog.accepted.connect(self._importSTL)
+        self._lendGmshImport(self._dialog)
         self._dialog.open()
+
+    def _lendGmshImport(self, dialog) -> None:
+        """Plan 54 W2. On Gmsh, Import file… also carries "Open or merge a
+        file" (a script, CAD, surface or mesh file Gmsh alone reads), as a
+        section above the dialog's buttons. It is the Gmsh page's panel,
+        lent for as long as the dialog is open."""
+        if not self._onGmsh():
+            return
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        layout = dialog.layout()
+        if layout is None or sections.section(sections.IMPORT) is None:
+            return
+        buttons = getattr(getattr(dialog, '_ui', None), 'buttonBox', None)
+        index = layout.indexOf(buttons) if buttons is not None else -1
+        sections.lend(sections.IMPORT, layout, index)
+        dialog.finished.connect(
+            lambda *_a: sections.take_back(sections.IMPORT))
 
     async def openImportDialog(self):
         """Shared File-menu entry point for the existing geometry workflow."""
@@ -1601,8 +2049,9 @@ class GeometryPage(StepPage):
                     sources[gId] = actorInfo.dataSet()
 
             self._dialog = SurfaceDialog(self._widget, self._ui.renderingView)
-            if not self._ui.geometryButtons.isEnabled():
+            if self._locked or not self._ui.geometryButtons.isEnabled():
                 self._dialog.disableEdit()
+                self._lockedDialogNote(self._dialog)
 
             self._dialog.setData([item.gId() for item in items], sources)
             self._dialog.finished.connect(self._restoreActors)
@@ -2046,6 +2495,35 @@ class GeometryPage(StepPage):
             surfaces.extend(pieceSurfaces)
         return volumes, surfaces
 
+    def showStoredGeometry(self):
+        """Read the tree again from the case, after a load that wrote the
+        geometry rows without this page (DP-6678).
+
+        A FoamCAD model is loaded by one facade operation into a case made
+        a moment before, so this page was built on the empty case. The
+        window's refresh after a commit rebuilds the scene and leaves the
+        page on screen as it is (DP-363: a form the person is filling in is
+        not repainted), and the tree is part of that page. MEASURED live on
+        every FoamCAD load walk of 2026-12-08: the viewport and the parts
+        list showed the five surfaces of the duct while the tree said "No
+        geometry yet. Import a file or add a shape." until another step was
+        opened and this one opened again.
+
+        The scene is the window's to rebuild (it has, before this is
+        called); only what reads the rows is read again here, as coming
+        back to the page does.
+        """
+        if not self._loaded:
+            return                      # the first show reads the case
+        self._list.load()
+        self._updateConstructEntry()
+        self._ensureBoundaryActions()
+        self._ensureCadPanel()
+        # The pairs the load brought, and their section open on them.
+        self._ensureInterfacePairPanel()
+        self._refreshBoundaries()
+        self._updateNextStepAvailable()
+
     def _reloadFromDatabase(self):
         """One authoritative rebuild of the tree and the scene.
 
@@ -2172,6 +2650,9 @@ class GeometryPage(StepPage):
         self._updateAddEntry()
         if self._lockBanner is not None:
             self._lockBanner.setVisible(False)
+        section = self.gmshSection()
+        if section is not None:
+            section.setEnabled(True)
 
     def _disableStep(self):
         # self._ui.geometryList.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -2183,18 +2664,82 @@ class GeometryPage(StepPage):
             # DP-6096. The actions are also on the list's right-click menu,
             # which the disabled widget does not reach.
             self._boundaries.setLocked(True)
+        section = self.gmshSection()
+        if section is not None:
+            section.setEnabled(False)
         # DP-B3. The banner stays enabled while the step is locked: it is the
-        # page saying it is locked, and the one control that unlocks it.
-        if self._lockBanner is not None:
-            self._lockBanner.setVisible(True)
+        # page saying it is locked.
+        self.refreshLockBanner(locked=True)
+
+    def lockReason(self) -> str:
+        """DP-6730. Why the page is locked, in one sentence: the step that
+        holds the geometry and what unlocking it does."""
+        manager = _stepManager()
+        held = getattr(manager, 'geometryLockTask', None)
+        task = held() if callable(held) else None
+        if task and task != 'setup.geometry':
+            return self.tr(
+                'Locked by {0}: that step has run from this geometry, so '
+                'the surfaces cannot be changed. The padlock on that '
+                'step\'s tab unlocks it and discards what was made from '
+                'it.').format(_taskTitle(task))
+        return self.tr(
+            'Locked: this geometry has been prepared, so its surfaces cannot '
+            'be changed. The padlock on this step\'s tab unlocks it and '
+            'discards what was made from it.')
+
+    def refreshLockBanner(self, locked=None) -> None:
+        """DP-6732. The banner offers the unlock for a finished step only:
+        a page shut because something is running says so and offers
+        nothing (unlocking would discard results mid-run)."""
+        banner = self._lockBanner
+        if banner is None:
+            return
+        if not (self._locked if locked is None else locked):
+            banner.setVisible(False)
+            return
+        manager = _stepManager()
+        job = getattr(manager, 'stepHeldByJob', None)
+        running = bool(job()) if callable(job) else False
+        indicator = banner.findChild(QLabel, 'geometryLockedIndicator')
+        reason = banner.findChild(QLabel, 'geometryLockedReason')
+        if indicator is not None:
+            indicator.setText(self.tr('Busy') if running
+                              else self.tr('Locked'))
+        if reason is not None:
+            reason.setText(
+                self.tr('The geometry cannot be changed while a job is '
+                        'running.') if running else self.lockReason())
+        banner.setVisible(True)
+
+    def unload(self):
+        """DP-6731. ``StepPage.unload`` forgets the lock; the controls the lock
+        shut are opened with it, so flag and controls agree until the window
+        applies the lock again."""
+        super().unload()
+        self._enableStep()
+
+    def _lockedDialogNote(self, dialog) -> None:
+        """DP-6733. A read-only editor says why, and offers the unlock, as a
+        double-click on a locked row does."""
+        note = getattr(dialog, 'showLockedNote', None)
+        if callable(note):
+            note(self.lockReason(), self._unlockFromDialog(dialog))
+
+    def _unlockFromDialog(self, dialog):
+        def unlock():
+            dialog.reject()
+            self._editLockedGeometry()
+        return unlock
 
     def _clear(self):
         self._list.clear()
 
     def _newVolumeDialog(self):
         dialog = VolumeDialog(self._widget, self._ui.renderingView)
-        if not self._ui.geometryButtons.isEnabled():
+        if self._locked or not self._ui.geometryButtons.isEnabled():
             dialog.disableEdit()
+            self._lockedDialogNote(dialog)
 
         dialog.finished.connect(self._restoreActors)
 

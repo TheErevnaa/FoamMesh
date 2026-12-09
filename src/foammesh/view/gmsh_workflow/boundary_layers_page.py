@@ -16,7 +16,9 @@ from foammesh.core.geometry.boundary_roles import (
 from foammesh.core.gmsh.layer_targets import (
     MODE_ALL_WALLS, MODE_SELECTED, boundary_category, eligible_wall_names,
     normalise_mode)
-from foammesh.core.gmsh.execution import nothing_chosen_layer_refusal
+from foammesh.core.gmsh.execution import (
+    default_layer_walls_beside_a_holed_volume, holed_selection_refusal,
+    nothing_chosen_layer_refusal)
 from foammesh.view.theming.metrics import MARGIN_TIGHT, apply_form_metrics
 from foammesh.view.theming.status_colors import apply_color_swatch
 from foammesh.view.workflow_controls.y_plus_helper import YPlusButton, fill_editor
@@ -682,7 +684,11 @@ class GmshBoundaryLayersPage(GmshTaskPage):
             # no such set meshes.
             mode = MODE_SELECTED
             self.writeField(self.PATCH_MODE_FIELD, MODE_SELECTED)
-            proposed = self.proposedSelection(patches, regions)
+            # DP-6678. Where the refusal is a volume with another inside it,
+            # the walls of the fluid volumes (a solid needs no layer), else
+            # of the volume with the hole alone; otherwise as before.
+            proposed = (self.wallsBesideAHoledVolume(patches)
+                        or self.proposedSelection(patches, regions))
             if proposed and self.assemblyLayerRefusal(
                     enabled=True, patches=proposed, patch_mode=MODE_SELECTED):
                 # A patch bounding both volumes is still one volume's wall to
@@ -1125,6 +1131,18 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         except Exception:                        # noqa: BLE001 - advisory only
             return False
 
+    def wallsBesideAHoledVolume(self, patches) -> list:
+        """DP-6678. The default where every eligible wall names the walls
+        of several volumes and one of them holds another: a set the run
+        accepts, or ``[]`` where that is not what is refused."""
+        offered = {name for name, _category in patches}
+        try:
+            walls = default_layer_walls_beside_a_holed_volume(
+                self.preparedRevision())
+        except Exception:                        # noqa: BLE001 - advisory only
+            return []
+        return [name for name in walls if name in offered]
+
     def proposedSelection(self, patches, regions) -> list:
         """The patches the page pre-ticks when nothing is stored yet.
 
@@ -1270,12 +1288,15 @@ class GmshBoundaryLayersPage(GmshTaskPage):
             '%s bounds %s' % (name, ', '.join(sorted(owners.get(name, ())))
                               or str(self.tr('no recorded volume')))
             for name in selected)
-        # Plan 50 IP28 (DP-6437). Grown volume by volume; a patch two layered
-        # volumes share grows none and is named in the run's warnings.
+        # Plan 50 IP28 (DP-6437). Grown volume by volume; a flat patch two
+        # layered volumes share grows none. DP-6685: a curved one grows into
+        # one of them and the other volume is meshed without a layer. Both
+        # are named in the run's warnings.
         return head + ' ' + str(self.tr(
             'The ticked patches span more than one volume (%s), so the layer '
-            'grows into each of them. A patch shared by two of them grows no '
-            'layer.')) % spread
+            'grows into each of them. A flat patch shared by two of them '
+            'grows no layer. A curved one grows its layer into one volume, '
+            'and the other volume is meshed without layers.')) % spread
 
     def updateAssemblyNote(self) -> None:
         """Say what this geometry's volumes mean for the layer selection.
@@ -1313,7 +1334,14 @@ class GmshBoundaryLayersPage(GmshTaskPage):
         # Plan 50 IP28 (DP-6437). A selection over several volumes, a patch
         # covering shells of two of them included, is grown volume by volume
         # now, so it is no longer a refusal the note has to explain.
-        if refusal and not (regions and selected):
+        if refusal and (not (regions and selected)
+                        or refusal == holed_selection_refusal(
+                            self.preparedRevision(), selected,
+                            self.patchMode())):
+            # DP-6678. Layers in several volumes, one of which holds
+            # another, is a refusal that names its volume: it is said here
+            # in the run's own words rather than as "grows into each".
+            #
             # DP-123. With a graded selection on screen the note below says
             # which patch bounds which volume and what to untick, which is
             # more than the refusal's own sentence can. Without one -- an

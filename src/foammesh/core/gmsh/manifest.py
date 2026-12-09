@@ -185,7 +185,10 @@ class RunManifest:
         temporary.write_text(
             json.dumps(self.document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, target)
+        # DP-6721. The window reads this file while the run rewrites it.
+        from foammesh.support.utils import replace_retrying
+
+        replace_retrying(temporary, target)
         return target
 
     @classmethod

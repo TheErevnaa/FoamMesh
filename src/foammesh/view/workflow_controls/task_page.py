@@ -507,7 +507,7 @@ class EngineTaskPage(QWidget):
         self._unlock = self._resultLock.chip
         self._unlock.setAccessibleName(self.tr('Unlock to edit'))
         self._resultLock.unlockConfirmed.connect(
-            lambda: self.unlockRequested.emit(self.task_id))
+            lambda: self.unlockRequested.emit(self._unlockTaskId()))
         self._resultLock.confirmingChanged.connect(self._on_lock_confirming)
         self._resultLock.setVisible(False)
         # Plan 41 GN18. A refused write is a line on the page, not a box that
@@ -706,6 +706,11 @@ class EngineTaskPage(QWidget):
         self._lockChildTables(locked)
         if getattr(self, '_expertToggle', None) is not None:
             self._apply_tiers()
+
+    def _unlockTaskId(self) -> str:
+        """The task the lock chip unlocks: this page's own. A page that
+        carries other tasks' pages answers for them too (DP-6734)."""
+        return self.task_id
 
     def _lockChildTables(self, locked: bool) -> None:
         """DP-1190. Tell this page's row tables -- and an editor open over
@@ -1745,7 +1750,7 @@ class EngineTaskPage(QWidget):
 
     def _add_unbacked_notice(self, field_id: str) -> None:
         label = QLabel(
-            self.tr('%s is published by the engine but has no schema '
+            self.tr('%s is published by the mesher but has no schema '
                     'descriptor and cannot be edited.') % field_id, self)
         label.setWordWrap(True)
         label.setObjectName('unbackedFieldNotice')
@@ -2500,11 +2505,11 @@ _CLASSIFICATION_LABELS = {
 
 _CLASSIFICATION_HELP = {
     FieldClassification.NATIVE:
-        'Written straight into the engine dictionary named beside it.',
+        'Written straight into the mesher dictionary named beside it.',
     FieldClassification.DERIVED:
         'Computed from the other settings on this page before the run.',
     FieldClassification.PRECHECK:
-        'Checked by FoamMesh before the run; the engine never sees it.',
+        'Checked by FoamMesh before the run; the mesher never sees it.',
     FieldClassification.EXPERIMENTAL:
         'Available, but not yet covered by the acceptance runs.',
     FieldClassification.DEFERRED:

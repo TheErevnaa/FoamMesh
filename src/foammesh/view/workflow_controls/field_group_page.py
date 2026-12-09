@@ -636,8 +636,7 @@ class ExecutionPreferencesPage(FieldGroupPage):
             'Meshing runs on this machine, so there is nothing to '
             'distribute.',
         'mesh.execution.preferred_backend':
-            'Each mesher has one runtime, and the run takes it from the '
-            'meshing method.',
+            'Each mesher has one runtime.',
     }
 
     def visible_field_ids(self, engine_id, mode, method) -> tuple[str, ...]:
@@ -1351,8 +1350,80 @@ _FARFIELD_FIELDS = tuple(
     f'gmsh.describe_geometry.{leaf}' for leaf in (
         'enabled', 'shape', 'centre_mode', 'centre.x', 'centre.y',
         'centre.z', 'padding', 'radius', 'length', 'axis.x', 'axis.y',
-        'axis.z'))
+        'axis.z', 'sealed_cavities'))
 
+
+
+class ExecutionAdvancedPage(ExecutionPreferencesPage):
+    """Plan 54 W1 (R0 decision 4). Advanced, in Mesh settings…
+
+    The decomposition method, order and cells, the keep-whole options and
+    the weight field, for snappyHexMesh in Parallel mode, and *Change core
+    count of the mesh…* when a decomposed mesh exists. Mode and cores are
+    not here: they are this machine's, on the header and the sheet
+    (``view/meshing_method/resources.py``), and this page reads the mode
+    from there (:meth:`setMachineMode`). Memory, distributed and backend
+    stay hidden. Each edit is written as it is made, as Mesh size is.
+    """
+
+    token = 'mesh.execution.advanced'
+    heading = 'Advanced'
+    #: Not on this page: the machine's mode and cores are.
+    MACHINE_FIELDS = ('mesh.execution.mode', 'mesh.execution.max_cpu_cores')
+
+    _machineMode = 'auto'
+
+    def setMachineMode(self, mode: str) -> None:
+        mode = str(mode or 'auto').rsplit('.', 1)[-1].lower()
+        if mode == self._machineMode:
+            return
+        self._machineMode = mode
+        self._applyRoute()
+        self._refreshRedistribute()
+
+    def machineMode(self) -> str:
+        return self._machineMode
+
+    def _currentValue(self, field_id: str):
+        if field_id == 'mesh.execution.mode':
+            return self._machineMode
+        return super()._currentValue(field_id)
+
+    def visible_field_ids(self, engine_id, mode, method) -> tuple[str, ...]:
+        engine = str(engine_id or '').rsplit('.', 1)[-1].lower()
+        if not engine_holds(engine, *WHEN_SNAPPY):
+            return ()
+        shown = super().visible_field_ids(engine_id, mode, method)
+        return tuple(field_id for field_id in shown
+                     if field_id not in self.MACHINE_FIELDS)
+
+    def hasDecomposedMesh(self) -> bool:
+        """Whether processor cases of a mesh are on disk (read only)."""
+        case = self._casePath()
+        if case is None:
+            return False
+        try:
+            from pathlib import Path
+            return any(child.is_dir() and child.name.startswith('processor')
+                       for child in Path(case).iterdir())
+        except OSError:
+            return False
+
+    def _refreshRedistribute(self) -> None:
+        button = getattr(self, '_redistribute_button', None)
+        if button is None:
+            return
+        button.setVisible(engine_holds(self._engine_id, *WHEN_SNAPPY)
+                          and self.hasDecomposedMesh())
+
+    def shownFieldIds(self) -> tuple[str, ...]:
+        """The fields this section asks now."""
+        return tuple(field_id for field_id, editor in self._editors.items()
+                     if editor.applies())
+
+    def _on_changed(self, field_id: str, value) -> None:
+        super()._on_changed(field_id, value)
+        self.apply()
 
 class GmshHealingPanel(FieldGroupPage):
     """The import and healing questions Gmsh asks, hosted on Preparation.
@@ -1365,9 +1436,14 @@ class GmshHealingPanel(FieldGroupPage):
     they belong beside the readiness report that says what is wrong with it.
 
     The field list is read from the registry rather than typed here: the
-    fields are exactly those whose `ui_location` is
-    `workflow.gmsh.describe_geometry`, and a hand list is a second place for
-    that answer to be wrong.
+    fields are exactly those stored under `gmsh/healing/`, and a hand list is
+    a second place for that answer to be wrong.
+
+    Plan 54 W2 (Q8). Plan 42 SG11 had moved the panel to the Gmsh `Edit
+    geometry` row; that row is merged away and the panel is back on
+    Preparation, shown only on the Gmsh mesher (heal, fuse contacts).
+    `sealed_cavities` is stored with the outer domain and is edited with it
+    (Geometry > Outer domain...), so it is not one of these.
     """
 
     token = 'preparation.gmsh_healing'
@@ -1377,20 +1453,18 @@ class GmshHealingPanel(FieldGroupPage):
     # reads them: the readiness report above never changes with them, and
     # nothing is re-imported when they do.
     purpose = (
-        'How Gmsh reads the geometry when it meshes it: the tolerances, the '
-        'sewing and the fixes its CAD importer applies, and the far field — '
-        'a box, sphere or cylinder — it can build around the result. They '
-        'take effect in the Gmsh run '
+        'How Gmsh heals the geometry when it meshes it: the tolerances, the '
+        'sewing, the fixes its CAD importer applies, and how touching '
+        'solids are fused. They take effect in the Gmsh run '
         'only; the readiness report on this page is not re-run with them.')
     caveat = ''
-    #: Plan 42 SG5. The 12 far-field fields are edited in one place,
-    #: Geometry > Farfield...; this panel no longer carries a copy.
+    #: Plan 42 SG5, Plan 54 W2. The 13 outer-domain fields are edited in one
+    #: place, Geometry > Outer domain...; this panel carries no copy.
     FARFIELD_FIELDS = _FARFIELD_FIELDS
     field_ids: tuple[str, ...] = tuple(
         field_id for field_id in REGISTRY.ids()
-        if REGISTRY.get(field_id).ui_location
-        == 'workflow.gmsh.describe_geometry'
-        and field_id not in _FARFIELD_FIELDS)
+        if str(REGISTRY.get(field_id).storage_path or '').startswith(
+            'gmsh/healing/'))
 
     #: DP-629 (field audit 0924 D-SH-02). Settings of Gmsh's CAD importer. A
     #: surface (STL/OBJ) is read without it, so on a case whose every source

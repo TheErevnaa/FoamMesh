@@ -196,6 +196,7 @@ class Project(QObject):
             checkpoint()
             self._saveLocalSettingsCopy(sidecar)
             self._saveHistory(sidecar)
+            self._copySizingProposals(staging)
             checkpoint()
             save_case_metadata(staging, CaseMetadata(provenance={
                 'state_saved_from': str(self._path),
@@ -210,6 +211,24 @@ class Project(QObject):
             self._db._path = original_db_path
             self._db._modified = original_modified
         return destination
+
+    def _copySizingProposals(self, case_path):
+        """DP-6705. Carry ``foammesh/sizing/proposals.json`` into the copy.
+
+        It is FoamMesh state, not a native artifact: it says which values
+        FoamMesh's sizing proposed and which a FoamCAD model filled (the
+        ``*`` beside them), and the size each filled level is counted from
+        again when the base grid changes. Without it the copy lost every
+        mark, and its filled levels stopped following the base grid.
+        """
+        from foammesh.core.sizing.proposals import proposals_path
+
+        source = proposals_path(self._path)
+        if not source.is_file():
+            return
+        target = proposals_path(case_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
 
     def new(self):
         self._settings.acquireLock(0.01)

@@ -54,7 +54,7 @@ GROUP_VIEWPORT = 'Viewport'
 GROUP_PLANE = 'Cut plane'
 GROUP_CONSOLE = 'Console'
 GROUP_REGIONS = 'Regions'
-GROUP_GMSH = 'Gmsh route'
+GROUP_GMSH = 'Gmsh'   # Plan 54 W5: the mesher's name, not "route"
 GROUP_HELP = 'Help'
 GROUPS = (GROUP_FILE, GROUP_EDIT, GROUP_VIEW, GROUP_VIEWPORT, GROUP_PLANE,
           GROUP_CONSOLE, GROUP_REGIONS, GROUP_GMSH, GROUP_HELP)
@@ -533,7 +533,7 @@ _GENERATE_ID = {'1': 'gmsh.generate1d', '2': 'gmsh.generate2d',
 _WHERE = {
     WINDOW: 'anywhere', FOCUS: 'in focus mode', VIEWPORT: 'in the viewport', PLANE: 'with a cut plane',
     CONSOLE: 'in the console', REGIONS: 'Regions step',
-    DETECTION: 'region detection', GMSH: 'Gmsh route',
+    DETECTION: 'region detection', GMSH: 'on a Gmsh case',
 }
 
 

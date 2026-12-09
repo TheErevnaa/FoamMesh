@@ -76,6 +76,37 @@ def _topology_key(entries) -> tuple:
     return tuple(key)
 
 
+def without_role_sheets(entries, sheets) -> list:
+    """*entries* without the tessellated geometries that are nothing but
+    sheets inside a region.
+
+    DP-6678 (R19). On the snappyHexMesh method an internal face, a blocking
+    baffle or a jump surface (a fan, a porous sheet) is a surface file of
+    its own, and it is open: a sheet has a rim. MEASURED on a duct loaded
+    from FoamCAD with a fan disk and a porous sheet: the base grid was
+    refused with "shell 'duct_screen' from duct_screen.stl is not closed: 4
+    edges belong to one triangle instead of two, so it cannot bound a
+    volume. Fill the holes on the Repair tab, or remove the surface from the
+    geometry." A sheet bounds no volume and is not asked to: the domain is
+    what the other geometries bound.
+
+    *sheets* is the patch uuids of the surfaces the case holds in one of
+    those roles (``surface_intent.sheet_patch_uuids``). A geometry with one
+    surface that has no such role stays, a CAD geometry stays (it is read
+    by its solids), and a case that is nothing but sheets is still asked as
+    it was: there is no domain in it.
+    """
+    from .store import _role_sheets_of
+
+    entries = list(entries or ())
+    sheets = {str(item) for item in sheets or () if item}
+    if not sheets:
+        return entries
+    kept = [entry for entry in entries
+            if is_cad_entry(entry) or not _role_sheets_of(entry, sheets)[0]]
+    return kept or entries
+
+
 def domain_topology_report(entries) -> dict:
     """What the imported surfaces are: shells, bodies, voids, and a domain.
 
@@ -164,7 +195,8 @@ def _gmsh_repeated_surface_refusal(topology) -> str | None:
             'solids, or mesh this geometry with snappyHexMesh.')
 
 
-def prepare_readiness(store, *, engine_id: str | None = None) -> dict:
+def prepare_readiness(store, *, engine_id: str | None = None,
+                      sheets=()) -> dict:
     """Whether the case is ready to mesh, and if not, whether it can be.
 
     F-12. One predicate, one answer, whichever engine is asking -- which is
@@ -178,13 +210,17 @@ def prepare_readiness(store, *, engine_id: str | None = None) -> dict:
     regions share a face. snappyHexMesh meshes it and the Gmsh runner cannot
     (:func:`_gmsh_shared_face_refusal`), so the Gmsh run seam passes its id
     and is refused before the job; every other answer is the same for both.
+
+    DP-6678. *sheets* (the surfaces the case holds as a sheet inside a
+    region) are left out of the question: :func:`without_role_sheets`.
     """
     entries = store.source.entries()
     try:
         current = store.current()
     except PreparedGeometryError:
         current = None
-    topology = domain_topology_report(entries) if entries else None
+    topology = (domain_topology_report(without_role_sheets(entries, sheets))
+                if entries else None)
     bounds = topology.get('bounds_domain') if topology else None
     blocked = None if entries else 'no geometry has been imported'
     if entries and bounds is False:
@@ -256,14 +292,15 @@ def preparation_with_topology(readiness: dict, preparation) -> dict:
 
 
 def ensure_prepared(store, *, producer: str, boundary_categories=None,
-                    fluid_seed=None, surface_intent=None):
+                    fluid_seed=None, surface_intent=None, sheets=(),
+                    display_names=None):
     """The current prepared revision, prepared with defaults if there is none.
 
     Returns ``None`` only when there is nothing to prepare. Every engine
     reaches its geometry through this, so no engine can be readier than
     another on the same case.
     """
-    readiness = prepare_readiness(store)
+    readiness = prepare_readiness(store, sheets=sheets)
     if readiness['prepared']:
         return store.current()
     if not readiness['can_prepare']:
@@ -278,10 +315,11 @@ def ensure_prepared(store, *, producer: str, boundary_categories=None,
     return store.materialize(
         preparation=preparation,
         boundary_categories=boundary_categories, fluid_seed=fluid_seed,
-        surface_intent=surface_intent)
+        surface_intent=surface_intent, display_names=display_names)
 
 
-def domain_refusal(store, *, engine_id: str | None = None) -> str | None:
+def domain_refusal(store, *, engine_id: str | None = None,
+                   sheets=()) -> str | None:
     """Why these surfaces cannot bound a domain, or ``None`` if they can.
 
     Plan 31 CP-04 (C31-06). Measured before this existed: Gmsh refused an
@@ -296,7 +334,7 @@ def domain_refusal(store, *, engine_id: str | None = None) -> str | None:
     is recorded on the revision; re-deciding it here would undo the
     acknowledgement.
     """
-    readiness = prepare_readiness(store, engine_id=engine_id)
+    readiness = prepare_readiness(store, engine_id=engine_id, sheets=sheets)
     if readiness['prepared'] or not readiness['can_prepare']:
         return None
     if readiness.get('bounds_domain') is False:
@@ -417,18 +455,34 @@ class PreparedGeometryStore:
                     fluid_seed: Iterable[float] | None = None,
                     transform: Iterable[float] | None = None,
                     surface_intent: Mapping[str, Mapping] | None = None,
+                    display_names: Mapping[str, str] | None = None,
                     ) -> PreparedGeometryResult:
+        """Prepare a revision from the imported geometry.
+
+        DP-6711. *display_names* is the geometry tree's name for each patch,
+        by the patch uuid its row is stamped with. The tree makes its names
+        unique across files (a second file's ``face0`` is ``face01`` there)
+        while the artifact manifest keeps the importer's name, so the two
+        clashing ``face0`` patches were published as ``face0_<hash>``, names
+        shown on no page. A patch whose manifest name another patch also has
+        is now prepared, and so published, under the tree's name; a patch
+        with no row keeps the disambiguated form. A name no other patch has
+        is left as it was: the tree also suffixes a surface named after its
+        own volume (``cube_surface``), and DP-6472 maps that one.
+        """
         entries = self.source.entries()
         if not entries:
             raise PreparedGeometryError('no imported geometry is available to prepare')
         categories = dict(boundary_categories or {})
-        groups = self._groups(entries, categories, surface_intent)
+        groups = self._groups(entries, categories, surface_intent,
+                              display_names)
         # DP-419. The groups first, because a region publishes beside them:
         # a Gmsh model names its physical volumes and its physical surfaces in
         # one model, so a region that would take a name a patch already has
         # keeps the disambiguated form.
         regions = self._regions(
-            entries, reserved={item.solver_name for item in groups})
+            entries, reserved={item.solver_name for item in groups},
+            sheets=_intent_sheets(surface_intent))
         self._validate_groups(groups)
         self._validate_regions(regions)
         sources = self._source_records(entries)
@@ -726,8 +780,12 @@ class PreparedGeometryStore:
     @staticmethod
     def _groups(entries: list[dict], categories: Mapping[str, str],
                 intent: Mapping[str, Mapping] | None = None,
+                display_names: Mapping[str, str] | None = None,
                 ) -> tuple[PreparedGroup, ...]:
         intent = intent or {}
+        shown = {str(key): str(value).strip()
+                 for key, value in (display_names or {}).items()
+                 if str(value or '').strip()}
         groups = []
         for entry in _ordered_sources(entries):
             patches = entry.get('patches') or ({
@@ -774,11 +832,12 @@ class PreparedGeometryStore:
                     intent=(json.loads(json.dumps(intent[patch_uuid]))
                             if intent.get(patch_uuid) is not None else None),
                 ))
-        return _with_solver_names(groups)
+        return _with_solver_names(_tree_names_where_clashing(groups, shown))
 
     @staticmethod
-    def _regions(entries: list[dict], *,
-                 reserved: set | None = None) -> tuple[PreparedRegion, ...]:
+    def _regions(entries: list[dict], *, reserved: set | None = None,
+                 sheets=()) -> tuple[PreparedRegion, ...]:
+        sheets = {str(item) for item in sheets or () if item}
         regions = []
         for entry in _ordered_sources(entries):
             if entry.get('interface_of'):
@@ -802,6 +861,17 @@ class PreparedGeometryStore:
                 if not region_uuid:
                     raise PreparedGeometryError(
                         f"geometry {entry['geometry_id']} has a region without stable UUID")
+                bounds = [str(value) for value in
+                          item.get('boundary_patch_uuids') or ()]
+                if (item.get('solid') is False and bounds
+                        and all(value in sheets for value in bounds)):
+                    # DP-6711. A body that is no solid and whose every face is
+                    # a sheet inside a region (a fan, a screen, a baffle)
+                    # encloses nothing. MEASURED on FoamCAD's ``duct_cht``:
+                    # the sheets file prepared a fluid region ``Body 1``,
+                    # which claimed the run's volume 1 and published the
+                    # duct's fluid zone as ``Body_1``.
+                    continue
                 display = str(
                     item.get('name') or f"{entry.get('name', 'Body')} {index + 1}")
                 regions.append(PreparedRegion(
@@ -913,6 +983,33 @@ class PreparedGeometryStore:
 def _native_token(patch_uuid: str, *, prefix: str = 'p') -> str:
     digest = hashlib.sha256(patch_uuid.encode('utf-8')).hexdigest()[:24]
     return f'{prefix}_{digest}'
+
+
+def _tree_names_where_clashing(groups, shown) -> list:
+    """DP-6711. *groups*, the clashing ones renamed to the tree's name.
+
+    Only a group whose solver stem another group shares, and only where the
+    tree has a row for it.
+    """
+    groups = list(groups)
+    if not shown:
+        return groups
+    stems = [solver_stem(item.display_name) for item in groups]
+    return [replace(item, display_name=shown[item.patch_uuid],
+                    solver_name=_solver_name(shown[item.patch_uuid],
+                                             item.patch_uuid))
+            if stems.count(stem) > 1 and shown.get(item.patch_uuid)
+            else item
+            for item, stem in zip(groups, stems)]
+
+
+def _intent_sheets(surface_intent) -> set:
+    """The patch uuids *surface_intent* holds as a sheet inside a region."""
+    from foammesh.db.surface_intent import SHEET_ROLES
+
+    return {str(token) for token, found in (surface_intent or {}).items()
+            if isinstance(found, Mapping)
+            and str(found.get('role') or '') in SHEET_ROLES}
 
 
 def solver_stem(display_name: str) -> str:

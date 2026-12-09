@@ -415,6 +415,7 @@ class PeriodicStage:
                     'Grow the same layers on the walls around both sides, or '
                     'turn layers off.')
             mapping[node] = found
+        self.snap_rebuilt_edges(mapping, everything, affine)
         gmsh.model.mesh.clear([(2, int(slave))])
         start = int(gmsh.model.mesh.getMaxNodeTag()) + 1
         new, coords = [], []
@@ -440,6 +441,30 @@ class PeriodicStage:
                 int(slave), etype, [], [node for row in rows for node in row])
         return {slave_node: master_node for master_node, slave_node
                 in mapping.items()}
+
+    def snap_rebuilt_edges(self, mapping, points, affine):
+        """Move a copied side's edge nodes onto their master's image.
+
+        DP-6680. A face the layer rebuilt over two bare patches has edges of
+        its own between them (`rebuild_touching_unextruded`), which no wall
+        pairs. Their nodes come within the layer slack of the master's image
+        but not onto it: MEASURED on the FoamCAD sector (Gmsh 4.15.2), 104 of
+        1743 slave nodes sat microns off, so 210 of 3324 faces did not
+        correspond. They are moved now, before the volume pass meshes the
+        faces beside them. A node on a layer strip is not: the volume pass
+        extrudes off it, and `declare_periodic_strips` snaps it afterwards.
+        """
+        exact = self.model_reach()
+        held = set()
+        for strip in getattr(self, 'layer_laterals', ()) or ():
+            held.update(self.surface_nodes(int(strip)))
+        for master_node, slave_node in mapping.items():
+            if slave_node in held:
+                continue
+            target = self.carried(affine, points[master_node])
+            here = self.gmsh.model.mesh.getNode(int(slave_node))[0]
+            if math.dist(here, target) > exact:
+                self.gmsh.model.mesh.setNode(int(slave_node), target, [])
 
     def first_normal(self, types, nodes):
         """The normal of the first element, or None for an empty surface."""

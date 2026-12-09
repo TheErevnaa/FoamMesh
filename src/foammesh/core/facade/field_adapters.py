@@ -71,8 +71,22 @@ def values_equal(current, new) -> bool:
     return str(current) == str(new)
 
 
+#: DP-6678. Enum fields whose "no value" is itself a value a client writes:
+#: a pair's form, where none means the form the meshing method makes, and a
+#: Gmsh solid's type, where none means the solid is no region of its own (a
+#: cell zone inside the region around it). Every other enum still refuses
+#: ``null``.
+CLEARABLE_ENUMS = frozenset({
+    'geometry.interface_pairs/{id}/form',
+    'gmsh.periodic_pairs.controls/{id}/form',
+    'gmsh.volume_controls.controls/{id}/volume_type',
+})
+
+
 def coerce_for_apply(descriptor: FieldDescriptor, value):
     """Reject obviously wrong-typed values before the DB validates them."""
+    if value is None and descriptor.id in CLEARABLE_ENUMS:
+        return value
     if descriptor.value_type is FieldType.BOOLEAN and not isinstance(value, bool):
         raise ValidationFailedError('field expects a boolean', details={
             'field_id': descriptor.id})

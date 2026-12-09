@@ -36,7 +36,9 @@ from .errors import ValidationFailedError
 #: Storage names of the role fields the planner writes, and the
 #: :class:`~foammesh.db.surface_authoring.SurfaceEdit` attribute each feeds.
 INTENT_FIELDS = {'surfaceRole': 'role', 'boundaryCategory': 'category',
-                 'meshPatchType': 'patch_type'}
+                 'meshPatchType': 'patch_type',
+                 # DP-6678 (R19). The kind and form of a jump surface.
+                 'jumpKind': 'jump_kind', 'couplingForm': 'form'}
 
 #: Storage name -> (API id, why it cannot be written, what writes it).
 READ_ONLY_FIELDS = {
@@ -74,7 +76,8 @@ MESH_PATCH_TYPES = ('patch', 'wall', 'symmetry', 'symmetryPlane', 'empty',
                     'wedge')
 
 _EDIT_KEYS = ('surface_role', 'boundary_category', 'mesh_patch_type',
-              'partner', 'own_region', 'partner_region')
+              'partner', 'own_region', 'partner_region',
+              'jump_kind', 'form')
 
 
 # --------------------------------------------------------------------------- #
@@ -134,9 +137,16 @@ def refused(error: authoring.EditRefused, keys) -> ValidationFailedError:
             'surface': conflict.get('surface'), 'pair': conflict.get('pair'),
             'reason': conflict.get('reason'),
             'remedy': conflict.get('remedy')})
-    return ValidationFailedError(str(error), details={
+    details = {
         'collection': 'geometry.items', 'error': 'surface_edit_refused',
-        'code': error.code, 'geometry_ids': keys, 'reason': str(error)})
+        'code': error.code, 'geometry_ids': keys, 'reason': str(error)}
+    if error.code == 'interface_form_unsupported' and error.details:
+        # Plan 54 R3. The form the case's mesher cannot build: which form,
+        # on which mesher and target, why and what to do instead.
+        details.update({name: error.details.get(name) for name in (
+            'form', 'role', 'route', 'target', 'surface', 'reason',
+            'remedy')})
+    return ValidationFailedError(str(error), details=details)
 
 
 def _edit_refused(code: str, message: str, keys) -> ValidationFailedError:
@@ -167,7 +177,8 @@ def pop_intent_fields(normalized: dict, entity_id=None) -> authoring.SurfaceEdit
         return None
     edit = authoring.SurfaceEdit()
     for name, value in found.items():
-        setattr(edit, INTENT_FIELDS[name], value)
+        value = getattr(value, 'value', value)
+        setattr(edit, INTENT_FIELDS[name], None if value == '' else value)
     if edit.role is None:
         raise _edit_refused('no_role', 'a surface role cannot be cleared; '
                             'choose one of ' + ', '.join(model.ROLES),
@@ -228,6 +239,48 @@ def screen_pair_coupling(collection_id: str, data, storage_path: str, key,
                  'value': coupling, 'kept': [PAIR_COUPLING_KEPT],
                  'replacement': _PAIR_COUPLING_REPLACEMENT,
                  'replacement_operation': 'geometry.surface_intent.edit'})
+
+
+#: DP-6678. The collections whose rows state a pair's form in ``form``. A
+#: pair of another kind adds its collection here and is screened the same.
+PAIR_FORM_COLLECTIONS = {'geometry.interface_pairs': model.PERIODIC,
+                         'gmsh.periodic_pairs.controls': model.PERIODIC}
+
+
+def screen_pair_form(collection_id: str, document, normalized: dict,
+                     entity_id=None, stored=None) -> None:
+    """DP-6678. Refuse a pair form the method or the target cannot make.
+
+    Only a write that names ``form`` is judged, against the case's meshing
+    method and target (``surface_capabilities.form_refusal``): conformal on
+    snappyHexMesh and non-conformal for SU2 are refused with
+    ``pair_form_unsupported`` and the one sentence the window shows beside
+    the greyed value. No form (``null``) is the method's own and is always
+    taken. A row that already holds a form its method cannot make (the
+    method was changed after) is refused when the mesh is run, not here:
+    a patch that sends the form the row holds (*stored*) changes nothing
+    and is let through, so the row's other fields can still be edited.
+    """
+    kind = PAIR_FORM_COLLECTIONS.get(collection_id)
+    if kind is None or 'form' not in normalized:
+        return
+    from foammesh.core.engine import surface_capabilities as capabilities
+
+    form = _text(getattr(normalized['form'], 'value', normalized['form']))
+    if entity_id is not None and form and form == _text(
+            getattr(stored, 'value', stored)):
+        return
+    route, target = capabilities.route_target_of(
+        document if isinstance(document, dict) else {})
+    refusal = capabilities.form_refusal(form, route, target, kind)
+    if refusal is None:
+        return
+    raise ValidationFailedError(
+        f'{collection_id} form {form!r} cannot be built on this case: '
+        f'{refusal["reason"]} {refusal["remedy"]}',
+        details={**refusal, 'collection': collection_id,
+                 'entity_id': None if entity_id is None else str(entity_id),
+                 'field': 'form', 'value': form})
 
 
 def screen_cfd_type(data, key, normalized: dict, edit, *, created: bool):
@@ -307,6 +360,34 @@ def _check_edit_shape(document, keys, edit) -> None:
                 'needs_interface',
                 f'{authoring._name(document, key)} is {role}: partner and '
                 'regions belong to a region interface', keys)
+        # DP-6678 (R19). The tab shows Kind and Form only for a jump
+        # surface, and greys a form the target cannot take.
+        if role is not None and role != model.JUMP and any(
+                value not in (authoring.KEEP, None)
+                for value in (edit.jump_kind, edit.form)):
+            raise _edit_refused(
+                'needs_jump_surface',
+                f'{authoring._name(document, key)} is {role}: a kind and a '
+                'form belong to a jump surface', keys)
+    if (edit.jump_kind not in (authoring.KEEP, None)
+            and edit.jump_kind not in model.JUMP_KINDS):
+        raise _edit_refused('unknown_jump_kind',
+                            f'"{edit.jump_kind}" is not a kind of jump '
+                            'surface; choose one of '
+                            f'{", ".join(model.JUMP_KINDS)}', keys)
+    if edit.form not in (authoring.KEEP, None):
+        if not model.stated_form(edit.form):
+            raise _edit_refused('unknown_form',
+                                f'"{edit.form}" is not a form; choose one of '
+                                f'{", ".join(model.PAIR_FORMS)}', keys)
+        refusal = jump_form_refusal(document, edit.form)
+        if refusal is not None:
+            raise ValidationFailedError(
+                f'geometry.items form {edit.form!r} cannot be built on this '
+                f'case: {refusal["reason"]} {refusal["remedy"]}',
+                details={**refusal, 'collection': 'geometry.items',
+                         'geometry_ids': list(keys), 'field': 'form',
+                         'value': edit.form})
     if edit.category not in (authoring.KEEP, None) \
             and edit.category not in authoring.PURPOSES:
         raise _edit_refused('unknown_purpose',
@@ -324,12 +405,73 @@ def _check_edit_shape(document, keys, edit) -> None:
                             'surface at a time', keys)
     refs = {ref for ref, _label in authoring.region_choices(document)}
     for value in (edit.own_region, edit.partner_region):
-        if value not in (authoring.KEEP, None) and value not in refs:
+        # DP-6940. A region in the form a relation holds it (a hidden mesh
+        # region ``region:<name>``, as the FoamCAD load writes it) is the
+        # offered entry that stands for it, and is kept in that form.
+        if value not in (authoring.KEEP, None) and value not in refs                 and authoring.offered_region(document, value) is None:
             raise _edit_refused('unknown_region',
                                 f'"{value}" is not a region; choose one of '
                                 f'{", ".join(sorted(refs))}', keys)
     if edit.partner not in (authoring.KEEP, None, authoring.SHARED):
         edit.partner = str(edit.partner)
+
+
+def jump_form_refusal(document, form) -> dict | None:
+    """Why a jump surface cannot take *form* on this case, or ``None``.
+
+    DP-6678 (R19). The same judge as a pair's Form field
+    (``surface_capabilities.form_refusal``, error ``pair_form_unsupported``),
+    asked for the kind ``jumpSurface``.
+    """
+    from foammesh.core.engine import surface_capabilities as capabilities
+    route, target = capabilities.route_target_of(
+        document if isinstance(document, dict) else {})
+    return capabilities.form_refusal(form, route, target, model.JUMP)
+
+
+def jump_form_choices(document) -> list[dict]:
+    """The two forms of a jump surface, as this case's method and target
+    offer them (``surface_capabilities.form_choices``)."""
+    from foammesh.core.engine import surface_capabilities as capabilities
+    route, target = capabilities.route_target_of(
+        document if isinstance(document, dict) else {})
+    return capabilities.form_choices(route, target, model.JUMP)
+
+
+def interface_form_choices(document) -> list[dict]:
+    """Plan 54 R3. The four interface forms, as this case's mesher and
+    target build them (``surface_capabilities.interface_form_choices``)."""
+    from foammesh.core.engine import surface_capabilities as capabilities
+    route, target = capabilities.route_target_of(
+        document if isinstance(document, dict) else {})
+    return capabilities.interface_form_choices(route, target)
+
+
+def partner_choices(document, parameters: dict) -> list[dict]:
+    """Plan 54 R3. What the Partner box of the surface tab lists for one
+    surface as an interface: each entry offered or greyed with its reason
+    (``surface_authoring.partner_choices``). *parameters* are those of
+    ``geometry.surface_intent.read``: ``geometry_ids`` (one surface) and
+    ``surface_role``, with ``own_region`` and ``partner_region`` as chosen
+    in the tab when given."""
+    keys = [str(key) for key in parameters.get('geometry_ids') or ()]
+    role = parameters.get('surface_role')
+    if len(keys) != 1:
+        raise ValidationFailedError(
+            'the partners are listed for one surface: give one geometry id '
+            'with surface_role', details={
+                'error': 'surface_edit_refused', 'code': 'partner_for_many',
+                'geometry_ids': keys})
+    if role not in model.INTERFACE_ROLES:
+        raise ValidationFailedError(
+            'the partners are listed for a region interface: surface_role '
+            'is regionInterfaceConformal or regionInterfaceNonConformal',
+            details={'error': 'surface_edit_refused',
+                     'code': 'needs_interface', 'geometry_ids': keys})
+    regions = {name: (parameters[name] or '') if name in parameters
+               else authoring.KEEP
+               for name in ('own_region', 'partner_region')}
+    return authoring.partner_choices(document, keys[0], role, **regions)
 
 
 def plan(data, keys, edit) -> authoring.EditPlan:
@@ -383,7 +525,8 @@ def edit_from_parameters(parameters: dict) -> tuple[list[str], authoring.Surface
                             ('mesh_patch_type', 'patch_type'),
                             ('partner', 'partner'),
                             ('own_region', 'own_region'),
-                            ('partner_region', 'partner_region')):
+                            ('partner_region', 'partner_region'),
+                            ('jump_kind', 'jump_kind'), ('form', 'form')):
         if name in parameters:
             value = parameters[name]
             setattr(edit, attribute, None if value in (None, '') else value)
@@ -444,7 +587,15 @@ def surface_payload(document, key) -> dict:
         'interface_relation': None, 'periodic_relation': None,
         'unchecked_patch_type': model._text(row.get('meshPatchType'))
         in authoring.UNCHECKED_PATCH_TYPES,
+        # DP-6678 (R19). A jump surface's kind, the form it states (null:
+        # none stated) and the form its pair of patches is exported in.
+        'jump_kind': None, 'form': None, 'export_form': None,
     }
+    if payload['surface_role'] == model.JUMP:
+        payload.update(
+            jump_kind=model.jump_kind(row) or None,
+            form=model.stated_form(row.get('couplingForm')) or None,
+            export_form=model.jump_form(row))
     relation_key, relation = authoring.interface_relation(document, key)
     if relation is not None:
         own, other = authoring.regions_of(relation, key)
@@ -501,11 +652,34 @@ def read(document, keys=None) -> dict:
             'unchecked_patch_types': list(authoring.UNCHECKED_PATCH_TYPES),
             'default_patch_types': {purpose: authoring.default_patch_type(
                 purpose) for purpose in authoring.PURPOSES},
-            'regions': [{'ref': ref, 'label': label} for ref, label
-                        in authoring.region_choices(document)],
+            # DP-6940. ``aliases``, on an entry that has any: the other
+            # refs a relation may hold the same region by (the mesh
+            # region's own ``region:<name>``), accepted as that entry.
+            'regions': _region_choice_rows(document),
             'shared_partner': authoring.SHARED,
+            # DP-6678 (R19). What the Kind and Form of a jump surface offer.
+            'jump_kinds': list(model.JUMP_KINDS),
+            'jump_forms': jump_form_choices(document),
+            # Plan 54 R3. The four forms of a region interface, as the
+            # case's mesher and target build them (plan section 4.3), and
+            # the two interface roles as the Role box offers them.
+            'interface_forms': interface_form_choices(document),
+            'interface_roles': [
+                {'value': role, **state} for role, state
+                in authoring.interface_role_states(document).items()],
         },
     }
+
+
+def _region_choice_rows(document) -> list[dict]:
+    aliases = authoring.region_aliases(document)
+    rows = []
+    for ref, label in authoring.region_choices(document):
+        row = {'ref': ref, 'label': label}
+        if aliases.get(ref):
+            row['aliases'] = list(aliases[ref])
+        rows.append(row)
+    return rows
 
 
 def interface_rows(document, route, target, built=None) -> list[dict]:

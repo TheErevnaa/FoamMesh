@@ -262,11 +262,8 @@ def window_entries(window) -> list:
     pages = gmsh_pages(window)
     if not pages:
         return []
-    navigation = getattr(window, '_navigationView', None)
-
     def show(task_id):
-        if navigation is not None:
-            navigation.requestBranch('engine_task:' + task_id)
+        _open_task(window, task_id)
 
     def open_generate(action_id):
         show(GENERATE_TASK)
@@ -309,10 +306,73 @@ def _show_row(window, task_id: str):
     page = pages.get(task_id)
     if page is None:
         return None
-    navigation = getattr(window, '_navigationView', None)
-    if navigation is not None:
-        navigation.requestBranch('engine_task:' + task_id)
+    _open_task(window, task_id)
     return page
+
+
+def _open_task(window, task_id: str) -> None:
+    """Stand where the task *task_id* is asked.
+
+    Plan 54 W2. A task merged into a numbered step (the Gmsh geometry tools
+    on Geometry, the import and healing values on Preparation) opens that
+    step; every other task opens its own row.
+    """
+    navigation = getattr(window, '_navigationView', None)
+    if navigation is None:
+        return
+    from foammesh.view.main_window.meshing_method_branch import HOSTED_STEPS
+
+    token = 'engine_task:' + task_id
+    step = HOSTED_STEPS.get(token)
+    if step is not None:
+        navigation.openStep(step)
+    else:
+        navigation.requestBranch(token)
+
+
+def _tier_header(window, page, name: str):
+    """The tier header *name* of *page*, wherever it is shown.
+
+    Plan 54 W2. The Gmsh geometry page's tiers are shown on Geometry, in
+    Build solid… and in Import file… (``geometry_sections``), so they are
+    no longer its children. "Open or merge a file" is in a window that has
+    to be opened first.
+    """
+    from PySide6.QtWidgets import QPushButton
+
+    section_of = getattr(page, 'section', None)
+    if not callable(section_of):
+        return page.findChild(QPushButton, name)
+    from . import geometry_sections as sections
+
+    for key in (sections.GEOMETRY, sections.BUILD, sections.IMPORT):
+        section = section_of(key)
+        header = (section.findChild(QPushButton, name)
+                  if section is not None else None)
+        if header is None:
+            continue
+        if key != sections.GEOMETRY and page.isAncestorOf(section):
+            # not shown yet: its window has to be opened first
+            _open_section_window(window, key)
+        return header
+    return page.findChild(QPushButton, name)
+
+
+def _open_section_window(window, key: str) -> None:
+    """Open the Geometry window that shows the section *key*."""
+    from . import geometry_sections as sections
+
+    from foammesh.db.configurations_schema import Step
+
+    manager = getattr(window, '_stepManager', None)
+    try:
+        geometry = manager._pages[Step.GEOMETRY]
+        if key == sections.IMPORT:
+            geometry._importClicked()
+        elif key == sections.BUILD:
+            geometry.openConstruct()
+    except Exception:                                        # noqa: BLE001
+        pass
 
 
 def activate_key(window, binding) -> bool:
@@ -363,7 +423,7 @@ def activate_key(window, binding) -> bool:
     if page is None:
         return False
     if kind == keys.TIER:
-        header = page.findChild(QPushButton, binding[2])
+        header = _tier_header(window, page, binding[2])
         if header is None:
             return False
         header.setChecked(True)

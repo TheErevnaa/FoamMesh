@@ -9,11 +9,14 @@ the moment the mouse is let go.
 How, so that nothing heavy runs on the GUI thread:
 
 * **Built off the GUI thread.** Each large part's reduced copy is made by
-  ``vtkQuadricClustering`` in a plain worker thread (VTK releases the GIL
-  while it runs: measured, a 9 M-quad surface reduced in 0.8 s with the GUI
-  thread's 5 ms ticks never late by more than 1 ms). The worker reads a new
-  ``vtkPolyData`` that *shares* the part's points and cells -- nothing is
-  copied, and the part on screen is never touched by the worker.
+  ``vtkQuadricClustering``, started from a plain worker thread. The worker
+  reads a new ``vtkPolyData`` that *shares* the part's points and cells, and
+  the part on screen is never touched by it. DP-6690: VTK 9.6.2 holds the
+  GIL for the whole clustering (a 4 M-cell plane held the GUI thread's 5 ms
+  ticks 0.5 s), so :meth:`Job.run` hands the shared view to the filter
+  process (``filter_process``) and waits there with the GIL released
+  (MEASURED: ticks late 3 ms); it clusters in the thread only when that
+  process cannot be used.
 * **Drawn by a second actor.** The copy gets its own actor sharing the part's
   property (colour, opacity, display style follow it) and lives in the
   renderer hidden. A drag swaps visibility; neither actor's buffers are
@@ -196,6 +199,14 @@ class Job:
     target: int
 
     def run(self):
+        # DP-6690. This VTK holds the GIL through the clustering, so in a
+        # worker thread it froze the window anyway: it runs in the filter
+        # process, and here only when that process cannot be used.
+        from foammesh.rendering import filter_process
+
+        reduced = filter_process.reduce_copy(self.view, self.target)
+        if reduced is not None:
+            return reduced
         return reduce(self.view, self.target)
 
 

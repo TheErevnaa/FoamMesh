@@ -208,13 +208,13 @@ class QualificationTaskPage(EngineTaskPage):
             return
         if not self.blocking:
             label.setText(self.tr('Diagnostic: this reading is recorded and '
-                                  'does not stop the pipeline on its own.'))
+                                  'does not stop the run on its own.'))
         elif getattr(self, '_qualificationMode', '') in ('', 'enforcing'):
-            label.setText(self.tr('A non-pass here stops the pipeline.'))
+            label.setText(self.tr('A non-pass here stops the run.'))
         else:
             label.setText(self.tr(
                 'This is a blocking gate, but qualification is in report-only '
-                'mode: a non-pass is recorded and does not stop the pipeline '
+                'mode: a non-pass is recorded and does not stop the run '
                 'until thresholds are promoted.'))
         self.showGateNote(label.text())
 

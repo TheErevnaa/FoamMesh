@@ -714,3 +714,32 @@ class ThinRegionsNote(QLabel):
         self.setText(text)
         self.setVisible(bool(text))
         return text
+
+
+def mount_mesh_size(page, layout, index: int = 0):
+    """Plan 54 W1. Mesh size and the physics preset on the Sizing step.
+
+    Base grid (snappyHexMesh) and Sizing (Gmsh) ask them too: one field
+    each, read and written as on Mesh settings. The panel is a section of
+    the page, not of the Automatic sizing card: inside the card its labels
+    stood the card's margins right of the page's one label column (DP-154),
+    and only a page can adopt a panel, so inside the card it was a panel
+    with no page to commit it (DP-157). Only the host pages call this, so
+    the folded card on Castellation does not ask twice.
+    """
+    from foammesh.view.meshing_method.size_page import MeshSizePage
+    panel = MeshSizePage(page._client, page)
+    panel.setObjectName('sizingMeshSize')
+    page.adoptPanel(panel)          # embeds it (DP-155/157, DP-6894)
+    layout.insertWidget(index, panel)
+    # Plan 44 MF27: open, the panel took both Sizing steps past the 300 px
+    # sheet (MEASURED 2026-12-09: Gmsh Sizing 41 px over at 1280x800), so
+    # it opens closed, one press away, as the Automatic sizing card does.
+    from foammesh.view.snappy_workflow.sheet_folds import (
+        fold_behind, open_on_filter)
+    title = page.tr('Mesh size and physics preset')
+    page.meshSizeFold = fold_behind(
+        layout, panel, title, 'sizingMeshSizeFold',
+        tooltip=page.tr(MeshSizePage.purpose))
+    open_on_filter(page, page.meshSizeFold)
+    return panel

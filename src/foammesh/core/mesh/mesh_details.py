@@ -49,14 +49,30 @@ _DIRECTION_SHARE = 1e-6
 #: way or the other: the front and back of a 2D mesh held in one patch.
 _AXIS_SHARE = 0.9999
 
-#: Bytes of peak the cell level needs, per unit of mesh. The read is the
-#: peak: ``file``, ``faces`` and ``points`` are the full reader's measured
-#: factors (``resource_budget.PEAK_FACTORS['quality.cell_fields']``). The
-#: rest is this module's own arrays, counted from their types: 32 bytes a
-#: face (volume share and first moment) and 32 a cell, doubled for the
-#: temporaries. Not yet measured on a large mesh.
-CELL_LEVEL_FACTORS = {'file': 6.0, 'faces': 120.0 + 64.0, 'points': 48.0,
-                      'cells': 64.0, 'fixed': 64 * 1024 * 1024}
+#: Bytes of peak the cell level needs, per unit of mesh.
+#:
+#: DP-6669, MEASURED 2026-12-08 (``plans/evidence/dp6669``): the peak
+#: private bytes ``measure(..., cell_level='always')`` adds, on blockMesh hex
+#: boxes of 0.10, 0.20, 1.33, 3.03, 5.27 and 8.00 M cells (5.27 M binary,
+#: ASCII and gzipped) and the 1.27 M-cell snappy mesh R14_snapshot_big. The
+#: peak is the face blocks' temporaries (:data:`BLOCK_FACES` faces cut into
+#: triangles: about 680 MB once a mesh has a whole block, 1,360 bytes a face
+#: of the block for four points a face) plus about 75 bytes a face of the
+#: whole mesh, points and cells included; 0.98 GB at 1.33 M cells, 1.87 GB
+#: at 5.27 M, 2.49 GB at 8.00 M. The file's format does not move it: plain
+#: files are mapped, and a ``.gz`` is decompressed and let go before the
+#: blocks run (5.27 M: 1.87 GB binary, ASCII and gzipped alike). The
+#: factors below ask 1.65 to 1.86 times every measurement (the 1,000-cell
+#: box's figure is the imports' own peak, 4 MB of working set): ``block`` is per
+#: face of one block and allows six points a face; ``file`` keeps one
+#: decompressed copy in hand. The factors these replace (``file`` 6,
+#: ``faces`` 184, ``points`` 48, ``cells`` 64, the reader's own) asked 3.8
+#: to 5.2 times the peak at 5.27 M cells, so a mesh that fitted was not
+#: read whole, and half of it at 0.1 M cells, where the block was not
+#: counted at all.
+CELL_LEVEL_FACTORS = {'file': 0.5, 'block': 2048.0, 'faces': 96.0,
+                      'points': 24.0, 'cells': 24.0,
+                      'fixed': 64 * 1024 * 1024}
 
 
 class MeshDetailsError(ValueError):
@@ -342,6 +358,7 @@ def cell_level_bytes(counts) -> int:
     files = sum(int(value) for value in (counts.file_bytes or {}).values())
     cells = counts.cells if counts.cells is not None else counts.faces // 3
     return int(factors['fixed'] + factors['file'] * files
+               + factors['block'] * min(int(counts.faces), BLOCK_FACES)
                + factors['faces'] * counts.faces
                + factors['points'] * counts.points
                + factors['cells'] * cells)

@@ -60,6 +60,79 @@ BLOCKING_HINTS = (
 )
 
 
+#: DP-6678. The checks OpenFOAM 13 runs only when asked with
+#: ``-allGeometry`` or ``-allTopology`` and counts in ``Failed N mesh
+#: checks`` (``src/meshCheck/checkGeometry.C`` and ``checkTopology.C``): the
+#: words the check prints, its short name, and the option that asks for it.
+#: Plain ``checkMesh`` never runs them, so a mesh that fails only these is
+#: one plain ``checkMesh`` calls ``Mesh OK``. The other ``-all`` checks
+#: (short edges, near points, concave faces, warped faces, duplicate faces)
+#: report without being counted as failed.
+EXTRA_CHECKS = (
+    ('concave cells', 'concave cells', '-allGeometry'),
+    ('cells with small determinant', 'cells with small determinant',
+     '-allGeometry'),
+    ('faces with small interpolation weight',
+     'faces with small interpolation weight', '-allGeometry'),
+    ('faces with small volume ratio', 'faces with small volume ratio',
+     '-allGeometry'),
+    ('error in face tets', 'face tets', '-allGeometry'),
+    # Plain checkMesh prints "Open cells found, max cell openness"; this is
+    # the zip-up check of -allTopology.
+    ('open cells found, number of cells', 'cells with over used edges',
+     '-allTopology'),
+)
+
+
+def extra_check(detail) -> tuple[str, str] | None:
+    """``(short name, option)`` of the extra check *detail* is the failure
+    of, or ``None`` for a check plain ``checkMesh`` runs (and for anything
+    not recognised: an unknown failure is not assumed to be an extra)."""
+    text = str(detail or '').lower()
+    for words, name, option in EXTRA_CHECKS:
+        if words in text:
+            return name, option
+    return None
+
+
+def plain_checks(failed_checks, mesh_ok, details) -> dict:
+    """What plain ``checkMesh`` says of a result read with the extra checks.
+
+    DP-6678. *failed_checks* and *mesh_ok* are checkMesh's own tally under
+    whatever options it was run with, *details* its failed-check lines.
+    Returns ``{'mesh_ok', 'failed_checks', 'details', 'extra'}``: the
+    verdict and tally of the plain checks alone, their lines, and the
+    extra-check failures as ``[{'check', 'option', 'detail'}]``.
+
+    ``mesh_ok`` is true only when every failure counted is an extra check's:
+    a failed line that is not recognised, or a tally larger than the extra
+    failures found, leaves it false.
+    """
+    details = [str(item) for item in details or () if item]
+    extra, plain, seen = [], [], set()
+    for detail in details:
+        found = extra_check(detail)
+        if found is None:
+            plain.append(detail)
+            continue
+        if found[0] in seen:
+            continue
+        seen.add(found[0])
+        extra.append({'check': found[0], 'option': found[1],
+                      'detail': detail})
+    counted = isinstance(failed_checks, int) and not isinstance(
+        failed_checks, bool)
+    if mesh_ok is not False or not counted:
+        # Mesh OK, or no tally to read: checkMesh's own word stands.
+        return {'mesh_ok': mesh_ok, 'failed_checks': failed_checks,
+                'details': plain, 'extra': extra}
+    remaining = max(0, failed_checks - len(seen))
+    if not remaining and plain:
+        remaining = len(plain)
+    return {'mesh_ok': remaining == 0, 'failed_checks': remaining,
+            'details': plain, 'extra': extra}
+
+
 def classify_finding(detail: str) -> str:
     """``advisory`` when the mesh still runs, ``blocking`` when it does not."""
     text = (detail or '').lower()

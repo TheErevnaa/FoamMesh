@@ -50,6 +50,23 @@ class MeshFailure(RuntimeError):
     """Gmsh could not produce a usable mesh."""
 
 
+class LayerPlanRefusal(MeshFailure):
+    """The layer selection cannot be grown on this assembly at all.
+
+    DP-6686. Raised while the layer is planned, before anything is meshed:
+    the patches asked for span volumes in a way no layer can be carved for
+    (the side of an interface unknown, a volume with a hole, a sheet inside,
+    a layer that would end on a curved patch in one of several volumes, or a
+    selection that names no surface). It depends on the patch selection and
+    the volumes, not on how the surface is meshed, so no rung of the retry
+    ladder -- smaller patches, the facets as supplied -- can change it.
+    MEASURED on ``multiregion/jacketed_pipe`` before DP-6685: the facets rung
+    took the same refusal on, could not judge the bore's curvature on bare
+    facets, closed it with a plane and spun in the 2D pass for more than 15
+    minutes. It is raised as it is.
+    """
+
+
 class LayerFold(MeshFailure):
     """The boundary layer folded back through itself.
 

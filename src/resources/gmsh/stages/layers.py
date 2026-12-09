@@ -17,7 +17,7 @@ from layer_targets import (
     MODE_ALL_WALLS, eligible_wall_names, normalise_mode)
 from quantities import agreeing, count_text
 
-from .common import (MeshFailure)
+from .common import (LayerPlanRefusal, MeshFailure)
 
 
 class LayersStage:
@@ -46,6 +46,8 @@ class LayersStage:
         volumes = [tag for _dim, tag in gmsh.model.getEntities(3)]
         self.layer_patches_replaced = []
         selected, skipped = self.layer_surfaces(surfaces, layers)
+        selected, skipped = self.solid_walls_left_bare(
+            selected, skipped, volumes, layers)
         # Plan 41 GN10 (M-34). A patch with a stack row of its own grows that
         # stack and nothing else: its row selects it, whatever the list above
         # says, and the list's stack is kept for every other patch.
@@ -134,14 +136,14 @@ class LayersStage:
                 # Plan 33 section 1.1. This case used to mesh, growing layers
                 # on every boundary surface including the inlet and the
                 # outlet. Silence is not consent to that.
-                raise MeshFailure(
+                raise LayerPlanRefusal(
                     'boundary layers are switched on and no surface was '
                     'chosen to grow them, so no layer could be grown and the '
                     'mesh would have had no near-wall resolution at all. The '
                     f'surfaces this run imported are: {offer}. Choose one of '
                     'those, ask for every eligible wall, or turn boundary '
                     'layers off.')
-            raise MeshFailure(
+            raise LayerPlanRefusal(
                 f'boundary layers were asked for on {asked}, which matched no '
                 'imported surface, so no layer could be grown and the mesh '
                 'would have had no near-wall resolution at all. The surfaces '
@@ -159,13 +161,22 @@ class LayersStage:
         # the faceting of the two cylinders. What cannot be done is a
         # selection that spans volumes: only one core is rebuilt.
         carved = list(volumes)
-        self.layer_narrowed = []
+        # DP-6720. A re-plan keeps the walls the first plan left bare.
+        self.layer_narrowed = [dict(item) for item in
+                               layers.get('_carriedNarrowed') or ()]
+        # DP-6739. A solid's own walls, left out above, are said here.
+        carried = {item.get('tag') for item in self.layer_narrowed}
+        for tag in getattr(self, 'solid_walls_bare', ()) or ():
+            if tag not in carried:
+                self.narrow(tag, 'solid_needs_no_layer',
+                            'it bounds a solid only, and a solid needs no '
+                            'boundary layer')
         cores_by_base = {}
         if len(volumes) > 1:
             core, candidates = self.volume_the_layer_grows_into(volumes,
                                                                 selected)
             if core is None and candidates:
-                raise MeshFailure(
+                raise LayerPlanRefusal(
                     'the boundary layer was asked for on surfaces that bound '
                     f'{len(candidates)} volumes and on nothing else, so there '
                     'is no way to tell which side of the interface it belongs '
@@ -209,11 +220,34 @@ class LayersStage:
             selected, skipped,
             ([sorted(self._core_surfaces[int(volume)]) for volume in carved]
              if many else self.boundary_shells(surfaces)))
-        if many and {int(tag) for tag in selected} != before:
+        every_wall = (normalise_mode(layers.get('patchMode')) == MODE_ALL_WALLS
+                      or bool(layers.get('_replannedFrom')))
+        if many and selected and {int(tag) for tag in selected} != before \
+                and every_wall and not layers.get('_replannedFrom'):
+            # DP-6720. "Every eligible wall" is no promise about any one
+            # volume: the walls whose layer would end on a curved bare patch
+            # go without, said, and the other volumes keep theirs, as if
+            # their walls had been named alone -- which is the plan that
+            # can be built. A rotor touching the duct walls through a curved
+            # sliding interface was refused at Generate with the defaults.
+            kept = sorted({self.surface_patch_name(tag)[0]
+                           for tag in selected})
+            self.intent['layers'] = {
+                **layers, 'patchMode': 'selected', 'patches': kept,
+                '_replannedFrom': sorted({
+                    item['patch'] for item in self.layer_narrowed}),
+                '_carriedNarrowed': [dict(item)
+                                     for item in self.layer_narrowed]}
+            try:
+                return self.apply_boundary_layers()
+            finally:
+                self.intent['layers'] = layers
+        if many and {int(tag) for tag in selected} != before \
+                and not every_wall:
             lost = sorted({self.volume_label(volume) for volume in carved
                            if not any(cores_by_base.get(int(tag)) == volume
                                       for tag in selected)})
-            raise MeshFailure(
+            raise LayerPlanRefusal(
                 'boundary layers were asked for in '
                 f'{len(carved)} volumes at once, and in '
                 + ', '.join(lost) + ' the layer would end on a curved patch '
@@ -272,7 +306,7 @@ class LayersStage:
             for volume in carved:
                 own = self.volume_surfaces(volume)
                 if len(self.boundary_shells(own)) > 1:
-                    raise MeshFailure(
+                    raise LayerPlanRefusal(
                         f'boundary layers were asked for in {len(carved)} '
                         f'volumes at once, and {self.volume_label(volume)} '
                         'has a hole in it (its boundary is more than one '
@@ -327,12 +361,13 @@ class LayersStage:
             outward = self.outward_normals(selected, carved)
         carried = self.sheets_to_carry(carved, surfaces)
         if many and carried:
-            raise MeshFailure(
+            raise LayerPlanRefusal(
                 'boundary layers were asked for in '
                 f'{len(carved)} volumes at once, and an embedded sheet '
                 '(a baffle or internal face) lies inside one of them: layers '
                 'are grown in several volumes at once only where none holds '
                 'a sheet. Name the patches of one volume.')
+        held_sheets = self.sheets_inside(carved) if many else {}
         self.remove_entities([(3, tag) for tag in carved])
 
         # Plan 41 GN10 (M-34). Every stack is its own set of calls: the
@@ -491,6 +526,8 @@ class LayersStage:
                 core_volumes[int(volume)] = int(
                     gmsh.model.geo.addVolume([loop]))
             core_volume = None
+            gmsh.model.geo.synchronize()
+            self.embed_held_sheets(held_sheets, core_volumes)
         else:
             core_volume = gmsh.model.geo.addVolume(loops)
             core_volumes = {int(carved[0]): int(core_volume)}
@@ -730,6 +767,36 @@ class LayersStage:
             name = ''
         return f'volume {name}' if name else f'volume {int(volume)}'
 
+    def solid_walls_left_bare(self, selected, skipped, volumes, layers):
+        """DP-6739. Under every eligible wall, a solid's own walls grow none.
+
+        A solid needs no boundary layer (the DP-6678 rule the host applies
+        to its default). On the FoamCAD ``fc_cht`` the plate's outer walls
+        were grown with every eligible wall, so the plate was carved as well
+        as the air; the shared interface was left bare and rebuilt twice
+        with different rims, and Gmsh refused the overlapping facets.
+        MEASURED (Gmsh 4.15.2, side session 2026-12-09): with the plate's
+        walls left out, the interface grows into the air (DP-398), 278,046
+        cells, 0 inverted. Only where a selected wall bounds a volume that is
+        not solid; a person's own selection is kept as they typed it.
+        """
+        self.solid_walls_bare = []
+        if normalise_mode(layers.get('patchMode')) != MODE_ALL_WALLS:
+            return selected, skipped
+        solid = self.declared_solid_volumes()
+        if not solid:
+            return selected, skipped
+        owners = self.surface_owners(volumes)
+        alone = [tag for tag in selected
+                 if owners.get(int(tag)) and owners[int(tag)] <= solid]
+        if not alone or len(alone) == len(selected):
+            return selected, skipped
+        dropped = {int(tag) for tag in alone}
+        # Narrowed (named with the reason) once the plan's list is started.
+        self.solid_walls_bare = sorted(dropped)
+        return ([tag for tag in selected if int(tag) not in dropped],
+                list(skipped) + list(alone))
+
     def narrow(self, tag, reason, note):
         """Leave one asked-for patch without a layer, said and recorded.
 
@@ -739,7 +806,10 @@ class LayersStage:
         name = self.surface_patch_name(tag)[0]
         self.layer_narrowed.append({'patch': name, 'tag': int(tag),
                                     'reason': reason, 'note': note})
-        self.warnings.append(f'no boundary layer on {name}: {note}')
+        warning = f'no boundary layer on {name}: {note}'
+        # DP-6685: a patch of several surfaces is said once.
+        if warning not in self.warnings:
+            self.warnings.append(warning)
         self.ledger.record(f'layerPatch:{name}', True, False, applied=False,
                            note=note)
 
@@ -771,10 +841,28 @@ class LayersStage:
             if len(own) == 1:
                 cores.add(next(iter(own)))
                 by_base[int(tag)] = next(iter(own))
+        yielded = self.volumes_yielding_a_curved_interface(
+            selected, owners, cores)
+        cores.difference_update(yielded)
+        by_base = {base: volume for base, volume in by_base.items()
+                   if volume not in yielded}
         kept = []
         for tag in selected:
             own = owners.get(int(tag), set())
             if len(own) == 1:
+                volume = next(iter(own))
+                if volume in yielded:
+                    side, face = yielded[volume]
+                    self.narrow(tag, 'beside_layered_interface', (
+                        f'it bounds {self.volume_label(volume)}, which meets '
+                        f'{self.volume_label(side)} across the curved wall '
+                        f'{self.surface_patch_name(face)[0]}; that wall '
+                        f'grows its layer into {self.volume_label(side)}, '
+                        'and a curved wall can neither grow a layer on both '
+                        'sides nor be closed with a flat face, so '
+                        f'{self.volume_label(volume)} is meshed without a '
+                        'layer'))
+                    continue
                 kept.append(tag)
                 continue
             inside = sorted(own & cores)
@@ -797,6 +885,135 @@ class LayersStage:
             for volume in cores}
         return sorted(cores), kept, by_base
 
+    def volumes_yielding_a_curved_interface(self, selected, owners, cores):
+        """``{volume: (side, face)}``: volumes that give up their layer.
+
+        DP-6685. MEASURED on ``multiregion/jacketed_pipe`` (two STL bodies
+        sharing the bore), Gmsh 4.15.2, the layer page's default (every
+        eligible wall): the fluid core asks for its two end discs and the
+        bore, the jacket for its outer wall, its two rings and the bore. The
+        bore bounds two layered volumes, so :meth:`layer_cores` left it bare
+        to be rebuilt as one plane both share -- but the bore is a tube, no
+        plane stands in for it, and both volumes' layers then ended on it
+        (DP-6439): the run was refused, "boundary layers asked for in 2
+        volumes at once". Growing it on both sides, or on one side with the
+        other volume carved as well, is "PLC Error" (DP-6437's probe).
+
+        What does mesh is the bore grown into one volume and the other left
+        whole, as on a single core (DP-398; DP-2876 measured 3 layers on the
+        fluid side of this model with 0 cells below SICN 0.1). So a selected
+        curved face two layered volumes share grows into one of them, and
+        the other volume gives up its layer, said per patch. The side kept:
+
+        1. a volume declared solid (``shellRoles``, the Volumes page) yields
+           to the other;
+        2. otherwise the volume this face is the larger part of the boundary
+           of keeps it -- a channel or core is bounded mostly by the wall it
+           shares with the body around it (jacketed_pipe: the bore is 91% of
+           the fluid's boundary, 36% of the jacket's);
+        3. ties go to the lower volume tag, so the choice is repeatable.
+
+        A flat shared face keeps the shipped rule (bare, one plane for both).
+        """
+        yielded = {}
+        if len(cores) < 2:
+            return yielded
+        solid = self.declared_solid_volumes()
+        for tag in selected:
+            own = owners.get(int(tag), set())
+            pair = sorted(set(own) & set(cores) - set(yielded))
+            if len(pair) != 2 or len(own) != 2:
+                continue
+            try:
+                box = self.gmsh.model.getBoundingBox(2, int(tag))
+            except Exception:                    # noqa: BLE001 - cannot ask
+                continue
+            if self.patch_lies_in_a_plane(int(tag), box):
+                continue
+            first, second = pair
+            if (first in solid) != (second in solid):
+                side = second if first in solid else first
+            else:
+                face = self.surface_area(int(tag))
+                shares = {}
+                for volume in pair:
+                    total = sum(self.surface_area(int(item))
+                                for item in self.volume_surfaces(volume))
+                    shares[volume] = face / total if total > 0 else 0.0
+                side = max(pair, key=lambda volume: (shares[volume],
+                                                     -int(volume)))
+            other = first if side == second else second
+            yielded[other] = (side, int(tag))
+        return yielded
+
+    def declared_solid_volumes(self):
+        """Volume tags whose shell the job declared solid (``shellRoles``),
+        and (DP-6739) those ``solidVolumes`` names through ``volumeNames``."""
+        record = (getattr(self, 'statistics', None) or {}).get(
+            'tessellatedImport') or {}
+        found = set()
+        job = getattr(self, 'job', None) or {}
+        solid_names = {str(name) for name in job.get('solidVolumes') or ()}
+        if solid_names:
+            for tag, name in (job.get('volumeNames') or {}).items():
+                if str(name) in solid_names:
+                    try:
+                        found.add(int(tag))
+                    except (TypeError, ValueError):
+                        continue
+        for shell in record.get('shells') or ():
+            if str(shell.get('role') or '').lower() != 'solid':
+                continue
+            try:
+                found.add(int(shell.get('volume')))
+            except (TypeError, ValueError):
+                continue
+        return found
+
+    def surface_area(self, tag):
+        """The area of one surface: its mesh, else the CAD kernel, else 0."""
+        gmsh = self.gmsh
+        try:
+            kinds, _tags, nodes = gmsh.model.mesh.getElements(2, int(tag))
+            node_tags, flat, _params = gmsh.model.mesh.getNodes(
+                2, int(tag), includeBoundary=True)
+        except Exception:                        # noqa: BLE001 - no mesh
+            kinds, nodes, node_tags, flat = (), (), (), ()
+        points = {int(node): (flat[3 * index], flat[3 * index + 1],
+                              flat[3 * index + 2])
+                  for index, node in enumerate(node_tags)}
+        area = 0.0
+        for kind, block in zip(kinds, nodes):
+            try:
+                facts = gmsh.model.mesh.getElementProperties(kind)
+            except Exception:                    # noqa: BLE001
+                continue
+            shape, per = str(facts[0]), int(facts[3])
+            corners = 3 if shape.startswith('Triangle') else (
+                4 if shape.startswith('Quadrilateral') else 0)
+            if not corners:
+                continue
+            block = [int(item) for item in block]
+            for index in range(0, len(block) - per + 1, per):
+                face = [points.get(item) for item in
+                        block[index:index + corners]]
+                if any(corner is None for corner in face):
+                    continue
+                for step in range(1, corners - 1):
+                    a, b, c = face[0], face[step], face[step + 1]
+                    u = [b[i] - a[i] for i in range(3)]
+                    v = [c[i] - a[i] for i in range(3)]
+                    cross = (u[1] * v[2] - u[2] * v[1],
+                             u[2] * v[0] - u[0] * v[2],
+                             u[0] * v[1] - u[1] * v[0])
+                    area += 0.5 * math.sqrt(sum(x * x for x in cross))
+        if area > 0.0:
+            return area
+        try:
+            return float(gmsh.model.occ.getMass(2, int(tag)))
+        except Exception:                        # noqa: BLE001 - not OCC
+            return 0.0
+
     def rebuild_each_core(self, carved, skipped, boxes, columns, by_base,
                           planes_out):
         """Close every carved volume across its own un-layered patches.
@@ -809,6 +1026,10 @@ class LayersStage:
         planes and returns ``{plane: curves}`` for the naming pass.
         """
         self._plane_cache = {}
+        # DP-6680. What `rebuild_touching_unextruded` builds is shared across
+        # the volumes, as the planes are, so a face two of them share is
+        # built once, from the same new edges.
+        self._touching_shared = {'points': {}, 'edges': {}, 'faces': {}}
         rebuilt = {}
         try:
             for volume in carved:
@@ -826,8 +1047,10 @@ class LayersStage:
                 rebuilt.update(made)
         finally:
             self._plane_cache = None
+            shared, self._touching_shared = self._touching_shared, None
         if skipped:
             self.remove_unextruded(skipped)
+            self.remove_replaced_bare_edges(shared['edges'], shared['points'])
         return rebuilt
 
     def walls_beside_curved_bare_patches(self, selected, skipped, shells):
@@ -1341,6 +1564,70 @@ class LayersStage:
         if not votes or len(set(votes)) != 1:
             return None
         return votes[0]
+
+    def sheets_inside(self, carved) -> dict:
+        """``{volume: [surface, ...]}``: the sheets embedded in each carved
+        volume and clear of its boundary.
+
+        DP-6709. A CAD sheet (an internal face, a fan or a porous sheet)
+        reaches this stage adjacent to no volume (MEASURED: the fan and the
+        screen of ``duct_cht`` had no volume above them before the carve),
+        and the volume it lies in is the one carved volume whose box holds
+        its box. Layers grown in several volumes at once rebuild each core
+        from its own layer tops alone, so the sheet was left standing in no
+        volume. MEASURED on FoamCAD's ``duct_cht``: the fan
+        and the screen came out of the run with no volume above them, and
+        the publisher refused "fan is an internal face and none of its 378
+        mesh faces lies inside the mesh". A sheet that shares a curve with
+        the volume's boundary (one standing on a wall) is not held: the
+        rebuilt core has nothing for its edge to stand on.
+        """
+        carved = {int(tag) for tag in carved}
+        boundary = {volume: set(self.volume_surfaces(volume))
+                    for volume in carved}
+        edges = {volume: {curve for face in faces
+                          for curve in self.surface_curves(face)}
+                 for volume, faces in boundary.items()}
+        boxes = {}
+        for volume in carved:
+            try:
+                boxes[volume] = self.gmsh.model.getBoundingBox(3, volume)
+            except Exception:                                # noqa: BLE001
+                continue
+        held: dict = {}
+        for _dim, tag in self.gmsh.model.getEntities(2):
+            try:
+                upward, _down = self.gmsh.model.getAdjacencies(2, int(tag))
+                box = self.gmsh.model.getBoundingBox(2, int(tag))
+            except Exception:                                # noqa: BLE001
+                continue
+            if len(upward):
+                continue
+            reach = 1e-9 * max(1.0, max(abs(value) for value in box))
+            owners = [volume for volume, outer in boxes.items()
+                      if all(outer[axis] - reach <= box[axis]
+                             and box[axis + 3] <= outer[axis + 3] + reach
+                             for axis in range(3))]
+            if len(owners) != 1:
+                continue
+            volume = owners[0]
+            if self.surface_curves(int(tag)) & edges[volume]:
+                continue
+            held.setdefault(volume, []).append(int(tag))
+        return held
+
+    def embed_held_sheets(self, held, core_volumes) -> None:
+        """Embed each sheet :meth:`sheets_inside` held in its new core."""
+        for volume, tags in sorted((held or {}).items()):
+            core = core_volumes.get(int(volume))
+            if core is None or not tags:
+                continue
+            self.gmsh.model.mesh.embed(2, list(tags), 3, int(core))
+            self.embedded_role_sheets = {
+                **{key: value for key, value
+                   in self.embedded_role_sheets.items()
+                   if int(key) != int(volume)},
+                int(core): list(tags)}
 
     def volume_surfaces(self, volume):
         """The surfaces bounding one volume, unsigned.
@@ -2324,6 +2611,14 @@ class LayersStage:
             points = self._loop_points(curves)
             owner = self._box_holding(boxes, points)
             if owner is None:
+                # DP-6680. The patches without a layer touch one another, so
+                # the rim crosses from one of them into the next and no single
+                # flat face can close it. Each of them is closed on its own.
+                closed = self.rebuild_touching_unextruded(
+                    skipped, tops, boxes, columns, remove)
+                if closed:
+                    return closed
+            if owner is None:
                 raise MeshFailure(
                     'the boundary layer leaves an opening that does not lie '
                     'on any of the patches without one (' + ', '.join(names)
@@ -2382,6 +2677,307 @@ class LayersStage:
         if remove:
             self.remove_unextruded(skipped)
         return rebuilt
+
+    def rebuild_touching_unextruded(self, skipped, tops, boxes, columns,
+                                    remove=True):
+        """Close the core when the patches without a layer touch each other.
+
+        DP-6680. Where the un-layered patches meet edge to edge -- the inlet,
+        outlet and two cut faces of a sector, the inlet, outlet and interface
+        of a two-body model -- the rim the layer leaves runs from one of them
+        into the next, and :meth:`rebuild_unextruded`'s one flat face per rim
+        cannot stand in for it. MEASURED on the FoamCAD `sector` model, the
+        Layers page's default (the shroud alone): one rim of four curves on
+        four planes, and Generate refused.
+
+        Each un-layered patch is closed on its own instead, by a flat face
+        whose outline is
+
+        * the rim curve standing over each edge it shared with a layered
+          wall (the far edge of that edge's lateral face), and
+        * a new straight edge for each edge it shared with another
+          un-layered patch, from the top of the layer's column where an end
+          stood on a wall, else from a new point where the old one was.
+
+        Two flat patches meet in a straight line, and a layer column stands
+        along that line when the wall it grew from crosses both patches
+        square, so the shortened edge holds the column's top. A column that
+        leaves that line, an edge that is not straight, or a closed outline
+        that will not form leaves this method answering ``{}``, and the
+        caller refuses the run as before. Every new edge is built once and
+        shared by the two faces either side of it, so they meet edge to edge.
+        """
+        gmsh = self.gmsh
+        tops = [int(tag) for tag in tops]
+        top_set = set(tops)
+        walls = {int(base) for base, _top in columns}
+        rim = [int(curve) for curve in self.rim_owners(tops)]
+
+        def ends(curve):
+            return {abs(int(point)) for _dim, point in gmsh.model.getBoundary(
+                [(1, int(curve))], oriented=False, combined=False,
+                recursive=False)}
+
+        def at(point):
+            return list(gmsh.model.getValue(0, int(point), []))
+
+        # The lateral standing on a wall's edge is bounded by that edge (the
+        # base), the rim over it, and one column per end; the column joins a
+        # base point to the top of the layer above it.
+        rim_over: dict[int, int] = {}
+        top_of: dict[int, int] = {}
+        for curve in rim:
+            upper = ends(curve)
+            upward, _down = gmsh.model.getAdjacencies(1, curve)
+            for lateral in upward:
+                if int(lateral) in top_set:
+                    continue
+                sides = [abs(int(other)) for _dim, other in gmsh.model.getBoundary(
+                    [(2, int(lateral))], oriented=False, recursive=False)
+                    if abs(int(other)) != curve]
+                bases = [other for other in sides if not ends(other) & upper]
+                if len(bases) != 1:
+                    continue
+                rim_over[bases[0]] = curve
+                for column in sides:
+                    joined = ends(column)
+                    if column == bases[0] or not joined & upper:
+                        continue
+                    below = joined - upper
+                    if len(below) == 1:
+                        top_of[below.pop()] = (joined & upper).pop()
+        if not rim_over:
+            return {}
+        self._columns_on_a_neighbours_point(skipped, boxes, top_of, ends, at)
+
+        # One volume of several (`rebuild_each_core`): the edges, points and
+        # faces built for the volumes before this one are reused.
+        shared = getattr(self, '_touching_shared', None) or {
+            'points': {}, 'edges': {}, 'faces': {}}
+        new_point: dict[int, int] = shared['points']
+        new_edge: dict[int, int] = shared['edges']
+        built: dict[int, tuple] = shared['faces']
+        rebuilt = {}
+        owners = {}
+
+        def point_for(point):
+            if point in top_of:
+                return top_of[point]
+            if point not in new_point:
+                x, y, z = at(point)
+                new_point[point] = gmsh.model.geo.addPoint(x, y, z)
+            return new_point[point]
+
+        for tag in skipped:
+            curves = self.surface_curves(tag)
+            normal, origin = self.patch_plane(tag)
+            extent = math.dist(boxes[tag][:3], boxes[tag][3:]) or 1.0
+            ring = []
+            for curve in sorted(curves):
+                curve = abs(int(curve))
+                if curve in rim_over:
+                    ring.append(rim_over[curve])
+                    continue
+                if curve in new_edge:
+                    ring.append(new_edge[curve])
+                    continue
+                joined = sorted(ends(curve))
+                if len(joined) != 2 or not self._curve_is_straight(curve):
+                    return {}
+                for point in joined:
+                    if point in top_of and not self._column_runs_along(
+                            point, curve, walls):
+                        return {}
+                for point in joined:
+                    if point not in top_of and abs(sum(
+                            n * (p - o) for n, p, o
+                            in zip(normal, at(point), origin))) > extent * 1e-4:
+                        return {}
+                new_edge[curve] = gmsh.model.geo.addLine(
+                    point_for(joined[0]), point_for(joined[1]))
+                ring.append(new_edge[curve])
+            if int(tag) in built:
+                # A face this volume shares with one closed before it stands
+                # for both only if both see the same outline.
+                surface, before = built[int(tag)]
+                if set(before) != set(ring):
+                    return {}
+                rebuilt[surface] = ring
+                continue
+            try:
+                # The new edges are read back below; the model holds them
+                # only once the geo kernel is synchronised.
+                gmsh.model.geo.synchronize()
+                loops = [gmsh.model.geo.addCurveLoop(group, reorient=True)
+                         for group in self._rings_widest_first(ring)]
+                surface = gmsh.model.geo.addPlaneSurface(loops)
+            except Exception:                    # noqa: BLE001 - refused above
+                return {}
+            rebuilt[surface] = ring
+            owners[surface] = tag
+            built[int(tag)] = (surface, list(ring))
+        gmsh.model.geo.synchronize()
+        # DP-6054 pairs the edges a periodic side shares with the walls, so
+        # both layers are extruded off the same nodes. An edge rebuilt here
+        # lies between two bare patches and touches no wall: it is left to
+        # `copy_periodic_surfaces` with the rest of the rebuilt face. Paired
+        # as an edge, Gmsh refused it at the volume pass -- MEASURED on the
+        # FoamCAD sector (Gmsh 4.15.2), "Can't find periodic counterpart of
+        # mesh edge 8-3093 on curve 28": its end is a column top, which the
+        # layer moves along the averaged wall normal, 7e-5 off the plane.
+        side = getattr(self, 'layer_side_curves', None)
+        if side:
+            for tag in list(side):
+                side[tag] = [int(curve) for curve in side[tag]
+                             if int(curve) not in new_edge]
+        if remove:
+            self.remove_unextruded(skipped)
+            self.remove_replaced_bare_edges(new_edge, new_point)
+        for surface, tag in owners.items():
+            # A patch with no edge on a wall has no lateral to be traced back
+            # through; it is named here, as the face that stands in for it.
+            if not any(curve in rim_over.values() for curve in rebuilt[surface]):
+                self.layer_replacements.setdefault(tag, []).append(surface)
+        return rebuilt
+
+    def _columns_on_a_neighbours_point(self, skipped, boxes, top_of, ends,
+                                       at):
+        """Read a column that stands on a neighbour's point as this body's.
+
+        DP-6709. Two bodies kept apart (a non-conformal interface) each have
+        a point at every corner where they touch, and Gmsh hangs the layer's
+        column on the one with the lower tag. MEASURED on the FoamCAD
+        `duct_cht` model, a duct under a block with a fan and a screen
+        embedded in it, the duct's points renumbered by the sheets (22-29
+        against the block's 9-16): the four columns at the interface stood
+        on the block's points 10, 12, 14 and 16, the duct's own corners had
+        no column, the new edges of the inlet were drawn from new points and
+        "Curve loop 1 is wrong" refused the run. A point of a bare patch with
+        no column takes the column of the one point that lies on it.
+        """
+        own = {point for tag in skipped
+               for curve in self.surface_curves(tag)
+               for point in ends(abs(int(curve)))}
+        stray = {point: at(point) for point in top_of if point not in own}
+        if not stray:
+            return
+        reach = max((math.dist(boxes[tag][:3], boxes[tag][3:])
+                     for tag in skipped), default=1.0) * 1e-7
+        for point in sorted(own - set(top_of)):
+            here = at(point)
+            found = [other for other, there in stray.items()
+                     if math.dist(here, there) <= reach]
+            if len(found) == 1:
+                top_of[point] = top_of[found[0]]
+
+    def remove_replaced_bare_edges(self, new_edge, new_point):
+        """Remove the edges and points `rebuild_touching_unextruded` replaced.
+
+        They belonged to the removed patches alone: left behind they would
+        mesh on their own. Called once the patches are gone.
+        """
+        gmsh = self.gmsh
+        for dim, tags in ((1, sorted(new_edge)), (0, sorted(new_point))):
+            # DP-6727. Gmsh answers numpy arrays: ``not`` of one with two
+            # or more items raised ValueError (FoamCAD fc_cht, 9 Dec 2026).
+            loose = [(dim, tag) for tag in tags
+                     if len(gmsh.model.getAdjacencies(dim, tag)[0]) == 0]
+            self.remove_entities(loose)
+
+    def patch_plane(self, tag):
+        """(normal, point) of a flat patch, read at the middle of its range."""
+        low, high = self.gmsh.model.getParametrizationBounds(2, int(tag))
+        middle = [(a + b) / 2 for a, b in zip(low, high)]
+        normal = list(self.gmsh.model.getNormal(int(tag), middle))
+        point = list(self.gmsh.model.getValue(2, int(tag), middle))
+        return normal, point
+
+    def _curve_is_straight(self, curve):
+        """Does every sampled point of the curve lie on its chord?"""
+        gmsh = self.gmsh
+        low, high = gmsh.model.getParametrizationBounds(1, int(curve))
+        steps = [low[0] + (high[0] - low[0]) * k / 8 for k in range(9)]
+        points = gmsh.model.getValue(1, int(curve), steps)
+        points = [points[i:i + 3] for i in range(0, len(points), 3)]
+        first, last = points[0], points[-1]
+        chord = [b - a for a, b in zip(first, last)]
+        length = math.sqrt(sum(c * c for c in chord))
+        if length <= 0.0:
+            return False
+        for point in points[1:-1]:
+            off = [p - a for p, a in zip(point, first)]
+            along = sum(o * c for o, c in zip(off, chord)) / length
+            gap = math.sqrt(max(sum(o * o for o in off) - along * along, 0.0))
+            if gap > length * 1e-6:
+                return False
+        return True
+
+    def _column_runs_along(self, point, curve, bases):
+        """Does the layer column at ``point`` grow along ``curve``?
+
+        The column follows the mean normal of the layered walls at the
+        point. The edge it shortens is the meeting line of two flat patches,
+        so the column's top lies on it only when that normal runs along it.
+        """
+        gmsh = self.gmsh
+        joined = [abs(int(p)) for _d, p in gmsh.model.getBoundary(
+            [(1, int(curve))], oriented=False, combined=False, recursive=False)]
+        other = next((p for p in joined if p != int(point)), None)
+        if other is None:
+            return False
+        here = gmsh.model.getValue(0, int(point), [])
+        there = gmsh.model.getValue(0, int(other), [])
+        direction = [b - a for a, b in zip(here, there)]
+        length = math.sqrt(sum(d * d for d in direction)) or 1.0
+        direction = [d / length for d in direction]
+        normals = []
+        edges, _down = gmsh.model.getAdjacencies(0, int(point))
+        walls = set()
+        for edge in edges:
+            upward, _ = gmsh.model.getAdjacencies(1, int(edge))
+            walls.update(int(tag) for tag in upward if int(tag) in bases)
+        for wall in walls:
+            try:
+                uv = gmsh.model.getParametrization(2, wall, list(here))
+                normals.append(list(gmsh.model.getNormal(wall, list(uv))))
+            except Exception:                    # noqa: BLE001 - kernel gap
+                continue
+        if not normals:
+            return False
+        mean = [sum(n[i] for n in normals) for i in range(3)]
+        size = math.sqrt(sum(m * m for m in mean)) or 1.0
+        return abs(sum(m / size * d for m, d in zip(mean, direction))) >= 1.0 - 1e-3
+
+    def _rings_widest_first(self, curves):
+        """Split a patch's outline into closed rings, the widest one first."""
+        gmsh = self.gmsh
+        parent = {curve: curve for curve in curves}
+
+        def find(curve):
+            while parent[curve] != curve:
+                parent[curve] = parent[parent[curve]]
+                curve = parent[curve]
+            return curve
+
+        by_point: dict[int, list[int]] = {}
+        for curve in curves:
+            for _dim, point in gmsh.model.getBoundary(
+                    [(1, curve)], oriented=False, recursive=False):
+                by_point.setdefault(abs(point), []).append(curve)
+        for shared in by_point.values():
+            for other in shared[1:]:
+                parent[find(other)] = find(shared[0])
+        rings: dict[int, list[int]] = {}
+        for curve in curves:
+            rings.setdefault(find(curve), []).append(curve)
+
+        def span(ring):
+            points = self._loop_points(ring)
+            if len(points) < 2:
+                return 0.0
+            return max(math.dist(a, b) for a in points for b in points)
+
+        return sorted(rings.values(), key=span, reverse=True)
 
     def remove_unextruded(self, skipped):
         """Delete the patches the rebuild stood in for."""

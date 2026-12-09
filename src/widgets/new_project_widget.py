@@ -240,6 +240,10 @@ class NewProjectWidget(QWidget):
     _destinationText = ''
     #: See `setDestinationShown`. A class attribute for the same reason.
     _destinationShown = True
+    #: Plan 53. The model whose next version the sheet saves, or '' for
+    #: the ordinary name box (see `setProjectVersion`).
+    _versionModel = ''
+    _projectMode = False
 
     def __init__(self, parent, path: Path = None, suffix=None, name: str = ''):
         super().__init__(parent)
@@ -386,6 +390,37 @@ class NewProjectWidget(QWidget):
         """The form the location and name rows sit in, for a host that
         aligns its label column with the forms around it (DP-154)."""
         return self._ui.formLayout
+
+    #: Plan 54 R1. The Target and Mesher rows, or None (see `addRouteRows`).
+    _routeRows = None
+
+    def addRouteRows(self, route=None, **options):
+        """Plan 54 R1. Put the Target and Mesher rows above the location.
+
+        For a sheet that makes a case (create mode). *route* is the pair
+        shown first; *options* are those of ``ProjectRouteRows`` (``probe``,
+        ``meshers``, ``meshersReason``, ``fixed``, ``fixedReason``). Returns
+        the rows; a second call returns the ones already there.
+        """
+        if self._routeRows is None:
+            from .new_project_route import ProjectRouteRows
+            self._routeRows = ProjectRouteRows(
+                self._ui.formLayout, 0, route, **options)
+        return self._routeRows
+
+    def routeRows(self):
+        """The Target and Mesher rows, or None on a sheet without them."""
+        return self._routeRows
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._routeRows is not None and not self._routeRows._probeStarted:
+            # The status lines are asked for when the sheet is first seen,
+            # off the GUI thread; a sheet built and never shown asks nothing.
+            self._routeRows.startProbes()
+        if self._diskCheckedWhileHidden:
+            self._diskCheckedWhileHidden = False
+            self.revalidateLater()
 
     def projectPath(self):
         return self._validatedPath
@@ -559,12 +594,6 @@ class NewProjectWidget(QWidget):
         if before != (self._validatedPath, self._ui.validationMessage.text()):
             self.pathChanged.emit(self._validatedPath)
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self._diskCheckedWhileHidden:
-            self._diskCheckedWhileHidden = False
-            self.revalidateLater()
-
     def _connectSignalsSlots(self):
         self._ui.projectName.textChanged.connect(self._updateProjectPath)
         self._ui.projectName.textChanged.connect(self._hideNameNote)
@@ -607,10 +636,43 @@ class NewProjectWidget(QWidget):
         self._validate()
         self.pathChanged.emit(self._validatedPath)
 
+    def setProjectVersion(self, model: str | None = None) -> None:
+        """Plan 53 (DP-6725). Ask for a project folder only.
+
+        The name box goes: the case lands in the next version folder of
+        *model* inside the chosen location, ``<location>/FoamMesh/<model>-vN``
+        (user, 2026-12-09: "I just want to choose a location"). The location
+        box is the one control left, and stays bound to the local API as
+        before; ``projectPath()`` is the version folder. With no *model*
+        (File → New) the model is the chosen folder's own name.
+        """
+        from foammesh.core.case.project import model_name
+        self._projectMode = True
+        self._versionModel = model_name(model) if model else ''
+        self._ui.formLayout.setRowVisible(self._ui.projectName, False)
+        self._ui.label_2.setText(self.tr('Project folder'))
+        self._updateProjectPath()
+
+    def isProjectVersion(self) -> bool:
+        return self._projectMode
+
+    def _folderName(self) -> str:
+        """The folder written under the location, relative to it."""
+        if self._projectMode:
+            from foammesh.core.case.project import model_name, next_version
+            location = self._typedLocation()
+            if not location:
+                return ''
+            model = self._versionModel or model_name(Path(location).name)
+            version = next_version(location, model)
+            return str(version.relative_to(location))
+        return (f'{self._ui.projectName.text()}{self._suffix}'
+                if self._ui.projectName.text() else '')
+
     def _validationInputs(self):
         """Everything validation reads off the fields, as one value (W3)."""
         location = self._typedLocation()
-        folderName = f'{self._ui.projectName.text()}{self._suffix}' if self._ui.projectName.text() else ''
+        folderName = self._folderName()
         path = Path(location) / folderName
         # DP-639 (field audit 0924 D-SH-07). A file destination writes the
         # name with its suffix, appended exactly as the destination sentence
@@ -620,7 +682,7 @@ class NewProjectWidget(QWidget):
         if (self._destinationIsFile and self._destinationSuffix
                 and not folderName.endswith(self._destinationSuffix)):
             written = path.with_name(path.name + self._destinationSuffix)
-        return {'name': bool(self._ui.projectName.text()),
+        return {'name': bool(folderName),
                 'location': location, 'path': path, 'written': written,
                 'overwriteAllowed': self._overwriteAllowed,
                 'isFile': self._destinationIsFile}
@@ -672,7 +734,7 @@ class NewProjectWidget(QWidget):
         # Plan 33 W-P. The same absolute location the path is built from, so
         # the sentence and the emitted path cannot name different places.
         location = self._typedLocation()
-        folderName = f'{self._ui.projectName.text()}{self._suffix}' if self._ui.projectName.text() else ''
+        folderName = self._folderName()
         # E14. This line read `Project will be created in <Project Location>`
         # and went on reading it after a location had been chosen, so the one
         # sentence that says where the case lands never said where.

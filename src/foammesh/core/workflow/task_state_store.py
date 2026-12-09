@@ -79,14 +79,16 @@ _SETTLED = frozenset({
 PUBLISHING_EVIDENCE = frozenset({'stage', 'atomic_run'})
 PUBLICATION_SCHEMA_VERSION = 1
 
-#: Plan 43 LY9 (the completion lock, plan section 2). The three steps before
-#: the engine's own tasks. They are not engine tasks, but Proceed locks them
+#: Plan 43 LY9 (the completion lock, plan section 2). The steps before the
+#: engine's own tasks. They are not engine tasks, but Proceed locks them
 #: like any other and unlocking Geometry resets everything after it, so they
-#: are steps of the lock's order.
-SETUP_STEPS = ('setup.geometry', 'setup.preparation', 'setup.mesh_setup')
+#: are steps of the lock's order. Plan 54 R5 removed `setup.mesh_setup`:
+#: Mesh setup is no longer a step and nothing locks it. An old case's
+#: recorded lock on it is outside the order and is ignored (decision 12
+#: asks such a case for its route from the engine id, not from this lock).
+SETUP_STEPS = ('setup.geometry', 'setup.preparation')
 SETUP_TITLES = {'setup.geometry': 'Geometry',
-                'setup.preparation': 'Preparation',
-                'setup.mesh_setup': 'Mesh setup'}
+                'setup.preparation': 'Preparation'}
 GEOMETRY_STEP = SETUP_STEPS[0]
 COMPLETION_SCHEMA_VERSION = 1
 #: A task holds its published result while it is in one of these. SKIPPED

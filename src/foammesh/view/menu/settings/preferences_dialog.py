@@ -274,6 +274,9 @@ class PreferencesDialog(QDialog):
         self._forms.append(form)
         return form
 
+    def _onThemePicked(self, _index) -> None:
+        self._themePicked = True
+
     # Pages ----------------------------------------------------------------
     def _appearancePage(self) -> QWidget:
         page = QWidget()
@@ -285,6 +288,19 @@ class PreferencesDialog(QDialog):
         self.themeCombo.setCurrentIndex(
             self.themeCombo.findData(ThemeMode(self._themes.mode).value))
         form.addRow(self.tr('Theme'), self.themeCombo)
+        # DP-6971. Started from Erevnaa_AI, FoamMesh shows its theme for this
+        # run; the combo keeps the user's own saved choice, and picking one
+        # in it ends the following.
+        self._themePicked = False
+        self.themeCombo.activated.connect(self._onThemePicked)
+        self.hostThemeNote = QLabel(self.tr("Following Erevnaa_AI's theme"), page)
+        self.hostThemeNote.setObjectName('preferencesHostThemeNote')
+        self.hostThemeNote.setWordWrap(True)
+        self.hostThemeNote.setProperty('foammeshTone', 'muted')
+        if getattr(self._themes, 'host', None) is not None:
+            form.addRow(self.hostThemeNote)
+        else:
+            self.hostThemeNote.hide()
         form.addRow(_note(self.tr('System follows the light or dark setting of the desktop.')))
 
         stored = appearance.Appearance.from_settings(self._settings)
@@ -530,6 +546,21 @@ class PreferencesDialog(QDialog):
                     unit_cell(self.snapshotQuota, 'GiB', page))
         form.addRow(self.tr('Free space kept on the disk'),
                     unit_cell(self.diskReserve, 'GiB', page))
+        # Plan 54 Addendum A (A3). Where a .foammesh file is unpacked while
+        # it is open: a large mesh may not fit on C:. Empty is the default.
+        from foammesh.core.case import project_file
+        reader = getattr(self._settings, 'getWorkFolder', None)
+        self._workFolder = reader() if callable(reader) else ''
+        self.workFolder = QLineEdit(self._workFolder, page)
+        self.workFolder.setObjectName('preferencesWorkFolder')
+        self.workFolder.setPlaceholderText(
+            str(project_file.default_work_root()))
+        self.workFolder.setToolTip(self.tr(
+            'The folder an open FoamMesh project file is unpacked into while '
+            'it is worked on. Leave it empty for the default shown. Choose '
+            'a disk with room for the mesh; it applies to the next file '
+            'opened.'))
+        form.addRow(self.tr('Working folder'), self.workFolder)
 
     def _readPolicy(self):
         reader = getattr(self._settings, '_get', None)
@@ -560,6 +591,18 @@ class PreferencesDialog(QDialog):
         if not low <= policy.reserve_bytes / stage_snapshots.GIB <= high:
             return self.tr('Enter a free-space reserve between {0} and {1} '
                            'GiB.').format(low, high)
+        return self._workFolderRefusal()
+
+    def _workFolderValue(self) -> str:
+        field = getattr(self, 'workFolder', None)
+        return field.text().strip() if field is not None else ''
+
+    def _workFolderRefusal(self) -> str:
+        from pathlib import Path
+        value = self._workFolderValue()
+        if value and not Path(value).expanduser().is_absolute():
+            return self.tr('Enter the working folder as a full path, such as '
+                           'D:\\FoamMeshWork, or leave it empty.')
         return ''
 
     def _writePolicy(self, policy) -> None:
@@ -782,8 +825,15 @@ class PreferencesDialog(QDialog):
 
         self._applyAppearance()
         theme = self.themeCombo.currentData()
-        if theme != ThemeMode(self._themes.mode).value:
+        # DP-6971. While hosted, a theme picked in the combo is the user's
+        # own choice even when it is the saved one: it ends the following.
+        hosted_pick = (self._themePicked
+                       and getattr(self._themes, 'host', None) is not None)
+        if theme != ThemeMode(self._themes.mode).value or hosted_pick:
             self._themes.set_mode(theme)
+            self._themePicked = False
+            if getattr(self._themes, 'host', None) is None:
+                self.hostThemeNote.hide()
 
         current = {key: self._runtime.get(key) for key in runtime}
         current['stage_timeout'] = int(current['stage_timeout'])
@@ -793,6 +843,11 @@ class PreferencesDialog(QDialog):
             if self._applyRuntime is not None:
                 self._applyRuntime()
         self._writePolicy(policy)
+        work = self._workFolderValue()
+        if work != getattr(self, '_workFolder', '') and hasattr(
+                self._settings, 'setWorkFolder'):
+            self._settings.setWorkFolder(work)
+            self._workFolder = work
 
         self._settings.updateDiagnosticBudget(
             BudgetPolicy(self.budgetPolicy.currentData()),

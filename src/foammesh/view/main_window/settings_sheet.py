@@ -504,6 +504,7 @@ class SettingsSheet(QObject):
 
     def __init__(self, *, layout, region_b: QWidget, host: QWidget,
                  stack: QStackedWidget, store=None, step_name=None,
+                 step_question=None,
                  parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._layout = layout
@@ -512,6 +513,8 @@ class SettingsSheet(QObject):
         self._stack = stack
         self._store = store
         self._step_name = step_name
+        #: Plan 54 W5. Asked for the question of the step on screen.
+        self._step_question = step_question
         self._focus = False
         self._busy = False
         #: Plan 45 PINQ. Context factories held for the length of `_apply`.
@@ -1154,7 +1157,13 @@ class SettingsSheet(QObject):
             name = (page.windowTitle() if page is not None else '') \
                 or self.current_key()
         self._tab.set_text(name)
-        self._header.set_step(name)
+        question = ''
+        if self._step_question is not None:
+            try:
+                question = str(self._step_question() or '')
+            except Exception:                      # a closing window
+                question = ''
+        self._header.set_step(name, question)
         if self.state.minimised and not self._focus:
             self._tab.setFixedHeight(self._tab.wanted_height())
 

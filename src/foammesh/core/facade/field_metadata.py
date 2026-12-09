@@ -217,7 +217,8 @@ GROUP_METADATA: dict[str, dict] = {
     'gmsh/healing': {
         # Healing changes what Gmsh imports, so everything downstream is stale.
         'invalidates': stales('mesh', 'quality', 'exports'),
-        'ui_location': 'workflow.gmsh.describe_geometry',
+        # Plan 54 W2: asked on Preparation (Gmsh: heal, fuse contacts).
+        'ui_location': 'workflow.geometry_repair',
         'applies_when': ('mesh.engine == gmsh',),
         # Plan 31. `booleanTolerance` is a length in model units like the
         # import tolerance; `importScaling` multiplies the imported shape, so
@@ -248,7 +249,9 @@ GROUP_METADATA: dict[str, dict] = {
         # It changes the domain itself, so everything downstream of the mesh
         # is a different problem, not merely a different discretisation.
         'invalidates': stales('mesh', 'quality', 'exports'),
-        'ui_location': 'workflow.gmsh.describe_geometry',
+        # Plan 54 W2/W4: edited on Geometry > Outer domain... (all 13,
+        # `sealed_cavities` with them).
+        'ui_location': 'workflow.geometry',
         # Plan 37 UF14: snappyHexMesh reads the same record as its outer
         # boundary. SG22b: the record is authored on Geometry before an
         # engine is chosen, so it applies whatever the engine is (or none);
@@ -720,23 +723,25 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'invalidates': (),
     },
     'mesh.engine': {
-        'title': 'Meshing engine',
-        'documentation': 'Persisted engine identity for this project. It is '
-                         'changed only by mesh.engine.select so capability and '
-                         'artifact invalidation can be previewed.',
+        # Plan 54 W5 (glossary, decision 14): the title says "mesher"; the
+        # id and the operation keep "engine".
+        'title': 'Mesher',
+        'documentation': 'The mesher of this project. It is changed only by '
+                         'mesh.engine.select (Change mesher…) so capability '
+                         'and artifact invalidation can be previewed.',
         'default': 'unselected',
         'read_only': True,
         'invalidates': (),
     },
     'mesh.target_solver': {
-        'title': 'Target solver',
+        'title': 'Target',
         'documentation': 'Which solver this mesh is being built for. It '
-                         'decides which meshing engines are offered — SU2 '
+                         'decides which meshers are offered — SU2 '
                          'reads tetrahedra, hexahedra, prisms and pyramids '
                          'only, so snappyHexMesh cannot serve it — which '
                          'export format is the default, and which check the '
                          'QA row runs. Changed only by '
-                         'mesh.target_solver.set, so the engine it strands '
+                         'mesh.target_solver.set, so the mesher it strands '
                          'can be reported at the same time.',
         'default': 'unselected',
         'read_only': True,
@@ -773,6 +778,22 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          '160, the walls two levels finer. A size you type '
                          'on a later page wins and turns this to Custom.',
         'invalidates': stales('engine_plan', 'mesh.base_grid', 'quality'),
+        'ui_location': 'meshing_method',
+    },
+    # Plan 54 R1 (R0 decision 2). The preset chosen, stored; Apply preset
+    # (window.mesh_size apply) still does the filling.
+    'mesh.physics_preset': {
+        'title': 'Physics preset',
+        'documentation': 'The kind of problem the case is meshed for: '
+                         'internal flow, external aerodynamics, heat '
+                         'exchanger or rotating zone, or none. The choice is '
+                         'kept with the case. Choosing it changes no other '
+                         'setting: Apply preset fills the settings you have '
+                         'not changed and lists them.',
+        'default': 'none',
+        # The choice changes no meshing input by itself, so no mesh stage
+        # is staled: only the plan is read again.
+        'invalidates': stales('engine_plan'),
         'ui_location': 'meshing_method',
     },
     # Plan 40 UXA2 (#31, F1c). The one feature angle; core/facade/feature_angle.py
@@ -1156,10 +1177,12 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'What the last measurement found. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/verification_key': {'title': 'Verification key', 'read_only': True,
         'documentation': 'Fingerprint of the sides the last measurement was made on; a change of either side clears the verdict. Read only: written by the surface tab and the periodic pair tables.'},
+    'geometry.surface_relations/{id}/coincident_sides': {'title': 'Coincident sides', 'read_only': True,
+        'documentation': 'The patch identities of the two sides of a conformal interface known to lie on the same faces (owner|neighbour), as a FoamCAD model states its pairs; empty otherwise. snappyHexMesh builds such a pair as one shared surface. Kept by an edit that keeps both sides; cleared when either side changes. Read only: written by the FoamCAD load.'},
     'geometry.surface_relations/{id}/origin': {'title': 'Origin', 'read_only': True,
         'documentation': 'Authored in the window, imported with a FoamCAD model, migrated from an older case, or inferred. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/coupling_form': {'title': 'Coupling form', 'read_only': True,
-        'documentation': 'For a periodic pair loaded with a FoamCAD model: whether the model states it conformal (cyclic) or nonConformal; on the snappy method, which makes only that form, nonConformal. Empty for a region interface, whose form is its kind (the role of its two surfaces), and for a pair made in the window. Read only: written when a FoamCAD model is loaded.'},
+        'documentation': 'The form a periodic pair states: conformal or nonConformal. Empty when the pair states none and so has the form its mesher makes by itself (Gmsh conformal, snappyHexMesh nonConformal), and for a region interface, whose form is its kind (the role of its two surfaces). Read only here: it is the form field of the pair row (geometry.interface_pairs, gmsh.periodic_pairs.controls), carried into the relation on every change.'},
     'geometry.surface_relations/{id}/legacy_source': {'title': 'Legacy source', 'read_only': True,
         'documentation': 'The older field this relation was converted from, if any. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/translation_x': {'title': 'Translation x', 'read_only': True,
@@ -1185,7 +1208,11 @@ FIELD_OVERRIDES: dict[str, dict] = {
     # Plan 49 SR8. Per-surface role fields, written through the surface
     # dialog's own planner so the API gets the dialog's refusals.
     'geometry.items/{id}/surface_role': {'title': 'Surface role',
-        'documentation': 'What the surface is to the mesh: external boundary, internal face, conformal or non-conformal region interface, or blocking baffle. Same rules as the surface tab.'},
+        'documentation': 'What the surface is to the mesh: external boundary, internal face, conformal or non-conformal region interface, blocking baffle, or jump surface. Same rules as the surface tab.'},
+    'geometry.items/{id}/jump_kind': {'title': 'Kind',
+        'documentation': 'What a jump surface stands for: fan or porous. The kind only; FoamMesh holds no pressure rise, curve or loss coefficient.'},
+    'geometry.items/{id}/coupling_form': {'title': 'Form',
+        'documentation': 'How the two patches a jump surface is exported as meet: conformal (a cyclic pair, the default) or nonConformal (a nonConformalCyclic pair).'},
     'geometry.items/{id}/boundary_category': {'title': 'Purpose',
         'documentation': 'Purpose of an external boundary (wall, inlet, outlet, symmetry, wedge, far field, unclassified).'},
     'geometry.items/{id}/mesh_patch_type': {'title': 'Patch type',
@@ -1681,7 +1708,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'mesh.execution.preferred_backend': {
         'read_only': True,
         'documentation': 'No run reads this: each mesher has one runtime, '
-                         'and the run takes it from the meshing method.',
+                         'and the run takes it from the mesher.',
     },
     # DP-6477. Only Parallel mode reads the stored method; every other mode
     # decomposes with scotch (DecompositionSettings.read, DP-593), and the
@@ -1790,13 +1817,43 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'gmsh.volume_controls.controls/{id}/volume_type': {
         'title': 'Type',
         'documentation': 'Whether this solid is a fluid or a solid region. '
-                         'Published as the region type of its cell zone. Blank: '
-                         'not typed yet (published as fluid).',
+                         'Published as the region type of its cell zone. Blank '
+                         '(null): no region of its own. Alone, the case is one '
+                         'fluid region; a rotating or a porous body is left '
+                         'blank and is a cell zone inside the region around '
+                         'it.',
     },
     'gmsh.periodic_pairs.controls/{id}/match_tolerance': {
         'documentation': 'How far apart two points may be after the '
                          'transform and still be matched as one periodic '
                          'pair.',
+    },
+    # DP-6678. The form of a periodic pair, one field on both pair tables.
+    'gmsh.periodic_pairs.controls/{id}/form': {
+        'title': 'Form',
+        'documentation': 'How the two sides of the pair meet. conformal: '
+                         'Gmsh meshes the target as a copy of the source '
+                         '(periodic constraint) and OpenFOAM gets a cyclic '
+                         'pair. nonConformal: the two sides are meshed apart '
+                         'and joined when the case is exported '
+                         '(nonConformalCyclic). No value: conformal, the form '
+                         'Gmsh makes by itself. nonConformal cannot be '
+                         'written for SU2 and is refused for an SU2 case '
+                         '(pair_form_unsupported). An affine pair has no '
+                         'form.',
+    },
+    'geometry.interface_pairs/{id}/form': {
+        'title': 'Form',
+        'documentation': 'How the two sides of a periodic (cyclic) pair '
+                         'meet. conformal: one mesh on both sides, an '
+                         'OpenFOAM cyclic pair. nonConformal: the two sides '
+                         'are meshed apart and joined when the case is '
+                         'exported (nonConformalCyclic). No value: the form '
+                         'the mesher makes by itself, conformal on '
+                         'Gmsh and nonConformal on snappyHexMesh. '
+                         'snappyHexMesh cannot make matching faces, so '
+                         'conformal is refused there, and nonConformal is '
+                         'refused for an SU2 case (pair_form_unsupported).',
     },
 
     # DP-611 (field audit 0924 gmsh-sizing D2). The one priority that
@@ -1834,7 +1891,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
     # Plan 37 UF13: the switch now encloses in a box, sphere or cylinder, so
     # the title no longer says box.
     'gmsh.describe_geometry.enabled': {
-        'title': 'Enclose in farfield',
+        # Plan 54 W5 (glossary): "Outer domain", not "farfield".
+        'title': 'Enclose in outer domain',
         'documentation': 'Build an external-flow domain: a box, sphere or '
                          'cylinder around the geometry (a box grown by '
                          'Padding on every side by default), with the solids '
@@ -1845,7 +1903,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
     # Plan 37 UF13 (section 4.4). The shared farfield specification: one
     # authored primitive every engine builds (`core/mesh/farfield_spec.py`).
     'gmsh.describe_geometry.shape': {
-        'title': 'Farfield shape',
+        'title': 'Outer domain shape',
         'documentation': 'Box, sphere or cylinder. The shape is cut against '
                          'the solids. On Gmsh its faces publish as '
                          'far_field_xMin .. far_field_zMax (box), far_field '
@@ -1856,15 +1914,15 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'conditions.',
     },
     'gmsh.describe_geometry.centre_mode': {
-        'title': 'Farfield centre',
-        'documentation': 'Auto centres the farfield on the bounding box of '
+        'title': 'Outer domain centre',
+        'documentation': 'Auto centres the outer domain on the bounding box of '
                          'the imported geometry, re-read on every run; '
                          'Explicit uses the centre below.',
     },
     **{
         f'gmsh.describe_geometry.centre.{axis}': {
-            'title': f'Farfield centre {axis.upper()}',
-            'documentation': f'{axis.upper()} of the farfield centre, in '
+            'title': f'Outer domain centre {axis.upper()}',
+            'documentation': f'{axis.upper()} of the outer domain centre, in '
                              f'metres. For a cylinder it is the midpoint '
                              f'between the two caps.',
             'unit': 'm',
@@ -1879,7 +1937,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'applies_when': ('gmsh.describe_geometry.shape == box',),
     },
     'gmsh.describe_geometry.radius': {
-        'title': 'Farfield radius',
+        'title': 'Outer domain radius',
         'documentation': 'Sphere or cylinder radius, in metres. It must hold '
                          'every body with clearance; a radius too small is '
                          'refused before meshing with the radius that would '

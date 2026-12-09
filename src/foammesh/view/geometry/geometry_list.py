@@ -45,6 +45,8 @@ ROLE_COLUMN_TEXT = {
     'regionInterfaceConformal': 'Interface',
     'regionInterfaceNonConformal': 'Interface (non-conformal)',
     'blockingBaffle': 'Baffle',
+    # DP-6678 (R19).
+    'jumpSurface': 'Jump surface',
 }
 
 
@@ -105,6 +107,15 @@ def typeColumnText(geometry):
         category = geometry.value('boundaryCategory')
         if role == 'externalBoundary' and category:
             return f'{text} ({str(getattr(category, "value", category))})'
+        if role == 'jumpSurface':
+            # DP-6678 (R19). Its kind, as the purpose of a boundary is shown.
+            try:
+                kind = geometry.value('jumpKind')
+            except (LookupError, TypeError):
+                kind = None
+            kind = getattr(kind, 'value', kind)
+            if kind:
+                return f'{text} ({kind})'
         return text
 
     if geometry.value('cfdType') == CFDType.INTERFACE.value and geometry.value('interRegion'):
@@ -223,7 +234,7 @@ class FarfieldItem(QTreeWidgetItem):
         from foammesh.core.mesh import farfield_spec
 
         self._spec = spec
-        name = QCoreApplication.translate('GeometryPage', 'Farfield ({0})').format(
+        name = QCoreApplication.translate('GeometryPage', 'Outer domain ({0})').format(
             QCoreApplication.translate('GeometryPage', spec.shape))
         kind = QCoreApplication.translate('GeometryPage', 'Outer boundary')
         self.setText(Column.NAME_COLUMN, name)

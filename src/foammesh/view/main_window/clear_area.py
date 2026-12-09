@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QObject, QRect, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Signal
 
 SIDES = ('left', 'right', 'top', 'bottom')
 
@@ -168,6 +168,30 @@ def insets_from_rects(width: int, height: int, occluders) -> Insets:
     return Insets(taken['left'], taken['top'], taken['right'], taken['bottom'])
 
 
+def rect_in_view(view, widget) -> QRect:
+    """*widget*'s rectangle in *view*'s pixels.
+
+    DP-6760. Through the window the two share, by the widgets' own
+    positions, never through the screen: the sheet and the 3D view are
+    native windows, and a native child window's screen position is stale
+    after the main window is placed (MEASURED 2026-12-09: a floating sheet at
+    (10, 11) of the dock manager mapped to (-950, -266) of the view through
+    ``mapToGlobal`` / ``mapFromGlobal``, so the sheet took nothing from the
+    clear area and the model and the toolbar stayed centred on the window).
+    Only a widget in another window (a dock floated out) goes by the screen.
+    """
+    corner = widget.rect().topLeft()
+    if view.isAncestorOf(widget):
+        return QRect(widget.mapTo(view, corner), widget.size())
+    window = view.window()
+    if window is not None and widget.window() is window:
+        top_left = widget.mapTo(window, corner) - view.mapTo(
+            window, QPoint(0, 0))
+    else:
+        top_left = view.mapFromGlobal(widget.mapToGlobal(corner))
+    return QRect(top_left, widget.size())
+
+
 class _Watcher(QObject):
     """Event filter on one occluder, never on the application."""
 
@@ -237,6 +261,7 @@ class ClearAreaController:
         self._changes = _changes()
         self._last: Insets | None = None
         self._updating = False
+        self._again = False
         #: Plan 45 PINQ. Held while the sheet re-arranges (``held``).
         self._held = 0
         self._held_due = False
@@ -328,9 +353,7 @@ class ClearAreaController:
                 return None
             if widget.parentWidget() is self._view:
                 return QRect(widget.geometry())
-            corner = self._view.mapFromGlobal(
-                widget.mapToGlobal(widget.rect().topLeft()))
-            return QRect(corner, widget.size())
+            return rect_in_view(self._view, widget)
         except (RuntimeError, AttributeError, TypeError):
             return None
 
@@ -416,15 +439,9 @@ class ClearAreaController:
                     continue
                 if not widget.isVisibleTo(widget.window()):
                     continue
-                # Through global coordinates: the sheet is a child of the region
-                # host, a sibling of the view, not of the view itself.
-                corner = widget.rect().topLeft()
-                if self._view.isAncestorOf(widget):
-                    top_left = widget.mapTo(self._view, corner)
-                else:
-                    top_left = self._view.mapFromGlobal(
-                        widget.mapToGlobal(corner))
-                out.append((side, QRect(top_left, widget.size())))
+                # The sheet is a child of the dock manager, not of the view:
+                # mapped through the window they share (``rect_in_view``).
+                out.append((side, rect_in_view(self._view, widget)))
             except (RuntimeError, AttributeError, TypeError):
                 continue
         for side, rect_of in self._rects:
@@ -459,18 +476,27 @@ class ClearAreaController:
             self._held_due = True
             return self._last or Insets()
         if self._updating:
+            # DP-6760. A change that arrives while one is being applied (the
+            # view re-fits, the pills move) is not dropped: the pass in
+            # progress runs once more when it ends.
+            self._again = True
             return self._last or Insets()
         self._updating = True
         try:
-            insets = self.insets()
-            size = self._view_size()
-            key = (insets, size)
-            if key != getattr(self, '_key', None):
-                self._key = key
-                self._last = insets
-                self._view.setClearInsets(*insets.as_tuple())
-                self._changes.changed.emit(self.clearRect())
-                self.place_floats()
+            insets = self._last or Insets()
+            for _ in range(4):               # settles in one or two passes
+                self._again = False
+                insets = self.insets()
+                size = self._view_size()
+                key = (insets, size)
+                if key != getattr(self, '_key', None):
+                    self._key = key
+                    self._last = insets
+                    self._view.setClearInsets(*insets.as_tuple())
+                    self._changes.changed.emit(self.clearRect())
+                    self.place_floats()
+                if not self._again:
+                    break
             return insets
         finally:
             self._updating = False

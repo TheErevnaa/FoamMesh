@@ -740,6 +740,14 @@ CONTROLS = _register(
                 'mesh.setPeriodic.affineTransform', 'gmsh.periodic.v1', native_kind=API),
     GmshControl('gmsh/periodicPairs/{id}/matchTolerance', PUBLISH,
                 'cyclic.matchTolerance', native_kind=API),
+    # DP-6678. Conformal: the pair is meshed with `setPeriodic` and published
+    # `cyclic`. Non-conformal: no `setPeriodic`; the two sides are published
+    # as plain patches and joined `nonConformalCyclic` at export.
+    GmshControl('gmsh/periodicPairs/{id}/form', DERIVATION,
+                'mesh.setPeriodic', 'gmsh.periodic.v1',
+                note='conformal meshes the pair with setPeriodic; '
+                     'nonConformal leaves it out and couples at export',
+                native_kind=API),
 )
 
 

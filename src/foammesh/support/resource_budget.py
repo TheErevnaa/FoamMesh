@@ -142,6 +142,7 @@ PEAK_FACTORS.update({
     'cad.import': {'file': 200.0, 'fixed': 768 * MIB},
     'cad.check': {'file': 100.0, 'fixed': 512 * MIB},
     'cad.repair_preview': {'file': 200.0, 'fixed': 768 * MIB},
+    'cad.sheets_apart': {'file': 100.0, 'fixed': 256 * MIB},
     'cad.solids': {'file': 100.0, 'fixed': 256 * MIB},
     'cad.tessellate_file': {'file': 200.0, 'fixed': 768 * MIB},
     'export.dataset': {'fixed': 768 * MIB},

@@ -47,6 +47,25 @@ class TessellationTooFine(ValueError):
 #: part faceted exactly as it was.
 DEFAULT_LINEAR_DEFLECTION_M = 1e-4
 
+#: Plan 54 T1. The first deflection of an import nobody typed one for, as a
+#: fraction of the part's own bounding-box diagonal. A fixed 0.1 mm is a
+#: caricature of a 10 mm part (1 % of it) and refused or hours of work on a
+#: 100 m one. 2e-4 keeps the parts the fixed number suited faceted as they
+#: were (a 0.5 m part: 0.1 mm), and sits at a fifth of a tenth of the finest
+#: cell a snappy case at the Auto base cell (diagonal / 40) refines to at
+#: surface level 3: the T3 check below does not fire on a default case.
+SIZE_DEFLECTION_FRACTION = 2e-4
+#: The first *relative* deflection (a fraction of each edge) when nobody
+#: typed one; the relative mode has no part size to scale.
+SIZE_RELATIVE_DEFLECTION = 0.01
+#: Where the first deflection came from, as recorded on the entry.
+DEFLECTION_FROM_SIZE = 'size'
+DEFLECTION_TYPED = 'typed'
+#: Plan 54 T2. The cell-data-free record of the facet error: one value per
+#: CAD face, in the order :func:`tessellate` numbers them (``cadFaceId``),
+#: carried as field data on the facets.
+FACE_DEVIATION_ARRAY = 'cadFaceDeviation'
+
 
 @dataclass
 class TessellationParams:
@@ -59,13 +78,16 @@ class TessellationParams:
     #: -- one field, a factor of a thousand apart depending on the button.
     #: :func:`tessellate` converts it into the shape's own units.
     #: A ``relative`` deflection is a fraction of each edge and has no unit.
-    linear_deflection: float = DEFAULT_LINEAR_DEFLECTION_M
+    #: Plan 54 T1. ``None`` means "from the part's own size": it is resolved
+    #: against the shape by :func:`resolve_params` before anything is
+    #: faceted, and what is recorded is always the number that was used.
+    linear_deflection: float | None = DEFAULT_LINEAR_DEFLECTION_M
     angular_deflection_deg: float = 20.0
     relative: bool = False              # linear deflection relative to edge length
     parallel: bool = True
 
     def validate(self) -> None:
-        if self.linear_deflection <= 0:
+        if self.linear_deflection is not None and not self.linear_deflection > 0:
             raise ValueError('linear_deflection must be > 0')
         if not (0 < self.angular_deflection_deg < 180):
             raise ValueError('angular_deflection_deg must be in (0, 180)')
@@ -127,6 +149,87 @@ def _triangle_count(shape) -> int:
             count += triangulation.NbTriangles()
         explorer.Next()
     return count
+
+
+def size_aware_deflection(diagonal_m: float) -> float:
+    """Plan 54 T1. The first chord tolerance for a part *diagonal_m* across.
+
+    In metres. A part with no extent (a void box) keeps the old fixed
+    default rather than a zero no tessellator accepts.
+    """
+    try:
+        diagonal_m = float(diagonal_m)
+    except (TypeError, ValueError):
+        return DEFAULT_LINEAR_DEFLECTION_M
+    if not diagonal_m > 0 or diagonal_m != diagonal_m:
+        return DEFAULT_LINEAR_DEFLECTION_M
+    return diagonal_m * SIZE_DEFLECTION_FRACTION
+
+
+def resolve_params(shape, params: TessellationParams,
+                   unit_factor: float = 1.0) -> TessellationParams:
+    """*params* with a ``None`` linear deflection filled from *shape*'s size.
+
+    Plan 54 T1. A typed deflection is returned as it is. *unit_factor* is
+    metres per unit of the shape's coordinates, so the deflection is in
+    metres like every other one. Requires OCCT only when there is something
+    to resolve.
+    """
+    if params.linear_deflection is not None:
+        return params
+    import dataclasses
+
+    if params.relative:
+        value = SIZE_RELATIVE_DEFLECTION
+    else:
+        value = size_aware_deflection(
+            _diagonal(shape) * float(unit_factor or 1.0))
+    return dataclasses.replace(params, linear_deflection=value)
+
+
+def face_deviations(shape) -> list[float]:
+    """The largest facet error of each CAD face, in the shape's units.
+
+    Plan 54 T2. ``Poly_Triangulation.Deflection()`` after ``BRepMesh`` is
+    the chordal deviation OCCT measured on that face, not the tolerance it
+    was asked for. MEASURED on `helical_pipe.step` against a direct sample
+    of the surface at every triangle's centroid and edge midpoints: 0.4388
+    mm both ways at 0.1 mm asked, 1.4828 mm both ways at 1 mm -- so the
+    error can be several times the request, and this reads what it is.
+    A face with no facets reads 0.
+    """
+    from OCC.Core.BRep import BRep_Tool
+    from OCC.Core.TopAbs import TopAbs_FACE
+    from OCC.Core.TopExp import TopExp_Explorer
+    from OCC.Core.TopLoc import TopLoc_Location
+    from OCC.Core.TopoDS import topods
+
+    values = []
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        triangulation = BRep_Tool.Triangulation(
+            topods.Face(explorer.Current()), TopLoc_Location())
+        value = 0.0
+        if triangulation is not None:
+            try:
+                value = float(triangulation.Deflection())
+            except Exception:                            # noqa: BLE001
+                value = 0.0
+        values.append(value if value == value and value > 0 else 0.0)
+        explorer.Next()
+    return values
+
+
+def deviations_of(polydata) -> list[float]:
+    """The per-face facet errors :func:`tessellate` attached, or ``[]``."""
+    field_data = getattr(polydata, 'GetFieldData', None)
+    if field_data is None:
+        return []
+    array = field_data().GetArray(FACE_DEVIATION_ARRAY)
+    if array is None:
+        return []
+    return [float(array.GetTuple1(index))
+            for index in range(array.GetNumberOfTuples())]
 
 
 def applied_deflection(params: TessellationParams,
@@ -229,6 +332,9 @@ def tessellate(shape, params: TessellationParams | None = None, *,
     require()
     params = params or TessellationParams()
     params.validate()
+    # Plan 54 T1. A deflection left to the part's size is resolved here,
+    # for every caller; the ones that record it resolve it first.
+    params = resolve_params(shape, params, unit_factor)
     check_budget(shape, params, max_triangles, unit_factor=unit_factor)
     deflection = applied_deflection(params, unit_factor)
 
@@ -295,4 +401,12 @@ def tessellate(shape, params: TessellationParams | None = None, *,
     clean.Update()
     output = vtkPolyData()
     output.DeepCopy(clean.GetOutput())
+    # Plan 54 T2. The facet error OCCT measured on each face, in the
+    # shape's units, indexed like `cadFaceId`.
+    from vtkmodules.vtkCommonCore import vtkDoubleArray
+    deviations = vtkDoubleArray()
+    deviations.SetName(FACE_DEVIATION_ARRAY)
+    for value in face_deviations(shape):
+        deviations.InsertNextValue(value)
+    output.GetFieldData().AddArray(deviations)
     return output

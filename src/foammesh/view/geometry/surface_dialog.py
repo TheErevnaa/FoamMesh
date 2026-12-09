@@ -34,7 +34,20 @@ ROLE_TEXT = (
     (intent.CONFORMAL, 'Region interface, conformal'),
     (intent.NON_CONFORMAL, 'Region interface, non-conformal'),
     (intent.BAFFLE, 'Blocking baffle'),
+    # DP-6678 (R19). Internal faces with a pressure jump: a fan, a porous
+    # sheet.
+    (intent.JUMP, 'Jump surface'),
 )
+
+#: DP-6678 (R19). The two kinds of jump surface.
+JUMP_KIND_TEXT = (
+    (intent.JUMP_FAN, 'Fan'),
+    (intent.JUMP_POROUS, 'Porous'),
+)
+JUMP_TIP = ('A jump surface is meshed as an internal face. When you export '
+            'OpenFOAM, its faces are split into two patches, name_0 and '
+            'name_1, joined as a pair. FoamMesh stores the kind only: the '
+            'pressure rise or the loss is set in the solver set-up.')
 
 #: DP-6087. How an interface finds its other side.
 AUTOMATIC, MANUAL = 'automatic', 'manual'
@@ -148,6 +161,8 @@ class SurfaceDialog(QDialog):
                             (self._ui.patchTypeLabel, PATCH_TYPE_TIP)):
             widget.setToolTip(self.tr(tip))
         self._mountPairing()
+        self._mountJump()
+        self._mountInterfaceFormNote()
         #: The document the dialog opened on, for the live preview.
         self._document = None
         self._refusal = None
@@ -195,6 +210,11 @@ class SurfaceDialog(QDialog):
         self._ui.ok.hide()
         self._ui.cancel.setText(self.tr('Close'))
         self._editable = False
+
+    def showLockedNote(self, text, unlock=None):
+        """DP-6733. Say why the editor is read-only, and offer the unlock."""
+        from .locked_note import show_locked_note
+        return show_locked_note(self, self._ui.verticalLayout_10, text, unlock)
 
     def done(self, result):
         for actor in self._actors:
@@ -300,6 +320,8 @@ class SurfaceDialog(QDialog):
     def _connectSignalsSlots(self):
         self._ui.role.currentIndexChanged.connect(self._onRoleChanged)
         self._pairing.currentIndexChanged.connect(self._onPairingChanged)
+        self._jumpKind.currentIndexChanged.connect(self._onJumpKindChanged)
+        self._jumpForm.currentIndexChanged.connect(self._onJumpFormChanged)
         self._ui.purpose.currentIndexChanged.connect(self._onPurposeChanged)
         self._ui.patchType.currentIndexChanged.connect(self._onIntentEdited)
         self._ui.partner.currentIndexChanged.connect(self._onPartnerChanged)
@@ -441,6 +463,169 @@ class SurfaceDialog(QDialog):
         return (self._role() in intent.INTERFACE_ROLES
                 and self._pairing.currentData() == AUTOMATIC)
 
+    # -- DP-6678 (R19): the kind and form of a jump surface ---------------- #
+
+    def _mountJump(self):
+        """Put Kind and Form under the role, shown for a jump surface.
+
+        Kind is fan or porous. Form is the pair Form field's notion
+        (``workflow_controls.pair_form``): conformal, a ``cyclic`` pair of
+        patches, or non-conformal; a form the target cannot take is greyed,
+        with one sentence under the field saying why.
+        """
+        layout = self._ui.typeGroupLayout
+        row, _role = layout.getWidgetPosition(self._autoNote)
+        self._jumpKindLabel = QLabel(self.tr('Kind'), self._ui.typeGroup)
+        self._jumpKind = QComboBox(self._ui.typeGroup)
+        self._jumpKind.setObjectName('jumpKind')
+        for kind, text in JUMP_KIND_TEXT:
+            self._jumpKind.addItem(self.tr(text), kind)
+        layout.insertRow(row + 1, self._jumpKindLabel, self._jumpKind)
+        self._jumpFormLabel = QLabel(self.tr('Form'), self._ui.typeGroup)
+        self._jumpForm = QComboBox(self._ui.typeGroup)
+        self._jumpForm.setObjectName('jumpForm')
+        layout.insertRow(row + 2, self._jumpFormLabel, self._jumpForm)
+        self._jumpFormNote = QLabel(self._ui.typeGroup)
+        self._jumpFormNote.setObjectName('jumpFormNote')
+        self._jumpFormNote.setWordWrap(True)
+        layout.insertRow(row + 3, self._jumpFormNote)
+        for widget in (self._jumpKind, self._jumpKindLabel,
+                       self._jumpForm, self._jumpFormLabel):
+            widget.setToolTip(self.tr(JUMP_TIP))
+
+    def _fillJumpForms(self):
+        """The forms this case's method and target offer a jump surface."""
+        from foammesh.view.workflow_controls.pair_form import form_state
+        state = form_state(self._document or {}, intent.JUMP)
+        combo = self._jumpForm
+        combo.clear()
+        for label, value, short, enabled in state['choices']:
+            text = self.tr(label)
+            if short and not enabled:
+                text = '{0} ({1})'.format(text, self.tr(short))
+            combo.addItem(text, value)
+            if not enabled:
+                set_item_enabled(combo, combo.count() - 1, False)
+        self._jumpFormNote.setText(self.tr(state['sentence'])
+                                   if state['sentence'] else '')
+
+    # -- Plan 54 R3: the interface forms the case's mesher builds ---------- #
+
+    def _mountInterfaceFormNote(self):
+        """One sentence under the regions: why a role or a partner is
+        greyed (``interfaceFormNote``)."""
+        layout = self._ui.typeGroupLayout
+        row, _role = layout.getWidgetPosition(self._ui.intentIssue)
+        self._interfaceFormNote = QLabel(self._ui.typeGroup)
+        self._interfaceFormNote.setObjectName('interfaceFormNote')
+        self._interfaceFormNote.setWordWrap(True)
+        layout.insertRow(row, self._interfaceFormNote)
+        layout.setRowVisible(row, False)
+
+    def _greyed(self, combo, index, label, state):
+        """Show entry *index* of *combo* offered or greyed, as the jump
+        Form box does: the few words beside the name, the sentence as its
+        tip."""
+        refused = not state['supported']
+        text = label
+        if refused and state['short']:
+            text = '{0} ({1})'.format(label, self.tr(state['short']))
+        combo.setItemText(index, text)
+        combo.setItemData(
+            index, ' '.join(self.tr(part) for part in (
+                state['reason'], state['remedy']) if part) if refused
+            else None, Qt.ItemDataRole.ToolTipRole)
+        set_item_enabled(combo, index, not refused)
+
+    def _applyInterfaceForms(self):
+        """Grey the roles and the partners whose interface form the case's
+        mesher and target cannot build, each with its reason.
+
+        Plan 54 R3 (plan section 4.3). The rule is the authoring layer's
+        (``surface_authoring.interface_role_states``, ``partner_choices``);
+        the edit refuses the same forms with ``interface_form_unsupported``.
+        A greyed value the surface already has stays shown.
+        """
+        document = self._document or {}
+        sentences = []
+        states = authoring.interface_role_states(document)
+        role = self._role()
+        for value, text in ROLE_TEXT:
+            index = self._ui.role.findData(value)
+            if index < 0 or value not in states:
+                continue
+            self._greyed(self._ui.role, index, self.tr(text), states[value])
+            if value == role and not states[value]['supported']:
+                sentences.append((states[value]['reason'],
+                                  states[value]['remedy']))
+        combo = self._ui.partner
+        if role in intent.INTERFACE_ROLES and len(self._gIds) == 1 \
+                and combo.count() > 1:
+            own = (self._ui.ownRegion.currentData() or ''
+                   if self._ui.ownRegion.currentIndex() >= 0
+                   else authoring.KEEP)
+            for row in authoring.partner_choices(
+                    document, self._keys()[0], role, own_region=own):
+                index = combo.findData(row['value'])
+                if index < 0:
+                    continue
+                label = (self.tr('This surface (both sides)')
+                         if row['value'] == authoring.SHARED
+                         else row['label'])
+                self._greyed(combo, index, label, row)
+                if not row['supported'] and not sentences:
+                    sentences.append((row['reason'], row['remedy']))
+        note = ' '.join(self.tr(part) for part in (sentences[0] if sentences
+                                                   else ()) if part)
+        self._interfaceFormNote.setText(note)
+        interface = (role in intent.INTERFACE_ROLES
+                     and not self._automatic()) or (
+                         role in intent.INTERFACE_ROLES
+                         and not states.get(role, {}).get('supported', True))
+        self._setRowVisible(self._interfaceFormNote,
+                            bool(note) and interface)
+
+    def interfaceFormState(self):
+        """The roles and partners as offered or greyed, for the tests and
+        the walk: ``{'roles': {value: enabled}, 'partners': {value:
+        enabled}, 'texts': {value: text}, 'note': sentence}``."""
+        from foammesh.view.combo_items import item_enabled
+
+        def entries(combo):
+            return {combo.itemData(index): index
+                    for index in range(combo.count())
+                    if combo.itemData(index) not in (None, '')}
+        roles, partners = entries(self._ui.role), entries(self._ui.partner)
+        return {
+            'roles': {value: item_enabled(self._ui.role, index)
+                      for value, index in roles.items()},
+            'partners': {value: item_enabled(self._ui.partner, index)
+                         for value, index in partners.items()},
+            'texts': {**{value: self._ui.role.itemText(index)
+                         for value, index in roles.items()},
+                      **{value: self._ui.partner.itemText(index)
+                         for value, index in partners.items()}},
+            'note': self._interfaceFormNote.text()}
+
+    def jumpState(self):
+        """Kind and Form as they stand, for the tests and the walk."""
+        return {'visible': self._role() == intent.JUMP,
+                'kind': self._jumpKind.currentData(),
+                'form': self._jumpForm.currentData(),
+                'note': self._jumpFormNote.text()}
+
+    def _onJumpKindChanged(self, _index):
+        if self._loading:
+            return
+        self._touch('jumpKind')
+        self._onIntentEdited()
+
+    def _onJumpFormChanged(self, _index):
+        if self._loading:
+            return
+        self._touch('jumpForm')
+        self._onIntentEdited()
+
     def _setRowVisible(self, widget, visible):
         layout = self._ui.typeGroupLayout
         row, _role = layout.getWidgetPosition(widget)
@@ -530,6 +715,16 @@ class SurfaceDialog(QDialog):
             self._setData(self._ui.purpose, category)
             self._purpose = category
             self._setData(self._ui.patchType, shared('meshPatchType'))
+            # DP-6678 (R19). A jump surface's kind and the form it is
+            # exported in; a surface that is not one yet shows the default
+            # form once the role is chosen.
+            self._fillJumpForms()
+            kinds = {intent.jump_kind(row) for row in rows}
+            self._setData(self._jumpKind,
+                          kinds.pop() if len(kinds) == 1 else None)
+            forms = {intent.jump_form(row) for row in rows}
+            self._setData(self._jumpForm,
+                          forms.pop() if len(forms) == 1 else None)
             self._fillPartners()
             self._fillRegions()
             if len(self._gIds) == 1:
@@ -542,8 +737,14 @@ class SurfaceDialog(QDialog):
                     self._setData(self._ui.partner,
                                   authoring.partner_of(relation, key))
                     own, other = authoring.regions_of(relation, key)
-                    self._setData(self._ui.ownRegion, own)
-                    self._setData(self._ui.partnerRegion, other)
+                    # DP-6940. A region held in the mesh region's own form
+                    # shows as the entry that stands for it.
+                    self._setData(self._ui.ownRegion,
+                                  authoring.offered_region(
+                                      self._document, own) or own)
+                    self._setData(self._ui.partnerRegion,
+                                  authoring.offered_region(
+                                      self._document, other) or other)
                 else:
                     self._setData(self._ui.partner, '')
                     self._setData(self._ui.ownRegion,
@@ -619,20 +820,30 @@ class SurfaceDialog(QDialog):
         automatic = self._automatic()
         interface = isInterface and len(self._gIds) == 1 and not automatic
         ui = self._ui
+        jump = role == intent.JUMP
         for widget, visible in ((ui.purpose, external),
                                 (ui.patchType, external),
+                                (self._jumpKind, jump),
+                                (self._jumpForm, jump),
+                                (self._jumpFormNote,
+                                 jump and bool(self._jumpFormNote.text())),
                                 (self._pairing, isInterface),
                                 (self._autoNote, automatic),
                                 (ui.partner, interface),
                                 (ui.ownRegion, interface),
                                 (ui.partnerRegion, interface)):
             self._setRowVisible(widget, visible)
-        # One surface is both sides only of a conformal interface.
+        # One surface is both sides of a conformal interface, and (DP-6738)
+        # of a non-conformal one around a cell zone; the edit says when the
+        # regions do not hold a cell zone.
         shared = self._ui.partner.findData(authoring.SHARED)
         if shared >= 0:
             # DP-6453 (DP-1447): no QStandardItem wrapper for the entry.
             set_item_enabled(self._ui.partner, shared,
-                             role == intent.CONFORMAL)
+                             role in (intent.CONFORMAL,
+                                      intent.NON_CONFORMAL))
+        # Plan 54 R3. The forms the case's mesher cannot build are greyed.
+        self._applyInterfaceForms()
 
     def _edit(self):
         """The edit the controls ask for; an untouched mixed control keeps."""
@@ -661,6 +872,10 @@ class SurfaceDialog(QDialog):
             edit.own_region = value(self._ui.ownRegion, 'ownRegion')
             edit.partner_region = value(self._ui.partnerRegion,
                                         'partnerRegion')
+        if role == intent.JUMP:
+            # DP-6678 (R19).
+            edit.jump_kind = value(self._jumpKind, 'jumpKind')
+            edit.form = value(self._jumpForm, 'jumpForm')
         return edit
 
     def _touch(self, name):
@@ -688,6 +903,15 @@ class SurfaceDialog(QDialog):
                                   or authoring.default_patch_type(category))
                 finally:
                     self._loading = False
+            if role == intent.JUMP and self._jumpKind.currentIndex() < 0:
+                # DP-6678 (R19). A jump surface has a kind: the first one is
+                # shown, so the person sees what OK writes.
+                self._loading = True
+                try:
+                    self._setData(self._jumpKind, intent.JUMP_FAN)
+                finally:
+                    self._loading = False
+                self._touched.add('jumpKind')
         self._updateRows()
         self._onIntentEdited()
 
@@ -743,6 +967,10 @@ class SurfaceDialog(QDialog):
         for name in ('patchType', 'ownRegion', 'partnerRegion'):
             if sender is getattr(self._ui, name):
                 self._touch(name)
+        if sender is self._ui.ownRegion:
+            # Plan 54 R3. The region on this side decides which partners
+            # make a form the mesher builds (a cell zone's own interface).
+            self._applyInterfaceForms()
         if self._automatic():
             # Nothing is planned by hand: the facade measures the contacts.
             # The role itself may still be one the surface cannot take (a
@@ -751,7 +979,18 @@ class SurfaceDialog(QDialog):
                 authoring.preview(self._document, self._keys(),
                                   authoring.SurfaceEdit(role=self._role()))
             except authoring.EditRefused as error:
-                self._refusal = str(error)
+                refused = error
+                if error.code == 'interface_form_unsupported' \
+                        and authoring.interface_role_states(
+                            self._document)[self._role()]['supported']:
+                    # Plan 54 R3. The partner the surface has now makes a
+                    # form the mesher cannot build; Automatic finds the
+                    # other side itself, so that partner is not kept.
+                    refused = None
+            else:
+                refused = None
+            if refused is not None:
+                self._refusal = str(refused)
                 self._ui.intentIssue.setText(self._refusal)
                 self._ui.intentIssue.show()
                 self._fitToIssue()

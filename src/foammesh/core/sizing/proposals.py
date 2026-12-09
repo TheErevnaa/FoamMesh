@@ -30,6 +30,14 @@ SKIP_UNCHANGED = 'unchanged'
 #: The control belongs to a stage that already ran upstream of the page
 #: applying: it is offered on its own page (the badge), not written here.
 SKIP_STAGE_RAN = 'stage_ran'
+#: DP-6676. How the rule of a value filled from a FoamCAD model starts. Such a
+#: value is not made by a field run, so a run with no value for its control
+#: leaves it (``propose``).
+MODEL_RULE = 'FoamCAD'
+#: DP-6676. How a level is counted from ``Proposal.size``: the nearest level
+#: to the size, or the first level whose cell is no larger than it.
+COUNT_NEAREST = 'nearest'
+COUNT_CEILING = 'ceiling'
 
 
 def proposals_path(case_path) -> Path:
@@ -94,6 +102,13 @@ class Proposal:
     applied: object = None
     #: Plan 47 SZ1. ``snappy`` or ``gmsh``; empty is read off the target.
     engine: str = ''
+    #: DP-6676. The size in metres a value filled from a FoamCAD model stands
+    #: for, and how a snappy level is counted from it (``COUNT_*``). The level
+    #: is counted again from this size when the base grid changes. ``None``
+    #: for FoamMesh's own proposals and for a fill made before sizes were
+    #: kept, which is not counted again.
+    size: float | None = None
+    count: str = ''
 
     def __post_init__(self):
         if not self.engine:
@@ -101,6 +116,11 @@ class Proposal:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @property
+    def from_model(self) -> bool:
+        """DP-6676. Whether a FoamCAD model filled this value."""
+        return str(self.rule).startswith(MODEL_RULE)
 
 
 class ProposalStore:
@@ -166,15 +186,20 @@ class ProposalStore:
                 changed.append(item.target)
             old.value, old.rule, old.badge = item.value, item.rule, item.badge
             old.engine = item.engine or old.engine
+            # DP-6676. The run has a value for a control a model filled: the
+            # control is the run's now and is not counted from the model.
+            old.size, old.count = item.size, item.count
         # Plan 47 SZ12 (live, elbow). A field-owned proposal the new run no
         # longer makes is gone: a surface first sized on its own and then
         # bound to `walls` left its own rows behind, each naming no row.
         # A locked or typed entry is the user's and stays.
         fresh = {item.target if isinstance(item, Proposal) else item[0]
                  for item in proposals}
+        # DP-6676. So does a value a FoamCAD model filled: the run has none
+        # for that control, and the model's value stays where it is (R17).
         for target in [t for t, e in self.entries.items()
                        if t not in fresh and not e.locked
-                       and e.source != SOURCE_USER]:
+                       and e.source != SOURCE_USER and not e.from_model]:
             del self.entries[target]
             changed.append(target)
         return changed

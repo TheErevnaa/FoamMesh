@@ -124,15 +124,27 @@ def assembly_layer_refusal(volumes: int) -> str:
             'is for as well.')
 
 
-def holed_volume_layer_refusal(volumes: int) -> str:
+def holed_volume_layer_refusal(volumes: int, name: str = '') -> str:
     """A selection over several volumes, one of which has a hole.
 
     Plan 50 IP28 (DP-6437). The runner grows layers in several volumes at
     once only where each is bounded by one shell, and refuses otherwise
     naming the volume (``stages/layers.py``). Before the run the volume
-    cannot be named -- the topology records the void but not which domain
-    holds it -- so this is the runner's sentence with the name left out.
+    cannot be named where only the topology records the void -- it does not
+    say which domain holds it -- so that is the runner's sentence with the
+    name left out.
+
+    DP-6678. Where the prepared regions say which volume holds another
+    (:func:`holed_volumes`), *name* is that volume and the sentence is the
+    runner's own, word for word; *volumes* is then how many volumes the
+    selection grows layers in, as the runner counts them.
     """
+    if name:
+        return (f'boundary layers were asked for in {volumes} volumes at '
+                f'once, and volume {name} has a hole in it (its boundary is '
+                'more than one shell): layers are grown in several volumes '
+                'at once only where each is bounded by one shell. Name the '
+                'patches of that volume alone, or of the others alone.')
     return (f'boundary layers were asked for in {volumes} volumes at once, '
             'and one of them has a hole in it (its boundary is more than one '
             'shell): layers are grown in several volumes at once only where '
@@ -874,6 +886,34 @@ def volume_names(prepared_geometry, chosen: dict | None = None) -> dict:
     return names
 
 
+def solid_volume_names(prepared_geometry, solid_regions=(),
+                       chosen: dict | None = None) -> list:
+    """DP-6739. The published names of the regions that are solid.
+
+    A region is solid when the prepared manifest says so (``region_type``,
+    a FoamCAD body or an import) or the person typed it solid
+    (:func:`typed_solid_regions`). Named as :func:`volume_names` names them,
+    so the runner finds each in ``volumeNames``.
+    """
+    if prepared_geometry is None:
+        return []
+    manifest = _group_manifest(prepared_geometry)
+    taken = _patch_labels(manifest)
+    typed = {str(token) for token in solid_regions or ()}
+    found = set()
+    for region in manifest.get('regions') or ():
+        if not isinstance(region, dict):
+            continue
+        kind = str(region.get('region_type') or '').strip().lower()
+        token = str(region.get('region_uuid') or '').strip()
+        if kind != 'solid' and not (token and token in typed):
+            continue
+        label = _chosen_name(region, chosen, taken)
+        if label:
+            found.add(label)
+    return sorted(found)
+
+
 def volume_types(prepared_geometry, types: dict | None,
                  chosen: dict | None = None) -> dict:
     """Published volume name -> ``{'type', 'region_type'}``, for the typed.
@@ -1315,6 +1355,10 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
                       if seed is PREPARED_SEED
                       else (list(seed) if seed is not None else None)),
         'shellRoles': shell_roles(prepared_geometry, solid_regions),
+        # DP-6739. The regions that are solid, by published name: under
+        # every eligible wall, a wall only a solid bounds grows no layer.
+        'solidVolumes': solid_volume_names(prepared_geometry, solid_regions,
+                                           region_names),
         # DP-548. Every enabled interface pair the user authored, so the
         # result can say what became of each one.
         'interfacePairs': [dict(pair) for pair in interface_pairs or ()],
@@ -1659,7 +1703,7 @@ STAGE_JOB_KEYS = ('entitySchemaVersion', 'sources', 'scopeEntities',
                   'entityNames', 'scopeSurfaces', 'scopeVolumes',
                   'surfaceNames', 'surfaceCategories', 'volumeNames',
                   'volumeFallback', 'seedPoint', 'shellRoles',
-                  'interfacePairs')
+                  'interfacePairs', 'solidVolumes')
 
 
 def stage_inputs(job: dict) -> dict:
@@ -2093,6 +2137,14 @@ def layer_selection_refusal(prepared_geometry, enabled, patches,
     if _grows_on_nothing(patch_mode, patches):
         return nothing_chosen_layer_refusal()
     volumes, counted_by = prepared_volume_count(prepared_geometry)
+    if counted_by != 'unknown' and volumes > 2:
+        # DP-6678. Asked before "no patch is named": every eligible wall
+        # names its walls itself, and on a model of three volumes or more
+        # those can be the walls of a volume with another inside it.
+        holed = holed_selection_refusal(prepared_geometry, patches,
+                                        patch_mode)
+        if holed:
+            return holed
     if counted_by == 'unknown' or volumes <= 1 or not patches:
         # Plan 50 IP28 (DP-6437). An assembly with every eligible wall, a
         # selection spanning volumes, or one covering a source with several
@@ -2114,7 +2166,258 @@ def layer_selection_refusal(prepared_geometry, enabled, patches,
              or selection_covers_a_spanning_source(prepared_geometry, named))
     if spans and volumes == 2 and _recorded_voids(prepared_geometry):
         return holed_volume_layer_refusal(volumes)
+    # DP-6678. The same rule on three volumes or more, where it is certain:
+    # every volume grows a layer on a wall it bounds alone, no ticked patch
+    # is shared (so none gives its layer up, DP-6685), and a void is a hole
+    # in one of them.
+    if (state == 'spanning' and volumes > 2
+            and _recorded_voids(prepared_geometry)
+            and all(len(owners.get(name, ())) == 1 for name in named)
+            and len({label for name in named
+                     for label in owners.get(name, ())}) == volumes):
+        return holed_volume_layer_refusal(volumes)
     return ''
+
+
+def _interface_partners(manifest) -> dict:
+    """Patch uuid -> the uuid of the patch on the other side of its interface.
+
+    DP-6678. Read off what the prepared groups record: the coincident twin
+    the CAD import measured (``interface_patch_uuid``) and the region
+    interface a surface was authored as (its valid relations). A periodic
+    pair is no interface: its two sides do not lie on one another.
+    """
+    partners: dict = {}
+    for group in (manifest or {}).get('groups') or ():
+        if not isinstance(group, dict):
+            continue
+        uuid = str(group.get('patch_uuid') or '').strip()
+        if not uuid:
+            continue
+        twin = str(group.get('interface_patch_uuid') or '').strip()
+        if twin and twin != uuid:
+            partners[uuid] = twin
+        intent = group.get('intent')
+        for relation in ((intent.get('relations') or ())
+                         if isinstance(intent, dict) else ()):
+            if not isinstance(relation, dict) \
+                    or str(relation.get('state') or 'valid') != 'valid' \
+                    or 'interface' not in str(relation.get('kind') or '').lower():
+                continue
+            other = str(relation.get('partner_patch_uuid') or '').strip()
+            if other and other != uuid:
+                partners[uuid] = other
+    return partners
+
+
+def _regions_by_uuid(manifest) -> dict:
+    """Patch uuid -> the volumes it bounds, an interface's other side included.
+
+    ``None`` where a region does not list its own boundary (the wrapped-STL
+    route, DP-123): nothing is then known patch by patch.
+    """
+    owners: dict = {}
+    for region in (manifest or {}).get('regions') or ():
+        if not isinstance(region, dict):
+            continue
+        label = str(region.get('display_name')
+                    or region.get('solver_name') or '').strip()
+        listed = [str(patch).strip() for patch
+                  in region.get('boundary_patch_uuids') or () if str(patch).strip()]
+        if not label or not listed:
+            return None
+        for patch in listed:
+            owners.setdefault(patch, set()).add(label)
+    partners = _interface_partners(manifest)
+    for patch, other in partners.items():
+        if patch in owners and other in owners:
+            both = owners[patch] | owners[other]
+            owners[patch], owners[other] = set(both), set(both)
+    return owners
+
+
+def holed_volumes(prepared_geometry) -> dict:
+    """``{volume: [the volumes that sit inside it]}``, where the regions say.
+
+    DP-6678. MEASURED on the FoamCAD model ``rotor_cht`` (a tank with a
+    rotating body inside it and a solid block beside it): the CAD route
+    records no voids, so nothing said the tank's boundary is two shells, and
+    the default layers (the walls of the tank and of the block) were refused
+    by the run 14 minutes into the walk. What the prepared regions do record
+    is enough: a volume whose every boundary patch is one side of an
+    interface with one other volume lies inside that volume, and the volume
+    around it is bounded by its own shell and by the inner one.
+
+    Two volumes that each read as inside the other (one patch name covering
+    both shells, DP-123) are not told apart here and neither is returned.
+    """
+    manifest = _group_manifest(prepared_geometry) or {}
+    owners = _regions_by_uuid(manifest)
+    if not owners:
+        return {}
+    partners = _interface_partners(manifest)
+    boundary: dict = {}
+    for region in manifest.get('regions') or ():
+        if isinstance(region, dict):
+            label = str(region.get('display_name')
+                        or region.get('solver_name') or '').strip()
+            boundary[label] = [str(patch).strip() for patch
+                               in region.get('boundary_patch_uuids') or ()
+                               if str(patch).strip()]
+    inside: dict = {}
+    for label, listed in boundary.items():
+        around = set()
+        for patch in listed:
+            others = owners.get(patch, set()) - {label}
+            if patch not in partners or len(others) != 1:
+                around = set()
+                break
+            around |= others
+        if len(around) == 1:
+            inside[label] = next(iter(around))
+    holed: dict = {}
+    for label, holder in inside.items():
+        if inside.get(holder) == label:
+            continue
+        holed.setdefault(holder, []).append(label)
+    return {holder: sorted(held) for holder, held in holed.items()}
+
+
+def layer_wall_names(prepared_geometry, patches, patch_mode=None) -> tuple:
+    """The patches the run grows layers on, read as the runner reads them.
+
+    DP-6678. Under every eligible wall the runner ignores the stored names
+    and judges each surface by the category it publishes with -- a region
+    interface is no wall (Plan 49 SR5) -- so the same is done here from the
+    role each prepared group records. Under ``selected`` the names are the
+    answer.
+    """
+    from .layer_targets import (MODE_ALL_WALLS, eligible_wall_names,
+                                normalise_mode, patch_names)
+
+    named = tuple(patch_names(patches))
+    mode = normalise_mode(patch_mode) if patch_mode is not None else None
+    if mode != MODE_ALL_WALLS and not (mode == '' and not named):
+        return named
+    from foammesh.core.geometry.boundary_roles import role_category
+
+    canonical = canonical_patch_names(_group_manifest(prepared_geometry))
+    pairs = []
+    for group in (_group_manifest(prepared_geometry) or {}).get('groups') or ():
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get('solver_name') or group.get('name') or '').strip()
+        if not name or canonical.get(name, name) != name:
+            continue
+        intent = group.get('intent') if isinstance(group.get('intent'), dict) \
+            else {}
+        valid = str(intent.get('state') or 'valid') == 'valid'
+        pairs.append((name, role_category(
+            str(group.get('category') or 'wall').strip(),
+            intent.get('role') if valid else '',
+            intent.get('mesh_patch_type') if valid else '')))
+    return tuple(eligible_wall_names(pairs))
+
+
+def layered_volumes(prepared_geometry, patches, patch_mode=None):
+    """The volumes a selection grows layers in, or ``None`` where unknown.
+
+    DP-6678. The runner's rule (``layer_cores``): a volume is carved when a
+    chosen surface bounds it alone. Unknown -- and unknown refuses nothing --
+    where the regions do not list their boundaries, and where a chosen
+    curved patch lies between two such volumes, because one of them then
+    gives its layer up (DP-6685) and which one is measured by the run.
+    """
+    manifest = _group_manifest(prepared_geometry) or {}
+    owners = _regions_by_uuid(manifest)
+    if not owners:
+        return None
+    by_name: dict = {}
+    flat: dict = {}
+    for group in manifest.get('groups') or ():
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get('solver_name') or group.get('name') or '').strip()
+        uuid = str(group.get('patch_uuid') or '').strip()
+        if name and uuid in owners:
+            by_name.setdefault(name, set()).update(owners[uuid])
+            flat[name] = flat.get(name, True) and group.get('planar') is True
+    chosen = [name for name in layer_wall_names(
+        prepared_geometry, patches, patch_mode) if name in by_name]
+    carved = {next(iter(by_name[name])) for name in chosen
+              if len(by_name[name]) == 1}
+    for name in chosen:
+        if len(by_name[name] & carved) > 1 and not flat.get(name):
+            return None
+    return carved
+
+
+def holed_selection_refusal(prepared_geometry, patches, patch_mode=None) -> str:
+    """The runner's refusal of layers in several volumes, one with a hole.
+
+    DP-6678. Said before the run on a model of any number of volumes, with
+    the volume named, where the prepared regions say which volume holds
+    another; ``''`` where they do not or the selection is not refused.
+    """
+    holed = holed_volumes(prepared_geometry)
+    if not holed:
+        return ''
+    carved = layered_volumes(prepared_geometry, patches, patch_mode)
+    if not carved or len(carved) < 2:
+        return ''
+    named = sorted(label for label in carved if label in holed)
+    if not named:
+        return ''
+    return holed_volume_layer_refusal(len(carved), named[0])
+
+
+def default_layer_walls_beside_a_holed_volume(prepared_geometry) -> list:
+    """The walls the default grows on where every eligible wall is refused.
+
+    DP-6678. Every eligible wall of ``rotor_cht`` is the walls of the tank
+    and of the solid block, and the tank has the rotating body inside it,
+    so the run refuses them together. A solid needs no boundary layer: the
+    default is the walls of the fluid volumes, and where the regions do not
+    say which is fluid, or those are refused as well, the walls of the
+    volume with the hole alone. ``[]`` where this rule has nothing to say
+    (no volume is known to hold another, or no such set is accepted).
+    """
+    from .layer_targets import MODE_ALL_WALLS, MODE_SELECTED
+
+    holed = holed_volumes(prepared_geometry)
+    if not holed:
+        return []
+    manifest = _group_manifest(prepared_geometry) or {}
+    owners = _regions_by_uuid(manifest) or {}
+    by_name: dict = {}
+    for group in manifest.get('groups') or ():
+        if isinstance(group, dict):
+            name = str(group.get('solver_name') or group.get('name')
+                       or '').strip()
+            uuid = str(group.get('patch_uuid') or '').strip()
+            if name and uuid in owners:
+                by_name.setdefault(name, set()).update(owners[uuid])
+    walls = [name for name in layer_wall_names(
+        prepared_geometry, (), MODE_ALL_WALLS)
+        if len(by_name.get(name, ())) == 1]
+    kinds = {}
+    for region in manifest.get('regions') or ():
+        if isinstance(region, dict):
+            label = str(region.get('display_name')
+                        or region.get('solver_name') or '').strip()
+            kinds[label] = str(region.get('region_type') or '').strip().lower()
+    candidates = []
+    if 'fluid' in kinds.values() and 'solid' in kinds.values():
+        candidates.append([name for name in walls
+                           if kinds.get(next(iter(by_name[name]))) == 'fluid'])
+    for holder in sorted(holed):
+        candidates.append([name for name in walls
+                           if by_name[name] == {holder}])
+    for names in candidates:
+        if names and not layer_selection_refusal(
+                prepared_geometry, True, tuple(names), MODE_SELECTED):
+            return names
+    return []
 
 
 def _recorded_voids(prepared_geometry) -> bool:

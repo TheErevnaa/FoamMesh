@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from PySide6.QtCore import QByteArray, QEvent, QModelIndex, QRectF, QTimer, Qt, Signal
+from PySide6.QtCore import QByteArray, QEvent, QModelIndex, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -138,11 +138,17 @@ class RibbonLegend(QFrame):
 class StepTab(QToolButton):
     """Plan 44 MF4. One step of the ribbon, painted.
 
+    DP-6729: the padlock of a locked step is drawn in the lock colour and is
+    a button of its own: ``lockClicked`` fires for a press on it, instead of
+    ``clicked``.
+
     A filled tab with a 1 px outline in its state colour (the current tab's is
     the accent), rounded top corners, no bottom edge and a bar inset along its
     foot. ``text()`` is still the plain text of the step (the mark, the name and
     the cells), so a reader of the chip sees what the painter shows.
     """
+
+    lockClicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -154,6 +160,8 @@ class StepTab(QToolButton):
         self.setFixedHeight(rs.TAB_HEIGHT)
         self._model = rs.TabModel()
         self._numbers = False
+        self._lockRect = QRectF()
+        self.setMouseTracking(True)
         self.setProperty('state', self._model.state)
 
     # -- what the tab shows --------------------------------------------- #
@@ -168,7 +176,11 @@ class StepTab(QToolButton):
         self._setCursor()
         self.update()
 
-    def _setCursor(self) -> None:
+    def _setCursor(self, point=None) -> None:
+        if (point is not None and self.isEnabled()
+                and self.isOnLock(point)):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
         if not self.isEnabled():
             # A tab that cannot be used yet shows the "not allowed" cursor.
             self.setCursor(Qt.CursorShape.ForbiddenCursor)
@@ -302,13 +314,39 @@ class StepTab(QToolButton):
             painter.drawText(QRectF(x, 0, label_width + 1, text_h), left,
                              label)
             x += label_width + gap
+        self._lockRect = QRectF()
         if model.locked and lock_size:
+            ink = rs.resolve_tokens().value(rs.LOCK_TOKEN)
             renderer = QSvgRenderer(QByteArray(
-                rs.LOCK_SVG.format(ink=colours.text).encode('utf-8')))
-            painter.setOpacity(rs.LOCK_OPACITY)
-            renderer.render(painter, QRectF(
-                x, (text_h - lock_size) / 2.0, lock_size, lock_size))
-            painter.setOpacity(1.0)
+                rs.LOCK_SVG.format(ink=ink).encode('utf-8')))
+            rect = QRectF(x, (text_h - lock_size) / 2.0, lock_size, lock_size)
+            renderer.render(painter, rect)
+            slop = rs.LOCK_HIT_SLOP
+            self._lockRect = rect.adjusted(-slop, -slop, slop, slop)
+
+    # -- the padlock is a button (DP-6729) ------------------------------ #
+
+    def lockRect(self) -> QRectF:
+        """Where the padlock was last painted (with a little slop), or an
+        empty rectangle when the tab is not locked."""
+        return QRectF(self._lockRect) if self._model.locked else QRectF()
+
+    def isOnLock(self, point) -> bool:
+        rect = self.lockRect()
+        return (not rect.isEmpty()) and rect.contains(QPointF(point))
+
+    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt name
+        if (event.button() == Qt.MouseButton.LeftButton and self.isEnabled()
+                and self.isOnLock(event.position())):
+            self.setDown(False)
+            event.accept()
+            self.lockClicked.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802 - Qt name
+        self._setCursor(event.position())
+        super().mouseMoveEvent(event)
 
 
 class StepRibbon(QFrame):
@@ -566,10 +604,32 @@ class StepRibbon(QFrame):
         self._placeMarks()
 
     def _placeMarks(self) -> None:
-        """The "?" sits on the band, 4 px in from the right edge."""
-        self._marks.move(self.width() - rs.BAND_SIDE - MARKS_SIZE - 4,
-                         rs.BAND_TOP + (rs.TAB_HEIGHT - MARKS_SIZE) // 2)
+        """The "?" sits on the band, 4 px in from the right edge, or, with
+        the Mesh settings header there (Plan 54 W1), just left of it."""
+        x = self.width() - rs.BAND_SIDE - MARKS_SIZE - 4
+        header = getattr(self, '_header', None)
+        if header is not None and not header.isHidden():
+            x = header.x() - MARKS_SIZE - 4
+        self._marks.move(x, rs.BAND_TOP + (rs.TAB_HEIGHT - MARKS_SIZE) // 2)
         self._marks.raise_()
+
+    _header = None
+
+    def setHeader(self, widget) -> None:
+        """Plan 54 W1. The header at the right-hand end of the step bar:
+        the route text (Mesh settings) and the cores control. The tabs keep
+        the rest of the line; the "?" moves to the header's left."""
+        if self._header is not None:
+            return
+        self._header = widget
+        widget.setParent(self)
+        self._row.addSpacing(MARKS_SIZE + 8)
+        self._row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        widget.show()
+        self._placeMarks()
+
+    def header(self):
+        return self._header
 
     def _makeChip(self) -> StepTab:
         chip = StepTab(self)
@@ -581,6 +641,8 @@ class StepRibbon(QFrame):
         chip.installEventFilter(self)
         chip.clicked.connect(
             lambda _c=False, p=position: self._activate(p))
+        chip.lockClicked.connect(
+            lambda p=position: self.unlockAt(p))
         chip.customContextMenuRequested.connect(
             lambda point, p=position, c=chip: self._menu(p, c, point))
         self._row.insertWidget(position, chip)
@@ -611,16 +673,20 @@ class StepRibbon(QFrame):
         return True
 
     #: Plan 44 F4. What opens a step that has no reason of its own yet: the
-    #: mockup's ``why(n, 'na')``.
-    NEEDS_MESH_FROM = 10
+    #: mockup's ``why(n, 'na')``. DP-6892 (Plan 54 R5): by the step's name,
+    #: not its number. The number was pinned at 10 for the eleven-tab line;
+    #: the engines number their steps differently, and with Mesh setup gone
+    #: snappy's Quality is 7 and Gmsh's 8, which the pin called "Needs
+    #: geometry".
+    NEEDS_MESH_NAMES = ('Quality', 'Export')
 
     def unavailableReason(self, position: int) -> str:
         """The sentence a click on an unusable tab shows, ``N. Name: why.``
 
         The outline's own tooltip is used when it says more than the label
-        (a placeholder's "pick a mesher in 3. Mesh setup first", a locked
-        row's meaning); a step with nothing to say gets the mockup's rule:
-        Quality and Export need a mesh, every other step needs geometry.
+        (a locked row's meaning); a step with nothing to say gets the
+        mockup's rule: Quality and Export need a mesh, every other step
+        needs geometry.
         """
         if not 0 <= position < len(self._entries):
             return ''
@@ -633,21 +699,26 @@ class StepRibbon(QFrame):
             elif not said.startswith(label):
                 said = f'{label}: {said}'
         else:
-            number = rs.split_label(label)[0].rstrip('.')
-            try:
-                needs_mesh = int(number) >= self.NEEDS_MESH_FROM
-            except ValueError:
-                needs_mesh = False
+            name = rs.split_label(label)[1].strip()
             # The steps are named as the ribbon shows them, number and all,
             # read from the outline rather than spelled here (DP-188).
-            if needs_mesh:
+            if name in self.NEEDS_MESH_NAMES:
                 said = self.tr('{0}: Needs a mesh: run {1} first').format(
-                    label, self._labelNumbered(self.NEEDS_MESH_FROM - 1,
-                                               self.tr('Generate')))
+                    label, self._meshStepLabel())
             else:
                 said = self.tr('{0}: Needs geometry: finish {1} first').format(
                     label, self._labelNumbered(1, self.tr('Geometry')))
         return said if said.endswith('.') else said + '.'
+
+    def _meshStepLabel(self) -> str:
+        """The step that makes the mesh: the one before the first Quality
+        step (Generate on Gmsh, Layers on snappyHexMesh)."""
+        previous = ''
+        for entry in self._entries:
+            if rs.split_label(entry.label)[1].strip() == 'Quality':
+                return previous or self.tr('Generate')
+            previous = entry.label
+        return self.tr('Generate')
 
     def _labelNumbered(self, number: int, fallback: str) -> str:
         """The label of the step numbered ``number``, else ``fallback``."""
@@ -677,6 +748,26 @@ class StepRibbon(QFrame):
                 self.clickUnavailable(int(position))
             return True
         return super().eventFilter(watched, event)
+
+    def unlockAt(self, position: int) -> bool:
+        """DP-6729. A press on a step's padlock: open the step, then ask to
+        unlock it (the window asks the user before anything is discarded).
+
+        ``False`` when the step is not locked or cannot be opened.
+        """
+        if not 0 <= position < len(self._entries):
+            return False
+        entry = self._entries[position]
+        if not entry.locked:
+            return False
+        label, token, step = entry.label, entry.token, entry.step
+        if not entry.current and not self._activate(position):
+            return False
+        request = getattr(self._navigation, 'lockUnlockRequested', None)
+        if request is None:
+            return False
+        request.emit(label, token or '', -1 if step is None else int(step))
+        return True
 
     def activateLabel(self, label: str) -> bool:
         for position, entry in enumerate(self._entries):
@@ -730,6 +821,9 @@ class StepRibbon(QFrame):
             self._compact = compact
             self.refresh()
         self._placeMarks()
+        if self._header is not None:
+            # The header's place is known once the row is laid out.
+            QTimer.singleShot(0, self._placeMarks)
 
     def paintEvent(self, event):
         """The band: the chrome ground and one 1 px line along its foot."""

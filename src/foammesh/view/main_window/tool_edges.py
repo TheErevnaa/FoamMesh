@@ -581,8 +581,17 @@ class ToolEdge(QObject):
     def _goTo(self, rect: QRect) -> None:
         """Move the frame to *rect*: at once, or by the reveal slide."""
         if rect == self._frame.geometry():
+            # DP-6830. Already there, but a slide toward an earlier place may
+            # still be running (the clear area moved three times in one
+            # re-dock: there, away, back before the first frame was drawn).
+            # Left alone it carried the bar to the place it no longer wants.
+            if self._anim is not None and self._animTarget != rect:
+                motion._stop(self._frame)
+                self._anim = None
+            self._animTarget = QRect(rect)
             return
-        running = self._anim is not None and self._animTarget == rect
+        running = (self._anim is not None and self._animTarget == rect
+                   and motion._running.get(self._frame) is self._anim)
         if running:
             return
         self._animTarget = QRect(rect)

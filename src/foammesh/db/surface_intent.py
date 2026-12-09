@@ -63,9 +63,20 @@ INTERNAL = 'internalFace'
 CONFORMAL = 'regionInterfaceConformal'
 NON_CONFORMAL = 'regionInterfaceNonConformal'
 BAFFLE = 'blockingBaffle'
+#: DP-6678 (R19). Internal faces the flow passes through with a pressure
+#: jump: a fan or a porous sheet. The mesh conforms to it exactly as to an
+#: internal face; the export splits its faces into a coupled pair of patches.
+JUMP = 'jumpSurface'
 PERIODIC = 'periodic'
 
-ROLES = (EXTERNAL, INTERNAL, CONFORMAL, NON_CONFORMAL, BAFFLE)
+ROLES = (EXTERNAL, INTERNAL, CONFORMAL, NON_CONFORMAL, BAFFLE, JUMP)
+#: The two kinds of jump surface. FoamMesh holds the kind and nothing else:
+#: no pressure rise, curve or loss coefficient (those are the solver set-up's).
+JUMP_FAN = 'fan'
+JUMP_POROUS = 'porous'
+JUMP_KINDS = (JUMP_FAN, JUMP_POROUS)
+#: The roles a mesher builds as faces inside one region, on a face zone.
+ZONE_FACE_ROLES = (INTERNAL, JUMP)
 RELATION_KINDS = (CONFORMAL, NON_CONFORMAL, PERIODIC)
 INTERFACE_ROLES = (CONFORMAL, NON_CONFORMAL)
 FREE_PATCH_TYPES = ('patch', 'wall', 'symmetry', 'symmetryPlane', 'empty',
@@ -784,6 +795,30 @@ def _resolve_side(surfaces, by_uuid, key, token):
     return None, (DELETED if key is not None else 'it names no surface')
 
 
+def shared_around_cell_zone(geometry, relation) -> bool:
+    """Whether one of *relation*'s regions is a volume typed cell zone.
+
+    DP-6790. The condition under which one surface may be both sides of a
+    non-conformal interface (DP-6738): the same rule the authoring layer
+    refuses ``shared_needs_zone`` by, read on the stored relation.
+    """
+    if not isinstance(geometry, dict) or not isinstance(relation, dict):
+        return False
+    for field in ('ownerRegion', 'neighbourRegion'):
+        volume = region_key(relation.get(field))
+        if volume is None:
+            continue
+        row = geometry.get(volume)
+        if row is None:
+            try:
+                row = geometry.get(int(volume))
+            except ValueError:
+                row = None
+        if isinstance(row, dict) and _text(row.get('cfdType')) == 'cellZone':
+            return True
+    return False
+
+
 def _relation_problems(geometry, surfaces, relation, owner, neighbour,
                        count, mesh_names=()) -> list[str]:
     kind = _text(relation.get('kind'))
@@ -793,7 +828,17 @@ def _relation_problems(geometry, surfaces, relation, owner, neighbour,
         return [f'unknown relation kind "{kind}"']
     if owner and neighbour and owner == neighbour and not shared:
         problems.append('both sides are the same surface')
-    if shared and kind != CONFORMAL:
+    if shared and kind == NON_CONFORMAL:
+        # DP-6790 (DP-6738). One surface is both sides of a sliding
+        # interface around a cell zone: the export makes the face zone from
+        # the cell zone and splits it into the pair. The Rotating or porous
+        # zone sheet and the surface tab both write this form; between two
+        # plain regions it is still refused.
+        if not shared_around_cell_zone(geometry, relation):
+            problems.append('one surface makes a non-conformal interface '
+                            'only around a cell zone: neither of its '
+                            'regions is a cell zone')
+    elif shared and kind != CONFORMAL:
         problems.append('only a conformal interface may use one shared '
                         'surface for both sides')
     for side in {owner, neighbour} - {None}:
@@ -935,6 +980,12 @@ def refresh_surface_intent(document) -> bool:
             if token:
                 put(relation, f'{prefix}PatchUuid', token)
             member.setdefault(side, []).append(key)
+        # DP-6810. The coincidence marker holds for the sides it was set
+        # for; once either side is another surface it is let go, so the
+        # pair is not later read as coincident by chance.
+        marker = _text(relation.get(COINCIDENT_SIDES))
+        if marker and marker != sides_token(relation):
+            put(relation, COINCIDENT_SIDES, '')
         problems.extend(_relation_problems(
             geometry, surfaces, relation, owner, neighbour, count,
             mesh_names))
@@ -962,6 +1013,9 @@ def refresh_surface_intent(document) -> bool:
             if patch_type:
                 problems.append(f'a {role} has no free mesh type; its '
                                 'patches are generated')
+            if role == JUMP and jump_kind(row) not in JUMP_KINDS:
+                problems.append('a jump surface needs its kind: fan or '
+                                'porous')
             if role in INTERFACE_ROLES:
                 if not mine:
                     problems.append('a region interface needs its relation: '
@@ -1057,7 +1111,7 @@ def surface_intent(document, key) -> dict | None:
                 field: _value(relation.get(field))
                 for field in _TRANSFORM_FIELDS if field in relation}
         relations.append(entry)
-    return {
+    found = {
         'role': _text(row.get('surfaceRole')) or None,
         'boundary_category': _text(row.get('boundaryCategory')) or None,
         'mesh_patch_type': _text(row.get('meshPatchType')) or None,
@@ -1066,6 +1120,12 @@ def surface_intent(document, key) -> dict | None:
         'issue': _text(row.get('intentIssue')),
         'relations': relations,
     }
+    if found['role'] == JUMP:
+        # DP-6678. Only a jump surface carries these, so the intent of every
+        # other surface reads exactly as it did.
+        found['jump_kind'] = jump_kind(row) or None
+        found['form'] = jump_form(row)
+    return found
 
 
 def prepared_surface_intent(document, entries: Iterable[Mapping]) -> dict:
@@ -1153,6 +1213,186 @@ _NUMBERS = ('matchTolerance', 'translationX', 'translationY', 'translationZ',
             'rotationAngleDegrees')
 _NUMBER_DEFAULTS = {'matchTolerance': 1e-6, 'rotationAxisZ': 1.0}
 
+# --------------------------------------------------------------------------- #
+# DP-6678. The form of a pair
+# --------------------------------------------------------------------------- #
+#: Do the two sides of a pair meet face to face (``conformal``) or as two
+#: meshes that do not match (``nonConformal``)? A periodic pair's row states
+#: it in ``form`` and its relation holds it in ``couplingForm``. These
+#: helpers are not tied to periodic pairs: a pair of any other kind that
+#: stores ``couplingForm`` reads the same way.
+FORM_CONFORMAL = 'conformal'
+FORM_NON_CONFORMAL = 'nonConformal'
+PAIR_FORMS = (FORM_CONFORMAL, FORM_NON_CONFORMAL)
+#: The form each meshing method makes when the pair states none.
+METHOD_FORMS = {'gmsh': FORM_CONFORMAL, 'snappy': FORM_NON_CONFORMAL}
+
+
+def stated_form(value) -> str:
+    """*value* as a stated form, or ``''`` when it states none."""
+    text = _text(value)
+    return text if text in PAIR_FORMS else ''
+
+
+def route_of(document) -> str:
+    """``gmsh``, ``snappy`` or ``''``: the meshing method *document* names."""
+    mesh = document.get('mesh') if isinstance(document, dict) else None
+    engine = _text(mesh.get('engine')) if isinstance(mesh, dict) else ''
+    engine = engine.split('.')[-1].lower()
+    return engine if engine in METHOD_FORMS else ''
+
+
+def method_form(route) -> str:
+    """The form *route* gives a pair that states none (``''``: no route)."""
+    return METHOD_FORMS.get(_text(route).split('.')[-1].lower(), '')
+
+
+def pair_form(stated, route) -> str:
+    """The form a pair is built in: the stated one, else the method's."""
+    return stated_form(stated) or method_form(route)
+
+
+def relation_form(relation, route='') -> str:
+    """The form of *relation* on *route*.
+
+    A region interface's form is its kind. Any other pair (periodic today)
+    holds it in ``couplingForm``; one that holds none has the method's.
+    """
+    if not isinstance(relation, dict):
+        return ''
+    kind = _text(relation.get('kind'))
+    if kind == CONFORMAL:
+        return FORM_CONFORMAL
+    if kind == NON_CONFORMAL:
+        return FORM_NON_CONFORMAL
+    return pair_form(relation.get('couplingForm'), route)
+
+
+def default_form(kind, route='') -> str:
+    """The form a pair of *kind* has on *route* when it states none.
+
+    A jump surface is conformal on every method (its faces are internal
+    faces of one mesh, so the two sides match); every other pair has the
+    form its meshing method makes by itself.
+    """
+    if _text(kind) == JUMP:
+        return FORM_CONFORMAL
+    return method_form(route)
+
+
+# --------------------------------------------------------------------------- #
+# DP-6678 (R19). Jump surfaces
+# --------------------------------------------------------------------------- #
+
+def jump_kind(row) -> str:
+    """``fan``, ``porous`` or ``''``: the kind a surface row states."""
+    text = _text(row.get('jumpKind')) if isinstance(row, dict) else ''
+    text = text.split('.')[-1]
+    return text if text in JUMP_KINDS else ''
+
+
+def coincident_sides(relation) -> bool:
+    """Whether *relation* is a conformal interface whose two sides are
+    separate surfaces lying on the same faces, as a FoamCAD model writes it.
+
+    DP-6718. FoamCAD writes the contact of two bodies as one surface per
+    side, on the same faces (its pairs are coincident by construction). On
+    snappyHexMesh that is the one shared surface a conformal contact needs:
+    the owner side is cut and the neighbour side, on the same faces, is left
+    out. A pair a person authored between two separate surfaces is not
+    known to coincide and is still refused there.
+    """
+    # DP-6810. Read from the relation's coincidence marker, set by the
+    # FoamCAD load and kept while its two sides are the surfaces it was set
+    # for, not from ``origin``: any edit of the pair (a region, its name)
+    # makes the origin ``authored`` without moving its sides.
+    marker = _text(relation.get(COINCIDENT_SIDES)) \
+        if isinstance(relation, dict) else ''
+    return (bool(marker)
+            and marker == sides_token(relation)
+            and _text(relation.get('kind')) == CONFORMAL
+            and not _flag(relation.get('sharedSurface'))
+            and relation.get('ownerSurface') not in (None, '')
+            and relation.get('neighbourSurface') not in (None, ''))
+
+
+#: DP-6810. The relation field holding the sides a conformal pair is known
+#: to coincide on (see :func:`sides_token`).
+COINCIDENT_SIDES = 'coincidentSides'
+
+
+def sides_token(relation) -> str:
+    """``<owner patch uuid>|<neighbour patch uuid>`` of *relation*, or
+    ``''`` when a side has no patch identity.
+
+    DP-6810. What the coincidence marker holds: the two surfaces it was
+    stated for. A relation whose sides are no longer those surfaces no
+    longer matches it, and the next commit clears it.
+    """
+    if not isinstance(relation, dict):
+        return ''
+    owner = _text(relation.get('ownerPatchUuid'))
+    neighbour = _text(relation.get('neighbourPatchUuid'))
+    if not owner or not neighbour:
+        return ''
+    return f'{owner}|{neighbour}'
+
+
+def mark_coincident(relation) -> bool:
+    """Mark *relation*'s two separate sides as lying on the same faces.
+
+    DP-6810. Called by the FoamCAD load for a conformal pair whose sides it
+    states coincident. Returns whether the marker was set: a shared or
+    one-sided relation, or one whose sides have no patch identity, is not
+    marked.
+    """
+    token = sides_token(relation)
+    if (not token or _text(relation.get('kind')) != CONFORMAL
+            or _flag(relation.get('sharedSurface'))
+            or _text(relation.get('ownerPatchUuid'))
+            == _text(relation.get('neighbourPatchUuid'))):
+        relation[COINCIDENT_SIDES] = ''
+        return False
+    relation[COINCIDENT_SIDES] = token
+    return True
+
+
+def jump_form(row) -> str:
+    """The form a jump surface's pair of patches is exported in.
+
+    The row holds it in ``couplingForm``, the field a relation holds its
+    form in; a row that states none is conformal (a ``cyclic`` pair).
+    """
+    if not isinstance(row, dict):
+        return FORM_CONFORMAL
+    return stated_form(row.get('couplingForm')) or FORM_CONFORMAL
+
+
+def jump_surfaces(document) -> list[tuple[str, dict]]:
+    """``[(row key, row)]`` of the surfaces whose role is jump surface."""
+    geometry = document.get('geometry') if isinstance(document, dict) else {}
+    return [(str(key), row) for key, row in _sorted_items(geometry)
+            if _is_surface(row) and _text(row.get('surfaceRole')) == JUMP]
+
+
+#: The roles of a surface that lies inside a region: it has a rim and bounds
+#: no volume.
+SHEET_ROLES = (INTERNAL, BAFFLE, JUMP)
+
+
+def sheet_patch_uuids(document) -> set:
+    """The patch uuids of the surfaces the case holds as a sheet inside a
+    region: an internal face, a blocking baffle or a jump surface.
+
+    DP-6678. The geometry check reads this before it calls such a surface
+    open: its rim is where the sheet ends, not a hole to fill.
+    """
+    geometry = document.get('geometry') if isinstance(document, dict) else {}
+    return {_text(row.get('patchUuid'))
+            for _key, row in _sorted_items(geometry)
+            if _is_surface(row) and _text(row.get('patchUuid'))
+            and _text(row.get('surfaceRole')) in SHEET_ROLES}
+
 
 def _number(value, default=0.0) -> float:
     value = _value(value, default)
@@ -1175,7 +1415,8 @@ def _periodic_form_rows(document) -> dict:
     """``{source: values}`` for every enabled pair that is a periodic pair.
 
     ``values`` holds the relation fields the row states: ``name``, the two
-    patch uuids and the transform. A ``cyclic`` interface pair with no
+    patch uuids, the form (DP-6678; ``''`` when the row states none) and the
+    transform. A ``cyclic`` interface pair with no
     transform (coincident) is included -- its relation is unresolved and says
     why. An affine Gmsh pair is not: a cyclic patch has no affine transform
     (DP-5832).
@@ -1189,6 +1430,7 @@ def _periodic_form_rows(document) -> dict:
         values = {'name': _text(pair.get('name')),
                   'ownerPatchUuid': _text(pair.get('masterScopeToken')),
                   'neighbourPatchUuid': _text(pair.get('slaveScopeToken')),
+                  'form': stated_form(pair.get('form')),
                   'transform': _text(pair.get('transform')) or 'coincident'}
         for field in _NUMBERS:
             values[field] = _number(pair.get(field),
@@ -1205,6 +1447,7 @@ def _periodic_form_rows(document) -> dict:
         values = {'name': _text(pair.get('name')),
                   'ownerPatchUuid': _text(pair.get('masterScopeToken')),
                   'neighbourPatchUuid': _text(pair.get('slaveScopeToken')),
+                  'form': stated_form(pair.get('form')),
                   'transform': transform,
                   'matchTolerance': _number(pair.get('matchTolerance'), 1e-6),
                   'rotationAngleDegrees':
@@ -1272,9 +1515,9 @@ def sync_periodic_relations(document, origin=AUTHORED) -> bool:
     """Carry every periodic pair form row into its relation. Idempotent.
 
     A new enabled row gains a relation (``origin``); an edited row updates
-    its relation's name, sides and transform, keeping the relation id; a row
-    removed, disabled, made affine or given another coupling loses its
-    relation. A side whose patch uuid changed is looked up again; a side
+    its relation's name, sides, form and transform, keeping the relation
+    id; a row removed, disabled, made affine or given another coupling loses
+    its relation. A side whose patch uuid changed is looked up again; a side
     whose surface was deleted or replaced is left to
     :func:`refresh_surface_intent`, which marks the relation unresolved and
     keeps the side's name and uuid. A measurement whose
@@ -1336,6 +1579,9 @@ def sync_periodic_relations(document, origin=AUTHORED) -> bool:
             put(record, f'{prefix}Label',
                 _text(geometry[side].get('name')) if side else token)
         put(record, 'transform', values['transform'])
+        # DP-6678. The form the row states; '' when it states none, which
+        # every reader takes as the meshing method's own (`relation_form`).
+        put(record, 'couplingForm', stated_form(values.get('form')))
         for field in _NUMBERS:
             put(record, field, values[field])
         put(record, 'sharedSurface', False)
@@ -1359,6 +1605,7 @@ def relation_for_source(document, source):
 _ROLE_WORDS = {CONFORMAL: 'a conformal region interface',
                NON_CONFORMAL: 'a non-conformal region interface',
                BAFFLE: 'a blocking baffle',
+               JUMP: 'a jump surface, whose two sides the export makes',
                INTERNAL: 'an internal face, which has no sides to pair'}
 _KIND_WORDS = {PERIODIC: 'periodic pair', CONFORMAL: 'region interface',
                NON_CONFORMAL: 'region interface'}
@@ -1608,10 +1855,13 @@ def periodic_pairs(document) -> list[dict]:
     ``surfaceRelations``, ``source`` (the form row), ``state``,
     ``stateReason``, ``verification`` and ``verificationReason``. A caller
     lowers only ``state == 'valid'`` rows and refuses the rest with their
-    reason. Affine Gmsh pairs are not relations; see
-    :func:`affine_gmsh_pairs`.
+    reason. ``form`` (DP-6678) is the form the pair is built in on the
+    document's meshing method, ``conformal`` or ``nonConformal``, and
+    ``statedForm`` the form its row states (``''`` for none). Affine Gmsh
+    pairs are not relations; see :func:`affine_gmsh_pairs`.
     """
     rows = []
+    route = route_of(document)
     for _key, relation in _sorted_items(
             (document or {}).get('surfaceRelations')):
         if not isinstance(relation, dict) or \
@@ -1630,6 +1880,8 @@ def periodic_pairs(document) -> list[dict]:
             'masterScopeToken': _text(relation.get('ownerPatchUuid')),
             'slaveScopeToken': _text(relation.get('neighbourPatchUuid')),
             'transform': _GMSH_WORD.get(transform, transform),
+            'form': relation_form(relation, route),
+            'statedForm': stated_form(relation.get('couplingForm')),
             'translation': vector('translation'),
             'rotationCentre': vector('rotationCentre'),
             'rotationAxis': vector('rotationAxis', (0.0, 0.0, 1.0)),

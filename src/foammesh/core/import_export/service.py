@@ -126,6 +126,11 @@ def _poly_mesh_producer(case: Path) -> str:
     return producer.split(':', 1)[0] if ':' in producer else ''
 
 
+#: The notes of the FoamMesh file entry of a case meshed for SU2 (R16): the
+#: file holds the SU2 mesh, for SU2Flow, and there is nothing to extrude.
+FOAMMESH_SU2_NOTE = 'Holds the SU2 mesh the Gmsh run wrote, for SU2Flow.'
+
+
 @dataclass(frozen=True)
 class ExportEntry:
     """Registry row consumed by the GUI: truthful availability, never hidden."""
@@ -577,6 +582,19 @@ class ImportExportService:
                     notes=self._conversion_entry(
                         'cgns', case_path, conversion_source, '').notes)
             entries.append(entry)
+        if str(target_solver or '') == 'su2':
+            # R16. A case meshed for SU2 packs its SU2 mesh: the entry is
+            # offered exactly when the SU2 export is, with its reason.
+            su2 = next((item for item in entries
+                        if item.entry_id == ExportFormat.SU2.value), None)
+            entries = [replace(item, available=bool(su2 and su2.available),
+                               reason=(su2.reason if su2 else
+                                       'SU2 is not an export of this build'),
+                               notes=FOAMMESH_SU2_NOTE,
+                               source=su2.source if su2 else 'derived',
+                               source_path=su2.source_path if su2 else '')
+                       if item.entry_id == 'foammesh' else item
+                       for item in entries]
         for entry_id in ('med', 'unv'):
             entries.append(self._conversion_entry(
                 entry_id, case_path, conversion_source, conversion_reason))
@@ -595,11 +613,8 @@ class ImportExportService:
         """The encrypted single-file export for the solver applications."""
         spec = format_spec('mesh.foammesh.export')
         reason = '; '.join(report.errors)
-        if str(target_solver or '') == 'su2':
-            # The SU2 mesh is not packed into a .foammesh yet; saying so is
-            # better than a file the case cannot fill.
-            reason = ('A FoamMesh file holds an OpenFOAM mesh, and this case '
-                      'is meshed for SU2. Export the SU2 mesh instead.')
+        # A case meshed for SU2 packs its SU2 mesh; ``export_entries`` sets
+        # that entry from the SU2 one once it is known.
         return ExportEntry(
             entry_id='foammesh', label=spec.display_name,
             maturity=spec.maturity.value, available=not reason, reason=reason,
@@ -909,7 +924,8 @@ class ImportExportService:
 
     def _copy_native_su2(self, case: Path, artifact: dict,
                          destination, *, run=None,
-                         notes: tuple[str, ...] = ()) -> ExportOutcome:
+                         notes: tuple[str, ...] = (),
+                         record: bool = True) -> ExportOutcome:
         """Hand over the ``mesh.su2`` the accepted run wrote, checked twice.
 
         Plan 31 CP-05 item 5. Two things had to become true here. The copy is
@@ -958,6 +974,8 @@ class ImportExportService:
         # that reads them had to know two vocabularies. The layout is the one
         # the accepted run recorded; a run that recorded none meshed in one
         # process, which is every Gmsh run.
+        if not record:
+            return outcome
         layout = recorded_mesh_layout(artifact.get('run_manifest') or {}) or {}
         record_export_event(
             case, entry_id=outcome.entry_id, destination=target,
@@ -973,7 +991,8 @@ class ImportExportService:
                          layout.get('cores') or 1, layout.get('decomposed'))})
         return outcome
 
-    def export_su2(self, case_path: str | Path, destination: str | Path) -> ExportOutcome:
+    def export_su2(self, case_path: str | Path, destination: str | Path, *,
+                   record: bool = True) -> ExportOutcome:
         """Export the case as an SU2 native mesh, boundary markers included.
 
         Plan 30 WP-07 (F-08). When a Gmsh run wrote ``mesh.su2``, that file is
@@ -1013,7 +1032,7 @@ class ImportExportService:
         native = self.native_su2_artifact(case)
         if native is not None:
             return self._copy_native_su2(case, native, destination,
-                                         run=run, notes=notes)
+                                         run=run, notes=notes, record=record)
         target = self._prepare_file_destination(destination, '.su2')
         with self._staged(target) as staging:
             try:
@@ -1032,6 +1051,8 @@ class ImportExportService:
         outcome = ExportOutcome(ExportFormat.SU2.value, case, target,
                                 path_bytes(target), notes=notes,
                                 handoff=handoff)
+        if not record:
+            return outcome
         record_export_event(case, entry_id=outcome.entry_id, destination=target,
                             total_bytes=outcome.total_bytes,
                             details={'points': report.points,
@@ -1039,6 +1060,71 @@ class ImportExportService:
                                      'markers': list(report.markers),
                                      'handoff': handoff})
         return outcome
+
+    def export_foammesh_su2(self, case_path: str | Path,
+                            destination: str | Path, *, db=None,
+                            foamcad: dict | None = None,
+                            provenance: dict | None = None) -> dict:
+        """Write the SU2 mesh as one encrypted ``.foammesh`` (R16).
+
+        ``plans/FOAMCAD_HANDOFF_2_FOAMMESH_SIDE.md``: a case whose target
+        solver is SU2 hands SU2Flow its mesh in the same file type FoamFlow
+        reads. The SU2 export (:meth:`export_su2`, with every refusal it
+        makes) writes the ``.su2`` and its version 1 sidecar into a folder
+        beside the destination; the packer measures the mesh, builds the
+        version 2 manifest and writes the one file; the folder is removed
+        whatever happens. Only the ``.foammesh`` is recorded in the history.
+
+        *db* is a :func:`handoff.snapshot_project` reading of the project
+        (taken on the thread that owns it); *foamcad* and *provenance* go to
+        :func:`foammesh_export.pack_su2`.
+        """
+        import uuid
+
+        from foammesh.core.import_export import foammesh_export
+
+        case = Path(case_path).resolve()
+        destination = Path(destination)
+        if destination.suffix.lower() != foammesh_export.SUFFIX:
+            raise ValueError(
+                f'a FoamMesh file is named <name>{foammesh_export.SUFFIX}; '
+                f'{destination.name} is not. Nothing has been exported.')
+        if destination.exists() or destination.is_symlink():
+            raise ValueError(
+                f'export destination already exists: {destination}. Choose '
+                f'a new file name; nothing has been exported.')
+        if not destination.parent.is_dir():
+            raise ValueError(
+                f'the folder {destination.parent} does not exist, so '
+                f'{destination.name} cannot be written there. Nothing has '
+                f'been exported.')
+        staging = destination.parent / (
+            f'.{destination.stem}.foammesh-staging-{uuid.uuid4().hex[:12]}')
+        staging.mkdir()
+        try:
+            outcome = self.export_su2(
+                case, staging / f'{destination.stem}.su2', record=False)
+            try:
+                packed = foammesh_export.pack_su2(
+                    outcome.destination, destination, source_case=case,
+                    db=db, foamcad=foamcad, provenance=provenance)
+            except foammesh_export.FoamMeshExportError as error:
+                raise ValueError(error.message) from error
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        handoff = packed.summary()
+        entry = record_export_event(
+            case, entry_id=foammesh_export.ENTRY_ID, destination=destination,
+            total_bytes=packed.total_bytes,
+            warnings=handoff.get('warnings') or (),
+            details={'entry_point': 'su2_export', 'handoff': handoff,
+                     'notes': list(outcome.notes)})
+        return {'destination': str(destination),
+                'history_entry_id': entry.entry_id,
+                'total_bytes': packed.total_bytes,
+                'two_dimensional': False,
+                'notes': list(outcome.notes),
+                'handoff': handoff}
 
     def export_gmsh(self, case_path: str | Path, destination: str | Path) -> ExportOutcome:
         """Write the published polyMesh as ``.msh``, patch names included.

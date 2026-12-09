@@ -47,6 +47,14 @@ FIELDS = (
     (PREFIX + 'axis.y', 'axis'),
     (PREFIX + 'axis.z', 'axis'),
 )
+#: Plan 54 W2 (R0 decision 18). Stored under ``gmsh/farfield`` and drawn by
+#: the healing panel until now: which of the volumes the outer-domain cut
+#: leaves is meshed. It is edited here, with the rest of the outer domain,
+#: and is not part of the ``FarfieldSpec`` (the Gmsh runner reads it).
+SEALED_CAVITIES = PREFIX + 'sealed_cavities'
+SEALED_CAVITIES_GMSH_ONLY = (
+    'Read by the Gmsh mesher only: snappyHexMesh meshes the region its '
+    'inside point names.')
 ENABLED = PREFIX + 'enabled'
 SHAPE = PREFIX + 'shape'
 CENTRE_MODE = PREFIX + 'centre_mode'
@@ -96,8 +104,8 @@ def lock_text(error) -> str:
     what = ', '.join(titles) if titles else 'A meshing step'
     verb = 'is' if len(titles) <= 1 else 'are'
     return (f'Not saved: {what} {verb} locked, because the mesh on disk was '
-            'made with this farfield. Unlock the step (right-click it in the '
-            'workflow) to change it; the results after it are discarded.')
+            'made with this outer domain. Unlock the step (press the padlock '
+            'on its tab) to change it; the results after it are discarded.')
 
 
 class FarfieldDialog(QDialog):
@@ -111,7 +119,9 @@ class FarfieldDialog(QDialog):
         ymax zmax``, metres) or ``None`` when there is no geometry yet."""
         super().__init__(parent)
         self.setObjectName('farfieldDialog')
-        self.setWindowTitle(self.tr('Farfield'))
+        # Plan 54 W4 (Q10). "Outer domain" in the window; the code and the
+        # stored record keep "farfield".
+        self.setWindowTitle(self.tr('Outer domain'))
         self._client = client
         self._bounds = list(bounds) if bounds is not None else None
         self._editors: dict[str, FieldEditor] = {}
@@ -124,11 +134,10 @@ class FarfieldDialog(QDialog):
 
         outer = QVBoxLayout(self)
         intro = QLabel(self.tr(
-            'The outer boundary of an external-flow domain: a box, sphere or '
-            'cylinder around the geometry, with the bodies cut out of it. '
-            'This is the intent only, stored with the case: whichever '
-            'meshing engine you choose afterwards builds it, and says there '
-            'if it cannot.'), self)
+            'The outer domain of an external flow: a box, sphere or '
+            'cylinder of air around the geometry, with the bodies cut out '
+            'of it. It is stored with the case and built by the mesher when '
+            'the mesh is made.'), self)
         intro.setWordWrap(True)
         intro.setObjectName('farfieldDialogIntro')
         outer.addWidget(intro)
@@ -144,7 +153,7 @@ class FarfieldDialog(QDialog):
         self._form.setContentsMargins(0, margins.top(), margins.right(),
                                       margins.bottom())
         self._cells: dict = {}
-        for field_id, _leaf in FIELDS:
+        for field_id in tuple(f for f, _leaf in FIELDS) + (SEALED_CAVITIES,):
             editor = FieldEditor(client.descriptor(field_id), self)
             row = QHBoxLayout()
             add_editor_row(row, editor)       # DP-2873: compact numbers
@@ -242,6 +251,13 @@ class FarfieldDialog(QDialog):
                 if self._editors[field_id].applies()
                 and value != self._loaded.get(field_id)}
 
+    @staticmethod
+    def _onGmsh() -> bool:
+        """True on the Gmsh mesher (the one that reads sealed cavities)."""
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, configured_engine, engine_holds)
+        return engine_holds(configured_engine(), *WHEN_GMSH)
+
     def lockNotice(self) -> QLabel:
         return self._lockNotice
 
@@ -292,9 +308,15 @@ class FarfieldDialog(QDialog):
             editor = self._editors[field_id]
             applies = leaf in read
             reason = '' if applies else self.tr(
-                'The farfield {0} does not read this.').format(spec.shape)
+                'The outer domain {0} does not read this.').format(spec.shape)
             if editor.applies() != applies:
                 editor.setApplicability(applies, reason)
+        sealed = self._editors.get(SEALED_CAVITIES)
+        if sealed is not None:
+            gmsh = self._onGmsh()
+            if sealed.applies() != gmsh:
+                sealed.setApplicability(
+                    gmsh, '' if gmsh else self.tr(SEALED_CAVITIES_GMSH_ONLY))
         align_unit_column((self._form,))
         self._enableUnderTick(spec.enabled)
 
@@ -415,4 +437,4 @@ async def switch_off(client) -> None:
         from foammesh.core.facade.errors import FacadeError
 
         raise FacadeError(str(getattr(result, 'message', '')
-                              or 'the farfield could not be switched off'))
+                              or 'the outer domain could not be switched off'))

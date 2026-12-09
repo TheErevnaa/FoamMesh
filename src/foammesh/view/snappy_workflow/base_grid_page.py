@@ -125,6 +125,9 @@ class SnappyBaseGridPage(SnappyTaskPage):
     """The background hex mesh every later snappy stage cuts out of."""
 
     task_id_default = 'snappy.base_grid'
+    #: Plan 54 W1. The Sizing step (Base grid) asks the mesh size and the
+    #: physics preset too (``mount_mesh_size``, first on the page).
+    MESH_SIZE_HOST = True
     #: Runs blockMesh alone. The whole-pipeline run is the branch's
     #: "Run to end"; §7.1 allows this page exactly one Run.
     run_stage = 'blockMesh'
@@ -187,6 +190,9 @@ class SnappyBaseGridPage(SnappyTaskPage):
         # its 309 px took this step past the 300 px sheet. One press away.
         from .sheet_folds import fold_sizing_card
         self._sizingFold = fold_sizing_card(self, layout, self.sizing_card)
+        # Plan 54 W1: Mesh size and the physics preset, first on the step.
+        from foammesh.view.sizing.automatic_sizing_card import mount_mesh_size
+        self.mesh_size = mount_mesh_size(self, layout, 0)
         self._grading_box = self._build_grading()
         layout.addWidget(self._grading_box)
         self._faces_box = self._build_faces()
@@ -207,6 +213,14 @@ class SnappyBaseGridPage(SnappyTaskPage):
         self.sync_authoring()
 
     # -- which of the two background meshes this case has ------------------- #
+
+    def aligned_forms(self):
+        """Plan 54 W1: the Mesh size panel reads in the page's one column."""
+        forms = list(super().aligned_forms())
+        panel = getattr(self, 'mesh_size', None)
+        if panel is not None:
+            forms.append(panel.form_layout())
+        return tuple(forms)
 
     def _build_mode_choice(self) -> QGroupBox:
         """Name the choice a checkable group box used to hide.

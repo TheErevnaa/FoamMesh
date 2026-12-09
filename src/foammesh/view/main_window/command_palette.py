@@ -296,10 +296,16 @@ def step_entries(navigation, *, open_row=None) -> list:
     return entries
 
 
-#: ``ui_location`` values that are not a page of their own.
-_METHOD_PAGE = frozenset((
-    'meshing_method', 'snappy_workflow', 'application.diagnostics',
-    'preferences.execution', 'workflow.step'))
+#: Plan 54 W1 (decision 8). ``ui_location`` values whose fields are on the
+#: Mesh settings sheet (the step bar's header), not a step: the target, the
+#: case's mesher facts, mode, cores and the Advanced decomposition.
+_MESH_SETTINGS = frozenset((
+    'application.diagnostics', 'preferences.execution', 'workflow.step'))
+#: The fields once on Mesh setup that are now asked on the Sizing step
+#: (Base grid on snappyHexMesh, Sizing on Gmsh) as well as on the sheet.
+_SIZING_FIELDS = frozenset(('mesh.size_preset', 'mesh.physics_preset'))
+_SIZING_TOKENS = ('engine_task:snappy.base_grid',
+                  'engine_task:gmsh.global_sizing')
 _PREPARATION = frozenset((
     'workflow.geometry_repair', 'workflow.reference_readiness'))
 #: Plan 49 SR8. The surface-role model's document values belong to the
@@ -307,23 +313,24 @@ _PREPARATION = frozenset((
 _GEOMETRY = frozenset(('workflow.geometry',))
 
 _LOCATION_LABEL = {
-    'meshing_method': 'Mesh setup',
-    'snappy_workflow': 'Mesh setup',
-    'application.diagnostics': 'Mesh setup',
-    'preferences.execution': 'Mesh setup',
-    'workflow.step': 'Mesh setup',
+    'meshing_method': 'Mesh settings',
+    'snappy_workflow': 'Automatic sizing',
+    'application.diagnostics': 'Mesh settings',
+    'preferences.execution': 'Mesh settings',
+    'workflow.step': 'Mesh settings',
     'workflow.geometry_repair': 'Preparation',
     'workflow.reference_readiness': 'Preparation',
     'workflow.geometry': 'Geometry',
-    # Plan 42 SG11 (D4): asked on the Gmsh Edit geometry row.
-    'workflow.gmsh.describe_geometry': 'Edit geometry',
+    # Plan 54 W2: the Gmsh Edit geometry row is merged away; what the
+    # task asks is asked on Preparation.
+    'workflow.gmsh.describe_geometry': 'Preparation',
     'workflow.gmsh': 'Size fields',
     # Plan 41 GN18: the volume controls are edited on the Structure row.
     'workflow.gmsh.volume_controls': 'Structure',
     'workflow.quality': 'Quality',
     # Plan 41 4.8.2: the card on Castellation and on the Gmsh Sizing row.
     'workflow.automatic_sizing': 'Automatic sizing',
-    'workflow.domain_regions': 'Domain and regions',
+    'workflow.domain_regions': 'Regions',   # Plan 54 W5: the step's name
     'workflow.base_grid': 'Base grid',
     'workflow.surface_features': 'Surface features',
     'workflow.castellation': 'Castellation',
@@ -340,25 +347,42 @@ def location_label(location: str) -> str:
             or humanise_option(location.rsplit('.', 1)[-1]))
 
 
-def route_for_location(location: str, tokens):
+def route_for_location(location: str, tokens, field_id: str = ''):
     """Where the field of ``location`` is edited: ``('token', t)``,
-    ``('step', 'preparation')``, ``('step', 'geometry')`` or ``None`` when this outline has no such page.
+    ``('step', 'preparation')``, ``('step', 'geometry')``,
+    ``('sheet', 'mesh_settings')`` or ``None`` when this outline has no
+    such page.
+
+    Plan 54 W1 (decision 8). Mesh setup is gone: its fields go to where the
+    control now is -- mesh size and physics preset to the Sizing step,
+    everything else (target, mode, cores, Advanced) to Mesh settings.
     """
     tokens = set(tokens or ())
-    if location in _PREPARATION:
+    if location == 'meshing_method':
+        if field_id in _SIZING_FIELDS:
+            for candidate in _SIZING_TOKENS:
+                if candidate in tokens:
+                    return ('token', candidate)
+        return ('sheet', 'mesh_settings')
+    if location in _MESH_SETTINGS:
+        return ('sheet', 'mesh_settings')
+    if location == 'snappy_workflow':
+        location = 'workflow.automatic_sizing'
+
+    if location in _PREPARATION or location == (
+            'workflow.gmsh.describe_geometry'):
+        # Plan 54 W2: the hosted Gmsh task is asked on Preparation.
         return ('step', 'preparation')
     if location in _GEOMETRY:
         return ('step', 'geometry')
-    if location in _METHOD_PAGE:
-        return ('token', 'meshing_method')
     prefix = 'engine_task:'
     rest = location[len('workflow.'):] if location.startswith(
         'workflow.') else location
     if location == 'workflow.gmsh':
         candidates = [prefix + 'gmsh.size_fields']
-    elif rest == 'gmsh.describe_geometry':
-        # Plan 42 SG11: a hosted task, asked on the Edit geometry row.
-        candidates = [prefix + 'gmsh.geometry']
+    elif rest == 'gmsh.geometry':
+        # Plan 54 W2: the Gmsh geometry tools are a section of Geometry.
+        return ('step', 'geometry')
     elif rest.startswith('gmsh.'):
         candidates = [prefix + rest]
     elif rest == 'quality':
@@ -389,12 +413,16 @@ def field_entries(registry, *, go_to=None, tokens=()) -> list:
     for descriptor in registry.descriptors():
         where = location_label(descriptor.ui_location)
         words = descriptor.id.replace('.', ' ').replace('_', ' ')
-        reachable = route_for_location(descriptor.ui_location, tokens)
+        reachable = route_for_location(descriptor.ui_location, tokens,
+                                       descriptor.id)
         if not reachable and engine_rows:
-            # Plan 42 SG19: the palette never lists the other engine's rows.
+            # Plan 42 SG19: the palette never lists the other mesher's rows.
             continue
+        if (reachable and reachable[0] == 'token'
+                and descriptor.id in _SIZING_FIELDS):
+            where = 'Sizing'
         detail = where if reachable or not tokens else (
-            f'{where} (other engine)')
+            f'{where} (other mesher)')
         entries.append(PaletteEntry(
             KIND_FIELD, descriptor.title or descriptor.id.rsplit('.', 1)[-1],
             detail, keywords=words,
@@ -522,16 +550,29 @@ class _FieldNavigator(QObject):
         if navigation is None:
             return False
         route = route_for_location(
-            descriptor.ui_location, navigation.routeTokens())
+            descriptor.ui_location, navigation.routeTokens(), descriptor.id)
         if route is None:
             bar = getattr(self._window, 'statusBar', None)
             if callable(bar):
                 bar().showMessage(
-                    f'{descriptor.title} is on a page this engine does not '
+                    f'{descriptor.title} is on a page this mesher does not '
                     f'have.', 5000)
             return False
         kind, target = route
-        if kind == 'token':
+        self._sheet = None
+        if kind == 'sheet':
+            show = getattr(self._window, 'showMeshSettings', None)
+            self._sheet = show() if callable(show) else None
+            if self._sheet is None:
+                return False
+            advanced = getattr(self._sheet, 'advancedHeader', None)
+            if (descriptor.ui_location == 'preferences.execution'
+                    and callable(advanced)
+                    and descriptor.id not in (
+                        'mesh.execution.mode',
+                        'mesh.execution.max_cpu_cores')):
+                advanced().setChecked(True)
+        elif kind == 'token':
             navigation.requestBranch(target)
         else:
             from foammesh.db.configurations_schema import Step
@@ -547,6 +588,9 @@ class _FieldNavigator(QObject):
         root = self._window
         stack = getattr(getattr(self._window, '_ui', None),
                         'content', None) or root
+        sheet = getattr(self, '_sheet', None)
+        if sheet is not None:
+            stack = sheet
         if reveal_field(stack, self._field):
             self._timer.stop()
             return

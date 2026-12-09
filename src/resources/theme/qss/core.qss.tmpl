@@ -115,6 +115,32 @@ QToolButton::menu-indicator { image: none; width: 0; }
    accent itself is 3.8:1 on the light surface and `accent.hover` 4.1:1 on
    the raised one; the link ink holds 4.5:1 on every ground in both themes,
    and the underline is what marks the hover. */
+/* DP-6737. A secondary action with its own icon (widgets/link_button.py
+   `as_tool_action`): the icon and the words in the text colour, no fill
+   until the pointer is over it, so a row of them reads as tools rather than
+   as links to somewhere else. */
+QPushButton[foammeshRole="toolAction"] {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: {{radius.control}};
+    padding: 0 6px 0 4px;
+    min-height: 0;
+    color: {{foreground.primary}};
+    text-align: left;
+}
+QPushButton[foammeshRole="toolAction"]:hover,
+QPushButton[foammeshRole="toolAction"]:focus {
+    background: {{background.control}};
+    border: 1px solid {{border.default}};
+}
+QPushButton[foammeshRole="toolAction"]:pressed {
+    background: {{selection.background}};
+}
+QPushButton[foammeshRole="toolAction"]:disabled {
+    background: transparent;
+    border: 1px solid transparent;
+    color: {{disabled.foreground}};
+}
 QPushButton[foammeshRole="link"],
 QPushButton[foammeshRole="link"]:default {
     background: transparent;

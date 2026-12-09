@@ -153,9 +153,12 @@ RELEVANCE: dict = {
     # The values are read off the enum the field is typed by now, so a
     # renamed member cannot leave a rule behind that quietly matches nothing.
     'gmsh.periodic_pairs.controls': ('transform', {
+        # DP-6678. Form is the cyclic pair's: an affine pair is a Gmsh
+        # meshing constraint only and has no form to choose.
         GmshPeriodicTransform.TRANSLATION.value: frozenset({
-            'translation.x', 'translation.y', 'translation.z'}),
+            'form', 'translation.x', 'translation.y', 'translation.z'}),
         GmshPeriodicTransform.ROTATION.value: frozenset({
+            'form',
             'rotation_centre.x', 'rotation_centre.y', 'rotation_centre.z',
             'rotation_axis.x', 'rotation_axis.y', 'rotation_axis.z',
             'rotation_angle_degrees'}),

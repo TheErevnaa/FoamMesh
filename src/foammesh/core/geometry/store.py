@@ -157,6 +157,62 @@ def tessellation_params(values=None):
     return params
 
 
+def import_tessellation(values=None):
+    """What an *import* facets a CAD source at: typed fields win.
+
+    Plan 54 T1. A linear deflection nobody gave -- no ``tessellation`` at
+    all, a mapping without ``linear_deflection``, or one that says ``None``
+    -- is left ``None``, which the tessellator resolves from the part's own
+    bounding-box diagonal (``SIZE_DEFLECTION_FRACTION``). Every other field
+    keeps the dataclass default, as before. A ready
+    :class:`~foammesh.core.geometry.cad.TessellationParams` is taken as
+    typed, whole.
+    """
+    from .cad import TessellationParams
+
+    if isinstance(values, TessellationParams):
+        values.validate()
+        return values
+    values = dict(values or {})
+    if values.get('linear_deflection') is None:
+        values['linear_deflection'] = None
+    return tessellation_params(values)
+
+
+def facet_error_record(model, deviations_m, polydata=None, *,
+                       revision: int = 1) -> dict:
+    """Plan 54 T2. The facet error and triangle count of one tessellation.
+
+    *deviations_m* is the largest chordal error of each CAD face in metres,
+    in the order the tessellator numbered them (``face_order``); *model*
+    names each face's patch. Per patch where the face is known, with the
+    whole entry's largest beside it. *revision* says which revision of the
+    entry these numbers describe, so a reader can tell a stale record.
+    """
+    deviations = [float(value) for value in deviations_m or ()]
+    triangles: dict[int, int] = {}
+    array = (polydata.GetCellData().GetArray('cadFaceId')
+             if polydata is not None else None)
+    if array is not None:
+        for cell in range(polydata.GetNumberOfCells()):
+            order = int(array.GetTuple1(cell))
+            triangles[order] = triangles.get(order, 0) + 1
+    by_patch, triangles_by_patch = {}, {}
+    for body in getattr(model, 'bodies', ()) or ():
+        for face in body.faces:
+            order = int(getattr(face, 'face_order', -1))
+            uuid = str(face.patch_uuid)
+            if 0 <= order < len(deviations):
+                by_patch[uuid] = deviations[order]
+            if order in triangles:
+                triangles_by_patch[uuid] = triangles[order]
+    return {'revision': int(revision),
+            'max_m': max(deviations) if deviations else None,
+            'by_patch': by_patch,
+            'triangles_by_patch': triangles_by_patch,
+            'source': 'occt_measured' if deviations else 'unmeasured'}
+
+
 def stored_tessellation(entry) -> dict:
     """The deflection *entry* was faceted at, with the linear one in metres.
 
@@ -173,6 +229,83 @@ def stored_tessellation(entry) -> dict:
     factor = GeometryArtifactStore._unit_factor(read_back_unit(entry))
     values['linear_deflection'] = float(values['linear_deflection']) * factor
     return values
+
+
+#: Plan 54 T4. Where a CAD entry's deflection came from when the body carries
+#: its own (``tessellation_override``); beside T1's ``size`` and ``typed``.
+DEFLECTION_OVERRIDE = 'override'
+
+
+def tessellation_override(entry) -> dict | None:
+    """Plan 54 T4. The body's own deflection, or ``None`` if it has none.
+
+    ``{'linear_deflection_m': float, 'angular_deflection_deg': float}``,
+    absolute and in metres. It wins over the size-aware first deflection
+    (T1) and over the deflection on the CAD tessellation panel: anything that
+    re-facets every body at once leaves a body that carries one alone.
+    """
+    record = (entry or {}).get('tessellation_override')
+    if not isinstance(record, dict):
+        return None
+    try:
+        linear = float(record.get('linear_deflection_m'))
+    except (TypeError, ValueError):
+        return None
+    if not linear > 0:
+        return None
+    angular = record.get('angular_deflection_deg')
+    try:
+        angular = None if angular is None else float(angular)
+    except (TypeError, ValueError):
+        angular = None
+    return {'linear_deflection_m': linear, 'angular_deflection_deg': angular}
+
+
+def _same_source(left, right) -> bool:
+    try:
+        return (os.path.normcase(os.path.abspath(str(left)))
+                == os.path.normcase(os.path.abspath(str(right))))
+    except (TypeError, ValueError):
+        return False
+
+
+def override_after_repair(entry: dict, plan: dict, params) -> tuple:
+    """Plan 54 T4. The override and deflection source after a CAD repair.
+
+    *params* is what the healed solid was faceted at. A ``cad.retessellate``
+    action may say ``override``: true makes the deflection used the body's
+    own, false clears it. Without the flag, a body that carries an override
+    keeps one -- re-faceting that body alone at a stated deflection moves
+    it there (T3's "re-tessellate to match" on an overridden body), and a
+    linear deflection stated as ``None`` (from the part's size) clears it.
+    Returns ``(override or None, tessellation_source)``.
+    """
+    retessellate = [dict(item.get('params') or {})
+                    for item in plan.get('actions', ())
+                    if item.get('action') == 'cad.retessellate']
+    flag = next((bool(item['override']) for item in retessellate
+                 if item.get('override') is not None), None)
+    stated = any(item.get('linear_deflection') is not None
+                 for item in retessellate)
+    from_size = any('linear_deflection' in item
+                    and item['linear_deflection'] is None
+                    for item in retessellate)
+    current = tessellation_override(entry)
+    used = None
+    if params is not None and not getattr(params, 'relative', False):
+        used = {'linear_deflection_m': float(params.linear_deflection),
+                'angular_deflection_deg': float(params.angular_deflection_deg)}
+    if flag is True and used is not None:
+        return used, DEFLECTION_OVERRIDE
+    keep = flag is None and current is not None and not from_size
+    if keep:
+        return (used or current), DEFLECTION_OVERRIDE
+    if stated:
+        return None, 'typed'
+    if from_size:
+        return None, 'size'
+    previous = entry.get('tessellation_source', 'typed')
+    return None, ('typed' if previous == DEFLECTION_OVERRIDE else previous)
 
 
 def _scaled_shape(shape, factor: float):
@@ -281,6 +414,11 @@ def region_cell_ids(entry: dict, polydata) -> dict:
         return {}
 
     solids_of_patch: dict[str, list[str]] = {}
+    # DP-6719. A merged patch may hold faces of several solids (FoamCAD's
+    # one `walls` surface over both solids of a duct): each region takes
+    # only the members of its own solid, or its shell is the other solid's
+    # walls too and never closes.
+    body_of_solid: dict[str, int] = {}
     for patch in entry.get('patches') or ():
         uuid = patch.get('patch_uuid')
         if not uuid:
@@ -292,6 +430,9 @@ def region_cell_ids(entry: dict, polydata) -> dict:
         if not names or not all(names):
             return {}
         solids_of_patch[str(uuid)] = names
+        for name, ref in zip(names, refs):
+            if isinstance(ref.get('body_index'), int):
+                body_of_solid[name] = ref['body_index']
 
     names_in_file = sorted(
         {name for names in solids_of_patch.values() for name in names})
@@ -310,8 +451,14 @@ def region_cell_ids(entry: dict, polydata) -> dict:
     out: dict[str, list[int]] = {}
     for region in regions:
         cells: list[int] = []
+        own = (region.get('source_ref') or {}).get('body_index')
         for uuid in region.get('boundary_patch_uuids') or ():
-            for solid in solids_of_patch.get(str(uuid), ()):
+            solids = solids_of_patch.get(str(uuid), ())
+            if isinstance(own, int) and len(solids) > 1:
+                mine = [solid for solid in solids
+                        if body_of_solid.get(solid) == own]
+                solids = mine or solids
+            for solid in solids:
                 face_id = id_of_solid.get(solid)
                 if face_id is None or face_id not in cells_of_face:
                     return {}
@@ -598,6 +745,268 @@ def _excuse_cut_seams(reports, entries, engine) -> list[dict]:
     return result
 
 
+#: DP-6678: (fingerprint, the sheet regions, engine) -> the findings graded
+#: without them, as the report holds findings.
+_SHEET_CACHE: dict = {}
+
+#: DP-6678. What a sheet's rim reads as when it is graded as a closed surface.
+_SHEET_KINDS = ('open_edges', 'surface_not_closed')
+
+
+def _finding_object(item):
+    from .diagnostics.checks import Finding, Severity
+
+    return Finding(
+        item['kind'], int(item.get('count') or 0), Severity(item['severity']),
+        item.get('message', ''),
+        tuple(tuple(point) for point in item.get('locations') or ()),
+        item.get('characteristic_size'), item.get('characteristic_unit'),
+        tuple(item.get('repairable_by') or ()), item.get('engine_impact'),
+        item.get('evaluated', True), item.get('details'))
+
+
+def _finding_dict(finding) -> dict:
+    return {'kind': finding.kind, 'count': finding.count,
+            'severity': finding.severity.value, 'message': finding.message,
+            'locations': [list(point) for point in finding.locations],
+            'characteristic_size': finding.characteristic_size,
+            'characteristic_unit': finding.characteristic_unit,
+            'repairable_by': list(finding.repairable_by),
+            'engine_impact': dict(finding.engine_impact or {}),
+            'evaluated': finding.evaluated,
+            'details': dict(finding.details or {})}
+
+
+def _role_sheets_of(entry, sheets) -> tuple[bool, list[str]]:
+    """How much of *entry* the case holds as sheets inside a region.
+
+    ``(whole, regions)``: whether every surface of the geometry is such a
+    sheet, and otherwise the names of its bodies with no solid whose every
+    face is one -- named only while the geometry also holds a solid.
+    """
+    patches = [str(patch.get('patch_uuid') or '')
+               for patch in entry.get('patches') or ()
+               if isinstance(patch, dict)]
+    if patches and all(patch in sheets for patch in patches):
+        return True, []
+    regions = [region for region in entry.get('regions') or ()
+               if isinstance(region, dict)]
+    if not any(region.get('solid') is True for region in regions):
+        return False, []
+    names = []
+    for region in regions:
+        faces = [str(item) for item in region.get('boundary_patch_uuids') or ()]
+        if (region.get('solid') is False and faces
+                and all(face in sheets for face in faces)):
+            names.append(str(region.get('name') or region.get('region_uuid')))
+    return False, names
+
+
+def _without_cells(polydata, drop):
+    """*polydata* without the cells *drop*, on the same points, and the new
+    id of each cell kept. The points keep their numbers, so a seam between
+    two faces that stay is still one edge used twice."""
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+
+    rest, cells, renumbered = vtkPolyData(), vtkCellArray(), {}
+    rest.SetPoints(polydata.GetPoints())
+    for cell_id in range(polydata.GetNumberOfCells()):
+        if cell_id in drop:
+            continue
+        renumbered[cell_id] = len(renumbered)
+        cells.InsertNextCell(polydata.GetCell(cell_id).GetPointIds())
+    rest.SetPolys(cells)
+    return rest, renumbered
+
+
+def _graded_without_sheets(entry, names, engine) -> dict | None:
+    """``{kind: finding or None}`` for *entry* read without its sheet
+    regions *names*; ``None`` where nothing ties a face to its triangles.
+    A kind given as ``None`` is a finding that no longer applies."""
+    from .diagnostics.checks import (open_edges, region_shells,
+                                     shells_and_fragments, surface_not_closed)
+
+    fingerprint = GeometryArtifactStore.entry_fingerprint(entry)
+    key = (fingerprint, tuple(sorted(names)), engine)
+    if key in _SHEET_CACHE:
+        return _SHEET_CACHE[key]
+    polydata = import_surface(entry['artifact']).surfaces[0].polydata
+    region_cells = region_cell_ids(entry, polydata)
+    graded = None
+    if region_cells and all(name in region_cells for name in names):
+        drop = {cell for name in names for cell in region_cells[name]}
+        rest, renumbered = _without_cells(polydata, drop)
+        solids = {name: [renumbered[cell] for cell in cells]
+                  for name, cells in region_cells.items() if name not in names}
+        graded = {
+            'open_edges': _finding_dict(open_edges(rest)),
+            'surface_not_closed': _finding_dict(surface_not_closed(rest)),
+            'small_fragments': _finding_dict(shells_and_fragments(rest)),
+            # One solid is asked by the two findings above. Two or more are
+            # asked one at a time, as a conjugate assembly is (DP-396).
+            'open_region_shells': (
+                _finding_dict(region_shells(rest, solids))
+                if len(solids) > 1 else None),
+            'watertight': is_watertight(rest)}
+    if len(_SHEET_CACHE) >= _FINGERPRINT_CACHE_LIMIT:
+        _SHEET_CACHE.clear()
+    _SHEET_CACHE[key] = graded
+    return graded
+
+
+#: DP-6678. What a person does about a sheet that shares a CAD file with
+#: its solid on the Gmsh route; the finding's ``remedy``.
+SHEET_FILE_REMEDY = ('Import each surface inside a region as a file of its '
+                     'own.')
+
+
+def _rims_not_free_wires(item: dict, closed: bool) -> dict:
+    """DP-6678. ``cad_validity`` of a geometry whose sheets have a role.
+
+    A valid B-Rep whose solids all close (*closed*) has its free wires on
+    the rims of its sheets: nothing to sew or fix.
+    """
+    from .diagnostics.checks import Severity
+
+    census = (item.get('details') or {}).get('census') or {}
+    if (item.get('kind') != 'cad_validity' or not item.get('count')
+            or not closed or census.get('valid') is not True):
+        return item
+    return dict(item, count=0, severity=Severity.INFO.value,
+                repairable_by=[],
+                message='CAD B-Rep is valid; its free wires are the rims of '
+                        'the sheets inside the region.')
+
+
+def _excuse_role_sheets(reports, sheets, engine) -> list[dict]:
+    """DP-6678. A sheet inside a region has a rim and bounds no volume.
+
+    An internal face, a blocking baffle or a jump surface (a fan, a porous
+    sheet) is a face of no solid. Graded as a closed surface, its rim is
+    "open boundary edges" and the geometry "does not bound a volume": fatal
+    to Gmsh, with "fill the holes" offered as the cure, which would turn the
+    sheet into something else. MEASURED on a duct holding a fan disk and a
+    porous sheet in one CAD file: 177 open edges in 2 loops, every one of
+    them on the two rims, and the Preparation step refused the case.
+
+    *sheets* is the patch uuids of the surfaces the case holds in one of
+    those roles (``surface_intent.sheet_patch_uuids``). Two shapes are
+    graded again:
+
+    * a geometry that is nothing but such sheets: its open edges are its rim;
+    * a CAD geometry that holds solids and, beside them, bodies with no solid
+      whose every face is such a sheet: the closure is asked of the faces
+      that are left, so a hole in a solid is still a hole. For Gmsh such a
+      geometry is still refused -- its importer keeps only the solids of a
+      file that holds any, so the sheets would not reach the mesh -- and
+      the finding says to import each sheet as a file of its own. (A
+      ``.foamcad`` is loaded that way: ``cad/sheets.py``.)
+
+    A face of no solid that has no such role excuses nothing, and a geometry
+    with no solid at all is still asked as before unless all of it is sheets.
+    Graded after the cache, as the other excuses are: the roles are the
+    case's, and the per-geometry fingerprint cannot see them.
+    """
+    from foammesh.core.quantities import count_text
+
+    from .diagnostics.checks import Severity
+    from .diagnostics.readiness import classify
+
+    sheets = {str(item) for item in sheets or () if item}
+    if not sheets:
+        return reports
+    result = []
+    for report in reports:
+        diagnostics = report.get('diagnostics') or {}
+        findings = list(diagnostics.get('findings') or ())
+        whole, names = _role_sheets_of(report, sheets)
+        watertight = bool(diagnostics.get('watertight'))
+        if whole:
+            said = {kind: 'A sheet inside a region: its rim is where it '
+                          'ends, not a hole.' for kind in _SHEET_KINDS}
+            # A sheet of a few triangles is the sheet, not a stray piece to
+            # drop.
+            said['small_fragments'] = ('A sheet inside a region, not a '
+                                       'stray fragment.')
+            graded = [dict(item, count=0, severity=Severity.INFO.value,
+                           repairable_by=[], evaluated=False,
+                           message=said[item['kind']])
+                      if item.get('kind') in said and item.get('count')
+                      else _rims_not_free_wires(item, True)
+                      for item in findings]
+            # Not docked for being open, which is what a sheet is.
+            watertight = True
+        elif names:
+            try:
+                apart = _graded_without_sheets(report, names, engine)
+            except Exception:  # an unreadable artifact grades as it was
+                apart = None
+            if apart is None:
+                result.append(report)
+                continue
+            told = {}
+            if engine == 'gmsh':
+                # Gmsh reads only the solids of a CAD file that holds any,
+                # so the sheets of this one would not reach the mesh. The
+                # geometry is still refused, and told what gets it through
+                # instead of being offered a hole to fill.
+                if (apart['open_edges']['count']
+                        or apart['surface_not_closed']['count']):
+                    result.append(report)
+                    continue
+                inside = {str(face) for region in report.get('regions') or ()
+                          if str(region.get('name')
+                                 or region.get('region_uuid')) in names
+                          for face in region.get('boundary_patch_uuids')
+                          or ()}
+                called = ', '.join(sorted(
+                    str(patch.get('name')) for patch in
+                    report.get('patches') or ()
+                    if str(patch.get('patch_uuid')) in inside))
+                said = ('{0} on the rim of ' + called + ', inside a region '
+                        'and in the same CAD file as its solid. Gmsh reads '
+                        'only the solids of such a file: import each surface '
+                        'inside a region as a file of its own.')
+                told = {item['kind']: dict(
+                    item, repairable_by=[],
+                    # What gets the geometry through, for the page to say
+                    # in place of "repair or wrap it": nothing here is
+                    # repaired.
+                    remedy=SHEET_FILE_REMEDY,
+                    message=said.format(count_text(int(item['count']),
+                                                   'open edge')),
+                    engine_impact={**(item.get('engine_impact') or {}),
+                                   'gmsh': ''})
+                    for item in findings
+                    if item.get('kind') in _SHEET_KINDS and item.get('count')}
+            closed = bool(apart['watertight'])
+            # Still open for Gmsh, which is told so above.
+            watertight = closed and not told
+            graded = []
+            for item in findings:
+                kind = item.get('kind')
+                if kind in told:
+                    graded.append(told[kind])
+                    continue
+                if kind in apart and kind != 'watertight':
+                    if apart[kind] is not None:
+                        graded.append(apart[kind])
+                    continue
+                graded.append(_rims_not_free_wires(item, closed))
+        else:
+            result.append(report)
+            continue
+        objects = [_finding_object(item) for item in graded]
+        readiness = classify(objects, cell_count=int(report.get('cells') or 1),
+                             engine=engine)
+        result.append({**report, 'diagnostics': {
+            # `watertight` stays the measurement of the whole surface.
+            **diagnostics, 'findings': graded,
+            'readiness': readiness.to_dict(),
+            'score': score_for(objects, watertight=watertight)}})
+    return result
+
+
 #: DP-2717: manifest path -> ((path, identity, size, mtime), parsed document).
 _DOCUMENT_CACHE: dict = {}
 #: DP-2717: ((path, identity, size, mtime), ...) -> content fingerprint.
@@ -846,7 +1255,9 @@ class GeometryArtifactStore:
 
         ``tessellation`` is the deflection a CAD source is faceted at, as a
         mapping of :class:`TessellationParams` fields. Ignored by STL and
-        OBJ, which arrive already faceted.
+        OBJ, which arrive already faceted. Plan 54 T1: without a
+        ``linear_deflection`` the part is faceted at one derived from its
+        own bounding-box diagonal; a typed one wins.
         """
         source = Path(source).resolve()
         suffix = source.suffix.lower()
@@ -857,10 +1268,31 @@ class GeometryArtifactStore:
         # field would otherwise be dropped in silence, and the part would be
         # faceted at the default while the caller believed it had asked for
         # something else.
-        tessellation = tessellation_params(tessellation) if tessellation else None
+        # Plan 54 T1: a linear deflection nobody typed is left to the part's
+        # own size (`import_tessellation`).
+        tessellation = import_tessellation(tessellation)
         if suffix in CAD_SUFFIXES:
-            return self._import_cad(source, budget=budget, unit=unit,
-                                    tessellation=tessellation)
+            # Plan 54 T4. A body faceted at its own deflection keeps it when
+            # the same file comes in again: the override wins over the
+            # deflection the import was asked for.
+            remembered = self.remembered_override(source)
+            if remembered is not None:
+                tessellation = dataclasses.replace(
+                    tessellation, relative=False,
+                    linear_deflection=remembered['linear_deflection_m'],
+                    angular_deflection_deg=(
+                        remembered['angular_deflection_deg']
+                        or tessellation.angular_deflection_deg))
+                tessellation.validate()
+            entry = self._import_cad(source, budget=budget, unit=unit,
+                                     tessellation=tessellation)
+            if remembered is not None:
+                entry = self._mark_override(entry['geometry_id'], {
+                    'linear_deflection_m': float(
+                        tessellation.linear_deflection),
+                    'angular_deflection_deg': float(
+                        tessellation.angular_deflection_deg)})
+            return entry
         result = import_surface(source)
         if not result.surfaces or sum(item.n_cells for item in result.surfaces) <= 0:
             raise ValueError('geometry contains no readable surface cells')
@@ -978,6 +1410,31 @@ class GeometryArtifactStore:
         self._save(entries)
         return entry
 
+    def remembered_override(self, source) -> dict | None:
+        """Plan 54 T4. The deflection the last import of *source* carried.
+
+        The newest CAD entry read from the same file -- in the case, else
+        among the removed ones an undo could bring back -- decides: its
+        ``tessellation_override``, or ``None`` if it had none.
+        """
+        for entry in [*reversed(self.entries()),
+                      *reversed(self.removed_entries())]:
+            if not entry.get('cad_artifact'):
+                continue
+            if _same_source(entry.get('source'), source):
+                return tessellation_override(entry)
+        return None
+
+    def _mark_override(self, geometry_id: str, override: dict) -> dict:
+        """Record *override* as the body's own deflection (T4)."""
+        entries = self.entries()
+        index, entry = self._entry(entries, geometry_id)
+        entry = {**entry, 'tessellation_override': dict(override),
+                 'tessellation_source': DEFLECTION_OVERRIDE}
+        entries[index] = entry
+        self._save(entries)
+        return entry
+
     def _import_cad(self, source: Path, *, budget=None, unit=None,
                     tessellation=None) -> dict:
         """Import a STEP, IGES or BREP. The OCCT half runs in a worker.
@@ -1069,6 +1526,9 @@ class GeometryArtifactStore:
                 'cad_scale': float(answer.get('cad_scale', 1.0)),
                 'shape_unit': str(answer.get('shape_unit') or model.unit),
                 'params': tessellation_params(answer.get('params')),
+                'deflection_source': answer.get('deflection_source'),
+                'face_deviations_m': list(
+                    answer.get('face_deviations_m') or ()),
                 'brep_path': brep.get('path')}
 
     def _store_cad_import(self, source: Path, stage: dict, *,
@@ -1210,6 +1670,13 @@ class GeometryArtifactStore:
             # reader's shape, so it is in `reader_unit` (see
             # `stored_tessellation`).
             'tessellation_unit': 'm',
+            # Plan 54 T1. Whether the linear deflection above was typed or
+            # derived from the file's own size.
+            **({'tessellation_source': str(stage['deflection_source'])}
+               if stage.get('deflection_source') else {}),
+            # Plan 54 T2. The facet error OCCT measured, per patch.
+            'facet_error': facet_error_record(
+                model, stage.get('face_deviations_m'), polydata),
             'artifact': str(artifact), 'cad_artifact': str(cad_artifact),
             'cells': int(polydata.GetNumberOfCells()),
             'points': int(polydata.GetNumberOfPoints()),
@@ -1266,9 +1733,13 @@ class GeometryArtifactStore:
 
     def diagnose(self, geometry_id: str | None = None, *,
                  target_cell_size: float | None = None,
-                 engine: str | None = None, joined=()) -> list[dict]:
+                 engine: str | None = None, joined=(),
+                 sheets=()) -> list[dict]:
         # *joined*: the geometry pairs that are the two sides of one region
         # interface of the case; see `_flag_overlapping_bodies`.
+        # *sheets*: the patch uuids of the surfaces the case holds as an
+        # internal face, a baffle or a jump surface; see
+        # `_excuse_role_sheets`.
         selected = self.entries()
         if geometry_id:
             selected = [item for item in selected if item['geometry_id'] == geometry_id]
@@ -1365,7 +1836,8 @@ class GeometryArtifactStore:
         active_entries = self.entries()
         return _flag_overlapping_bodies(_excuse_cut_seams(
             _excuse_enclosed_seeds(
-                reports, active_entries, list(carried), engine),
+                _excuse_role_sheets(reports, sheets, engine),
+                active_entries, list(carried), engine),
             active_entries, engine), active_entries, list(carried), engine,
             joined)
 
@@ -1486,9 +1958,10 @@ class GeometryArtifactStore:
 
     def readiness_report(self, geometry_id: str | None = None, *,
                          target_cell_size: float | None = None,
-                         engine: str | None = None, joined=()) -> dict:
+                         engine: str | None = None, joined=(),
+                         sheets=()) -> dict:
         geometries = self.diagnose(geometry_id, target_cell_size=target_cell_size,
-                                   engine=engine, joined=joined)
+                                   engine=engine, joined=joined, sheets=sheets)
         return {
             'schema_version': 1,
             'geometry_fingerprint': self.geometry_fingerprint(),
@@ -1726,11 +2199,17 @@ class GeometryArtifactStore:
                 from .cad import read_cad
                 from .cad.tessellate import tessellate
 
+                from .cad.tessellate import resolve_params
+
                 shape, _model = read_cad(entry['cad_artifact'])
                 factor = self._unit_factor(read_back_unit(entry))
-                polydata = tessellate(
-                    _scaled_shape(shape, factor) if factor != 1.0 else shape,
-                    params)
+                shape = (_scaled_shape(shape, factor) if factor != 1.0
+                         else shape)
+                # Plan 54 T1: a deflection left to the size is resolved
+                # first, so the record holds the number used.
+                params = resolve_params(shape, params)
+                wanted_values = dataclasses.asdict(params)
+                polydata = tessellate(shape, params)
             else:
                 polydata = self._polydata(entry)
             origin = {
@@ -2649,7 +3128,13 @@ class GeometryArtifactStore:
         params = tessellation_params({**stored_tessellation(entry), **requested})
         healed_metres = (_scaled_shape(healed, unit_factor)
                          if unit_factor != 1.0 else healed)
+        # Plan 54 T1. A deflection left to the part's size is resolved
+        # before it is recorded, so the entry keeps the number used.
+        from .cad.tessellate import deviations_of, resolve_params
+        params = resolve_params(healed_metres, params)
         after_surface = tessellate(healed_metres, params)
+        # Plan 54 T2. The facet error OCCT measured, already in metres.
+        face_errors = deviations_of(after_surface)
         face_ids = after_surface.GetCellData().GetArray('cadFaceId')
         histogram = {}
         if face_ids is not None:
@@ -2690,7 +3175,9 @@ class GeometryArtifactStore:
                 **dataclasses.asdict(params),
                 'unit_factor': float(unit_factor),
                 'triangle_count': int(after_surface.GetNumberOfCells()),
-                'per_face_triangles': histogram},
+                'per_face_triangles': histogram,
+                'max_facet_error_m': (max(face_errors)
+                                      if face_errors else None)},
             '_base_shape': shape, '_shape': healed_metres,
             '_polydata': after_surface, '_params': params,
             '_unit_factor': float(unit_factor),
@@ -2753,6 +3240,8 @@ class GeometryArtifactStore:
         unit_factor = float(preview.get('_unit_factor', 1.0))
         repaired_unit = ('m' if unit_factor != 1.0
                          else read_back_unit(entry) or entry.get('unit'))
+        override_after, source_after = override_after_repair(
+            entry, plan, preview.get('_params'))
         updated = {
             **entry, 'revision': revision, 'kind': 'repaired',
             'unit': repaired_unit, 'reader_unit': repaired_unit,
@@ -2761,6 +3250,19 @@ class GeometryArtifactStore:
                 tessellation_params(preview.get('_params')
                                     or stored_tessellation(entry))),
             'tessellation_unit': 'm',
+            # Plan 54 T1/T2. A re-facet at a stated deflection is typed; the
+            # facet error is the healed solid's, whole (its faces are mapped
+            # to the patches by the patch map, not by face order). T4: a
+            # body with its own deflection says so (`override_after_repair`).
+            'tessellation_source': source_after,
+            'facet_error': {
+                'revision': int(revision),
+                'max_m': (report.get('retessellation') or {}).get(
+                    'max_facet_error_m'),
+                'by_patch': {}, 'triangles_by_patch': {},
+                'source': ('occt_measured' if (report.get('retessellation')
+                                               or {}).get('max_facet_error_m')
+                           is not None else 'unmeasured')},
             'artifact': str(surface_artifact), 'cad_artifact': str(cad_artifact),
             'fingerprint': fingerprint, 'cells': int(polydata.GetNumberOfCells()),
             'points': int(polydata.GetNumberOfPoints()),
@@ -2770,6 +3272,10 @@ class GeometryArtifactStore:
             'revisions': [*entry.get('revisions', self._legacy_revision(entry)),
                           revision_record],
         }
+        if override_after is not None:
+            updated['tessellation_override'] = override_after
+        else:
+            updated.pop('tessellation_override', None)
         entries[index] = updated
         self._save(entries)
         return updated

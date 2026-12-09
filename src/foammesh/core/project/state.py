@@ -50,6 +50,9 @@ class ProjectState:
         self.history = history or History()
         self.log = log or TransactionLog()
         self._proposals: dict[str, Proposal] = {}
+        #: DP-6676. ``follower(db)`` after a commit has landed in the db and
+        #: before it is recorded (:meth:`follow_commits`).
+        self._commit_followers: list = []
 
     # ----- reads / checkout ------------------------------------------------
     @property
@@ -70,12 +73,35 @@ class ProjectState:
                proposal_id: str | None = None) -> Transaction:
         snapshot = self._snapshot()
         self._db.commit(data)
+        for follower in tuple(self._commit_followers):
+            follower(self._db)
         self.history.record(snapshot, action)
         tx = self.log.append(Transaction(
             action=action, source=source, target=target, reason=reason,
             proposal_id=proposal_id, status=TxStatus.APPLIED))
         self.bus.publish(Event.TRANSACTION_APPLIED, transaction=tx)
         return tx
+
+    def follow_commits(self, follower):
+        """Call ``follower(db)`` inside every commit; returns how to stop.
+
+        DP-6676. A value that is counted from another (a refinement level a
+        FoamCAD model filled, counted from the base cell) is written with the
+        change that moved it: the follower runs once the commit is in the db
+        and before the step is recorded, and what it commits into the db is
+        part of the same step, so one Undo takes both back. It is the same
+        for every way a change arrives, because this is the one write path.
+        A follower must not raise.
+        """
+        self._commit_followers.append(follower)
+
+        def stop():
+            try:
+                self._commit_followers.remove(follower)
+            except ValueError:
+                pass
+
+        return stop
 
     def replace_document(self, content, *, action: str,
                          source: Source = Source.SYSTEM) -> Transaction:

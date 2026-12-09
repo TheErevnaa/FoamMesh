@@ -54,6 +54,14 @@ Plan 35 CR0 adds, in the same directory:
   (``support.crash_helper``) saw it end: the exit code, the last operation,
   the hang and the dumps. The next start's banner reads it.
 
+DP-6973. The record also lists the operations still *running*
+(``running_operations``: begun with :func:`begin_running`, gone again at
+:func:`end_running`), so the banner names an operation only when it had not
+finished. DP-6972. A Windows logoff, shutdown or restart ends the process
+without ``atexit``; ``support.session_end`` marks the record
+(:func:`session_ending`) and closes it as an orderly end
+(:func:`session_ended`), so the next start shows no crash banner.
+
 This module imports no Qt and no VTK at import time: the facade client, which
 imports no Qt, records its operations here.
 """
@@ -106,7 +114,20 @@ _state: dict = {
     'fault_file': None,
     'recent': collections.deque(maxlen=RECENT_OPERATIONS),
     'installed': False,
+    # DP-6973. The operations started and not yet finished, by token, so the
+    # record says what was *running* when the process died rather than only
+    # what was last started.
+    'running': {},
+    'next_token': 0,
+    # DP-6972. Set while Windows is ending the session (logoff, shutdown,
+    # restart): the text of why, else None.
+    'session_ending': None,
 }
+
+#: DP-6972. The record field saying Windows was ending the session.
+SESSION_ENDING_FIELD = 'session_ending'
+#: DP-6973. The record field listing the operations still running.
+RUNNING_FIELD = 'running_operations'
 
 
 def _now() -> str:
@@ -135,13 +156,20 @@ def _session_path(directory: Path, pid: int | None = None) -> Path:
 
 def _write_session() -> None:
     directory = _state['directory']
-    if directory is None:
+    # DP-6972. After a Windows session end the record is gone on purpose; a
+    # late write must not bring it back as a "crash".
+    if directory is None or _state.get('session_ended'):
         return
     record = {
         'pid': os.getpid(),
         'started_at': _state.get('started_at'),
         'recent_operations': list(_state['recent']),
+        # DP-6973. Always written, empty when nothing runs: a record with
+        # this field says for sure whether anything was running.
+        RUNNING_FIELD: list(_state['running'].values()),
     }
+    if _state['session_ending']:
+        record[SESSION_ENDING_FIELD] = _state['session_ending']
     try:
         path = _session_path(directory)
         temporary = path.with_suffix('.tmp')
@@ -167,6 +195,93 @@ def note_operation(operation: str) -> None:
 def recent_operations() -> list[str]:
     with _lock:
         return list(_state['recent'])
+
+
+def begin_running(operation: str) -> int:
+    """DP-6973. ``operation`` is running from now; the token ends it.
+
+    :func:`note_operation` says what was *started*; this says what is still
+    going, so a session that dies names only an operation that had not
+    finished. Pair every call with :func:`end_running` in a ``finally``.
+    """
+    with _lock:
+        _state['next_token'] += 1
+        token = _state['next_token']
+        _state['running'][token] = f'{_now()} {operation}'
+        _write_session()
+        return token
+
+
+def end_running(token: int | None) -> None:
+    """DP-6973. The operation :func:`begin_running` gave ``token`` is done."""
+    if token is None:
+        return
+    with _lock:
+        if _state['running'].pop(token, None) is not None:
+            _write_session()
+
+
+def running_operations() -> list[str]:
+    """DP-6973. The operations started and not yet finished, oldest first."""
+    with _lock:
+        return list(_state['running'].values())
+
+
+def session_ending(reason: str) -> bool:
+    """DP-6972. Windows asked whether the session may end (it may).
+
+    The record is marked, not removed: another program can still cancel the
+    logoff, and then :func:`session_end_cancelled` clears the mark. A record
+    left with the mark -- the process was ended before Windows confirmed --
+    is reported at the next start as a Windows session end, not a crash.
+    True the first time it is marked.
+    """
+    with _lock:
+        first = _state['session_ending'] is None
+        if _state['session_ending'] == reason:
+            return False
+        _state['session_ending'] = reason
+        _write_line(f'Windows session ending ({reason}); FoamMesh does not '
+                    'block it; last operation: '
+                    f'{(_state["recent"] or ["none"])[-1]}')
+        _write_session()
+        return first
+
+
+def session_end_cancelled() -> None:
+    """DP-6972. The logoff was cancelled after all; FoamMesh carries on."""
+    with _lock:
+        if _state['session_ending'] is None:
+            return
+        _state['session_ending'] = None
+        _write_line('Windows session end cancelled; FoamMesh carries on')
+        _write_session()
+
+
+def session_ended(reason: str) -> None:
+    """DP-6972. Windows is ending the session now: an orderly end.
+
+    Windows ends the process once this message returns, so ``atexit`` never
+    runs. This does what it would: the log says so and the record goes, so
+    the next start shows no crash banner. Idempotent: Windows sends the
+    message to every top-level window.
+    """
+    with _lock:
+        if _state.get('session_ended'):
+            return
+        _state['session_ended'] = True
+        running = list(_state['running'].values())
+        _write_line(
+            f'Windows session ended ({reason}); the session record is closed '
+            'as an orderly end; last operation: '
+            f'{(_state["recent"] or ["none"])[-1]}'
+            + (f'; still running: {" | ".join(running)}' if running else ''))
+        directory = _state['directory']
+        if directory is not None:
+            try:
+                _session_path(directory).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _process_alive(pid) -> bool:
@@ -201,12 +316,34 @@ def _report_dead_sessions(directory: Path) -> list[dict]:
             except OSError:
                 previous['ended_at'] = None
         operations = previous.get('recent_operations') or []
+        if previous.get(SESSION_ENDING_FIELD):
+            # DP-6972. Windows was ending the session (logoff, shutdown,
+            # restart) and ended the process before it could exit: an
+            # orderly end, not a crash. Logged, removed, no banner.
+            _write_line(
+                'the session pid={0} (started {1}) ended with the Windows '
+                'session ({2}); not a crash; last operations: {3}'.format(
+                    pid, previous.get('started_at'),
+                    previous[SESSION_ENDING_FIELD],
+                    ' | '.join(operations[-5:]) or 'none recorded'))
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        if RUNNING_FIELD in previous:
+            running = previous.get(RUNNING_FIELD) or []
+            running_text = ('; running: ' + ' | '.join(running) if running
+                            else '; no operation was running')
+        else:
+            running_text = ''
         _write_line(
             'the session pid={0} (started {1}) ended without a clean exit{2}; '
-            'last operations: {3}; see {4} for a native fault'.format(
+            'last operations: {3}{5}; see {4} for a native fault'.format(
                 pid, previous.get('started_at'),
                 f' ({previous["ended"]})' if previous.get('ended') else '',
-                ' | '.join(operations[-5:]) or 'none recorded', FAULT_LOG))
+                ' | '.join(operations[-5:]) or 'none recorded', FAULT_LOG,
+                running_text))
         dead.append(previous)
         try:
             path.unlink()
@@ -483,3 +620,6 @@ def uninstall() -> None:
             vtkOutputWindow.SetInstance(None)
         _state['directory'] = None
         _state['recent'].clear()
+        _state['running'].clear()
+        _state['session_ending'] = None
+        _state.pop('session_ended', None)

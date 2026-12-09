@@ -356,6 +356,10 @@ class SurfaceOpacityButton(QToolButton):
         self.setIcon(surfaceOpacityIcon())
 
 
+#: Plan 54 section 4.5 rule 3. The text of the row's overflow button.
+OVERFLOW_GLYPH = '\u00bb'
+
+
 class RenderingTool(QObject):
     #: Asked for by the toolbar; the window owns what these actually do.
     sectionRequested = Signal()
@@ -1045,7 +1049,9 @@ class RenderingTool(QObject):
         """
         self._overflowButton = QToolButton()
         self._overflowButton.setObjectName('viewportOverflow')
-        self._overflowButton.setText('\u22ef')
+        # Plan 54 section 4.5 rule 3 (DP-6761): one ``\u00bb`` at the row's
+        # right end holds whatever the clear area has no room for.
+        self._overflowButton.setText(OVERFLOW_GLYPH)
         self._overflowButton.setMinimumSize(BUTTON_SIZE)
         self._overflowButton.setMaximumSize(BUTTON_SIZE)
         self._overflowButton.setAutoRaise(True)
@@ -1207,6 +1213,11 @@ class RenderingTool(QObject):
             (self._sectionButton, (self._sectionButton,)),
             (ui.fit, (ui.fit,)),
         )
+        # DP-6761. When even that is too wide for the clear area (a wide
+        # sheet in a small window) the three that otherwise stay go too,
+        # each as a sub-menu of what it offers: nothing is ever cut off.
+        order += tuple((widget, (widget,)) for widget in (
+            self._viewMenuButton, self._meshLinesButton, self._modeCombo))
         owned = {id(w) for w in self._railOwned}
         return tuple(pair for pair in order if id(pair[0]) not in owned)
 
@@ -1258,25 +1269,59 @@ class RenderingTool(QObject):
         order = self._overflowOrder()
         self._reflowing = True
         try:
-            given = len([pair for pair in order if pair[0].isHidden()])
+            # DP-6833. What is given up is a run from the start of the order.
+            # A tool hidden out of turn (after one still shown: the order
+            # changes when the rail takes tools) is shown again here, and
+            # the passes below give up and take back in order.
+            leading = 0
+            while leading < len(order) and order[leading][0].isHidden():
+                leading += 1
+            for widget, _proxies in order[leading:]:
+                if widget.isHidden():
+                    widget.setVisible(True)
+            given = leading
+            # DP-6761. The row's own button takes room too: it is in the row
+            # before anything is given up, so what is kept fits beside it.
+            own = not self._overflowToRail
+            button = self._overflowButton
+            if own and given and button.isHidden():
+                button.setVisible(True)
             # Give up the next one while the row wants more than it has. The
             # target is the row's *preferred* width, not its minimum: every
             # button in the strip wants exactly the size it needs, so the two
             # that want more than their floor are the readouts, and stopping
             # at the minimum would be stopping at the point where the numbers
             # are still unreadable -- which is the defect.
-            while given < len(order):
+            #
+            # DP-6833. The next to go is the first one still shown and the
+            # next to come back the last one hidden, read from the widgets
+            # themselves, not from a count, so the run stays a run.
+            while True:
                 self._updateSeparators()
                 row.invalidate()
                 if row.sizeHint().width() <= available:
                     break
-                order[given][0].setVisible(False)
-                given += 1
+                if own and button.isHidden():
+                    button.setVisible(True)
+                    continue
+                shown = [pair for pair in order if not pair[0].isHidden()]
+                if not shown:
+                    break
+                shown[0][0].setVisible(False)
             # And take the last one back the moment there is room for it.
-            while given > 0:
-                widget = order[given - 1][0]
+            while True:
+                hidden = [pair for pair in order if pair[0].isHidden()]
+                if not hidden:
+                    break
+                widget = hidden[-1][0]
+                # With the last one back the button goes, and its room with it.
+                last = own and len(hidden) == 1 and not button.isHidden()
+                if last:
+                    button.setVisible(False)
                 row.invalidate()
                 if row.sizeHint().width() + self._demandOf(widget) > available:
+                    if last:
+                        button.setVisible(True)
                     break
                 widget.setVisible(True)
                 # DP-698. Showing it can bring back the rule before its
@@ -1285,12 +1330,14 @@ class RenderingTool(QObject):
                 row.invalidate()
                 if row.sizeHint().width() > available:
                     widget.setVisible(False)
+                    if last:
+                        button.setVisible(True)
                     break
-                given -= 1
             self._updateSeparators()
             self._hiddenTools = [pair for pair in order if pair[0].isHidden()]
-            self._overflowButton.setVisible(
-                bool(self._hiddenTools) and not self._overflowToRail)
+            wanted = bool(self._hiddenTools) and own
+            if button.isHidden() == wanted:
+                button.setVisible(wanted)
             self._reflowSignature = self._currentSignature()
         finally:
             self._reflowing = False
@@ -1352,8 +1399,30 @@ class RenderingTool(QObject):
                         item.triggered.connect(
                             lambda _checked=False, e=entry: e.trigger())
                     continue
-                action = menu.addAction(
-                    proxy.accessibleName() or proxy.toolTip())
+                name = proxy.accessibleName() or proxy.toolTip()
+                if isinstance(proxy, QComboBox):
+                    # DP-6761: the box's own entries; choosing one sets the
+                    # box, so its own handler runs.
+                    sub = menu.addMenu(name)
+                    sub.setToolTipsVisible(True)
+                    sub.setEnabled(proxy.isEnabled())
+                    for index in range(proxy.count()):
+                        entry = sub.addAction(proxy.itemText(index))
+                        entry.setCheckable(True)
+                        entry.setChecked(index == proxy.currentIndex())
+                        entry.triggered.connect(
+                            lambda _checked=False, box=proxy, i=index:
+                            box.setCurrentIndex(i))
+                    continue
+                own_menu = (proxy.menu() if proxy in (
+                    self._viewMenuButton, self._meshLinesButton) else None)
+                if own_menu is not None:
+                    # The button's own menu, the same actions (DP-6761).
+                    own_menu.setTitle(name)
+                    entry = menu.addMenu(own_menu)
+                    entry.setEnabled(proxy.isEnabled())
+                    continue
+                action = menu.addAction(name)
                 action.setToolTip(proxy.toolTip())
                 action.setEnabled(proxy.isEnabled())
                 if proxy.isCheckable():
@@ -1515,12 +1584,11 @@ class RenderingTool(QObject):
         self.reflowToolbar()
 
     def sendOverflowToRail(self, rail):
-        """The row's hidden tools are listed in the rail's menu, before its
-        own ``...``; the row's own overflow button stays out of sight."""
-        self._overflowToRail = True
-        self._overflowButton.setVisible(False)
-        rail.setExtraOverflow(self.fillOverflowMenu, self.hiddenToolCount)
-        self.overflowChanged.connect(rail.reflow)
+        """Retired by Plan 54 section 4.5 rule 3 (DP-6761): the row's hidden
+        tools stay behind the row's own ``\u00bb`` button, at its right end,
+        and the rail's ``...`` lists the rail's own tools only. Kept so the
+        window's call still answers; it only lays the row out again."""
+        self._overflowToRail = False
         self.reflowToolbar()
 
     def _rethemeToolbarIcons(self):

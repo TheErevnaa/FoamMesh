@@ -100,7 +100,9 @@ SNAPPY_WORKFLOW = WorkflowDescriptor(
     description='OpenFOAM-native hex-dominant staged meshing workflow.',
     tasks=(
         WorkflowTask(
-            'snappy.domain_regions', 'Domain & regions', 10,
+            # Plan 54 W5 (R0 decision 10): the plan's step name, `Regions`;
+            # the task id is unchanged, and the digest drops the title.
+            'snappy.domain_regions', 'Regions', 10,
             description='Define fluid seeds, CFD patches, and region intent.'),
         # GF0. Evidence readiness, not an engineering decision -- so it is the
         # one geometry task that does NOT accept an override (§8.6): waiving
@@ -410,6 +412,13 @@ class SnappyMeshingEngine:
     regions_are_solids = False
     publishes_native_mesh_file = False
     in_process_stages = ()
+    #: Plan 54 T2/T3. snappy meshes the facets a CAD import is tessellated
+    #: into, so how fine they are is its question (Gmsh reads the CAD).
+    meshes_cad_facets = True
+    #: Plan 54 W4. A box, cylinder or sphere drawn in the case is a solid
+    #: snappy can zone (a searchable shape). Read with
+    #: ``getattr(engine, 'zones_drawn_shapes', False)``.
+    zones_drawn_shapes = True
 
     @property
     def descriptor(self) -> EngineDescriptor:
@@ -766,6 +775,29 @@ class SnappyMeshingEngine:
         guess, because a ratio against a guessed size is a number that looks
         like evidence.
         """
+        base, base_reason = self.base_cell_size(
+            db, bounds=bounds, hex_bounds=hex_bounds)
+        if base is None:
+            return None, 'unavailable', base_reason
+        level = 0
+        try:
+            for key in dict(db.getElements('castellation/refinementSurfaces')):
+                found = _db_value(db)(f'castellation/refinementSurfaces/{key}/'
+                                      'surfaceRefinement/maximumLevel', 0)
+                level = max(level, int(found or 0))
+        except Exception:                                   # noqa: BLE001
+            level = 0
+        return (base / float(2 ** level), 'derived',
+                f'{base_reason}, refined {count_text(level, "level")}')
+
+    def base_cell_size(self, db, *, bounds=None, hex_bounds=None):
+        """The base-grid cell a refinement level is counted down from.
+
+        ``(size, reason)``, or ``(None, why)`` when it cannot be
+        established. Split out of :meth:`requested_cell_size` (Plan 54 T2),
+        which divides it by the deepest surface level; the tessellation
+        readout divides it by each surface's own.
+        """
         value = _db_value(db)
         mode = str(value('baseGrid/sizingMode', 'counts') or 'counts')
         if mode == 'target_size':
@@ -781,7 +813,7 @@ class SnappyMeshingEngine:
                             extent, diagonal_divisor(value('mesh/sizePreset')))
                         if extent is not None else None)
                 if base is None:
-                    return (None, 'unavailable',
+                    return (None,
                             'baseGrid/targetCellSize is Auto and there is no '
                             'mesh extent to derive it from')
                 base_reason = f'base-grid target cell size {base:.4g} (Auto)'
@@ -789,7 +821,7 @@ class SnappyMeshingEngine:
                 try:
                     base = float(stored)
                 except (TypeError, ValueError):
-                    return (None, 'unavailable',
+                    return (None,
                             'baseGrid/targetCellSize is not set')
                 base_reason = f'base-grid target cell size {base:.4g}'
         else:
@@ -797,10 +829,10 @@ class SnappyMeshingEngine:
                 counts = tuple(int(value(f'baseGrid/numCells{axis}'))
                                for axis in 'XYZ')
             except (TypeError, ValueError):
-                return None, 'unavailable', 'baseGrid cell counts are not set'
+                return None, 'baseGrid cell counts are not set'
             extent = hex_bounds or bounds
             if extent is None or min(counts) < 1:
-                return (None, 'unavailable',
+                return (None,
                         'no bounding hex and no mesh extent to derive the '
                         'base-grid cell from')
             spans = (extent[1] - extent[0], extent[3] - extent[2],
@@ -810,16 +842,48 @@ class SnappyMeshingEngine:
             base_reason = ('base-grid cell '
                            + ' × '.join(aligned(cells))
                            + f' from counts {counts[0]}×{counts[1]}×{counts[2]}')
-        level = 0
+        return base, base_reason
+
+    def surface_refinement_levels(self, db) -> dict:
+        """Each surface row's deepest snappy surface level (Plan 54 T2).
+
+        ``{'by_patch': {patch uuid: level}, 'by_geometry': {geometry id:
+        level}}``: a configuration surface row names the patch it was made
+        for (``patchUuid``) and the artifact it came from (``geometryId``),
+        and its ``castellationGroup`` keys the ``refinementSurfaces`` entry
+        whose ``maximumLevel`` it is refined to. ``by_geometry`` holds the
+        deepest level over an artifact's rows, for a patch no row names. A
+        row with no group is not refined: level 0.
+        """
+        from foammesh.db.surface_intent import _is_surface, _text
+
+        value = _db_value(db)
+        by_patch: dict[str, int] = {}
+        by_geometry: dict[str, int] = {}
         try:
-            for key in dict(db.getElements('castellation/refinementSurfaces')):
-                found = value(f'castellation/refinementSurfaces/{key}/'
-                              'surfaceRefinement/maximumLevel', 0)
-                level = max(level, int(found or 0))
+            rows = (db.data() or {}).get('geometry') or {}
         except Exception:                                   # noqa: BLE001
+            rows = {}
+        for row in rows.values():
+            if not _is_surface(row):
+                continue
+            group = _text(row.get('castellationGroup'))
             level = 0
-        return (base / float(2 ** level), 'derived',
-                f'{base_reason}, refined {count_text(level, "level")}')
+            if group:
+                try:
+                    level = int(value(
+                        f'castellation/refinementSurfaces/{group}/'
+                        'surfaceRefinement/maximumLevel', 0) or 0)
+                except (TypeError, ValueError):
+                    level = 0
+            uuid = _text(row.get('patchUuid'))
+            if uuid:
+                by_patch[uuid] = max(level, by_patch.get(uuid, 0))
+            geometry_id = _text(row.get('geometryId'))
+            if geometry_id:
+                by_geometry[geometry_id] = max(
+                    level, by_geometry.get(geometry_id, 0))
+        return {'by_patch': by_patch, 'by_geometry': by_geometry}
 
     def reset_stage(self, case_path, stage: str) -> dict:
         """Forget a recorded stage run and put the mesh back to its input.

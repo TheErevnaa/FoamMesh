@@ -119,9 +119,12 @@ QTableView QHeaderView::section {
 QLineEdit, QComboBox {
     min-height: 20px;
 }
-/* The windows11 style adds 2 px of its own to a spin box. */
+/* The windows11 style adds 2 px of its own to a spin box. DP-6661: on Qt
+ * 6.11 a spin box's own hint is 30 px (26 compact) whatever its minimum, so
+ * its content is held at the line edit's 20 px from above too. */
 QSpinBox, QDoubleSpinBox, QAbstractSpinBox, QDateEdit, QTimeEdit {
     min-height: 18px;
+    max-height: 20px;
 }
 /* An editor set into a table cell sits inside the row less its grid line, so
  * it is two pixels shorter than the free-standing one in both densities. */

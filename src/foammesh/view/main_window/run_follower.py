@@ -76,7 +76,7 @@ def run_title(operation: str, parameters) -> str:
         return f'Running {stage}' if stage else 'Running a meshing stage'
     if operation == 'mesh.gmsh.run':
         return 'Running Gmsh'
-    return 'Running the meshing pipeline'
+    return 'Running the mesher'
 
 
 def _cancelled(payload: dict) -> bool:

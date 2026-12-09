@@ -117,6 +117,14 @@ def _transform(relation) -> dict:
 def _relation_entries(document, names, tokens=None) -> list[dict]:
     """The relations naming a patch in *tokens* (every relation if None)."""
     relations = []
+    # DP-6678. The interfaces of a cell-zone body inside a region (a
+    # rotating or a porous body), by relation key.
+    from foammesh.core.geometry.zone_bodies import zone_interfaces
+    try:
+        zones = {item.relation_key: item
+                 for item in zone_interfaces(document)}
+    except Exception:  # noqa: BLE001 - read as plain interfaces
+        zones = {}
     for key, relation in sorted(
             (document.get('surfaceRelations') or {}).items(),
             key=lambda item: str(item[0])):
@@ -145,8 +153,19 @@ def _relation_entries(document, names, tokens=None) -> list[dict]:
             'stateReason': _text(relation.get('stateReason')),
             'legacySource': _text(relation.get('legacySource')),
         }
+        zone = zones.get(str(key))
+        if zone is not None:
+            # Named only on such an interface, so every other job reads
+            # (and digests) as it always did.
+            entry['zoneInterface'] = {
+                'cellZone': zone.zone_name, 'side': zone.zone_side,
+                'form': zone.form, 'purpose': zone.purpose}
         if kind == si.PERIODIC:
             entry.update(_transform(relation))
+            # DP-6678. Named only when the pair is not Gmsh's own form, so a
+            # job with conformal pairs reads (and digests) as it always did.
+            if si.relation_form(relation, 'gmsh') == si.FORM_NON_CONFORMAL:
+                entry['form'] = si.FORM_NON_CONFORMAL
         relations.append(entry)
     return relations
 
@@ -162,6 +181,25 @@ def project_relations(db) -> dict:
         return {}
     relations = _relation_entries(document, {})
     return {'relations': relations} if relations else {}
+
+
+#: DP-6710. What the two sides of a jump surface add to its name: the
+#: OpenFOAM export's pair (``jump_surfaces.SIDE_SUFFIXES``), and the SU2
+#: markers the Gmsh runner cracks the sheet into.
+JUMP_SIDE_SUFFIXES = ('_0', '_1')
+
+
+def jump_sides(name: str) -> tuple[str, str]:
+    """The two sides a jump surface published as *name* is written as."""
+    return tuple(f'{name}{suffix}' for suffix in JUMP_SIDE_SUFFIXES)
+
+
+def target_of(document) -> str:
+    """``openfoam``, ``su2`` or ``''``: the target the project is meshed for
+    (``mesh/targetSolver``)."""
+    mesh = (document or {}).get('mesh')
+    value = mesh.get('targetSolver') if isinstance(mesh, dict) else None
+    return _text(value).split('.')[-1].lower()
 
 
 def lowered_surface_intent(db, prepared_geometry) -> dict:
@@ -182,12 +220,28 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
         return {}
     intent = si.prepared_surface_intent(document, _entries(groups))
     by_token = {_text(group.get('patch_uuid')): group for group in groups}
+    su2 = target_of(document) == 'su2'
     surfaces = []
     for token, group in by_token.items():
         found = intent.get(token)
         if not found:
             continue
         role = _text(found.get('role'))
+        jump = None
+        if role == si.JUMP:
+            # DP-6678 (R19). A jump surface is meshed exactly as an internal
+            # face: an embedded surface, published as a face zone. Its kind
+            # and form are the export's, read from the project then, so the
+            # job is the one an internal face makes.
+            role = si.INTERNAL
+            if su2 and _text(found.get('form')) != si.FORM_NON_CONFORMAL:
+                # DP-6710. SU2 takes the two sides as two markers on
+                # duplicated nodes: the runner cracks the sheet after the
+                # volume mesh (Plugin(Crack)) and names the sides as the
+                # OpenFOAM export names its pair. Only an SU2 job says so;
+                # every other job is the one an internal face makes.
+                jump = {'kind': _text(found.get('jump_kind')),
+                        'sides': list(jump_sides(_solver_name(group)))}
         state = _text(found.get('state')) or si.VALID
         mesh_type = _text(found.get('mesh_patch_type'))
         category = _text(group.get('category')) or 'wall'
@@ -200,7 +254,7 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
                       or mesh_type == si.legacy_patch_type(category)))
         if plain:
             continue
-        surfaces.append({
+        entry = {
             'scope': token,
             'name': _solver_name(group),
             'role': role or si.EXTERNAL,
@@ -210,7 +264,10 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
             'state': state,
             'issue': _text(found.get('issue')),
             'origin': _text(found.get('origin')),
-        })
+        }
+        if jump is not None:
+            entry['jump'] = jump
+        surfaces.append(entry)
     names = {token: _solver_name(group) for token, group in by_token.items()}
     relations = _relation_entries(document, names, set(by_token))
     if not surfaces and not relations:
@@ -300,6 +357,12 @@ def relation_interface_pairs(block, legacy_rows: Iterable[Mapping]) -> list:
     A legacy row the relation was migrated from is left out, so one coupling
     is one pair. A relation that is shared (one surface between two regions)
     needs no pair: the surface already lies between the two volumes.
+
+    DP-6678. The interface of a cell-zone body inside a region (a rotating
+    or a porous body) is fused in both forms: the zone and the region around
+    it are one conformal mesh with the faces between them internal, and the
+    export splits those faces into the sliding pair when the form is
+    non-conformal (``core.import_export.zone_split``).
     """
     legacy_rows = [dict(row) for row in legacy_rows or ()]
     rows_by_side = {}
@@ -323,7 +386,8 @@ def relation_interface_pairs(block, legacy_rows: Iterable[Mapping]) -> list:
             extra.append({
                 'pairId': relation['relationId'],
                 'name': relation['name'],
-                'coupling': coupling,
+                'coupling': ('conformal' if relation.get('zoneInterface')
+                             else coupling),
                 'transform': 'coincident',
                 'masterScope': relation['ownerScope'],
                 'slaveScope': relation['neighbourScope'],
@@ -360,6 +424,11 @@ def periodic_relation_rows(db, prepared=None) -> tuple[list, list]:
     a copy: the project is not written). A ``valid`` relation with a
     translation or rotation is lowered; every other one is refused, by name,
     with its reason -- never dropped.
+
+    DP-6678. A pair whose form is non-conformal is checked the same way and
+    then not lowered: its two sides are meshed with no periodic constraint
+    and published as plain patches, and the export couples them
+    (:func:`non_conformal_periodic_pairs`).
     """
     document = _document(db)
     if not document:
@@ -384,8 +453,57 @@ def periodic_relation_rows(db, prepared=None) -> tuple[list, list]:
                 'translation or rotation to map one side onto the other. '
                 'Give the pair its transform.')
             continue
+        if (si.pair_form(row.get('statedForm'), 'gmsh')
+                == si.FORM_NON_CONFORMAL):
+            # DP-6678. No periodic constraint: the two sides are meshed
+            # apart and coupled at export (non_conformal_periodic_pairs).
+            continue
         lowered.append(row)
     return lowered, refused
+
+
+def non_conformal_periodic_pairs(block) -> list[dict]:
+    """DP-6678. The job's periodic pairs that are meshed non-conformal.
+
+    Read from the job's ``surfaceIntent`` block: each valid periodic relation
+    marked ``form: nonConformal``, as ``{'name', 'relationId', 'ownerPatch',
+    'neighbourPatch'}`` plus its transform in the export's words
+    (``transform``, and ``separation`` or ``rotationAxis``,
+    ``rotationCentre``, ``rotationAngle`` in degrees). The publisher types
+    the two sides ``patch`` and records the coupling the export makes.
+    """
+    pairs = []
+    for relation in (block or {}).get('relations') or ():
+        if (not isinstance(relation, dict)
+                or relation.get('kind') != si.PERIODIC
+                or relation.get('form') != si.FORM_NON_CONFORMAL
+                or relation.get('state', si.VALID) != si.VALID):
+            continue
+        owner = _text(relation.get('ownerName'))
+        neighbour = _text(relation.get('neighbourName'))
+        if not owner or not neighbour:
+            continue
+        pair = {'name': _text(relation.get('name')),
+                'relationId': _text(relation.get('relationId')),
+                'ownerPatch': owner, 'neighbourPatch': neighbour}
+        transform = _text(relation.get('transform'))
+        if transform == 'translational':
+            pair.update(transform='translational', separation=[
+                _float(value) for value in relation.get('translation')
+                or (0.0, 0.0, 0.0)])
+        elif transform == 'rotational':
+            pair.update(
+                transform='rotational',
+                rotationAxis=[_float(value) for value in
+                              relation.get('rotationAxis') or (0.0, 0.0, 1.0)],
+                rotationCentre=[_float(value) for value in
+                                relation.get('rotationCentre')
+                                or (0.0, 0.0, 0.0)],
+                rotationAngle=_float(relation.get('rotationAngleDegrees')))
+        else:
+            pair['transform'] = transform
+        pairs.append(pair)
+    return pairs
 
 
 def affine_periodic_refusal(section, *, publishes_poly_mesh: bool,
@@ -458,9 +576,36 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
                   'the surface another type.')
     target = _text(target_solver).lower()
     if target == 'su2':
+        # DP-6678. SU2's periodic markers are joined node to node.
+        apart = non_conformal_periodic_pairs(block)
+        if apart:
+            reasons.append(
+                'the periodic pair' + ('s ' if len(apart) > 1 else ' ')
+                + ', '.join(repr(pair['name']) for pair in apart)
+                + (' are' if len(apart) > 1 else ' is')
+                + ' set non-conformal, and SU2 joins a periodic pair node to '
+                  'node (MARKER_PERIODIC), so the two sides must match. Set '
+                  'the form to conformal, or export OpenFOAM.')
         coupled = [relation for relation in block.get('relations') or ()
                    if relation.get('kind') in si.INTERFACE_ROLES
                    and relation.get('state') == si.VALID]
+        # DP-6678. A cell zone inside the region (a rotating or a porous
+        # body) is said as what it is.
+        zoned = [relation for relation in coupled
+                 if relation.get('zoneInterface')]
+        coupled = [relation for relation in coupled
+                   if not relation.get('zoneInterface')]
+        if zoned:
+            from foammesh.core.geometry.zone_bodies import (
+                ROTATING, su2_refusal)
+            reason, remedy = su2_refusal(
+                list(dict.fromkeys(
+                    _text(relation['zoneInterface'].get('cellZone'))
+                    or relation['name'] for relation in zoned)),
+                rotating=any(
+                    _text(relation['zoneInterface'].get('purpose'))
+                    == ROTATING for relation in zoned))
+            reasons.append(f'{reason}. {remedy}')
         if coupled:
             reasons.append(
                 'SU2 is written by Gmsh as one zone, so the region '
@@ -472,9 +617,12 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
                   'external boundaries.')
         # MEASURED (SR5 live probe): Gmsh writes an embedded sheet's group to
         # the .su2 file as a marker, a boundary marker inside the domain.
+        # DP-6710. A jump surface the runner cracks into two markers is no
+        # internal face of the SU2 file.
         internal = [surface.get('name') or surface.get('scope')
                     for surface in block.get('surfaces') or ()
                     if surface.get('role') == si.INTERNAL
+                    and not isinstance(surface.get('jump'), dict)
                     and surface.get('state', si.VALID) == si.VALID]
         if internal:
             reasons.append(
@@ -487,7 +635,8 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
                   'an external boundary.')
     tessellated = [str(item) for item in geometry or ()
                    if str(item).lower().endswith(_TESSELLATED)]
-    if tessellated and _valid_pair_relations(block, si.NON_CONFORMAL):
+    if tessellated and [relation for relation in _valid_pair_relations(
+            block, si.NON_CONFORMAL) if not relation.get('zoneInterface')]:
         reasons.append(
             'a non-conformal region interface is met on the Gmsh route by '
             'meshing its two solids apart, and a surface-mesh import has no '
@@ -524,6 +673,7 @@ def unresolved_warnings(block) -> list[str]:
 __all__ = ('SURFACE_INTENT_VERSION', 'lowered_surface_intent',
            'project_relations',
            'relation_interface_pairs', 'periodic_relation_rows',
+           'non_conformal_periodic_pairs',
            'affine_periodic_refusal',
            'surface_intent_refusal', 'unresolved_warnings',
            'window_surface_names')

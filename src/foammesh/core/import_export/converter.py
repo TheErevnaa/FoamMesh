@@ -102,6 +102,10 @@ class ConverterImportResult:
         }
 
 
+#: The Load mesh row that runs ``mesh.import.foammesh`` (Plan 54 AA3).
+FOAMMESH_HANDOFF_ENTRY = 'foammesh'
+
+
 @dataclass(frozen=True)
 class MeshImportEntry:
     """Chooser row: every format stays visible with a truthful reason (§13.4)."""
@@ -152,11 +156,20 @@ class ConverterImportService:
 
     def import_entries(self) -> tuple[MeshImportEntry, ...]:
         """Native import plus every converter, disabled with a reason when absent."""
-        from foammesh.core.format_registry import format_spec
+        from foammesh.core.format_registry import (
+            FOAMMESH_IMPORT_FORMAT_ID, format_spec)
         native = format_spec('mesh.native.import')
+        handoff = format_spec(FOAMMESH_IMPORT_FORMAT_ID)   # DP-6667
         entries = [MeshImportEntry(
             'native', native.display_name, True, maturity=native.maturity.value,
-            provider=native.provider)]
+            provider=native.provider),
+            # Plan 54 AA3. A FoamMesh hand-off (Export → FoamMesh file)
+            # brought back as the case's mesh, beside the native import:
+            # mesh.import.foammesh.
+            MeshImportEntry(
+                FOAMMESH_HANDOFF_ENTRY, handoff.display_name, True,
+                file_filter='FoamMesh hand-off (*.foammesh)',
+                maturity=handoff.maturity.value, provider=handoff.provider)]
         for fmt in ConverterFormat:
             available = bool(self._utilities.get(fmt.utility_name))
             spec = fmt.spec

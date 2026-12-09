@@ -600,7 +600,18 @@ _SCIENTIFIC_PARTIAL = re.compile(r'[-+]?\d*\.?\d*([eE][-+]?\d*)?')
 
 def _is_scientific(descriptor) -> bool:
     """DP-602: a number shown and typed in exponent form."""
-    if getattr(descriptor, 'id', None) in _SCIENTIFIC_FIELDS:
+    field_id = getattr(descriptor, 'id', None) or ''
+    if field_id in _SCIENTIFIC_FIELDS:
+        return True
+    # DP-6650. A mesh quality limit left open on one side reached the
+    # +/-1e12 bound in plain digits: `-1000000000000` needs 168 px in the
+    # house font and the compact box stops at 150 (DP-2873), so the relaxed
+    # limits, which default to that bound, were cut mid-number. The limits
+    # are the thresholds snappy writes in exponent form anyway (-1e30 is its
+    # "no limit"), so one left open takes the exponent box like minVol does.
+    if field_id.startswith('quality.thresholds.') and (
+            getattr(descriptor, 'minimum', None) is None
+            or getattr(descriptor, 'maximum', None) is None):
         return True
     try:
         default = abs(float(getattr(descriptor, 'default', None)))
@@ -623,7 +634,15 @@ class ScientificDoubleSpinBox(CompactDoubleSpinBox):
         self.setDecimals(_SCIENTIFIC_DECIMALS)
 
     def textFromValue(self, value: float) -> str:
-        return f'{value:.9g}'.replace('e+', 'e')
+        text = f'{value:.9g}'
+        # DP-6650. The shortest spelling that reads back as the same double,
+        # when it is shorter: an excluded floor of 0 is the smallest double
+        # the box holds, which nine figures spell 9.88131292e-324 and the
+        # shortest form spells 1e-323. Either one reads back as that value.
+        shortest = repr(float(value))
+        if len(shortest) < len(text):
+            text = shortest
+        return text.replace('e+', 'e')
 
     def valueFromText(self, text: str) -> float:
         try:
@@ -891,18 +910,21 @@ class FieldEditor(QWidget):
 
     # -- the size field's badge (Plan 41 GN25c) ------------------------------ #
 
-    def setFieldBadge(self, text: str) -> None:
+    def setFieldBadge(self, text: str, tip: str = '') -> None:
         """Say the size field proposed this control ('' takes the badge off).
 
         Plan 47 SZ11 (user, 2026-10-21): the number in the field is the whole
         statement; beside it is only a ``*`` whose tooltip says who proposed
         it. *text* (the rule, "field: 20 mm") is kept for ``fieldBadge``.
+        DP-6676: *tip* is the tooltip of a value something else filled (a
+        FoamCAD model); without it the tooltip is the sizing one.
         """
         text = str(text or '').strip()
+        tip = (str(tip or '').strip() or PROPOSED_TIP) if text else ''
         self._badge_detail = text
         self.badge_label.setText(PROPOSED_MARK if text else '')
-        self.badge_label.setToolTip(PROPOSED_TIP if text else '')
-        self.badge_label.setAccessibleName(PROPOSED_TIP if text else '')
+        self.badge_label.setToolTip(tip)
+        self.badge_label.setAccessibleName(tip)
         self.badge_label.setVisible(bool(text) and self._applies
                                     and not self._tier_hidden)
 
@@ -1275,6 +1297,18 @@ def _sentinel_editor(descriptor, parent) -> QWidget:
     return widget
 
 
+#: DP-6678. Enum fields whose "no value" is a choice of its own, and the
+#: words it is offered in. A combo always holds an option, so a Gmsh solid
+#: that is no region of its own (a rotating or a porous body: a cell zone
+#: inside the region around it) was shown as Fluid, and saving its row for
+#: any other reason typed it -- which made the body a region.
+UNSET_ENUM_WORDS = {
+    'gmsh.volume_controls.controls/{id}/volume_type':
+        'Not a region (cell zone only)',
+}
+_UNSET_ENUM_INDEX = 'foammeshUnsetEnumIndex'
+
+
 def _build_editor(descriptor, parent, *, choices=None) -> QWidget:
     if choices is not None:
         widget = QComboBox(parent)
@@ -1292,6 +1326,11 @@ def _build_editor(descriptor, parent, *, choices=None) -> QWidget:
         widget = QComboBox(parent)
         for option in descriptor.enum or ():
             widget.addItem(_humanise(option), option)
+        unset = UNSET_ENUM_WORDS.get(getattr(descriptor, 'id', None))
+        if unset:
+            # Last, so a new row still starts on the first value.
+            widget.addItem(unset, None)
+            widget.setProperty(_UNSET_ENUM_INDEX, widget.count() - 1)
         return widget
     if value_type == 'boolean':
         return QCheckBox(parent)
@@ -1366,6 +1405,10 @@ def _read(widget, descriptor):
 
 def _write(widget, descriptor, value) -> None:
     if isinstance(widget, QComboBox):
+        unset = widget.property(_UNSET_ENUM_INDEX)
+        if value in (None, '') and unset is not None:
+            widget.setCurrentIndex(int(unset))
+            return
         index = widget.findData(value)
         if index < 0:
             index = widget.findText(str(value))

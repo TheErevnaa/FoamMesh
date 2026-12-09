@@ -54,6 +54,15 @@ class MeshSizePage(FieldGroupPage):
         self._presetBox.addItem(self.tr('None'), '')
         for key, title in preset_titles().items():
             self._presetBox.addItem(title, key)
+        # Plan 54 R1 (R0 decision 2). The choice is the stored field
+        # `mesh.physics_preset` (`mesh/physicsPreset`): the box opens on the
+        # case's value and writes it when it is changed. Apply preset still
+        # does the filling.
+        stored = self._storedPhysicsPreset()
+        index = self._presetBox.findData('' if stored == 'none' else stored)
+        if index >= 0:
+            self._presetBox.setCurrentIndex(index)
+        self._presetBox.currentIndexChanged.connect(self._storePhysicsPreset)
         self._presetApply = QPushButton(self.tr('Apply preset'), row)
         self._presetApply.setObjectName('physicsPresetApply')
         self._presetApply.setToolTip(self.tr(
@@ -81,6 +90,23 @@ class MeshSizePage(FieldGroupPage):
         # one; it elides in the sheet column, the full name in its tooltip.
         from foammesh.view.theming.sheet_form import elide_combos
         elide_combos(self._form)
+
+    PRESET_FIELD = 'mesh.physics_preset'
+
+    def _storedPhysicsPreset(self) -> str:
+        try:
+            value = self._client.field_values(
+                (self.PRESET_FIELD,)).get(self.PRESET_FIELD)
+        except Exception:                                   # noqa: BLE001
+            return 'none'
+        return str(getattr(value, 'value', value) or 'none')
+
+    def _storePhysicsPreset(self, *_):
+        key = self._presetBox.currentData() or 'none'
+        if key == self._storedPhysicsPreset():
+            return None
+        return submit(self._client, 'configuration.patch',
+                      {'patch': {self.PRESET_FIELD: key}})
 
     def presetPlan(self, key: str):
         """What ``key`` would write now: untouched fields only."""

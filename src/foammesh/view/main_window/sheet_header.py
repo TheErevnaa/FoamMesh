@@ -6,9 +6,13 @@ Every step used to head its page with a heading of its own: the engine
 branch's ``engineBranchHeading`` (a task name), the Preparation page's
 ``preparationTitle`` and, in the dock, an Qt-ADS title bar. The sheet now has
 one header for all of them (``final-layout.html`` ``.page-h``): a 10 px chip,
-``N. Title`` in 16 px 600, ``Mesh setup . k of 5`` on the five setup steps, a
-spacer, and the sheet's own controls -- pin, side swap, minimise and the
-``...`` menu of the step on screen.
+``N. Title`` in 16 px 600, a spacer, and the sheet's own controls -- pin,
+side swap, minimise and the ``...`` menu of the step on screen.
+
+Plan 54 W5 (rule 1). The line under the title is the step's one question
+(``sheetStepQuestion``, ``step_questions.py``). The ``Mesh setup · k of 5``
+subtitle is gone with the Mesh setup step (Q7): no step is numbered 4 to 8
+"of Mesh setup" any more, so it named a step that no longer exists.
 
 The header owns no behaviour. Its three buttons only *ask*: the sheet carries
 them out with the same methods the grip's context menu calls, so there is one
@@ -28,13 +32,10 @@ from PySide6.QtCore import QByteArray, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QWidget)
+    QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout,
+    QWidget)
 from foammesh.view.theming.metrics import FORM_MARGIN, GAP, MARGIN_TIGHT
 
-#: The five steps of "Mesh setup" are the outline's steps 4 to 8.
-SETUP_FIRST = 4
-SETUP_LAST = 8
-SETUP_COUNT = SETUP_LAST - SETUP_FIRST + 1
 #: Plan 45 (user, 2026-10-17): a little smaller than the 16 px tool glyphs.
 PIN_SIZE = 14
 
@@ -52,14 +53,14 @@ def split_step(name: str) -> tuple[int | None, str]:
 
 
 def header_text(name: str) -> tuple[str, str]:
-    """The title and the subtitle of the header for the step called ``name``."""
+    """The title and the subtitle of the header for the step called ``name``.
+
+    Plan 54 W5: no step has a subtitle now (the ``Mesh setup · k of 5`` one
+    named the retired step); what the step asks is the question line."""
     number, title = split_step(name)
     if number is None:
         return title, ''
-    text = f'{number}. {title}' if title else f'{number}.'
-    if SETUP_FIRST <= number <= SETUP_LAST:
-        return text, f'Mesh setup · {number - SETUP_FIRST + 1} of {SETUP_COUNT}'
-    return text, ''
+    return (f'{number}. {title}' if title else f'{number}.'), ''
 
 
 def _tokens():
@@ -274,9 +275,14 @@ class SheetHeader(QWidget):
         self.setAccessibleName(self.tr('Settings sheet header'))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(FORM_MARGIN, FORM_MARGIN, FORM_MARGIN, MARGIN_TIGHT)
+        # Plan 54 W5. The title row, then the step's question under it.
+        column = QVBoxLayout(self)
+        column.setContentsMargins(FORM_MARGIN, FORM_MARGIN, FORM_MARGIN, MARGIN_TIGHT)
+        column.setSpacing(0)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(GAP)
+        column.addLayout(row)
 
         self._chip = QFrame(self)
         self._chip.setObjectName('sheetChip')
@@ -312,6 +318,17 @@ class SheetHeader(QWidget):
         for button in (self._pin, self._side, self._minimise):
             row.addWidget(button, 0)
         self._more_slot = row
+
+        # Plan 54 W5 (rule 1): "Every step answers one question, written
+        # under its title." One line, elided, the whole of it the tooltip;
+        # hidden on a page that is no step (no case open).
+        self._question = _Elided(self)
+        self._question.setObjectName('sheetStepQuestion')
+        self._question.setAccessibleName(self.tr('What this step asks'))
+        self._question.setTextFormat(Qt.TextFormat.PlainText)
+        self._question.setContentsMargins(10 + GAP, 0, 0, 0)
+        self._question.setVisible(False)
+        column.addWidget(self._question)
         self._more = None
         self._pinned = False
 
@@ -359,6 +376,10 @@ class SheetHeader(QWidget):
         """The subtitle as the header draws it now ('' = not drawn)."""
         return self._title.subtitleShown()
 
+    def question(self) -> str:
+        """Plan 54 W5. The step's question under the title ('' = none)."""
+        return self._question.fullText()
+
     def _line_text(self) -> str:
         """The title line as drawn, as plain words."""
         line = self._title
@@ -378,8 +399,6 @@ class SheetHeader(QWidget):
         and ``buttons`` says what each of the header's controls reads.
         """
         number, _name = split_step(self._title.fullText())
-        setup = (number is not None
-                 and SETUP_FIRST <= number <= SETUP_LAST)
 
         def button(widget) -> dict:
             return {'text': widget.text(), 'tip': widget.toolTip(),
@@ -391,12 +410,17 @@ class SheetHeader(QWidget):
         more = self._more
         return {
             'title': self.title(), 'subtitle': self.subtitle(),
+            # Plan 54 W5: the step's question, as the line under the title.
+            'question': self.question(),
             'shown': {'line': self._line_text(),
-                      'subtitle': self.subtitle_shown()},
+                      'subtitle': self.subtitle_shown(),
+                      'question': not self._question.isHidden()},
+            # Plan 54 W5: no step is a "k of 5" of Mesh setup any more; the
+            # two keys stay in the answer, always None, so a reader of the
+            # old shape still finds them.
             'chip': {'step': number,
-                     'setup_position': (number - SETUP_FIRST + 1)
-                     if setup else None,
-                     'setup_count': SETUP_COUNT if setup else None,
+                     'setup_position': None,
+                     'setup_count': None,
                      'shown': not self._chip.isHidden()},
             'pinned': self._pinned,
             'side': str(self._side.property('side') or ''),
@@ -406,10 +430,18 @@ class SheetHeader(QWidget):
 
     # -- state -------------------------------------------------------------- #
 
-    def set_step(self, name: str) -> None:
+    def set_step(self, name: str, question: str = '') -> None:
         title, sub = header_text(name)
         self._subtitle.setFullText(sub)
         self._title.setParts(title or self.tr('Settings'), sub)
+        self.set_question(question)
+
+    def set_question(self, question: str) -> None:
+        """Plan 54 W5. The line under the title: what the step asks."""
+        question = str(question or '').strip()
+        self._question.setFullText(question)
+        self._question.setAccessibleDescription(question)
+        self._question.setVisible(bool(question))
 
     def set_pinned(self, pinned: bool) -> None:
         self._pinned = bool(pinned)

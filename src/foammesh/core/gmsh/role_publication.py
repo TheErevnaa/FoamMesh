@@ -16,7 +16,11 @@ roles add to it:
 * each non-conformal region interface's two regions, read off the cells that
   own its two patches, for the coupling the export makes after the region
   split (DP-5762: the coupling has to be made then, in the dictionary form,
-  naming both regions).
+  naming both regions);
+* each periodic pair whose form is non-conformal (DP-6678): its two sides
+  were meshed with no periodic constraint, are typed ``patch``, and are
+  recorded as a ``periodic`` coupling the export makes with the pair's
+  transform (``createNonConformalCouples`` -> ``nonConformalCyclic``).
 """
 from __future__ import annotations
 
@@ -47,10 +51,14 @@ class RolePublication:
     baffles: list = field(default_factory=list)
     internal: list = field(default_factory=list)
     non_conformal: list = field(default_factory=list)
+    #: DP-6678. Periodic pairs meshed non-conformal (see
+    #: ``surface_roles.non_conformal_periodic_pairs`` for the shape).
+    periodic: list = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(self.categories or self.declared or self.patch_types
-                    or self.baffles or self.internal or self.non_conformal)
+                    or self.baffles or self.internal or self.non_conformal
+                    or self.periodic)
 
 
 def role_publication(surface_roles) -> RolePublication:
@@ -58,7 +66,9 @@ def role_publication(surface_roles) -> RolePublication:
 
     ``surface_roles`` is ``{'surfaces': [job surfaceIntent surfaces],
     'baffles': [{'name', 'slave'}], 'internalFaces': [name],
-    'nonConformal': [{'name', 'masterSolverName', 'slaveSolverName'}]}``.
+    'nonConformal': [{'name', 'masterSolverName', 'slaveSolverName'}],
+    'periodicNonConformal': [{'name', 'relationId', 'ownerPatch',
+    'neighbourPatch', 'transform', ...}]}``.
     """
     plan = RolePublication()
     surface_roles = surface_roles or {}
@@ -90,6 +100,18 @@ def role_publication(surface_roles) -> RolePublication:
     plan.non_conformal = [dict(pair) for pair in
                           surface_roles.get('nonConformal') or ()
                           if isinstance(pair, dict)]
+    # DP-6678. The two sides of a non-conformal periodic pair are the
+    # original patches of a nonConformalCyclic pair: plain ``patch``, never a
+    # wall (a wall would count in wall distance and wall functions).
+    for pair in surface_roles.get('periodicNonConformal') or ():
+        if not isinstance(pair, dict) or not pair.get('ownerPatch') \
+                or not pair.get('neighbourPatch'):
+            continue
+        plan.periodic.append(dict(pair))
+        for side in ('ownerPatch', 'neighbourPatch'):
+            plan.categories[str(pair[side])] = 'patch'
+            plan.declared.pop(str(pair[side]), None)
+            plan.patch_types.pop(str(pair[side]), None)
     return plan
 
 
@@ -328,6 +350,53 @@ def non_conformal_couplings(mesh, pairs, topology=None) -> list[dict]:
     return couplings
 
 
+def periodic_couplings(mesh, pairs) -> list[dict]:
+    """DP-6678. The export couplings of the non-conformal periodic *pairs*.
+
+    The same record the case builder writes for a snappyHexMesh periodic
+    pair (``kind: periodic``, the two patches and the transform), so the
+    export's one coupling path (``core/import_export/couplings.plan``) makes
+    the ``nonConformalCyclic`` pair. A pair whose side is not a patch of the
+    published mesh is refused by name.
+    """
+    if not pairs:
+        return []
+    from foammesh.core.export.poly_mesh_writer import _foam_name
+
+    published = set()
+    for block in mesh.boundary_blocks:
+        for patch_id in np.unique(block.patch_ids):
+            item = mesh.patches.get(int(patch_id), {})
+            published.add(_foam_name(
+                item.get('solver_name') or item.get('name')
+                or f'patch_{int(patch_id)}'))
+    couplings = []
+    for pair in pairs:
+        name = str(pair.get('name') or pair.get('relationId') or 'pair')
+        owner = _foam_name(pair.get('ownerPatch') or '')
+        neighbour = _foam_name(pair.get('neighbourPatch') or '')
+        missing = [side for side in (owner, neighbour)
+                   if side not in published]
+        if missing:
+            raise RolePublicationError(
+                f'the periodic pair {name!r} is set non-conformal and the '
+                f'mesh holds no patch {" or ".join(missing)}, so its two '
+                'sides cannot be coupled. Mesh the case again.')
+        record = {'kind': 'periodic', 'name': _foam_name(name),
+                  'relation_id': str(pair.get('relationId') or ''),
+                  'relationId': str(pair.get('relationId') or ''),
+                  'owner_patch': owner, 'neighbour_patch': neighbour,
+                  'transform': str(pair.get('transform') or ''),
+                  'source': 'gmsh'}
+        for key in ('separation', 'rotationAxis', 'rotationCentre'):
+            if pair.get(key) is not None:
+                record[key] = [float(value) for value in pair[key]]
+        if pair.get('rotationAngle') is not None:
+            record['rotationAngle'] = float(pair['rotationAngle'])
+        couplings.append(record)
+    return couplings
+
+
 def couplings_path(case_path) -> Path:
     """Where a Gmsh publication records its post-split couplings."""
     return Path(case_path) / 'foammesh' / 'gmsh' / 'couplings.json'
@@ -354,7 +423,8 @@ def recorded_couplings(case_path) -> list[dict]:
     The hook for the export (SR4's ``core/import_export/couplings``): a
     case whose mesh came from Gmsh carries its non-conformal region
     interfaces here, in the same shape the case builder records them for
-    snappy, to be made after ``splitMeshRegions``.
+    snappy, to be made after ``splitMeshRegions``; and (DP-6678) its
+    periodic pairs whose form is non-conformal.
     """
     import json
 
@@ -371,6 +441,6 @@ def recorded_couplings(case_path) -> list[dict]:
 
 __all__ = ('RolePublication', 'RolePublicationError', 'apply_role_metadata',
            'couplings_path', 'internal_face_keys', 'internal_face_zones',
-           'non_conformal_couplings',
+           'non_conformal_couplings', 'periodic_couplings',
            'record_couplings', 'recorded_couplings', 'role_publication',
            'write_face_zones')

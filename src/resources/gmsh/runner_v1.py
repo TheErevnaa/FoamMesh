@@ -70,7 +70,7 @@ try:
     import gmsh_startup_v1
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
-        LayerLanding, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
+        LayerLanding, LayerPlanRefusal, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
         _cavities, _successors_of, invalid_surface_counts)
 except ImportError:  # pragma: no cover - exercised only by the module loader
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -90,7 +90,7 @@ except ImportError:  # pragma: no cover - exercised only by the module loader
     import gmsh_startup_v1
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
-        LayerLanding, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
+        LayerLanding, LayerPlanRefusal, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
         _cavities, _successors_of, invalid_surface_counts)
 
 #: Plan 48 seam. One list of hooks per stage of a job, filled from the modules
@@ -903,6 +903,103 @@ def import_key(job) -> str:
         for key in POST_IMPORT_INTENT:
             intent.pop(key, None)
     return json.dumps(document, sort_keys=True, default=str)
+
+
+#: DP-6686. The seconds one mesh pass of a retry may take before the runner
+#: stops it. MEASURED on ``multiregion/jacketed_pipe`` (Gmsh 4.15.2): the
+#: facets rung, run after a refusal it could not change, sat in the 2D pass
+#: on one plane surface for more than 15 minutes, printing nothing, until
+#: the process tree was killed by hand. A first run is never limited here
+#: (the Preferences stage time limit is the user's); a retry is a guess the
+#: runner made on its own, and it may not hold the session past this.
+#: ``intent.timeLimits.retryMeshSeconds`` overrides it, 0 for no limit.
+RETRY_MESH_LIMIT_SECONDS = 900.0
+
+#: The exit status of a run stopped at :data:`RETRY_MESH_LIMIT_SECONDS`.
+EXIT_TIME_LIMIT = 3
+
+#: Where :func:`stop_at_time_limit` writes, set by :func:`main`.
+RUN_STATE = {'result': None, 'attempts': None, 'scratch': None,
+             'reporter': None}
+
+
+def retry_time_limit(job) -> float:
+    """Seconds a mesh pass of *job* may take; 0 when it is not limited."""
+    if not isinstance(job, dict) or not isinstance(job.get('retry'), dict):
+        return 0.0
+    limits = (job.get('intent') or {}).get('timeLimits') or {}
+    value = limits.get('retryMeshSeconds', RETRY_MESH_LIMIT_SECONDS) \
+        if isinstance(limits, dict) else RETRY_MESH_LIMIT_SECONDS
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        value = RETRY_MESH_LIMIT_SECONDS
+    return value if value > 0 else 0.0
+
+
+def time_limit_document(run, dimension, elapsed, limit) -> dict:
+    """The failed result of a retry stopped at its time limit.
+
+    Built from what the run already holds, never from Gmsh, which is still
+    busy in the thread this stops.
+    """
+    job = getattr(run, 'job', None) or {}
+    reason = ((job.get('retry') or {}).get('reason')
+              or 'a retry the runner made')
+    attempts = RUN_STATE.get('attempts') or []
+    first = getattr(attempts[0], 'outcome', '') if attempts else ''
+    detail = (
+        f'TimeLimit: a retry was still meshing {dimension}D after '
+        f'{elapsed:,.0f} s, past the {limit:g} s a retry may take, so the '
+        f'runner stopped it and the session stays usable. The retry: '
+        f'{reason}.')
+    if first and first != 'not finished':
+        detail += f' The first run ended: {first}.'
+    return {
+        'schema_version': SCHEMA_VERSION, 'runner': RUNNER_VERSION,
+        'status': 'failed', 'error': detail,
+        'statistics': {'timeLimit': {
+            'stage': f'mesh{dimension}D', 'limitSeconds': limit,
+            'elapsedSeconds': round(elapsed, 1),
+            'retryReason': reason}},
+        'controls': [], 'warnings': list(getattr(run, 'warnings', ()) or ()),
+        'finished_at': utc_now(),
+        'attempts': attempt_report(attempts) if attempts else {},
+    }
+
+
+def stop_at_time_limit(run, dimension, elapsed, limit):
+    """Write the time-limit result and leave the process (DP-6686).
+
+    Called from the heartbeat thread while the main thread is inside Gmsh,
+    which cannot be interrupted there; ``os._exit`` is the only way out, as
+    the resident session's watchdog leaves (Plan 48 TL).
+    """
+    import os
+    document = time_limit_document(run, dimension, elapsed, limit)
+    reporter = RUN_STATE.get('reporter') or getattr(run, 'reporter', None)
+    try:
+        if reporter is not None:
+            reporter.emit('failed', 'gmsh', 1.0, document['error'])
+    except Exception:                                    # noqa: BLE001
+        pass
+    target = RUN_STATE.get('result')
+    if target:
+        try:
+            path = Path(target)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(finite_only(document), indent=2,
+                                       sort_keys=True) + '\n',
+                            encoding='utf-8')
+        except OSError:
+            pass
+    scratch = RUN_STATE.get('scratch')
+    if scratch is not None:
+        try:
+            scratch.leave()
+        except Exception:                                # noqa: BLE001
+            pass
+    os._exit(EXIT_TIME_LIMIT)
 
 
 def mark_retry(document, reason):
@@ -3842,8 +3939,12 @@ class GmshRun(StageRun):
         """
         healing = self.intent.get('healing') or {}
         if not healing.get('removeDuplicateNodes', True):
+            self.refuse_stalled_layer_columns()
             return
         if self.nonconformal_unfused:
+            # DP-6709. The merge is skipped here, and with it the reading
+            # that finds a layer column Gmsh extruded by nothing.
+            self.refuse_stalled_layer_columns()
             # Plan 42 SG22 Q2. The two copies of a non-conformal pair's
             # contact face are meshed alike (same shape, same size), so
             # welding their coincident nodes would glue the two bodies into
@@ -3931,6 +4032,42 @@ class GmshRun(StageRun):
             self.warnings.append(
                 f'merging coincident nodes changed the boundary layer from '
                 f'{prisms_before:,} to {count_text(prisms_after, "prism")}')
+
+    def refuse_stalled_layer_columns(self):
+        """Refuse a layer column of no height where no merge looks for one.
+
+        DP-6709. :meth:`refuse_collided_layer` finds a column Gmsh extruded
+        by nothing (DP-381) only on the way to merging coincident nodes, and
+        a run that merges none -- two bodies kept apart for a non-conformal
+        interface, or the merge switched off -- never asked. MEASURED on the
+        FoamCAD `duct_cht` model (a duct with a fan and a screen under a
+        solid block, three layers, Frontal-Delaunay): 3 nodes interior to
+        the duct's wall `walls` were extruded by exactly zero, the run said
+        "mesh complete", and the publisher then refused 16 boundary faces no
+        patch named -- the cells round each column stood on a copy of the
+        wall node, not on the node the wall's faces use. The same reading is
+        made here, and the refusal it raises is the stalled one, so
+        :func:`execute_with_another_surface_algorithm` (DP-484) meshes the
+        surface again with another algorithm; Delaunay grows every column of
+        `duct_cht`. Coincident nodes that are not a column standing on its
+        own base -- the two copies of a non-conformal interface -- are left
+        alone.
+        """
+        if not self.statistics.get('layers') or not self.layer_columns:
+            return
+        duplicates = self.coincident_nodes(self.merge_tolerance())
+        if not duplicates:
+            return
+        on_layer, names = set(), set()
+        for tag in self.layer_bases:
+            hit = duplicates & self.surface_node_set(tag)
+            if hit:
+                on_layer.update(hit)
+                names.add(self.surface_patch_name(int(tag))[0])
+        if not on_layer or not self.stalled_columns(on_layer):
+            return
+        self.refuse_collided_layer({LAYER_PROTECTION: on_layer},
+                                   {LAYER_PROTECTION: names}, duplicates)
 
     def stalled_columns(self, collided):
         """``{base surface: [node, ...]}`` for stacks that grew by nothing.
@@ -4244,7 +4381,9 @@ class GmshRun(StageRun):
                 f'algorithm{ran}, so these nodes are not meshed where they '
                 f'are — or take the layer off {named}.',
                 nodes=len(standing), coincident=len(duplicates),
-                patches=tuple(patches), at=point, stalled=True)
+                # DP-6709. The patches the stalled columns stood on, which
+                # the retry re-meshes; not every layer patch with a copy.
+                patches=tuple(grown), at=point, stalled=True)
 
         place = place_of(collided)
         at = first(place)
@@ -4484,9 +4623,28 @@ class GmshRun(StageRun):
         stop = threading.Event()
         started = time.perf_counter()
         beats = [0]
+        # DP-6686. A retry's mesh pass keeps to a time limit: past it the
+        # runner reports the stop and leaves, and the app's session is left
+        # alone (the runner is its own process).
+        limit = retry_time_limit(getattr(self, 'job', None))
+
+        def wait_for_next():
+            if not limit:
+                return stop.wait(self.HEARTBEAT_SECONDS)
+            due = started + (beats[0] + 1) * self.HEARTBEAT_SECONDS
+            while True:
+                now = time.perf_counter()
+                if now - started > limit:
+                    stop_at_time_limit(self, dimension, now - started, limit)
+                    return True
+                step = min(due, started + limit) - now
+                if step <= 0:
+                    return False
+                if stop.wait(min(step, 1.0)):
+                    return True
 
         def beat():
-            while not stop.wait(self.HEARTBEAT_SECONDS):
+            while not wait_for_next():
                 beats[0] += 1
                 elapsed = time.perf_counter() - started
                 # The fraction does not move. A number that climbed on a
@@ -4523,6 +4681,21 @@ class GmshRun(StageRun):
                 'everySeconds': self.HEARTBEAT_SECONDS,
                 'seconds': round(time.perf_counter() - started, 1),
             }
+
+    def apply_layer_surface_algorithm(self, algorithms):
+        """Mesh the surfaces the boundary layer grows from with another
+        algorithm.
+
+        DP-6709. ``algorithms.layerSurfaceCode`` is a Gmsh surface algorithm
+        code, written only by the DP-484 retry
+        (:func:`execute_with_another_surface_algorithm`). Every other surface
+        keeps the algorithm the job asked for.
+        """
+        code = (algorithms or {}).get('layerSurfaceCode')
+        if code is None:
+            return
+        for tag in sorted(getattr(self, 'layer_bases', None) or ()):
+            self.gmsh.model.mesh.setAlgorithm(2, int(tag), int(code))
 
     def mesh_pass(self, dimension):
         """One call of the mesher, with the Plan 48 stage hooks around it."""
@@ -4657,6 +4830,7 @@ class GmshRun(StageRun):
         subject = 'section' if dimension < 3 else 'volume'
         self.reporter.emit('progress', 'mesh', 0.35,
                            f'meshing {dimension}D')
+        self.apply_layer_surface_algorithm(algorithms)
         started = time.perf_counter()
         split = bool(dimension >= 2 and algorithms.get('splitQuadrangles'))
         # DP-74. The inner surface of a boundary layer only exists once the
@@ -6903,7 +7077,8 @@ def execute_with_layer_fit(job, reporter, attempts=None):
                     f'{fold.folded} of the faces it grew fold back through '
                     f'themselves, first on {fold.patch} at '
                     f'({fold.at[0]:.6g}, {fold.at[1]:.6g}, {fold.at[2]:.6g}). '
-                    f'The stack was thinned at {len(spots)} place(s) only, '
+                    f'The stack was thinned at {len(spots)} '
+                    f'{"place" if len(spots) == 1 else "places"} only, '
                     f'to as little as {thinnest:.6g} m, blending back to the '
                     f'full stack within {radius:.6g} m; the rest of the wall '
                     f'keeps the thickness asked for.')
@@ -6922,6 +7097,10 @@ def execute_with_layer_fit(job, reporter, attempts=None):
                 f'grew fold back through themselves, first on {fold.patch} '
                 f'at ({fold.at[0]:.6g}, {fold.at[1]:.6g}, {fold.at[2]:.6g}), '
                 f'where the wall carries {fold.carries:.6g} m.')
+        except LayerPlanRefusal:
+            # DP-6686. A selection no layer can be planned for is not a
+            # thickness question: refitting runs the same refusal again.
+            raise
         except LayerLanding:
             # DP-76. A layer that did not land is already too thin for the
             # mesh above it; halving it again walks further into the fault
@@ -7021,6 +7200,14 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
     failure = None
     try:
         return execute_with_layer_fit(job, reporter, attempts)
+    except LayerPlanRefusal:
+        # DP-6686. The refusal was decided from the patch selection and the
+        # volumes before anything was meshed; the facets as supplied carry
+        # the same selection and the same volumes, so meshing them changes
+        # nothing -- MEASURED on jacketed_pipe, the facets rung could not
+        # judge the bore's curvature, closed it with a plane and spun in the
+        # 2D pass for more than 15 minutes. The refusal is the answer.
+        raise
     except InvalidSurfaceMesh as error:
         unmeshable = error
     except SurfaceCrossing as error:
@@ -7108,6 +7295,41 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
 #: sizes that worked, not a sequence that shrinks.
 PATCH_LIMITS = (500, 750, 600)
 
+#: DP-2876. The fractions of the failing patch a retry cuts it into when no
+#: size in :data:`PATCH_LIMITS` is smaller than the patch, so none of them
+#: would cut it at all. MEASURED on the guided walk's ``jacketed_pipe`` (two
+#: STL bodies, Gmsh 4.15.2): the bore and the outer wall are whole tubes of
+#: 84 imported triangles each, Gmsh parametrises each as one piece and
+#: MeshAdapt leaves 10 elements inverted on them; 500, 750 and 600 run the
+#: same job three more times unchanged, and the facets as supplied then mesh
+#: with 523 tetrahedra below SICN 0.1. Cut into pieces of at most 59 or 42
+#: triangles (0.7 and 0.5 of the tube) each piece is a strip, both passes
+#: are clean, and the mesh has none below 0.1 (minimum SICN 0.47 and 0.44
+#: without layers; 0.20 and 0.19 with 3 layers on the fluid at full
+#: coverage). 60 and 40 measured the same; 20 left 8 below 0.1.
+PATCH_FRACTIONS = (0.7, 0.5)
+
+
+def patch_limits(triangles: int) -> tuple:
+    """The piece sizes worth trying for a failing patch of *triangles*.
+
+    The measured sizes that would cut it; when none would (a patch smaller
+    than every one of them), sizes that cut it into two or three strips
+    (DP-2876). An unknown size (0) keeps the measured list.
+    """
+    triangles = int(triangles or 0)
+    if triangles <= 0:
+        return PATCH_LIMITS
+    cutting = tuple(limit for limit in PATCH_LIMITS if limit < triangles)
+    if cutting:
+        return cutting
+    derived = []
+    for fraction in PATCH_FRACTIONS:
+        limit = int(math.ceil(triangles * fraction))
+        if 2 <= limit < triangles and limit not in derived:
+            derived.append(limit)
+    return tuple(derived)
+
 
 def smaller_patches_job(job, limit):
     """A copy of the job whose patches are parametrised in smaller pieces."""
@@ -7128,8 +7350,9 @@ def execute_with_smaller_patches(job, reporter, attempts, invalid):
     tube -- 0.5 m by 75 mm round -- maps to a ring so stretched that the
     surface mesher finds no triangle under its own points ("Triangle not
     found for curvatures", thousands of times) and leaves elements inverted.
-    Cut into short pieces, each maps cleanly. Each size in
-    :data:`PATCH_LIMITS` is tried until one leaves no invalid element; a job
+    Cut into short pieces, each maps cleanly. Each size
+    :func:`patch_limits` gives for the failing patch (DP-2876) is tried until
+    one leaves no invalid element; a job
     that already set the piece size has had this retry, and goes to the
     facets.
     """
@@ -7137,7 +7360,7 @@ def execute_with_smaller_patches(job, reporter, attempts, invalid):
     if healing.get('reparamMaxTriangles'):
         return None
     tried, best = [], None
-    for limit in PATCH_LIMITS:
+    for limit in patch_limits(getattr(invalid, 'triangles', 0)):
         reporter.emit('progress', 'mesh', 0.3,
                       f'remeshing the surface in patches of at most {limit} '
                       f'triangles: '
@@ -7151,7 +7374,7 @@ def execute_with_smaller_patches(job, reporter, attempts, invalid):
                            + f'; the surface is remeshed in patches of at '
                              f'most {limit} triangles'),
                 reporter, attempts)
-        except LayerCollision:
+        except (LayerCollision, LayerPlanRefusal):
             raise
         except MeshFailure:
             tried.append((limit, None))
@@ -7200,6 +7423,8 @@ def patch_retry_score(document) -> tuple:
 #: MeshAdapt and Frontal-Delaunay for Quads all mesh the job that
 #: Frontal-Delaunay refuses.
 STALL_ALGORITHMS = (('delaunay', 5), ('mesh_adapt', 1))
+#: DP-6709. The order the layered surfaces alone are re-meshed in.
+PATCH_STALL_ALGORITHMS = (('mesh_adapt', 1), ('delaunay', 5))
 
 
 def another_surface_algorithm_job(job, name, code):
@@ -7210,6 +7435,15 @@ def another_surface_algorithm_job(job, name, code):
     algorithms.setdefault('requestedSurfaceCode', algorithms.get('surfaceCode'))
     algorithms['surface'] = name
     algorithms['surfaceCode'] = code
+    return document
+
+
+def layer_surface_algorithm_job(job, code):
+    """A copy of the job that meshes the layered surfaces with another
+    algorithm, and every other surface as asked."""
+    document = copy.deepcopy(job)
+    algorithms = document.setdefault('intent', {}).setdefault('algorithms', {})
+    algorithms['layerSurfaceCode'] = int(code)
     return document
 
 
@@ -7236,6 +7470,43 @@ def execute_with_another_surface_algorithm(job, reporter, attempts=None):
     asked = int(algorithms.get('surfaceCode', 6) or 6)
     asked_name = ALGORITHM_NAMES.get(asked, str(asked))
     tried = [asked_name]
+    # DP-6709. First only the surfaces the layer grows from. MEASURED on
+    # FoamCAD's ``duct_cht`` (Gmsh 4.15.2, two regions, layers on walls,
+    # heated and block_walls): every surface re-meshed with Delaunay grew
+    # every column, but four tetrahedra by the block's corners read sicn
+    # 0.0919 against the 0.1 asked for and four layer prisms there inverted,
+    # so the mesh was refused on quality; the stalled patch alone with
+    # MeshAdapt left one prism inverted at a corner of the block. The
+    # layered surfaces with MeshAdapt: 299,418 cells, sicn 0.165, no prism
+    # inverted, every other surface Frontal-Delaunay as asked.
+    for name, code in PATCH_STALL_ALGORITHMS:
+        if code == asked:
+            continue
+        label = ALGORITHM_NAMES.get(code, name)
+        reporter.emit('progress', 'mesh', 0.3,
+                      f're-meshing the layered surfaces with {label}: a '
+                      f'boundary-layer column did not grow on the '
+                      f'{asked_name} surface mesh')
+        try:
+            document = execute_with_surface_fallback(
+                mark_retry(layer_surface_algorithm_job(job, code),
+                           f'a boundary-layer column did not grow on the '
+                           f'{asked_name} surface mesh; the layered surfaces '
+                           f'are meshed with {label}'),
+                reporter, attempts)
+        except LayerCollision as collision:
+            if not collision.stalled:
+                raise
+            tried.append(f'{label} on the layered surfaces')
+            continue
+        document.setdefault('warnings', []).insert(0, (
+            f'the surfaces the boundary layer grows from were meshed with '
+            f'{label}, not the {asked_name} that was asked for. On the '
+            f'{asked_name} surface mesh the boundary layer grew by nothing at '
+            f'{first.nodes} of its nodes ({", ".join(first.patches)}), and a '
+            f'column of no height is not a cell. The {label} surface mesh '
+            f'grew every column; every other surface kept {asked_name}.'))
+        return document
     for name, code in STALL_ALGORITHMS:
         if code == asked:
             continue
@@ -7458,6 +7729,9 @@ def main(argv=None) -> int:
         job = absolute_job_paths(load_job(job_path), origin)
         result_path = Path(given_result or job.get('resultPath')
                            or fallback_result)
+        # DP-6686. What a retry stopped at its time limit writes to.
+        RUN_STATE.update(result=str(result_path), attempts=attempts,
+                         scratch=scratch, reporter=reporter)
         # Gmsh's debug files (`*.pos`, `_Cut.msh`, plugin side files) land
         # in the working folder: a private one, removed when the run ends.
         scratch.enter()
@@ -7485,6 +7759,8 @@ def main(argv=None) -> int:
     finally:
         CHECKPOINT_FOLDER = None
         IMPORT_CHECKPOINTS.clear()
+        RUN_STATE.update(result=None, attempts=None, scratch=None,
+                         reporter=None)
         scratch.leave()
 
     # Plan 50 IP18 (DP-6322). Every Gmsh run the job made, where each one

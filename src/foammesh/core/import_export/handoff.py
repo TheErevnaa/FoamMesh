@@ -54,6 +54,9 @@ SU2_SIDECAR_SUFFIX = '.foammesh_handoff.json'
 
 #: OpenFOAM's name for the mesh in ``constant/polyMesh`` of a one-region case.
 DEFAULT_REGION = 'region0'
+#: DP-6678. The ``kind`` of the record the export stage keeps of a
+#: cell-zone body's interface (``zone_split.RECORD_KIND``).
+ZONE_INTERFACE = 'zone_interface'
 
 #: The polyMesh files whose checksums identify the exported mesh.
 MESH_FILES = ('boundary', 'faces', 'owner', 'neighbour', 'points')
@@ -77,8 +80,19 @@ INTERNAL = 'internalFace'
 CONFORMAL = 'regionInterfaceConformal'
 NON_CONFORMAL = 'regionInterfaceNonConformal'
 BAFFLE = 'blockingBaffle'
+#: DP-6678 (R19). The role of a fan or porous surface; the ``kind`` of its
+#: relation and of the export's record of its pair of patches
+#: (``jump_surfaces.RECORD_KIND``); and the ``origin`` of each patch
+#: ``createBaffles`` made of one side of it.
+JUMP = 'jumpSurface'
+JUMP_RELATION = 'jump'
+EXPORT_JUMP_SIDE = 'createBaffles'
 PERIODIC = 'periodic'
 VALID = 'valid'
+#: DP-6678. A relation's ``form``: how its two sides meet in the mesh.
+FORM_CONFORMAL = 'conformal'
+FORM_NON_CONFORMAL = 'nonConformal'
+_FORM_WORDS = {FORM_CONFORMAL: 'conformal', FORM_NON_CONFORMAL: 'non-conformal'}
 
 
 class HandoffVerificationError(RuntimeError):
@@ -140,6 +154,13 @@ class HandoffResult:
 _STR = {'type': 'string'}
 _STR_OR_NULL = {'type': ['string', 'null']}
 _INT = {'type': 'integer'}
+#: DP-6678. One side of a couple, as createNonConformalCouples reports it.
+_COVERAGE_SIDE = {
+    'type': 'object', 'required': ['patch', 'faces', 'min', 'average', 'max'],
+    'properties': {'patch': _STR, 'faces': _INT,
+                   'min': {'type': ['number', 'null']},
+                   'average': {'type': ['number', 'null']},
+                   'max': {'type': ['number', 'null']}}}
 _REF = {'type': 'object', 'required': ['region', 'patch'],
         'properties': {'region': _STR, 'patch': _STR, 'type': _STR}}
 _SOURCE = {'type': 'object', 'required': ['patchUuid', 'displayName'],
@@ -192,7 +213,8 @@ JSON_SCHEMA = {
                 'origin': {'enum': [
                     pid.EXPORT_PUBLISHED, pid.EXPORT_BAFFLE_SECOND_SIDE,
                     pid.EXPORT_COUPLING, pid.EXPORT_COUPLING_ERROR,
-                    pid.EXPORT_REGION_SPLIT, pid.EXPORT_UNIDENTIFIED]},
+                    pid.EXPORT_REGION_SPLIT, pid.EXPORT_UNIDENTIFIED,
+                    EXPORT_JUMP_SIDE]},
                 'identity': _STR, 'side': _STR, 'basedOn': _STR,
                 'auxiliary': {'type': 'boolean'},
                 'sources': {'type': 'array', 'items': _SOURCE},
@@ -216,9 +238,47 @@ JSON_SCHEMA = {
                                            'neighbour', 'coupled'],
             'properties': {
                 'id': _STR, 'name': _STR,
-                'kind': {'enum': [CONFORMAL, NON_CONFORMAL, PERIODIC]},
+                'kind': {'enum': [CONFORMAL, NON_CONFORMAL, PERIODIC,
+                                  JUMP_RELATION]},
+                # DP-6678 (R19). A jump surface's relation: its kind, and
+                # the pair of patches its faces were split into.
+                'jumpKind': {'enum': ['fan', 'porous', None]},
+                'jumpSurface': {
+                    'type': 'object',
+                    'required': ['kind', 'form', 'region', 'ownerPatch',
+                                 'neighbourPatch'],
+                    'properties': {
+                        'kind': {'enum': ['fan', 'porous', None]},
+                        'form': {'enum': [FORM_CONFORMAL,
+                                          FORM_NON_CONFORMAL]},
+                        'region': _STR, 'patchUuid': _STR_OR_NULL,
+                        'faceZone': {'type': ['object', 'null']},
+                        'ownerPatch': _STR, 'neighbourPatch': _STR,
+                        'coupledPatches': {'type': 'object',
+                                           'additionalProperties': _STR}}},
                 'state': _STR, 'coupled': {'type': ['boolean', 'null']},
                 'transform': {'type': 'object'},
+                # DP-6678. How the two sides meet in the exported mesh. A
+                # periodic pair always says: ``conformal`` is a ``cyclic``
+                # pair, ``nonConformal`` a ``nonConformalCyclic`` pair. A
+                # region interface repeats its kind.
+                'form': {'enum': [FORM_CONFORMAL, FORM_NON_CONFORMAL, None]},
+                # DP-6678. What createNonConformalCouples reported when it
+                # joined the two sides of a non-conformal couple: how many
+                # face-to-face couplings it made, and for each side the
+                # lowest, the average and the highest share of a face's
+                # area that is joined (1 is all of it). ``low`` says the
+                # average of a side is under ``threshold``. ``null`` for a
+                # relation that utility did not make (a conformal one), or
+                # did not report on.
+                'coverage': {
+                    'type': ['object', 'null'],
+                    'required': ['couplings', 'low', 'threshold', 'source',
+                                 'target'],
+                    'properties': {
+                        'couplings': _INT, 'low': {'type': 'boolean'},
+                        'threshold': {'type': 'number'},
+                        'source': _COVERAGE_SIDE, 'target': _COVERAGE_SIDE}},
                 'owner': {'type': 'object'}, 'neighbour': {'type': 'object'},
                 'exportedPatches': {'type': 'array', 'items': _REF}}}},
         'zones': {'type': 'array', 'items': {
@@ -625,6 +685,7 @@ def _region_records(db) -> dict[str, dict]:
     except Exception:  # noqa: BLE001
         return {}
     result = {}
+    bodies = None
     for key, element in (elements or {}).items():
         try:
             name = _text(element.value('name'))
@@ -634,8 +695,84 @@ def _region_records(db) -> dict[str, dict]:
             kind = _text(element.value('type'))
         except Exception:  # noqa: BLE001
             kind = ''
-        result[name] = {'id': str(key), 'type': kind}
+        point = _point(element)
+        if point is None and getattr(element, 'solid', False):
+            # DP-6716. A Gmsh region is a solid and has no seed row; its
+            # inside point is its body's, where the FoamCAD load wrote it.
+            if bodies is None:
+                bodies = _body_inside_points(db)
+            point = bodies.get(_solid_body(db, key))
+        result[name] = {'id': str(key), 'type': kind, 'insidePoint': point}
     return result
+
+
+def _field(row, name):
+    """*name* of a project row: an element, or a plain mapping."""
+    if isinstance(row, dict):
+        return row.get(name)
+    try:
+        return row.value(name)
+    except Exception:  # noqa: BLE001 - a row without the field
+        return None
+
+
+def _solid_body(db, control) -> str:
+    """The body (``regionUuid``) the Gmsh solid of volume control *control*
+    is: its ``scopeToken``, set by the FoamCAD load. ``''`` when unknown."""
+    try:
+        rows = db.getElements('gmsh/volumeControls') or {}
+        return _text(_field(rows.get(control) or rows.get(str(control)),
+                            'scopeToken'))
+    except Exception:  # noqa: BLE001 - a case without the list
+        return ''
+
+
+def _body_inside_points(db) -> dict[str, list]:
+    """DP-6716. ``{regionUuid: [x, y, z]}`` of the bodies whose inside point
+    is set: the volume rows' ``zoneInsidePoint``, which the FoamCAD load
+    writes for each body (the point its region row gets on snappy)."""
+    try:
+        rows = db.getElements('geometry') or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    found = {}
+    for row in rows.values():
+        uuid = _text(_field(row, 'regionUuid'))
+        if not uuid or _text(_field(row, 'gType')) != 'volume'                 or _text(_field(row, 'zoneInsidePointSet')).lower() not in (
+                    'true', '1'):
+            continue
+        point = None
+        if isinstance(row, dict):
+            value = row.get('zoneInsidePoint')
+            if isinstance(value, dict):
+                value = [value.get(axis) for axis in 'xyz']
+        else:
+            try:
+                value = row.vector('zoneInsidePoint')
+            except Exception:  # noqa: BLE001
+                value = None
+        try:
+            point = [float(getattr(item, 'value', item)) for item in value]
+        except (TypeError, ValueError):
+            point = None
+        if point and len(point) == 3:
+            found[uuid] = point
+    return found
+
+
+def _point(element) -> list | None:
+    """The seed point of a region row, ``None`` for a Gmsh solid (it has
+    none; see :func:`_body_inside_points`) or a row whose point cannot be
+    read."""
+    try:
+        value = element.vector('point')
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        point = [float(getattr(item, 'value', item)) for item in value]
+    except (TypeError, ValueError):
+        return None
+    return point if len(point) == 3 else None
 
 
 def _intent_by_uuid(document, identity) -> dict[str, dict]:
@@ -701,13 +838,124 @@ def _with_zone_only_surfaces(identity, source_case, document):
             for item in candidates])
     except Exception:  # noqa: BLE001 - unreadable intent adds nothing
         return identity
+    # DP-6678 (R19): a jump surface is meshed as an internal face is.
     added = tuple(item for item in candidates
                   if (intent.get(item.patch_uuid) or {}).get('role')
-                  == INTERNAL)
+                  in (INTERNAL, JUMP))
     if not added:
         return identity
     import dataclasses
     return dataclasses.replace(identity, entries=identity.entries + added)
+
+
+def _jump_records(couplings) -> list[dict]:
+    """DP-6678 (R19). What the export made of each jump surface."""
+    return [dict(item) for item in couplings or ()
+            if isinstance(item, Mapping)
+            and _text(item.get('kind')) == JUMP_RELATION]
+
+
+def _with_jump_surfaces(identity, jumps):
+    """*identity* plus the jump surfaces it does not name yet.
+
+    DP-6678 (R19). A jump surface is no patch of the mesher's, so the
+    patch-identity sidecar may not list it (see
+    :func:`_with_zone_only_surfaces`). The export's own record of the pair
+    names the surface, its patch uuid and its face zone.
+    """
+    if identity is None or not jumps:
+        return identity
+    known = {item.patch_uuid for item in identity.entries if item.patch_uuid}
+    added = []
+    for record in jumps:
+        token = _text(record.get('patch_uuid'))
+        name = _text(record.get('face_zone')) or _text(record.get('name'))
+        if not token or not name or token in known:
+            continue
+        known.add(token)
+        added.append(pid.PatchIdentity(
+            solver_name=name, patch_uuid=token,
+            display_name=_text(record.get('surface')) or name,
+            origin='prepared'))
+    if not added:
+        return identity
+    import dataclasses
+    return dataclasses.replace(identity,
+                               entries=identity.entries + tuple(added))
+
+
+def _jump_region(record, region_names) -> str:
+    """The exported region a jump record lies in, by name."""
+    return _text(record.get('region')) or (
+        region_names[0] if len(region_names) == 1 else DEFAULT_REGION)
+
+
+def _jump_identity(identity, jumps, region_names, region, name, patch_type,
+                   original_patch):
+    """The identity of a patch made of a jump surface, or ``None``.
+
+    DP-6678 (R19). ``<name>_0`` and ``<name>_1`` are the two sides
+    ``createBaffles`` made of the surface's faces; a non-conformal patch
+    whose ``originalPatch`` is one of them is that side's coupled patch
+    (or the coupling's error patch).
+    """
+    for record in jumps:
+        if _jump_region(record, region_names) != region:
+            continue
+        sides = (_text(record.get('owner_patch')),
+                 _text(record.get('neighbour_patch')))
+        coupled = (patch_type.startswith('nonConformal')
+                   and original_patch in sides)
+        if name not in sides and not coupled:
+            continue
+        token = _text(record.get('patch_uuid'))
+        source = next((item for item in identity.entries
+                       if token and item.patch_uuid == token), None) \
+            if identity is not None else None
+        sources = (source,) if source is not None else ()
+        if name in sides:
+            return pid.ExportedIdentity(
+                EXPORT_JUMP_SIDE, sources,
+                side='first' if name == sides[0] else 'second',
+                based_on=_text(record.get('face_zone')))
+        generator = (pid.EXPORT_COUPLING_ERROR
+                     if patch_type == 'nonConformalError'
+                     or name.startswith('nonConformalError')
+                     else pid.EXPORT_COUPLING)
+        return pid.ExportedIdentity(generator, sources,
+                                    based_on=original_patch)
+    return None
+
+
+def _jump_relations(jumps, region_names) -> list[dict]:
+    """DP-6678 (R19). One relation of kind ``jump`` per jump surface.
+
+    Its two sides are the two patches the surface's faces were split into,
+    both in the region that holds the surface. :func:`_check_jump` holds it
+    against the mesh.
+    """
+    result = []
+    for record in jumps:
+        token = _text(record.get('patch_uuid')) or None
+        label = _text(record.get('surface')) or _text(record.get('name'))
+        region = _jump_region(record, region_names)
+        sides = {
+            side: {'patchUuid': token, 'displayName': label,
+                   'solverName': _text(record.get(f'{side}_patch')),
+                   'region': region}
+            for side in ('owner', 'neighbour')}
+        result.append({
+            'id': _text(record.get('relationId'))
+            or f'jump-{token or label}',
+            'name': label, 'kind': JUMP_RELATION,
+            'jumpKind': _text(record.get('jumpKind')) or None,
+            'state': VALID, 'shared': False, 'transform': {},
+            'form': (FORM_NON_CONFORMAL
+                     if _text(record.get('form')) == FORM_NON_CONFORMAL
+                     else FORM_CONFORMAL),
+            'owner': sides['owner'], 'neighbour': sides['neighbour'],
+            'exportedPatches': [], 'coupled': None})
+    return result
 
 
 def _foam_word(name) -> str:
@@ -758,7 +1006,8 @@ def _source(item: pid.PatchIdentity) -> dict:
 def _relation_kind_word(kind: str) -> str:
     return {CONFORMAL: 'region interface (conformal)',
             NON_CONFORMAL: 'region interface (non-conformal)',
-            PERIODIC: 'periodic pair'}.get(kind, kind)
+            PERIODIC: 'periodic pair',
+            JUMP_RELATION: 'jump surface'}.get(kind, kind)
 
 
 def _producer() -> dict:
@@ -802,6 +1051,9 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                 if source_case is not None else None)
     document = project_document(db) if db is not None else {}
     identity = _with_zone_only_surfaces(identity, source_case, document)
+    # DP-6678 (R19). The pairs of patches the export made of jump surfaces.
+    jumps = _jump_records(couplings)
+    identity = _with_jump_surfaces(identity, jumps)
     intent = _intent_by_uuid(document, identity)
     region_table = _region_records(db) if db is not None else {}
     failures: list[dict] = []
@@ -844,7 +1096,10 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                      f'{patch_name} twice.', region=name, patch=patch_name)
             seen.add(patch_name)
             patch_type = str(entry.get('type') or '')
-            found = pid.exported_identity(
+            found = _jump_identity(
+                identity, jumps, region_names, name, patch_name, patch_type,
+                str(entry.get('originalPatch') or '')
+            ) or pid.exported_identity(
                 identity, patch_name, patch_type=patch_type,
                 original_patch=str(entry.get('originalPatch') or ''),
                 region=name,
@@ -918,11 +1173,14 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
         except Exception:  # noqa: BLE001 - matched by name alone, as before
             bodies = {}
     relations = _relations(document, identity, couplings or [], patches,
-                           region_names, bodies)
+                           region_names, bodies,
+                           route=route or _route(source_case, identity))
+    relations += _jump_relations(jumps, region_names)
     if document or identity is not None:
         _check_intent(surfaces, relations, patches, zones, by_region,
                       couplings or [], fail, warnings)
         _attribute_split_patches(relations, patches, surfaces, identity)
+        _attach_coverage(relations, couplings or [], warnings)
     else:
         warnings.append(
             'No patch identity and no authored intent were available, so '
@@ -959,6 +1217,51 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
             'sharedValidation': shared_validation(db),
         },
     }
+
+
+def _attach_coverage(relations, couplings, warnings) -> None:
+    """DP-6678. Each relation's ``coverage``: what was measured when the
+    export joined its two sides.
+
+    The export stage hangs on each coupling record what
+    ``createNonConformalCouples`` reported for it
+    (``couplings.with_coverage``). A record names its relation; one that
+    does not is matched by the coupled patches the relation was exported
+    as. A couple that joined with low coverage is a warning of the
+    document, in the words the Export page says.
+    """
+    measured = [item for item in couplings
+                if isinstance(item, dict)
+                and isinstance(item.get('coverage'), dict)]
+    for relation in relations:
+        relation['coverage'] = None
+        exported = {_text(ref.get('patch'))
+                    for ref in relation.get('exportedPatches') or ()}
+        found = next(
+            (item for item in measured
+             if _text(item.get('relationId')) == relation.get('id')), None)
+        if found is None:
+            found = next(
+                (item for item in measured
+                 if not _text(item.get('relationId'))
+                 and exported & set(
+                     item['coverage'].get('coupledPatches') or ())), None)
+        if found is None:
+            continue
+        coverage = found['coverage']
+        if 'couplings' not in coverage:
+            # Not reported on: nothing measured, and the note says so.
+            if coverage.get('note') and coverage['note'] not in warnings:
+                warnings.append(str(coverage['note']))
+            continue
+        relation['coverage'] = {
+            'couplings': int(coverage.get('couplings') or 0),
+            'low': bool(coverage.get('low')),
+            'threshold': coverage.get('threshold'),
+            'source': dict(coverage.get('source') or {}),
+            'target': dict(coverage.get('target') or {})}
+        if coverage.get('note') and coverage['note'] not in warnings:
+            warnings.append(str(coverage['note']))
 
 
 def _attribute_split_patches(relations, patches, surfaces,
@@ -1088,8 +1391,21 @@ def _transform(relation) -> dict:
             for key in keys if key in relation}
 
 
+def _relation_form(relation, route: str = '') -> str | None:
+    """DP-6678. The form *relation* is authored in on *route*, or ``None``.
+
+    A region interface's form is its kind. A periodic pair's is the one its
+    row states, else the one the meshing method makes (Gmsh conformal,
+    snappyHexMesh non-conformal); ``None`` when neither is known (a mesh
+    with no recorded method), until the exported patches say.
+    """
+    from foammesh.db import surface_intent as si
+
+    return si.relation_form(relation, route) or None
+
+
 def _relations(document, identity, couplings, patches,
-               region_names, bodies=None) -> list[dict]:
+               region_names, bodies=None, route: str = '') -> list[dict]:
     result = []
     for key, relation in sorted(
             ((document or {}).get('surfaceRelations') or {}).items(),
@@ -1119,6 +1435,7 @@ def _relations(document, identity, couplings, patches,
             'shared': bool(getattr(relation.get('sharedSurface'), 'value',
                                    relation.get('sharedSurface'))),
             'transform': _transform(relation) if kind == PERIODIC else {},
+            'form': _relation_form(relation, route),
             'owner': sides['owner'], 'neighbour': sides['neighbour'],
             'exportedPatches': [],
             'coupled': None,
@@ -1172,9 +1489,205 @@ def _ncc_on(patches, original: str, types) -> list[dict]:
             and p['parameters'].get('originalPatch') == original]
 
 
+def _check_zone_interface(relation, record, patches, zones, fail) -> None:
+    """DP-6678. Hold a cell-zone body's interface against the mesh.
+
+    A rotating or a porous body is a cell zone inside one region, and its
+    interface is inside that region too: *conformal* is the zone's faces
+    left internal, with a face zone; *nonConformal* is those faces split
+    into two plain patches coupled ``nonConformalCyclic``. *record* is what
+    the export stage read back from disk (``zone_split.verify``). The
+    relation gains ``zoneInterface``: the form, the region, the cell zone
+    and the face zone by name, and the two patches of a split one.
+    """
+    label = f'{_relation_kind_word(relation["kind"])} {relation["name"]}'
+    label = label[0].upper() + label[1:]
+    region = _text(record.get('region')) or next(
+        (zone['region'] for zone in zones), DEFAULT_REGION)
+    form = (FORM_NON_CONFORMAL
+            if _text(record.get('form')) == FORM_NON_CONFORMAL
+            else FORM_CONFORMAL)
+    purpose = _text(record.get('purpose'))
+
+    def zone(kind, name):
+        return next((item for item in zones if item['region'] == region
+                     and item['kind'] == kind and item['name'] == name), None)
+
+    cell_zone = _text(record.get('cell_zone'))
+    face_zone = _text(record.get('face_zone'))
+    cells, faces = zone('cellZone', cell_zone), zone('faceZone', face_zone)
+    coupled = True
+    if cells is None or not cells.get('size'):
+        coupled = False
+        fail('zone_interface_cell_zone_missing',
+             f'{label}: the exported mesh holds no cells in the cell zone '
+             f'{cell_zone or "(none named)"} it is the interface of.',
+             relation=relation['id'])
+    elif purpose:
+        cells['purpose'] = purpose
+    if faces is None or not faces.get('size'):
+        coupled = False
+        fail('zone_interface_face_zone_missing',
+             f'{label}: the exported mesh holds no faces in the face zone '
+             f'{face_zone or "(none named)"} around the cell zone '
+             f'{cell_zone}.', relation=relation['id'])
+    on_zone = _text(record.get('zone_patch'))
+    on_region = _text(record.get('region_patch'))
+    exported, made = [], {}
+    if form == FORM_NON_CONFORMAL:
+        plain = [p for p in patches if p['region'] == region
+                 and p['name'] in (on_zone, on_region) and p['nFaces']]
+        ncc = {name: [p for p in _ncc_on(patches, name,
+                                         ('nonConformalCyclic',))
+                      if p['region'] == region]
+               for name in (on_zone, on_region)}
+        exported = plain + [p for found in ncc.values() for p in found]
+        made = {name: found[0]['name'] for name, found in ncc.items()
+                if found}
+        if len(plain) != 2 or len(made) != 2:
+            coupled = False
+            fail('relation_not_coupled',
+                 f'{label}: set non-conformal, so its faces are split into '
+                 f'the patches {on_zone} and {on_region} of region {region} '
+                 'and coupled nonConformalCyclic, and the exported mesh '
+                 'holds '
+                 + (', '.join(sorted(p['name'] for p in exported))
+                    or 'neither')
+                 + '. Mesh the case again with the relation in place, then '
+                 'export.', relation=relation['id'])
+    relation['form'] = form
+    relation['exportedPatches'] = [
+        {'region': p['region'], 'patch': p['name'], 'type': p['type']}
+        for p in exported]
+    relation['coupled'] = coupled
+    relation['zoneInterface'] = {
+        'form': form, 'region': region,
+        'cellZone': {'name': cell_zone}, 'faceZone': {'name': face_zone},
+        'purpose': purpose or None,
+        'regionUuid': _text(record.get('zone_uuid')) or None,
+        'zoneSide': _text(record.get('zone_side')) or None,
+        'zonePatch': on_zone or None, 'regionPatch': on_region or None,
+        'coupledPatches': made}
+    zone_side = _text(record.get('zone_side'))
+    for side in ('owner', 'neighbour'):
+        held = relation[side]
+        if held.get('region') != region:
+            # By the name a person sees: the body's, or the region's. Never
+            # the row key the side is stored by (``geometry:<key>``).
+            authored = _text(held.get('region'))
+            seen = (_text(record.get('zone_body')) or cell_zone
+                    if side == zone_side else _text(record.get('parent')))
+            if not seen and ':' in authored:
+                kind, _colon, name = authored.partition(':')
+                authored = name if kind == 'region' else ''
+            if seen or authored:
+                held['authoredRegion'] = seen or authored
+            held['region'] = region
+        if form != FORM_NON_CONFORMAL:
+            continue
+        # The side's patch is the one the split made for it.
+        held['solverName'] = _text(record.get(f'{side}_patch')) \
+            or held.get('solverName')
+    for patch in exported:
+        if relation['id'] not in patch['relationIds']:
+            patch['relationIds'].append(relation['id'])
+
+
+def _check_jump(relation, record, patches, zones, fail) -> None:
+    """DP-6678 (R19). Hold a jump surface's pair of patches against the mesh.
+
+    Both patches are in the surface's region, with faces, as many each.
+    *Conformal*: each is ``cyclic`` and the other's ``neighbourPatch``.
+    *Non-conformal*: each is the ``originalPatch`` of a
+    ``nonConformalCyclic`` patch. The relation gains ``jumpSurface``: the
+    kind, the form, the region, the face zone and the two patches by name.
+    """
+    label = f'Jump surface {relation["name"]}'
+    region = relation['owner']['region']
+    first = relation['owner']['solverName']
+    second = relation['neighbour']['solverName']
+    form = relation['form']
+    here = {p['name']: p for p in patches if p['region'] == region}
+    sides = [here[name] for name in (first, second)
+             if name in here and here[name]['nFaces']]
+    exported, made = list(sides), {}
+    coupled = len(sides) == 2
+    if not coupled:
+        fail('jump_not_split',
+             f'{label}: its faces are exported as the pair of patches '
+             f'{first} and {second} of region {region}, and the exported '
+             'mesh holds '
+             + (', '.join(p['name'] for p in sides) or 'neither')
+             + ' with faces. Mesh the case again with the surface set as a '
+             'jump surface, then export.', relation=relation['id'])
+    elif sides[0]['nFaces'] != sides[1]['nFaces']:
+        coupled = False
+        fail('jump_pair_unequal',
+             f'{label}: its two patches hold different numbers of faces '
+             f'({first} {sides[0]["nFaces"]}, {second} '
+             f'{sides[1]["nFaces"]}), so they are not the two sides of one '
+             'surface.', relation=relation['id'])
+    elif form == FORM_NON_CONFORMAL:
+        ncc = {name: [p for p in _ncc_on(patches, name,
+                                         ('nonConformalCyclic',))
+                      if p['region'] == region]
+               for name in (first, second)}
+        exported += [p for found in ncc.values() for p in found]
+        made = {name: found[0]['name'] for name, found in ncc.items()
+                if found}
+        if len(made) != 2:
+            coupled = False
+            fail('relation_not_coupled',
+                 f'{label}: set non-conformal, so its two patches {first} '
+                 f'and {second} are coupled nonConformalCyclic, and the '
+                 'exported mesh holds '
+                 + (', '.join(sorted(made.values())) or 'no coupled patch')
+                 + '.', relation=relation['id'])
+    else:
+        wrong = [p for p, other in ((sides[0], second), (sides[1], first))
+                 if p['type'] != 'cyclic'
+                 or p['parameters'].get('neighbourPatch') != other]
+        if wrong:
+            coupled = False
+            fail('relation_not_coupled',
+                 f'{label}: set conformal, so its two patches are a cyclic '
+                 'pair, each the neighbourPatch of the other, and '
+                 + ', '.join(f'{p["name"]} is {p["type"]}' for p in wrong)
+                 + '.', relation=relation['id'])
+    face_zone = _text(record.get('face_zone'))
+    held = next((zone for zone in zones if zone['region'] == region
+                 and zone['kind'] == 'faceZone'
+                 and zone['name'] == face_zone), None)
+    relation['exportedPatches'] = [
+        {'region': p['region'], 'patch': p['name'], 'type': p['type']}
+        for p in exported]
+    relation['coupled'] = coupled
+    relation['jumpSurface'] = {
+        'kind': relation.get('jumpKind'), 'form': form, 'region': region,
+        'patchUuid': relation['owner'].get('patchUuid'),
+        'faceZone': {'name': face_zone} if held is not None else None,
+        'ownerPatch': first, 'neighbourPatch': second,
+        'coupledPatches': made}
+    for patch in exported:
+        if relation['id'] not in patch['relationIds']:
+            patch['relationIds'].append(relation['id'])
+
+
 def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                   fail, warnings) -> None:
     """Hold the exported mesh against the authored roles and relations."""
+    # DP-6678. What the export stage made of each cell-zone interface.
+    zone_records = {
+        _text(item.get('relationId')): item for item in couplings
+        if _text(item.get('kind')) == ZONE_INTERFACE
+        and _text(item.get('relationId'))}
+    # DP-6678 (R19). And of each jump surface, by its relation and by the
+    # surface it is.
+    jump_records = {
+        _text(item.get('relationId')): item for item in couplings
+        if _text(item.get('kind')) == JUMP_RELATION}
+    jump_surfaces = {_text(item.get('patch_uuid'))
+                     for item in jump_records.values()}
     names_anywhere: dict[str, list[dict]] = {}
     for patch in patches:
         names_anywhere.setdefault(patch['name'], []).append(patch)
@@ -1241,6 +1754,14 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                      f'Surface {label}: an internal face, but the exported '
                      f'mesh holds no face zone for it.',
                      surface=surface['patchUuid'])
+        elif role == JUMP:
+            # DP-6678 (R19). Its pair is held by its relation (_check_jump);
+            # a jump surface the export made no pair of is said here.
+            if surface['patchUuid'] not in jump_surfaces:
+                fail('jump_not_split',
+                     f'Surface {label}: a jump surface, but the export '
+                     'did not split its faces into a pair of patches.',
+                     surface=surface['patchUuid'])
 
     all_regions = list(by_region)
     for relation in relations:
@@ -1250,6 +1771,14 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
         owner = relation['owner']['solverName']
         neighbour = relation['neighbour']['solverName']
         label = (f'{_relation_kind_word(kind)} {relation["name"]}')
+        if kind == JUMP_RELATION:
+            _check_jump(relation, jump_records.get(relation['id']) or {},
+                        patches, zones, fail)
+            continue
+        if relation['id'] in zone_records:
+            _check_zone_interface(relation, zone_records[relation['id']],
+                                  patches, zones, fail)
+            continue
         if kind in (NON_CONFORMAL, PERIODIC) and not (owner and neighbour):
             warnings.append(
                 f'{label[0].upper()}{label[1:]}: its sides could not be '
@@ -1274,6 +1803,22 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
             exported = ncc or cyclic
             coupled = (len({p['parameters'].get('originalPatch')
                             for p in ncc}) == 2 or len(cyclic) == 2)
+            # DP-6678. The relation says the form the mesh holds, and that
+            # is the form it was set to.
+            built = (FORM_NON_CONFORMAL if ncc else FORM_CONFORMAL
+                     if cyclic else None)
+            if coupled and built:
+                authored = relation.get('form')
+                relation['form'] = built
+                if authored and authored != built:
+                    fail('relation_form_mismatch',
+                         f'{label[0].upper()}{label[1:]}: set '
+                         f'{_FORM_WORDS[authored]}, but the exported mesh '
+                         f'couples it {_FORM_WORDS[built]} ('
+                         + ', '.join(sorted({p['name'] for p in exported}))
+                         + f' of type {exported[0]["type"]}). Mesh the case '
+                         'again, then export.',
+                         relation=relation['id'])
         elif kind == CONFORMAL:
             wanted = {relation['owner']['region'],
                       relation['neighbour']['region']} & set(all_regions)
@@ -1339,6 +1884,10 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
 
     for coupling in couplings:
         kind = _text(coupling.get('kind'))
+        if kind == ZONE_INTERFACE:
+            continue                    # held by _check_zone_interface
+        if kind == JUMP_RELATION:
+            continue                    # held by _check_jump (DP-6678, R19)
         name = _text(coupling.get('name')) or 'coupling'
         types = (('nonConformalMappedWall',) if kind == 'non_conformal'
                  else ('nonConformalCyclic',))
@@ -1396,18 +1945,26 @@ def _raise_if_failed(result: HandoffResult, what: str) -> HandoffResult:
 
 def write_openfoam_handoff(case_root, *, source_case=None, db=None,
                            couplings=None, route: str = '',
-                           raise_on_failure: bool = True) -> HandoffResult:
+                           raise_on_failure: bool = True,
+                           check_warnings=()) -> HandoffResult:
     """Write ``<case_root>/constant/foammesh_handoff.json`` and verify.
 
     Run once, at the very end of the OpenFOAM export, after the last utility
     and the void-patch sweep, so the checksums are of the files as delivered.
     Raises :class:`HandoffVerificationError` (after writing) when the export
     does not carry the authored intent.
+
+    DP-6678. *check_warnings* are sentences about the Quality step's
+    checkMesh (``foammesh_records.stored_extra_check_warnings``), listed in
+    the validation warnings: this export runs no check of its own.
     """
     case_root = Path(case_root)
     document = build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
         route=route)
+    listed = document['validation']['warnings']
+    listed.extend(line for line in dict.fromkeys(check_warnings or ())
+                  if line and line not in listed)
     path = case_root / 'constant' / OPENFOAM_SIDECAR
     _write_json(path, document)
     result = HandoffResult(path, document, f'constant/{OPENFOAM_SIDECAR}')
@@ -1463,7 +2020,10 @@ def su2_intent_refusal(case_path, run: Mapping | None) -> str:
                          f'{relation.get("name") or relation.get("relationId")}')
     for surface in block.get('surfaces') or ():
         if isinstance(surface, dict) and surface.get('role') == INTERNAL \
+                and not isinstance(surface.get('jump'), dict) \
                 and surface.get('state', VALID) == VALID:
+            # DP-6710. A jump surface the run cracked into two markers is
+            # not an internal face of the SU2 file (``su2_jumps``).
             named.append(f'internal face {surface.get("name")}')
     try:
         from foammesh.core.gmsh.role_publication import recorded_couplings
@@ -1487,9 +2047,41 @@ def su2_intent_refusal(case_path, run: Mapping | None) -> str:
               'the interface / internal face and mesh again for SU2.')
 
 
+def su2_jumps(run: Mapping | None) -> list[dict]:
+    """DP-6710. The jump surfaces an SU2 run cracked into two markers.
+
+    One ``{'name', 'scope', 'kind', 'sides': [first, second]}`` per
+    surface of the run's job that carries ``jump`` (an SU2 job only:
+    ``core/gmsh/surface_roles.lowered_surface_intent``).
+    """
+    found = []
+    for surface in run_surface_intent(run).get('surfaces') or ():
+        if not isinstance(surface, dict) or surface.get('state', VALID) \
+                != VALID:
+            continue
+        jump = surface.get('jump')
+        sides = jump.get('sides') if isinstance(jump, dict) else None
+        if not isinstance(sides, list) or len(sides) != 2:
+            continue
+        found.append({'name': str(surface.get('name') or ''),
+                      'scope': str(surface.get('scope') or '') or None,
+                      'kind': str(jump.get('kind') or '') or None,
+                      'sides': [str(sides[0]), str(sides[1])]})
+    return found
+
+
 def su2_notes(run: Mapping | None) -> list[str]:
     """What an SU2 export result says beside its markers."""
     notes = [MARKERS_ARE_NOT_COUPLING]
+    for jump in su2_jumps(run):
+        first, second = jump['sides']
+        kind = {'fan': 'a fan', 'porous': 'a porous sheet'}.get(
+            jump['kind'] or '', 'a jump surface')
+        notes.append(
+            f'Jump surface {jump["name"]} ({kind}): the file holds its two '
+            f'sides as the markers {first} and {second}, on duplicated '
+            'nodes, not the jump across them. Set the jump in the SU2 '
+            'configuration on those two markers.')
     for relation in run_surface_intent(run).get('relations') or ():
         if not isinstance(relation, dict) or relation.get('kind') != PERIODIC:
             continue
@@ -1525,10 +2117,23 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
              or () if isinstance(item, dict)}
     patches, failures = [], []
     names = set()
+    # DP-6710. Each side of a cracked jump surface: its surface and side.
+    jumps = su2_jumps(run)
+    sides_of = {side: (jump, index) for jump in jumps
+                for index, side in enumerate(jump['sides'])}
     for marker, count in su2_markers(su2_path):
         found = pid.exported_identity(identity, marker)
+        jump_side = sides_of.get(marker)
+        if jump_side is not None and not found.sources:
+            jump, index = jump_side
+            base = pid.exported_identity(identity, jump['name'])
+            found = pid.ExportedIdentity(
+                base.generator, base.sources,
+                side=('first', 'second')[index], based_on=jump['name'])
         source = found.sources[0] if found.sources else None
         authored = roles.get(marker) or roles.get(found.based_on) or {}
+        if jump_side is not None:
+            authored = {**authored, 'role': JUMP}
         if marker in names:
             failures.append({'code': 'duplicate_patch',
                              'message': f'The SU2 file names marker {marker} '
@@ -1549,6 +2154,49 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
                               else 'prepared' if source is not None
                               else None),
             'relationIds': [], 'parameters': {}})
+    counts = {patch['name']: patch['nFaces'] for patch in patches}
+    jump_relations = []
+    for jump in jumps:
+        first, second = jump['sides']
+        relation_id = f'jump-{jump["scope"] or jump["name"]}'
+        missing = [side for side in (first, second) if side not in counts]
+        if missing:
+            failures.append({
+                'code': 'jump_sides_missing',
+                'message': f'Jump surface {jump["name"]}: the SU2 file holds '
+                           f'no marker {" or ".join(missing)}, so its two '
+                           'sides were not written.',
+                'relation': relation_id})
+        elif counts[first] != counts[second]:
+            failures.append({
+                'code': 'jump_sides_mixed',
+                'message': f'Jump surface {jump["name"]}: its markers '
+                           f'{first} ({counts[first]} faces) and {second} '
+                           f'({counts[second]} faces) are not the two sides '
+                           'of one sheet.',
+                'relation': relation_id})
+        for patch in patches:
+            if patch['name'] in (first, second):
+                patch['relationIds'].append(relation_id)
+        sides = {
+            side: {'solverName': name, 'patchUuid': jump['scope'],
+                   'displayName': jump['name'], 'region': DEFAULT_REGION}
+            for side, name in (('owner', first), ('neighbour', second))}
+        jump_relations.append({
+            'id': relation_id, 'name': jump['name'], 'kind': JUMP_RELATION,
+            'jumpKind': jump['kind'], 'state': VALID, 'shared': False,
+            'form': FORM_CONFORMAL, 'transform': {},
+            'owner': sides['owner'], 'neighbour': sides['neighbour'],
+            'exportedPatches': [
+                {'region': DEFAULT_REGION, 'patch': name, 'type': 'marker'}
+                for name in (first, second) if name in counts],
+            # Markers are not coupling: the jump is the SU2 configuration's.
+            'coupled': False,
+            'jumpSurface': {
+                'kind': jump['kind'], 'form': FORM_CONFORMAL,
+                'region': DEFAULT_REGION, 'patchUuid': jump['scope'],
+                'faceZone': None, 'ownerPatch': first,
+                'neighbourPatch': second, 'coupledPatches': {}}})
     unsupported = []
     for relation in block.get('relations') or ():
         if isinstance(relation, dict) and relation.get('kind') == PERIODIC:
@@ -1569,6 +2217,11 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
             'id': str(relation.get('relationId') or ''),
             'name': str(relation.get('name') or ''),
             'kind': relation.get('kind'), 'state': relation.get('state', VALID),
+            # DP-6678. SU2 joins a periodic pair node to node: conformal.
+            'form': (FORM_CONFORMAL
+                     if relation.get('kind') in (PERIODIC, CONFORMAL)
+                     else FORM_NON_CONFORMAL
+                     if relation.get('kind') == NON_CONFORMAL else None),
             'transform': {key: relation.get(key) for key in (
                 'transform', 'translation', 'rotationCentre', 'rotationAxis',
                 'rotationAngleDegrees') if key in relation},
@@ -1577,6 +2230,8 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
             'neighbour': {'solverName': relation.get('neighbourName'),
                           'patchUuid': relation.get('neighbourScope')},
             'exportedPatches': [], 'coupled': False})
+    relations += jump_relations
+    jump_names = {jump['name'] for jump in jumps}
     surfaces = []
     if identity is not None:
         for item in identity.entries:
@@ -1585,7 +2240,9 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
                     'patchUuid': item.patch_uuid,
                     'displayName': item.display_name,
                     'solverName': item.solver_name,
-                    'role': (roles.get(item.solver_name) or {}).get('role'),
+                    'role': (JUMP if item.solver_name in jump_names
+                             else (roles.get(item.solver_name)
+                                   or {}).get('role')),
                     'purpose': item.category or None,
                     'meshPatchType': None,
                     'exportedPatches': [

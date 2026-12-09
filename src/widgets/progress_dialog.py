@@ -15,6 +15,13 @@ from .progress_dialog_ui import Ui_ProgressDialog
 #: Plan 39 VI14d. How long after a task starts or ends the status bar follows.
 DEFER_STATUS_MS = 14
 
+#: DP-6678. The widest one line of the window's sentence gets, in pixels. A
+#: longer sentence is wrapped at this width. MEASURED on a refused export:
+#: the sentence was 60 words on one line and the window was 2028 px wide,
+#: wider than the screen it stood on. The longest sentence a running job
+#: shows ("Saving FoamMesh state only; ...", 453 px) still fits on one line.
+WRAP_WIDTH = 480
+
 
 class _LocalTasks(QObject):
     """The progress dialogs that are up, for the status bar to mirror (F6b).
@@ -206,8 +213,40 @@ class ProgressDialog(QDialog):
     def labelText(self) -> str:
         return self._ui.label.text()
 
+    def _say(self, text: str):
+        """Show ``text``; a line wider than ``WRAP_WIDTH`` is wrapped there.
+
+        DP-6678. A short sentence ("Loading mesh...") keeps the window as
+        small as it was. A long one is given ``WRAP_WIDTH`` and as many
+        lines as it needs, so the window grows downwards, not off the screen.
+        """
+        label = self._ui.label
+        metrics = label.fontMetrics()
+        long = any(metrics.horizontalAdvance(line) > WRAP_WIDTH
+                   for line in str(text).splitlines())
+        label.setWordWrap(long)
+        # A label breaks a line between words only. MEASURED: a file path
+        # in the sentence, wider than the line, ran off the right edge of
+        # the wrapped window. So the line is as wide as the widest word
+        # needs, which is never wider than the one line it was before.
+        widest = max((metrics.horizontalAdvance(word)
+                      for word in str(text).split()), default=0)
+        label.setMinimumWidth(max(WRAP_WIDTH, widest) if long else 0)
+        label.setText(text)
+        if long:
+            self._growToFit()
+
+    def _growToFit(self):
+        """Make the window tall enough for its wrapped sentence; never smaller."""
+        layout = self.layout()
+        layout.activate()
+        width = max(self.width(), layout.totalMinimumSize().width())
+        height = max(self.height(), layout.totalHeightForWidth(width))
+        if width != self.width() or height != self.height():
+            self.resize(width, height)
+
     def setLabelText(self, text: str):
-        self._ui.label.setText(text)
+        self._say(text)
         if self._registered:
             localTasks().changed.emit()
 
@@ -264,7 +303,7 @@ class ProgressDialog(QDialog):
             self.setWindowModality(Qt.WindowModality.NonModal)
             self.show()
 
-        self._ui.label.setText(text)
+        self._say(text)
         self._ui.button.setText(self.tr('Close'))
         self._ui.progressBar.hide()
         self._ui.button.setEnabled(True)

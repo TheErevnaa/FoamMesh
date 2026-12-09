@@ -56,6 +56,11 @@ LOCK_SVG = (
     'stroke-width="1.3"/></svg>')
 LOCK_SIZE = 11.0     # R10: the padlock paints 7 px wide by 9 tall (ink)
 LOCK_OPACITY = 0.8
+#: DP-6729. A locked step reads as locked at a glance: its padlock and its
+#: outline are in the error colour, and the padlock is a button (a press on
+#: it opens the step and asks to unlock it).
+LOCK_TOKEN = 'status.error'
+LOCK_HIT_SLOP = 4.0
 NUMBER_OPACITY = 0.7
 
 _NUMBER = re.compile(r'^\s*(\d+(?:\.\d+)*)\.?\s+(.*\S)\s*$')
@@ -149,8 +154,11 @@ def tab_colours(state: str, tokens=None) -> TabColours:
 
 
 def border_colour(model: TabModel, tokens=None) -> str:
-    """The outline: the state's, except the current tab's, which is the accent."""
+    """The outline: the state's, except the current tab's, which is the
+    accent, and a locked tab's, which is the lock colour (DP-6729)."""
     tokens = resolve_tokens(tokens)
+    if model.locked:
+        return tokens.value(LOCK_TOKEN)
     if model.current:
         return tokens.value('accent.default')
     return tab_colours(model.state, tokens).border

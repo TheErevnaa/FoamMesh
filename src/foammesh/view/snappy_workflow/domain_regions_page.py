@@ -2450,7 +2450,8 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
             # Plan 37. Where the farfield is changed, now that it has an
             # entry of its own on the Geometry page.
             text = ' '.join((text, self.tr(
-                'It is changed from Edit farfield… on the Geometry page.')))
+                'It is changed from Edit outer domain… on the Geometry '
+                'step.')))
         note.setText(text)
         note.setVisible(bool(text))
 

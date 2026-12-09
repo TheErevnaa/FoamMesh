@@ -19,6 +19,7 @@ import math
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, replace as _replace_dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -101,6 +102,38 @@ class DictionaryManifest:
             'stage_sha256': dict(self.stage_sha256 or {}),
             'warnings': list(self.warnings),
         }
+
+
+#: DP-6678. A file a WSL tool has just read, and the folder holding it, stay
+#: held by the WSL file server for a moment after the tool has ended:
+#: MEASURED about 0.15 s. ``os.replace`` onto such a file is refused
+#: meanwhile with ``[WinError 5] Access is denied``, which stopped a
+#: re-stage of ``surface_<id>.stl`` straight after a utility had read it.
+#: The swap is tried again every 40 ms for about one second.
+REPLACE_ATTEMPTS = 26
+REPLACE_RETRY_DELAY = 0.04
+
+
+def replace_retrying(source, destination, *, attempts=None, sleep=time.sleep,
+                     replace=os.replace):
+    """``os.replace``, tried again briefly while Windows refuses the swap.
+
+    Only ``PermissionError`` is retried (``[WinError 5]`` access denied and
+    ``[WinError 32]`` sharing violation both are one); any other error is
+    raised at once. A refusal that outlasts the tries is raised as it first
+    came, so a real holder is never hidden behind the pause.
+    """
+    tries = REPLACE_ATTEMPTS if attempts is None else max(1, int(attempts))
+    first = None
+    for attempt in range(tries):
+        try:
+            return replace(source, destination)
+        except PermissionError as error:
+            first = first or error
+            if attempt == tries - 1:
+                break
+            sleep(REPLACE_RETRY_DELAY)
+    raise first
 
 
 def _stl_solid_blocks(path) -> dict:
@@ -2042,7 +2075,7 @@ class CaseBuilder:
         destination = directory / keep
         temporary = directory / f'{keep}.tmp'
         temporary.write_bytes(content)
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         return destination
 
     def _surface_feature_option_fingerprint(self) -> dict:
@@ -2104,7 +2137,73 @@ class CaseBuilder:
             tuple(key for key in self.QUALITY_KEYS
                   if key not in ('maxNonOrtho', 'nSmoothScale',
                                  'errorReduction')))
+        self._hold_split_zone_faces(quality)
         return quality
+
+    #: DP-6678. checkMesh's limit on a boundary face's skewness.
+    SPLIT_ZONE_BOUNDARY_SKEWNESS = 4.0
+
+    def _splits_a_zone_interface(self) -> bool:
+        """Does this case hold a cell-zone interface the export splits into
+        a pair of patches (a non-conformal one)? ``False`` for every case
+        with no cell-zone body, at the cost of one look at the volumes."""
+        found = self.__dict__.get('_splits_zone_interface')
+        if found is None:
+            found = False
+            try:
+                from foammesh.core.geometry.zone_bodies import (
+                    has_zone_volume, zone_interfaces)
+
+                data = getattr(self.db, 'data', None)
+                document = data() if callable(data) else None
+                if has_zone_volume(document):
+                    found = any(item.split for item in zone_interfaces(
+                        document, getattr(self, 'case_dir', None)))
+            except Exception:  # noqa: BLE001 - written as any other case
+                found = False
+            self.__dict__['_splits_zone_interface'] = found
+        return found
+
+    def _hold_split_zone_faces(self, quality: dict) -> None:
+        """DP-6678. Hold the faces of a split cell-zone interface to the
+        limit checkMesh will judge them by.
+
+        The faces are internal in the mesh and boundary faces in the
+        exported case (two plain patches, coupled), where checkMesh judges
+        them by the boundary measure, limit 4. snappyHexMesh keeps a zone's
+        faces as baffles while it snaps, so ``maxBoundarySkewness`` is what
+        holds them, and its shipped 20 let rim faces of a rotating zone
+        through (measured on the rotor fixture: 5.82 on three faces after
+        the split, 3.94 with the limit at 4, the same cells). Only a case
+        with such an interface is written differently; a stricter value the
+        project sets is kept, and the substitution is reported.
+        """
+        if not self._splits_a_zone_interface():
+            return
+        limit = self.SPLIT_ZONE_BOUNDARY_SKEWNESS
+        for block, field in (
+                (quality, 'quality.thresholds.max_boundary_skewness'),
+                (quality.get('relaxed'),
+                 'quality.thresholds.relaxed.max_boundary_skewness')):
+            if not isinstance(block, dict):
+                continue
+            asked = block.get('maxBoundarySkewness')
+            if asked is None and block is not quality:
+                continue
+            try:
+                value = float(asked)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and 0 < value <= limit:
+                continue
+            block['maxBoundarySkewness'] = '4'
+            self.warn(
+                'meshQuality.maxBoundarySkewness.split_zone_interface',
+                'The case has a cell-zone interface that the export splits '
+                'into a pair of patches, so its faces become boundary faces '
+                'and checkMesh judges them by the boundary skewness limit '
+                '(4). maxBoundarySkewness is written as 4 for this case.',
+                field_id=field, requested=asked, applied='4')
 
     def wants_mesh_quality_dict(self) -> bool:
         """Whether the project asked checkMesh to use its own criteria."""
@@ -2438,7 +2537,7 @@ class CaseBuilder:
                     for name in piece['solids']:
                         for block in blocks.get(name, ()):
                             stream.write(block)
-                os.replace(temporary, destination)
+                replace_retrying(temporary, destination)
                 keep.add(destination.name)
                 written.append(destination)
         if tri_surface.is_dir():
@@ -2588,6 +2687,11 @@ class CaseBuilder:
             kind = model._text(relation.get('kind'))
             if kind != model.NON_CONFORMAL:
                 continue
+            if self._zone_interface(intent, relation) is not None:
+                # DP-6678. A cell-zone body's interface joins no two
+                # regions: the export splits its faces into the pair and
+                # couples them inside the one region (``zone_split``).
+                continue
             owner = names.get(str(relation.get('ownerSurface')))
             neighbour = names.get(str(relation.get('neighbourSurface')))
             if not owner or not neighbour:
@@ -2641,6 +2745,10 @@ class CaseBuilder:
         result = []
         for pair in model.periodic_pairs(intent.document):
             if pair['state'] != model.VALID or pair['verification'] == 'failed':
+                continue
+            if pair.get('statedForm') == model.FORM_CONFORMAL:
+                # DP-6678. Refused when the dictionaries are written; never
+                # coupled non-conformal behind the person's back.
                 continue
             owner = names.get(pair['masterScopeToken'])
             neighbour = names.get(pair['slaveScopeToken'])
@@ -2887,7 +2995,7 @@ class CaseBuilder:
                     f'{name} seed lies on a face of the mesh ({where}) and '
                     f'was written as typed: {why}. snappy may not find the '
                     'cell it is in. Move the seed off the face on the '
-                    'Domain & regions page.',
+                    'Regions step.',
                     field_id='regions.items', requested=typed,
                     applied=typed)
                 written.append(seed)
@@ -3191,7 +3299,7 @@ class CaseBuilder:
                     'its transform.', subject='Relation')
                 continue
             if kind == model.CONFORMAL and not model._flag(
-                    relation.get('sharedSurface')):
+                    relation.get('sharedSurface'))                     and not model.coincident_sides(relation)                     and self._zone_interface(intent, relation) is None:
                 yield SurfaceRoleRefusal(
                     label, 'a conformal interface between two separate '
                     'surfaces cannot be built: snappyHexMesh cuts one mesh, '
@@ -3220,6 +3328,16 @@ class CaseBuilder:
                     'Correct the transform or the sides of the pair.',
                     subject='Periodic pair')
                 continue
+            if pair.get('statedForm') == model.FORM_CONFORMAL:
+                # DP-6678. Nothing is faked: a pair set conformal is not
+                # built non-conformal behind the person's back.
+                yield SurfaceRoleRefusal(
+                    label, 'it is set conformal, and snappyHexMesh cuts and '
+                    'snaps each side of the pair on its own, so the faces of '
+                    'the two sides do not match',
+                    'Set the form to non-conformal, or mesh the case with '
+                    'Gmsh.', subject='Periodic pair')
+                continue
             if warn and pair['verification'] == 'unverified':
                 self.warn(
                     'periodic_pair_unverified',
@@ -3228,6 +3346,34 @@ class CaseBuilder:
                     'createNonConformalCouples checks the match when the '
                     'export couples it.', field_id=pair['relationId'])
 
+    def _zone_interface(self, intent, relation):
+        """The cell-zone interface *relation* is, or ``None``.
+
+        DP-6678. A body typed Cell zone that is no region of the mesh (a
+        rotating or a porous body) lies inside a region, and its interface
+        to that region is cut as internal faces around its cell zone, in
+        both forms: ``faceZone`` + ``cellZone`` from the body's own surface,
+        the region's side of the contact left out. The export splits the
+        faces into the pair of patches when the form is non-conformal
+        (``core.import_export.zone_split``).
+        """
+        if not isinstance(relation, dict):
+            return None
+        found = getattr(intent, '_zone_interfaces', None)
+        if found is None:
+            from foammesh.core.geometry.zone_bodies import zone_interfaces
+
+            try:
+                found = {item.relation_id: item for item in zone_interfaces(
+                    intent.document, getattr(self, 'case_dir', None))}
+            except Exception:  # noqa: BLE001 - read as plain interfaces
+                found = {}
+            try:
+                intent._zone_interfaces = found
+            except AttributeError:
+                pass
+        return found.get(str(relation.get('relationId') or ''))
+
     def _omitted_interface_sides(self, intent) -> set:
         """Row keys of the non-conformal neighbour sides snappy leaves out."""
         from foammesh.db import surface_intent as model
@@ -3235,6 +3381,18 @@ class CaseBuilder:
         omitted = set()
         for relation in intent.relations.values():
             if not isinstance(relation, dict):
+                continue
+            zone = self._zone_interface(intent, relation)
+            if zone is not None:
+                # DP-6678. The body's own surface carves its cell zone; the
+                # region's side lies on the same faces and is left out.
+                if model._text(relation.get('state')) == model.VALID                         and zone.parent_surface != zone.zone_surface:
+                    omitted.add(str(zone.parent_surface))
+                continue
+            if model.coincident_sides(relation)                     and model._text(relation.get('state')) == model.VALID:
+                # DP-6718. The owner side is the one shared surface of the
+                # conformal contact; the neighbour lies on the same faces.
+                omitted.add(str(relation.get('neighbourSurface')))
                 continue
             if model._text(relation.get('kind')) != model.NON_CONFORMAL:
                 continue
@@ -3263,6 +3421,7 @@ class CaseBuilder:
         ======================  ==========================================
         external boundary       ``patchInfo { type <mesh patch type>; }``
         internal face           ``faceZone``, ``faceType internal``
+        jump surface            as an internal face (split at export)
         blocking baffle         ``faceZone``, ``faceType baffle``,
                                 ``patchInfo { type wall; }`` -- a wall pair
         conformal interface     one shared surface carving the cell zone of
@@ -3306,7 +3465,9 @@ class CaseBuilder:
             return {'patchInfo': {'type': self._external_patch_type(
                 label, category=category, patch_type=patch_type,
                 inferred=inferred)}}
-        if role == model.INTERNAL:
+        if role in model.ZONE_FACE_ROLES:
+            # DP-6678 (R19). A jump surface is meshed exactly as an internal
+            # face; the export splits its face zone into a pair of patches.
             return {'faceZone': name, 'faceType': 'internal'}
         if role == model.BAFFLE:
             # DP-5760/DP-5784. An impermeable sheet: both sides walls, no
@@ -3319,8 +3480,10 @@ class CaseBuilder:
                 raise SurfaceRoleRefusal(
                     label, 'a conformal region interface needs its relation',
                     'Give the interface its two regions.')
+            zone = self._zone_interface(intent, relation)
             return self._lower_conformal(
-                group, geometry, refinement, label, row, relation)
+                group, geometry, refinement, label, row, relation,
+                zone_volume=None if zone is None else zone.zone_volume)
         if role == model.NON_CONFORMAL:
             relation = self._valid_relation(intent, key, model.NON_CONFORMAL)
             if relation is None:
@@ -3328,6 +3491,15 @@ class CaseBuilder:
                     label, 'a non-conformal region interface needs its '
                     'relation', 'Give the interface its two sides and '
                     'regions.')
+            if self._zone_interface(intent, relation) is not None:
+                # DP-6678. A sliding interface around a cell zone inside
+                # one region: internal faces around the zone, as OpenFOAM
+                # 13's propeller tutorial cuts them. The export splits them
+                # into the pair and couples it nonConformalCyclic.
+                return self._lower_conformal(
+                    group, geometry, refinement, label, row, relation,
+                    zone_volume=self._zone_interface(
+                        intent, relation).zone_volume)
             # DP-5761/DP-5762. The owner side is cut as a baffle, so after
             # the region split each region holds one side as a boundary
             # patch; the export couples the two with
@@ -3364,7 +3536,10 @@ class CaseBuilder:
                  if isinstance(entry, dict) and 'faceZone' in entry]
         if not zoned or not all('cellZone' in entry for entry in zoned):
             return
-        if not any(entry.get('faceType') == 'baffle' for entry in zoned):
+        # DP-6678. The interface of a cell-zone body inside a region is the
+        # same: its faces all lie between the zone and the cells around it.
+        if not (any(entry.get('faceType') == 'baffle' for entry in zoned)
+                or getattr(self, '_zone_interface_lowered', False)):
             return
         requested = castellated.get('allowFreeStandingZoneFaces')
         castellated['allowFreeStandingZoneFaces'] = False
@@ -3418,7 +3593,7 @@ class CaseBuilder:
         return {}
 
     def _lower_conformal(self, group, geometry, refinement, label, row,
-                         relation) -> dict:
+                         relation, *, zone_volume=None) -> dict:
         """One shared surface carving the cell zone of the region it bounds.
 
         DP-387 (a closed surface around a zone: ``mode inside``) and DP-421
@@ -3431,11 +3606,15 @@ class CaseBuilder:
         from foammesh.db import surface_intent as model
 
         name = group['solver_name']
-        volume_key = None
+        # DP-6678: *zone_volume* names the body whose cells are zoned, where
+        # the caller knows it (a cell-zone body inside a region).
+        volume_key = zone_volume
+        if zone_volume is not None:
+            self._zone_interface_lowered = True
         for side in ('ownerRegion', 'neighbourRegion'):
-            volume_key = model.region_key(model._text(relation.get(side)))
             if volume_key is not None:
                 break
+            volume_key = model.region_key(model._text(relation.get(side)))
         if volume_key is None and model.region_name(
                 relation.get('ownerRegion')) is not None:
             # DP-6062. Sides named by the mesh's own regions (seeded on
@@ -3979,6 +4158,201 @@ class CaseBuilder:
             result[name] = entry
         return result
 
+    #: DP-6678. A sheet is held still while layers are added when its rim
+    #: stands at least this many of the largest background cells clear of
+    #: every other surface.
+    SHEET_HOLD_CLEARANCE_CELLS = 2.0
+
+    #: How many points at most are measured along one edge of a rim.
+    _RIM_SAMPLES_PER_EDGE = 64
+
+    _free_sheet_cache: dict = {}
+
+    def _largest_background_cell(self) -> float | None:
+        """The longest edge of a background cell, or ``None``."""
+        try:
+            topology = self.background_topology()
+            scale = float(getattr(topology, 'scale', 1) or 1)
+            largest = 0.0
+            for block in topology.blocks:
+                corners = [[float(value) * scale
+                            for value in topology.vertices[index][:3]]
+                           for index in block.vertices]
+                for axis in range(3):
+                    span = (max(corner[axis] for corner in corners)
+                            - min(corner[axis] for corner in corners))
+                    largest = max(largest,
+                                  span / max(1, int(block.count(axis))))
+        except Exception:  # noqa: BLE001 - no grid: nothing is held
+            return None
+        return largest if math.isfinite(largest) and largest > 0 else None
+
+    def _staged_polydata(self, surface: dict):
+        """One staged STL as polydata (the cache of `_staged_surfaces`)."""
+        if not self.case_dir:
+            return None
+        path = (Path(self.case_dir) / 'constant' / 'triSurface'
+                / str(surface.get('file') or ''))
+        if path.suffix.lower() != '.stl':
+            return None
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        polydata = CaseBuilder._staged_surface_cache.get(key)
+        if polydata is None:
+            try:
+                from vtkmodules.vtkIOGeometry import vtkSTLReader
+
+                reader = vtkSTLReader()
+                reader.SetFileName(str(path))
+                reader.Update()
+                polydata = reader.GetOutput()
+            except Exception:  # noqa: BLE001 - not read: nothing is held
+                return None
+            CaseBuilder._staged_surface_cache[key] = polydata
+        if polydata is None or not polydata.GetNumberOfPoints():
+            return None
+        return polydata, key
+
+    @classmethod
+    def _rim_samples(cls, polydata, spacing: float) -> list:
+        """Points along the open rim of *polydata*, no further apart than
+        *spacing* (at most `_RIM_SAMPLES_PER_EDGE` to an edge). ``[]`` for a
+        closed surface: it has no rim."""
+        from vtkmodules.vtkFiltersCore import vtkFeatureEdges
+
+        edges = vtkFeatureEdges()
+        edges.SetInputData(polydata)
+        edges.BoundaryEdgesOn()
+        edges.FeatureEdgesOff()
+        edges.NonManifoldEdgesOff()
+        edges.ManifoldEdgesOff()
+        edges.Update()
+        rim = edges.GetOutput()
+        samples = []
+        for index in range(rim.GetNumberOfCells()):
+            cell = rim.GetCell(index)
+            if cell.GetNumberOfPoints() != 2:
+                continue
+            first = rim.GetPoint(cell.GetPointId(0))
+            second = rim.GetPoint(cell.GetPointId(1))
+            length = math.dist(first, second)
+            pieces = 1
+            if spacing > 0:
+                pieces = max(1, min(cls._RIM_SAMPLES_PER_EDGE,
+                                    math.ceil(length / spacing)))
+            for step in range(pieces):
+                share = step / pieces
+                samples.append(tuple(
+                    first[axis] + share * (second[axis] - first[axis])
+                    for axis in range(3)))
+            samples.append(tuple(second))
+        return samples
+
+    def free_sheet_patch_names(self, refinement_surfaces) -> tuple[str, ...]:
+        """The two patches of every sheet that stands clear of the rest.
+
+        DP-6678. A sheet inside a region (an internal face, a jump surface)
+        is written ``faceZone`` + ``faceType internal``; while snappyHexMesh
+        adds layers the zone is a pair of patches, ``<zone>`` and
+        ``<zone>_slave``, and a patch the ``layers`` block does not mention
+        slides with the mesh the layers push inwards. MEASURED on the duct
+        of ``tests/unit/foamcad_fixture.py`` (OpenFOAM 13, 3 wall layers, a
+        0.6 m disc and a 0.6 m square 0.2 m from the walls): after snapping
+        the two zones measured 0.2816 and 0.3589 m2 (the surfaces are 0.2816
+        and 0.36), after the layers 0.2347 and 0.2894 -- the rims had slid
+        0.03 m inwards. With ``nSurfaceLayers 0`` on the four patches they
+        stayed at 0.2816 and 0.3589 and the walls kept the same 2.71 layers.
+
+        A sheet whose rim is on a wall is left to slide: held, the layers
+        stop short of it (measured on the same duct with the square made to
+        span it: 2.69 layers against 2.78). So only a sheet whose whole rim
+        is at least `SHEET_HOLD_CLEARANCE_CELLS` background cells from every
+        other staged surface is named here, and none when that cannot be
+        measured (no case, a surface that is not a staged STL).
+        """
+        zoned = {}
+        for key, entry in (refinement_surfaces or {}).items():
+            if (isinstance(entry, dict) and entry.get('faceZone')
+                    and entry.get('faceType') == 'internal'
+                    and not entry.get('cellZone')):
+                zoned[str(key)] = str(entry['faceZone'])
+        if not zoned or not self.case_dir:
+            return ()
+        by_name = {str(surface.get('name')): surface
+                   for surface in self.surfaces}
+        if any(str(key) not in by_name for key in refinement_surfaces):
+            return ()               # a surface that is not a staged file
+        cell = self._largest_background_cell()
+        if cell is None:
+            return ()
+        needed = self.SHEET_HOLD_CLEARANCE_CELLS * cell
+        staged = {}
+        for name, surface in by_name.items():
+            read = self._staged_polydata(surface)
+            if read is None:
+                return ()
+            staged[name] = read
+        cache_key = (tuple(sorted(key for _data, key in staged.values())),
+                     tuple(sorted(zoned.items())), needed)
+        cached = CaseBuilder._free_sheet_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        names: list[str] = []
+        try:
+            from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+
+            distances = {}
+            for name, zone in sorted(zoned.items()):
+                samples = self._rim_samples(staged[name][0], cell)
+                if not samples:
+                    continue        # closed: it bounds a space of its own
+                clear = True
+                for other in sorted(staged):
+                    if other == name:
+                        continue
+                    if other not in distances:
+                        distances[other] = vtkImplicitPolyDataDistance()
+                        distances[other].SetInput(staged[other][0])
+                    measure = distances[other].EvaluateFunction
+                    if any(abs(float(measure(point))) < needed
+                           for point in samples):
+                        clear = False
+                        break
+                if clear:
+                    for patch in (zone, f'{zone}_slave'):
+                        if patch not in names:
+                            names.append(patch)
+        except Exception:  # noqa: BLE001 - not measured: nothing is held
+            return ()
+        CaseBuilder._free_sheet_cache = {cache_key: tuple(names)}
+        return tuple(names)
+
+    def _with_free_sheet_layer_entries(self, layer_surfaces,
+                                       refinement_surfaces):
+        """Hold a free-standing sheet still while the layers are added.
+
+        DP-6678; see :meth:`free_sheet_patch_names`. Only where a layer is
+        grown at all, and never over what the person asked of that patch.
+        """
+        if not any(int((values or {}).get('nSurfaceLayers') or 0) > 0
+                   for values in layer_surfaces.values()
+                   if isinstance(values, dict)):
+            return layer_surfaces
+        held = self.free_sheet_patch_names(refinement_surfaces)
+        if not held:
+            return layer_surfaces
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+        result = dict(layer_surfaces)
+        for name in held:
+            if any(key == name or name in patterns.get(key, ())
+                   for key in layer_surfaces):
+                continue
+            result[name] = {'nSurfaceLayers': 0}
+        return result
+
     def _layer_selects_by_pattern(self, layer) -> bool:
         """Whether this layer group names its patches by expression."""
         return str(self._item_value(
@@ -4477,7 +4851,7 @@ class CaseBuilder:
             target = folder / file_name
             temporary = target.with_suffix('.stl.tmp')
             temporary.write_text(stl_text(name, triangles), encoding='utf-8')
-            os.replace(temporary, target)
+            replace_retrying(temporary, target)
         return {'type': 'triSurface', 'file': f'"{file_name}"'}
 
     def _geometry_dictionary(self) -> dict:
@@ -5370,8 +5744,11 @@ class CaseBuilder:
             default_ratio = 1.2
             default_minimum = 0.1
         add_layers = {
-            'layers': self._with_baffle_layer_entries(
-                layer_surfaces, castellated.get('refinementSurfaces') or {}),
+            'layers': self._with_free_sheet_layer_entries(
+                self._with_baffle_layer_entries(
+                    layer_surfaces,
+                    castellated.get('refinementSurfaces') or {}),
+                castellated.get('refinementSurfaces') or {}),
             'relativeSizes': getattr(
                 self, '_layer_relative_sizes', True),
             # v13 determines the layer specification from the two global
@@ -5631,7 +6008,7 @@ class CaseBuilder:
                 source = staged_system / name
                 content = source.read_bytes()
                 destination = system / name
-                os.replace(source, destination)
+                replace_retrying(source, destination)
                 entries.append({
                     'name': name,
                     'path': str(destination),
@@ -5657,7 +6034,8 @@ class CaseBuilder:
             temporary.write_text(
                 json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + '\n',
                 encoding='utf-8')
-            os.replace(temporary, system / 'foammesh-dictionaries-manifest.json')
+            replace_retrying(
+                temporary, system / 'foammesh-dictionaries-manifest.json')
             return manifest
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -5742,7 +6120,7 @@ class CaseBuilder:
             if copied_hash != source_hash:
                 temporary.unlink(missing_ok=True)
                 raise ValueError(f'prepared surface checksum mismatch: {source_name}')
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
             entry = {
                 'geometry_id': source['geometry_id'],
                 'name': f"surface_{source['geometry_id']}",
@@ -5775,7 +6153,7 @@ class CaseBuilder:
         temporary_manifest = prior_path.with_suffix('.tmp')
         temporary_manifest.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary_manifest, prior_path)
+        replace_retrying(temporary_manifest, prior_path)
         self.surfaces = tuple(configured)
         return records
 
@@ -5904,7 +6282,7 @@ class CaseBuilder:
             temporary = destination.with_suffix(destination.suffix + '.tmp')
             temporary.write_text(text, encoding='utf-8')
             content = temporary.read_bytes()
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
             entries_by_name[name] = {
                 'name': name,
                 'path': str(destination),
@@ -5931,7 +6309,7 @@ class CaseBuilder:
         temporary_manifest.write_text(
             json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(
+        replace_retrying(
             temporary_manifest,
             system / 'foammesh-dictionaries-manifest.json')
         return manifest

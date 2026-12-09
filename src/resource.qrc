@@ -15,6 +15,9 @@
     <file alias="export2D.png">resources/images/exoirt2D.png</file>
   </qresource>
   <qresource prefix="graphicsIcons">
+    <file alias="construct.svg">resources/graphicsIcons/construct.svg</file>
+    <file alias="convertSurface.svg">resources/graphicsIcons/convertSurface.svg</file>
+    <file alias="outerDomain.svg">resources/graphicsIcons/outerDomain.svg</file>
     <file alias="bulb-on.svg">resources/graphicsIcons/bulb-on.svg</file>
     <file alias="bulb-off.svg">resources/graphicsIcons/bulb-off.svg</file>
     <file alias="distance.svg">resources/graphicsIcons/distance.svg</file>

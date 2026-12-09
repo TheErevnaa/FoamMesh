@@ -19,6 +19,10 @@ ATTRIBUTE = 'pa5_window'
 
 #: Link buttons of the Gmsh tools tab that ``window.navigate`` may press.
 BUTTON_PREFIX = 'gmshTools_'
+#: Plan 54 W5 (rule 2). The links from a value shown read-only to the place
+#: it is set (``view/widgets/home_link.py``); navigation only.
+HOME_LINK_PREFIX = 'homeLink_'
+BUTTON_PREFIXES = (BUTTON_PREFIX, HOME_LINK_PREFIX)
 
 
 def _visible_first(widgets):
@@ -79,8 +83,15 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             # Plan 50 IP25 (DP-6380). A row that was folded into another
             # (Castellation and Snap into Refinement) still opens: its old
             # token names the row that holds its settings now.
-            from .meshing_method_branch import LEGACY_TOKEN_ALIASES
-            target = LEGACY_TOKEN_ALIASES.get(str(target), target)
+            from .meshing_method_branch import (
+                HOSTED_STEPS, LEGACY_TOKEN_ALIASES)
+            asked = str(target)
+            target = LEGACY_TOKEN_ALIASES.get(asked, target)
+            if target is None and asked in HOSTED_STEPS:
+                # Plan 54 W2. A row merged into a numbered step opens it.
+                if not window._navigationView.openStep(HOSTED_STEPS[asked]):
+                    raise ValueError(f'{asked} is not open yet')
+                return self.where()
             if str(target) not in tokens:
                 raise ValueError(f'{target} is not a route; routes are: '
                                  + ', '.join(sorted(tokens)))
@@ -96,6 +107,13 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             token = LEGACY_TOKEN_ALIASES.get(TASK_TOKEN_PREFIX + task,
                                              TASK_TOKEN_PREFIX + task)
             tokens = window._navigationView.routeTokens()
+            from .meshing_method_branch import HOSTED_STEPS
+            if token is None and TASK_TOKEN_PREFIX + task in HOSTED_STEPS:
+                # Plan 54 W2. A task hosted on a numbered step opens it.
+                if not window._navigationView.openStep(
+                        HOSTED_STEPS[TASK_TOKEN_PREFIX + task]):
+                    raise ValueError(f'{task} is not open yet')
+                return self.where()
             if task not in ('setup.geometry', 'setup.preparation') and \
                     token not in tokens:
                 tasks = sorted(t[len(TASK_TOKEN_PREFIX):] for t in tokens
@@ -129,9 +147,11 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         elif kind == 'button':
             from PySide6.QtWidgets import QAbstractButton
             name = str(target)
-            if not name.startswith(BUTTON_PREFIX):
+            if not name.startswith(BUTTON_PREFIXES):
                 raise ValueError(
-                    f'only the {BUTTON_PREFIX}* link buttons are pressed')
+                    'only the ' + ' and '.join(
+                        f'{prefix}*' for prefix in BUTTON_PREFIXES)
+                    + ' link buttons are pressed')
             button = next((b for b in window.findChildren(QAbstractButton)
                            if b.objectName() == name), None)
             if button is None:
@@ -346,13 +366,67 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         except CaseConflictError as error:
             raise ValueError(
                 f'{error} (reload the case, or save a copy)') from error
-        return {'result': outcome}
+        # Plan 54 Addendum A (11.6). The project file's path, the working
+        # folder (read-only to a caller) and whether the mesh is packed yet.
+        answer = {'result': outcome}
+        answer.update(self._file_facts())
+        return answer
+
+    @staticmethod
+    def _file_facts() -> dict:
+        """``{path, working_folder, mesh_packed}`` of the open case's
+        project file; each None for an untitled case or none open."""
+        from foammesh.app import app
+        from foammesh.core.case import project_files
+        session = (project_files.session_for(app.project.path)
+                   if app.project is not None else None)
+        if session is None:
+            return {'path': None, 'working_folder': None,
+                    'mesh_packed': None}
+        return session.answer()
 
     async def save_as(self, path: str, open_copy: bool) -> dict:
-        return await self.window.saveStateAs(path, open_copy=open_copy)
+        answer = dict(await self.window.saveStateAs(path, open_copy=open_copy))
+        answer.setdefault('working_folder', None)
+        answer.setdefault('mesh_packed', None)
+        return answer
 
     def save_as_cancel(self) -> dict:
         return {'cancelled': self.window.cancelSaveAs()}
+
+    async def save_case(self, project: str | None,
+                        location: str | None) -> dict:
+        """Plan 53. Save case (an untitled case) or Save case as (a saved
+        one, to its project's next version), with no sheet."""
+        answer = dict(await self.window.saveCaseToProject(
+            project=project, location=location, ask=False))
+        # Plan 54 R1. The mesher and the target of the case now open (the
+        # saved version): they were chosen when the case was made.
+        answer.update(self._route())
+        return answer
+
+    @staticmethod
+    def _route() -> dict:
+        """``{engine_id, target_solver}`` of the open case."""
+        from foammesh.app import app
+        from foammesh.core.case import route as case_route
+        if app.project is None:
+            return {'engine_id': None, 'target_solver': None}
+        return case_route.of_configuration(app.db)
+
+    def project(self) -> dict:
+        """Plan 53. The open case's project folder and versions. Plan 54
+        R1: with the mesher and target of the open case and of each
+        version."""
+        from foammesh.app import app
+        from foammesh.core.case.project import describe
+        if app.project is None:
+            raise ValueError('no case is open')
+        answer = dict(describe(app.project.path))
+        answer.update(self._route())
+        # Plan 54 Addendum A: the open version file and its working folder.
+        answer.update(self._file_facts())
+        return answer
 
     # -- panels of the pages ---------------------------------------------- #
 

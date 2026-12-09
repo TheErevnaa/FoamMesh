@@ -8,6 +8,10 @@ from .base import GmshTaskPage
 
 
 class GmshGlobalSizingPage(GmshTaskPage):
+    #: Plan 54 W1. The Sizing step asks the mesh size and the physics
+    #: preset too (``mount_mesh_size``, first on the page).
+    MESH_SIZE_HOST = True
+
     """Sizing, algorithms and threads -- and the link between two of them.
 
     Plan 26 WP6.6. The volume algorithm and the thread count sit on this page
@@ -55,6 +59,9 @@ class GmshGlobalSizingPage(GmshTaskPage):
         self.sizing_card.applied.connect(self.refresh_keeping_edits)
         self.sizing_card.rowOpenRequested.connect(self.showAutomaticRow)
         layout.insertWidget(0, self.sizing_card)
+        # Plan 54 W1: Mesh size and the physics preset, first on the step.
+        from foammesh.view.sizing.automatic_sizing_card import mount_mesh_size
+        self.mesh_size = mount_mesh_size(self, layout, 0)
         # Plan 48 PA3: the local API reads the notes of this page.
         self._api = GlobalSizingApi(self)
         session = pa3_routes.announce(self._client, 'global_sizing', self._api)
@@ -62,6 +69,14 @@ class GmshGlobalSizingPage(GmshTaskPage):
             self.destroyed.connect(
                 lambda *_a, s=session, a=self._api: pa3_routes.unregister_panel(
                     s, 'global_sizing', a))
+
+    def aligned_forms(self):
+        """Plan 54 W1: the Mesh size panel reads in the page's one column."""
+        forms = list(super().aligned_forms())
+        panel = getattr(self, 'mesh_size', None)
+        if panel is not None:
+            forms.append(panel.form_layout())
+        return tuple(forms)
 
     def showAutomaticRow(self, name: str) -> None:
         """M-20. Open the Gmsh size fields fold on the row the card made."""
@@ -116,10 +131,12 @@ class GmshGlobalSizingPage(GmshTaskPage):
         editor.label.setToolTip(tip)
 
     def meshSetupThreads(self, requested: int = 0) -> int:
-        """The thread count Mesh setup gives a Gmsh run (Plan 40 UXB8, #29).
+        """The thread count the header's cores give a Gmsh run (Plan 40
+        UXB8, #29; Plan 54 W1).
 
-        Asked of ``resolve_parallel_threads`` with the execution policy the
-        Mesh setup page stores, which is what the job asks too. *requested*
+        Asked of ``resolve_parallel_threads`` with this machine's mode and
+        cores (the header's, written into the case when a run starts, which
+        is what the job then asks). *requested*
         is a count typed in the Threads box; it is clamped by the same
         ceiling the job clamps it by (DP-6469).
         """
@@ -139,17 +156,18 @@ class GmshGlobalSizingPage(GmshTaskPage):
             except (TypeError, ValueError):
                 return 0
 
+        from foammesh.view.meshing_method import resources as machine
+        held = machine.current(client=self._client)
         policy = {
-            'mode': str(plain('mesh.execution.mode') or 'auto'
-                        ).rsplit('.', 1)[-1].lower(),
-            'max_cpu_cores': number('mesh.execution.max_cpu_cores') or None,
+            'mode': held.mode,
+            'max_cpu_cores': int(held.cores) or None,
             'max_memory_bytes':
                 number('mesh.execution.max_memory_bytes') or None}
         return resolve_parallel_threads(
             policy, requested=requested if requested > 1 else 0)
 
     def _showMeshSetupThreads(self) -> None:
-        """Threads reads the Mesh setup value until someone overrides it.
+        """Threads reads the header's cores until someone overrides it.
 
         Plan 40 UXB8 (#29). The stored count is 1 until it is overridden, and
         the job reads 1 as "nobody asked" and takes Mesh setup's count, so the
@@ -170,7 +188,7 @@ class GmshGlobalSizingPage(GmshTaskPage):
         widget = editor.editor
         special = getattr(widget, 'setSpecialValueText', None)
         if special is not None:
-            special(self.tr('Mesh setup ({0})').format(words))
+            special(self.tr('From the header: {0}').format(words))
             # DP-2873 (live, 2026-10-21). Set here, past the editor's own
             # fit, so it had no elider: the 150 px box showed "sh setup (15
             # threads)", cut on the left.
@@ -188,8 +206,8 @@ class GmshGlobalSizingPage(GmshTaskPage):
                 finally:
                     widget.blockSignals(blocked)
         tip = self.tr(
-            'Taken from Mesh setup ({0}). A count typed above the minimum '
-            'overrides it for Gmsh only.').format(words)
+            'Taken from the cores setting ({0}). A count typed above the '
+            'minimum overrides it for Gmsh only.').format(words)
         widget.setToolTip(tip)
         editor.label.setToolTip(tip)
 
@@ -200,7 +218,7 @@ class GmshGlobalSizingPage(GmshTaskPage):
 
     def stageThreadsInEffect(self) -> int | None:
         """The count a stage at Auto runs with: one when Reproducible is
-        ticked, else the Threads box's override, else Mesh setup's count."""
+        ticked, else the Threads box's override, else the header's cores."""
         if self.reproducibleOn():
             return 1
         editor = self._editors.get('gmsh.global_sizing.threads')

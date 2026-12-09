@@ -202,7 +202,10 @@ _CONTRAST_PAIRS = _CONTRAST_PAIRS + tuple(
 #: confirm state, ``accent.text`` on ``lock.warn.bg`` (forms.qss.tmpl).
 _CONTRAST_PAIRS = _CONTRAST_PAIRS + tuple(
     ('foreground.link', ground, 4.5) for ground in _V2_GROUNDS) + (
-    ('accent.text', 'lock.warn.bg', 4.5),)
+    ('accent.text', 'lock.warn.bg', 4.5),
+    # DP-6660 (dialogs.qss.tmpl): the quality verdict badge before it has a
+    # verdict -- lettered in the surface colour on the secondary text colour.
+    ('background.surface', 'foreground.secondary', 4.5),)
 # -- end SG2 ---------------------------------------------------------------
 
 #: DP-193. Lines, rings and rails are not text: WCAG 2.1 SC 1.4.11 asks 3:1 of

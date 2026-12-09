@@ -4,7 +4,8 @@
 
 :class:`CrashNoticeBanner` is the non-modal strip across the top of the
 window at the start after a session that did not exit cleanly: "FoamMesh
-closed unexpectedly at <time> during <last operation>", with [Send report]
+closed unexpectedly at <time> during <running operation>" (or "No
+operation was running.", DP-6973), with [Send report]
 [Open logs folder] [Dismiss]. It blocks nothing and asks nothing. When the
 session died drawing (plan 35 CR8: its last operation was ``render:*``, or
 its dump faulted in a GPU driver) it also offers [Start in safe mode next
@@ -37,31 +38,71 @@ def _when(record: dict) -> str:
     return moment.strftime('%H:%M on %Y-%m-%d')
 
 
-def last_operation(record: dict) -> str:
-    """What the session was last seen doing, in words a user can read."""
-    operation = (record.get('last_op') or '').strip()
-    if not operation:
-        recent = record.get('recent_operations') or []
-        if recent:
-            # Recorded as "<ISO time> <operation>".
-            operation = str(recent[-1]).split(' ', 1)[-1]
+def _plain(operation: str) -> str:
+    operation = operation.strip()
     if operation.startswith('facade:'):
         operation = operation[len('facade:'):]
     return operation
 
 
+def _entry_operation(entry) -> str:
+    # Recorded as "<ISO time> <operation>".
+    return str(entry).split(' ', 1)[-1]
+
+
+def last_operation(record: dict) -> str:
+    """The last operation the session *started*, in words a user can read.
+
+    It may have finished long before the end: :func:`running_operation`
+    says whether anything was still running (DP-6973).
+    """
+    operation = (record.get('last_op') or '').strip()
+    if not operation:
+        recent = record.get('recent_operations') or []
+        if recent:
+            operation = _entry_operation(recent[-1])
+    return _plain(operation)
+
+
+def running_operation(record: dict) -> str | None:
+    """DP-6973. The operation running when the session died.
+
+    ``''`` when the record says none was running; ``None`` when it cannot
+    say (a record written before DP-6973, with no ``running_operations``,
+    and no operation from the crash helper). The crash helper's ``last_op``
+    is the heartbeat's current operation, set on entry and restored on exit,
+    so it too names only a running operation.
+    """
+    helper = _plain(record.get('last_op') or '')
+    if helper:
+        return helper
+    if 'running_operations' in record:
+        running = record.get('running_operations') or []
+        return _plain(_entry_operation(running[-1])) if running else ''
+    return None
+
+
 def notice_text(records: list[dict], tr=lambda text: text) -> str:
     """The banner's sentence for the most recent of ``records``."""
     record = max(records, key=lambda item: item.get('ended_at') or '')
-    operation = last_operation(record)
+    running = running_operation(record)
     if record.get('hang'):
         text = tr('FoamMesh stopped responding and was closed at {0}')
     else:
         text = tr('FoamMesh closed unexpectedly at {0}')
     text = text.format(_when(record))
-    if operation:
-        text += tr(' during {0}').format(operation)
-    text += '.'
+    if running:
+        text += tr(' during {0}').format(running) + '.'
+    elif running == '':
+        text += '. ' + tr('No operation was running.')
+    else:
+        # DP-6973. An older record cannot say whether its last operation
+        # had finished, so the sentence does not claim it was running.
+        started = last_operation(record)
+        text += '.'
+        if started:
+            text += ' ' + tr('The last operation started was {0}.').format(
+                started)
     if len(records) > 1:
         text += ' ' + tr('({0} earlier sessions also ended this way.)').format(
             len(records) - 1)

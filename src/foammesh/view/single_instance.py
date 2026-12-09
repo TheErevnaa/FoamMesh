@@ -7,16 +7,20 @@ path to the running window, waits for its short answer and exits. The window
 loads the file at once, with nothing asked. When no window answers, the
 process starts as usual and its own window loads the file.
 
-Only ``--import`` is handed over. FoamMesh started any other way opens
-another window, as it always has.
+DP-6970. A double-click on a ``.foammesh`` (``FoamMesh.exe "<file>"``) is
+handed over the same way, as an *open*: the running window opens the project
+file, or loads the hand-off's mesh into its case. FoamMesh started any other
+way opens another window, as it always has.
 
 The windows listen on a ``QLocalServer`` (a named pipe on Windows, a socket
 file elsewhere) that only the same user can connect to. Its name is made
 from the user and a random value kept in the user's settings folder, so it is
 one name per user and another user of the machine cannot work it out.
 
-What is sent is one line of JSON, ``{"import": "<absolute path>"}``, and the
-answer is the line ``ok``.
+What is sent is one line of JSON, ``{"import": "<absolute path>"}`` or
+``{"open": "<absolute path>"}``, and the answer is the line ``ok``. A window
+that does not take opens (an older build) does not answer one, and the start
+then opens its own window.
 """
 from __future__ import annotations
 
@@ -43,23 +47,47 @@ REPLY_TIMEOUT_MS = 10000
 MAX_REQUEST_BYTES = 64 * 1024
 
 
-def encode_request(path) -> bytes:
-    """The line a process sends to have *path* loaded."""
-    return json.dumps({'import': str(path)}).encode('utf-8') + b'\n'
+#: What a request asks: load a FoamCAD model (``--import``), or open a
+#: ``.foammesh`` (a double-click, DP-6970).
+IMPORT = 'import'
+OPEN = 'open'
+KINDS = (IMPORT, OPEN)
 
 
-def decode_request(line: bytes) -> Path:
-    """The path a request line names. ``ValueError`` when it is not one."""
+def encode_request(path, kind: str = IMPORT) -> bytes:
+    """The line a process sends to have *path* loaded (or opened)."""
+    if kind not in KINDS:
+        raise ValueError(f'unknown request kind {kind!r}')
+    return json.dumps({kind: str(path)}).encode('utf-8') + b'\n'
+
+
+def decode_any_request(line: bytes) -> tuple[str, Path]:
+    """``(kind, path)`` of a request line. ``ValueError`` when it is not one."""
     try:
         request = json.loads(bytes(line).decode('utf-8'))
     except (UnicodeDecodeError, ValueError):
         raise ValueError('the request is not a line of JSON') from None
-    value = request.get('import') if isinstance(request, dict) else None
+    if not isinstance(request, dict):
+        raise ValueError('the request names no file')
+    kinds = [kind for kind in KINDS if kind in request]
+    if len(kinds) != 1:
+        raise ValueError('the request names no file')
+    kind = kinds[0]
+    value = request[kind]
     if not isinstance(value, str) or not value.strip():
         raise ValueError('the request names no file')
     path = Path(value)
     if not path.is_absolute():
         raise ValueError('the request does not give an absolute path')
+    return kind, path
+
+
+def decode_request(line: bytes) -> Path:
+    """The path an ``import`` request line names. ``ValueError`` when it is
+    not one (an ``open`` request included)."""
+    kind, path = decode_any_request(line)
+    if kind != IMPORT:
+        raise ValueError('the request is not an import')
     return path
 
 
@@ -96,10 +124,13 @@ def answers(name: str, timeout_ms: int = CONNECT_TIMEOUT_MS) -> bool:
     return True
 
 
-def forward(path, name: str | None = None, *,
+def forward(path, name: str | None = None, *, kind: str = IMPORT,
             connect_timeout_ms: int = CONNECT_TIMEOUT_MS,
             reply_timeout_ms: int = REPLY_TIMEOUT_MS) -> bool:
     """Hand *path* to the running window. True when it took it.
+
+    *kind* is :data:`IMPORT` (``--import``, a FoamCAD model) or :data:`OPEN`
+    (a ``.foammesh`` given as the case, DP-6970).
 
     False when no window is listening, or the one that is did not answer in
     time; the caller then starts as usual and loads the file itself. Needs no
@@ -111,7 +142,7 @@ def forward(path, name: str | None = None, *,
         return False
     try:
         _let_the_window_come_forward()
-        socket.write(encode_request(Path(path).absolute()))
+        socket.write(encode_request(Path(path).absolute(), kind))
         if not socket.waitForBytesWritten(reply_timeout_ms):
             return False
         reply = b''
@@ -129,11 +160,16 @@ class ImportServer(QObject):
 
     ``callback(path)`` runs on the GUI thread, after the sender has been
     answered, so a load that takes long never keeps the sender waiting.
+    ``openCallback(path)`` takes the ``.foammesh`` files later starts open
+    (DP-6970); without one, an open request is not answered and the sender
+    opens its own window.
     """
 
-    def __init__(self, callback, name: str | None = None, parent=None):
+    def __init__(self, callback, name: str | None = None, parent=None, *,
+                 openCallback=None):
         super().__init__(parent)
         self._callback = callback
+        self._openCallback = openCallback
         self._name = name or server_name()
         self._pending: dict[QLocalSocket, bytes] = {}
         self._server = QLocalServer(self)
@@ -199,7 +235,11 @@ class ImportServer(QObject):
             return
         del self._pending[socket]
         try:
-            path = decode_request(data.split(b'\n', 1)[0])
+            kind, path = decode_any_request(data.split(b'\n', 1)[0])
+            callback = (self._callback if kind == IMPORT
+                        else self._openCallback)
+            if callback is None:
+                raise ValueError('this window does not take opens')
         except ValueError as error:
             logger.warning('A request from another FoamMesh start was not '
                            'understood: %s', error)
@@ -211,4 +251,4 @@ class ImportServer(QObject):
         socket.disconnectFromServer()
         socket.deleteLater()
         # After the answer is on its way, and out of this socket's slot.
-        QTimer.singleShot(0, lambda: self._callback(path))
+        QTimer.singleShot(0, lambda: callback(path))

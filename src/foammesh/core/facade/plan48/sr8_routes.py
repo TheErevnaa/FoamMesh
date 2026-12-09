@@ -51,29 +51,45 @@ _EDIT_SCHEMA = _schema(
     ('geometry_ids',), geometry_ids=_IDS,
     surface_role={'type': 'string', 'enum': [
         'externalBoundary', 'internalFace', 'regionInterfaceConformal',
-        'regionInterfaceNonConformal', 'blockingBaffle']},
+        'regionInterfaceNonConformal', 'blockingBaffle', 'jumpSurface']},
     boundary_category={'type': ['string', 'null'], 'enum': [
         'wall', 'inlet', 'outlet', 'far_field', 'symmetry', 'wedge',
         'unclassified', None]},
     mesh_patch_type={'type': ['string', 'null'], 'enum': [
         *api.MESH_PATCH_TYPES, None]},
-    partner=_NULLABLE, own_region=_NULLABLE, partner_region=_NULLABLE)
+    partner=_NULLABLE, own_region=_NULLABLE, partner_region=_NULLABLE,
+    # DP-6678 (R19). The kind and form of a jump surface.
+    jump_kind={'type': ['string', 'null'], 'enum': ['fan', 'porous', None]},
+    form={'type': ['string', 'null'],
+          'enum': ['conformal', 'nonConformal', None]})
 
 _EDIT_HELP = (
     'Absent parameters are kept as they are (a mixed selection the tab '
     'leaves untouched). surface_role is one of externalBoundary, '
     'internalFace, regionInterfaceConformal, regionInterfaceNonConformal, '
-    'blockingBaffle. boundary_category (purpose) and mesh_patch_type apply '
+    'blockingBaffle, jumpSurface. jump_kind (fan or porous) and form '
+    '(conformal, the default: a cyclic pair of patches at export; or '
+    'nonConformal: a nonConformalCyclic pair) apply to a jump surface, '
+    'which needs a kind. boundary_category (purpose) and mesh_patch_type apply '
     'to an external boundary; a purpose change carries its normal mesh type '
     'unless the type was chosen apart from it. partner (a geometry id, '
     '"shared" for one surface between two regions, or null), own_region and '
     'partner_region (a region ref from geometry.surface_intent.read '
-    'choices.regions) apply to a region interface of one surface. Refused '
+    'choices.regions, or one of the aliases of that entry, kept in the form '
+    'given) apply to a region interface of one surface. Refused '
     'as the tab refuses: surface_edit_refused with code (not_a_surface, '
     'unknown_role, no_role, partner_for_many, own_partner, '
     'partner_not_surface, partner_periodic, partner_taken, sides_differ, '
     'needs_external_boundary, needs_interface, unknown_purpose, '
-    'unknown_patch_type, unknown_region), or periodic_side_conflict '
+    'unknown_patch_type, unknown_region, needs_jump_surface, '
+    'needs_jump_kind, unknown_jump_kind, unknown_form, shared_needs_zone, '
+    'interface_form_unsupported), '
+    'where interface_form_unsupported is an interface form the mesher of '
+    'the case cannot build (choices.interface_forms of '
+    'geometry.surface_intent.read) and also gives {form, role, route, '
+    'target, surface, reason, remedy}; '
+    'pair_form_unsupported {form, kind, route, target, reason, remedy} for '
+    'a form the target cannot take, or periodic_side_conflict '
     '{surface, pair, reason, remedy} for a side of a periodic pair.')
 
 OPERATIONS = (
@@ -86,8 +102,23 @@ OPERATIONS = (
                 'the relations with their state and periodic measurement; '
                 'the choices the tab offers; the model version and the '
                 'conversion report of an older case. geometry_ids limits it '
-                'to those surfaces.',
-        parameters_schema=_schema(geometry_ids=_IDS)),
+                'to those surfaces. choices.interface_forms lists the four '
+                'forms of a region interface (conformal or non-conformal, '
+                'on one shared surface or between two) as the mesher and '
+                'target of the case build them: supported, reason, short, '
+                'remedy, unless, needs, condition; choices.interface_roles '
+                'says the same of the two interface roles. With one '
+                'geometry id and surface_role (an interface role), '
+                'partner_choices lists what the Partner box of the tab '
+                'offers that surface: each entry {value, label, supported, '
+                'reason, short, remedy}, greyed when the form it makes is '
+                'not built; own_region and partner_region are the regions '
+                'chosen in the tab.',
+        parameters_schema=_schema(
+            geometry_ids=_IDS,
+            surface_role={'type': 'string', 'enum': [
+                'regionInterfaceConformal', 'regionInterfaceNonConformal']},
+            own_region=_NULLABLE, partner_region=_NULLABLE)),
     OperationDescriptor(
         'geometry.surface_intent.preview', 'Preview a surface edit', 'case',
         ImpactClass.READ,
@@ -163,7 +194,13 @@ def handlers():
         keys = parameters.get('geometry_ids')
         if isinstance(keys, (str, int)):
             keys = [keys]
-        return _done(session, command, api.read(_document(session), keys))
+        document = _document(session)
+        payload = api.read(document, keys)
+        if 'surface_role' in parameters:
+            # Plan 54 R3. The Partner box of the tab, for one surface.
+            payload['partner_choices'] = api.partner_choices(
+                document, {**parameters, 'geometry_ids': keys or ()})
+        return _done(session, command, payload)
 
     def preview(session, command):
         from foammesh.db import surface_authoring as authoring
@@ -217,8 +254,8 @@ def handlers():
             parameters.get('target') or configured_target, route)
         if route not in capabilities.ROUTES:
             raise PreconditionFailedError(
-                'no meshing route is chosen: choose one on Mesh setup, or '
-                'name the route', details={
+                'no mesher is chosen: choose one in Mesh settings, or '
+                'pass route', details={
                     'error': 'no_route', 'routes': list(capabilities.ROUTES)})
         assessed = capabilities.assessed_document(document)
         case_path = getattr(session, 'case_path', None)

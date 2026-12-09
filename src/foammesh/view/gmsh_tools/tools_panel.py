@@ -297,7 +297,7 @@ class GmshToolsPanel(QWidget):
     def _link(self, key: str) -> bool:
         action = self._links.get(key)
         if action is None:
-            self._dock._say(self.tr('Open a project on the Gmsh route first.'))
+            self._dock._say(self.tr('Open a project meshed with Gmsh first.'))
             return False
         opened = bool(action() is not False)
         self.showSection(key)

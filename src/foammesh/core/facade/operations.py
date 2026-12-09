@@ -192,9 +192,31 @@ def _collection_operations(collection_ids) -> list[OperationDescriptor]:
 def _lifecycle_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('case.create', 'Create a case', 'case', ImpactClass.FILE_PRODUCING,
-                            recovery='none', summary='Create a new FoamMesh case at a path.'),
+                            recovery='none',
+                            summary='Create a new FoamMesh case at a path, with its '
+                                    'mesher and target (engine_id, target_solver; each '
+                                    'optional). Left out, the pair is OpenFOAM + '
+                                    'snappyHexMesh; one given alone decides the other '
+                                    '(SU2 gives Gmsh). SU2 with snappyHexMesh is '
+                                    'refused with the reason.',
+                            parameters_schema={
+                                'type': 'object',
+                                'properties': {
+                                    'path': {'type': 'string'},
+                                    'engine_id': {'type': 'string',
+                                                  'enum': ['snappy', 'gmsh']},
+                                    'target_solver': {'type': 'string',
+                                                      'enum': ['openfoam', 'su2']},
+                                },
+                                'required': ['path'],
+                            }),
         OperationDescriptor('case.open', 'Open a case', 'case', ImpactClass.READ,
-                            summary='Attach a persistent session to an existing case.'),
+                            summary='Attach a persistent session to an existing case. '
+                                    'path may be a .foammesh version file (Plan 54 '
+                                    'Addendum A): it is opened into its working '
+                                    'folder, packed again at case.close and refused '
+                                    'with the reason when another FoamMesh has it '
+                                    'open.'),
         OperationDescriptor('case.close', 'Close a case', 'case', ImpactClass.READ),
         OperationDescriptor('case.classify', 'Classify a case', 'case', ImpactClass.READ),
         OperationDescriptor('case.save', 'Save the case', 'case', ImpactClass.FILE_PRODUCING),
@@ -225,16 +247,44 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
 def _geometry_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('geometry.import', 'Import geometry', 'case', ImpactClass.MESH_MUTATION,
-                            recovery='undo', summary='Import a surface/volume geometry file.'),
+                            recovery='undo',
+                            summary='Import a surface/volume geometry file. An import '
+                                    'that makes the case (it holds no geometry yet) may '
+                                    'name its mesher and target, engine_id and '
+                                    'target_solver, each optional: they are written once '
+                                    'the file is in. A case that already holds geometry '
+                                    'refuses a different pair. The answer carries '
+                                    'engine_id and target_solver.',
+                            parameters_schema={
+                                'type': 'object',
+                                'properties': {
+                                    'source': {'type': 'string'},
+                                    'unit': {'type': 'string'},
+                                    'tessellation': {},
+                                    'engine_id': {'type': 'string',
+                                                  'enum': ['snappy', 'gmsh']},
+                                    'target_solver': {'type': 'string',
+                                                      'enum': ['openfoam', 'su2']},
+                                },
+                                'required': ['source'],
+                            }),
         OperationDescriptor('geometry.import_foamcad', 'Load FoamCAD model', 'case',
                             ImpactClass.MESH_MUTATION, recovery='undo',
                             summary='Load a FoamCAD model (.foamcad): its geometry, surface '
-                                    'names and types, zones and pairs, in one step.',
+                                    'names and types, zones and pairs, in one step. '
+                                    'engine_id (the same choice as route) and '
+                                    'target_solver, each optional, are the mesher and '
+                                    'target the case is loaded for, written in the same '
+                                    'step; left out, the case keeps its own.',
                             parameters_schema={
                                 'type': 'object',
                                 'properties': {
                                     'file': {'type': 'string'},
                                     'route': {'type': 'string', 'enum': ['gmsh', 'snappy']},
+                                    'engine_id': {'type': 'string',
+                                                  'enum': ['gmsh', 'snappy']},
+                                    'target_solver': {'type': 'string',
+                                                      'enum': ['openfoam', 'su2']},
                                     'resolve': {
                                         'oneOf': [
                                             {'type': 'string',
@@ -445,9 +495,9 @@ def _geometry_operations() -> list[OperationDescriptor]:
 
 def _workflow_operations() -> list[OperationDescriptor]:
     return [
-        OperationDescriptor('mesh.engine.list', 'List meshing engines', 'case',
+        OperationDescriptor('mesh.engine.list', 'List the meshers', 'case',
                             ImpactClass.READ),
-        OperationDescriptor('mesh.engine.probe', 'Probe meshing engine', 'case',
+        OperationDescriptor('mesh.engine.probe', 'Probe a mesher', 'case',
                             ImpactClass.READ),
         OperationDescriptor('openfoam.runtime.diagnostics',
                             'OpenFOAM 13 runtime diagnostics', 'case',
@@ -466,19 +516,64 @@ def _workflow_operations() -> list[OperationDescriptor]:
                                     'workers, and whether the CPU ceiling '
                                     'cut the request down — resolved by the '
                                     'same allocator the run uses.'),
-        OperationDescriptor('mesh.engine.workflow', 'Describe engine workflow', 'case',
+        OperationDescriptor('mesh.engine.workflow', 'Describe the mesher steps', 'case',
                             ImpactClass.READ),
-        OperationDescriptor('mesh.engine.select', 'Select meshing engine', 'case',
-                            ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo'),
-        OperationDescriptor('mesh.target_solver.get', 'Read the target solver',
+        OperationDescriptor('mesh.engine.select', 'Change mesher', 'case',
+                            ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
+                            summary='Change mesher… (Plan 54): choose the '
+                                    'mesher of the case, engine_id snappy '
+                                    'or gmsh. dry_run answers the preview '
+                                    'and change {new_version, project, '
+                                    'current_version, version, '
+                                    'new_version_available, '
+                                    'here_only_reason, foamcad, text}: what '
+                                    'carries over, what is made again and '
+                                    'where the change lands. new_version '
+                                    '(default true for a saved version of a '
+                                    'project, false otherwise) makes the '
+                                    'next version <model>-vN+1, changes the '
+                                    'mesher there and answers it as version '
+                                    '{name, path, model, number, project, '
+                                    'engine_id, target_solver}; the open '
+                                    'version keeps its mesher and its mesh. '
+                                    'new_version false changes the open '
+                                    'case. A case made from a FoamCAD model '
+                                    'loads its geometry again for the new '
+                                    'mesher from the same file (file names '
+                                    'it when it has moved; refused with '
+                                    'file_missing otherwise). Refused with '
+                                    'no_version (new_version true on an '
+                                    'untitled case or outside a project), '
+                                    'project_unusable or '
+                                    'invalid_new_version (not a boolean). '
+                                    'confirmed and '
+                                    'retained_artifacts are as before.'),
+        OperationDescriptor('mesh.target_solver.get', 'Read the target',
                             'case', ImpactClass.READ),
-        OperationDescriptor('mesh.target_solver.set', 'Select the target solver',
+        OperationDescriptor('mesh.target_solver.set', 'Select the target',
                             'case', ImpactClass.REVERSIBLE_EDIT, reversible=True,
                             recovery='undo',
                             summary='Record which solver this mesh is for. '
-                                    'Decides which engines are offered, which '
+                                    'Decides which meshers are offered, which '
                                     'quality check runs and which export '
-                                    'format is the default.'),
+                                    'format is the default. engine_id '
+                                    '(optional) writes the mesher in the same '
+                                    'transaction, for a case that holds no '
+                                    'geometry yet (the sheet that asks for '
+                                    'both when an import makes the case); a '
+                                    'case with geometry changes its mesher '
+                                    'with mesh.engine.select.',
+                            parameters_schema={
+                                'type': 'object',
+                                'properties': {
+                                    'target_solver': {
+                                        'type': 'string',
+                                        'enum': ['unselected', 'openfoam', 'su2']},
+                                    'engine_id': {'type': 'string',
+                                                  'enum': ['snappy', 'gmsh']},
+                                },
+                                'required': ['target_solver'],
+                            }),
         OperationDescriptor('mesh.plan.derive', 'Derive meshing execution plan', 'case',
                             ImpactClass.READ),
         OperationDescriptor('mesh.gmsh.run', 'Run Gmsh and publish the mesh', 'case',
@@ -603,7 +698,7 @@ def _workflow_operations() -> list[OperationDescriptor]:
             summary='Discard a meshing stage and everything built on it so '
                     'it can be run again.'),
         OperationDescriptor(
-            'workflow.run_pipeline', 'Run the resource-aware meshing pipeline',
+            'workflow.run_pipeline', 'Run the mesher (resource-aware)',
             'case', ImpactClass.EXPENSIVE_JOB,
             capabilities=('blockMesh', 'surfaceFeatures', 'snappyHexMesh',
                           'checkMesh', 'decomposePar', 'reconstructPar',
@@ -863,6 +958,26 @@ def _import_export_operations() -> list[OperationDescriptor]:
         OperationDescriptor('mesh.import.native', 'Import a native mesh', 'case',
                             ImpactClass.MESH_MUTATION, recovery='restore_point',
                             artifact_contract=('mesh',)),
+        # Plan 54 Addendum A (AA3). File → Import → Mesh… →
+        # FoamMesh hand-off (.foammesh).
+        OperationDescriptor('mesh.import.foammesh', 'Import a FoamMesh hand-off',
+                            'case', ImpactClass.MESH_MUTATION,
+                            recovery='restore_point', artifact_contract=('mesh',),
+                            summary='Bring the OpenFOAM mesh of a .foammesh '
+                                    'hand-off (Export → FoamMesh file) into the '
+                                    'case, as Import native mesh does for an '
+                                    'exported OpenFOAM folder: every mesh file '
+                                    'is checked against the manifest, and a '
+                                    'restore point is kept. An SU2 hand-off and '
+                                    'a project file are refused with the reason. '
+                                    'Answers the import and handoff {source, '
+                                    'target, schema_version, route}.',
+                            parameters_schema={
+                                'type': 'object',
+                                'properties': {'source': {
+                                    'type': 'string',
+                                    'description': 'the .foammesh hand-off'}},
+                                'required': ['source']}),
         OperationDescriptor('mesh.import.converter', 'Import via converter', 'case',
                             ImpactClass.MESH_MUTATION, recovery='restore_point',
                             artifact_contract=('mesh',)),

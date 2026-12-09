@@ -8,8 +8,11 @@ no apply button, no confirmation and no review screen.
 2. When the open case was made from the same FoamCAD model the load is a
    re-import into it. Values a person changed after the last load are asked
    about, each time: keep mine or take FoamCAD's, with both values shown.
-3. Otherwise a new case named from the file is made, with no question about
-   the load. (Closing a case with unsaved changes asks what it always asks.)
+3. Otherwise a new case named from the file is made. Plan 54 R1: the case
+   is made with a target and a mesher, so one sheet proposes the pair the
+   file was saved for and lets it be changed before the load; a caller that
+   names the mesher itself is not asked. (Closing a case with unsaved
+   changes asks what it always asks.)
    A load refused after that case was made (faces that cannot be told
    apart, geometry that does not read) closes it again: the saved case that
    was open before comes back, else no case is open.
@@ -25,7 +28,9 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import (
+    QDialog, QDialogButtonBox, QFormLayout, QLabel, QMessageBox, QVBoxLayout,
+    QWidget)
 
 from widgets import async_dialog as dialogs
 from widgets import async_message_box as messages
@@ -50,12 +55,106 @@ def tr(text: str) -> str:
     return QCoreApplication.translate('FoamCadLoad', text)
 
 
+class FoamCadRouteDialog(QDialog):
+    """Plan 54 R1. The sheet a FoamCAD load raises before it makes a case.
+
+    It proposes the target and the mesher the model was saved for and lets
+    them be changed before the load. A mesher the file carries no geometry
+    for is shown disabled with the reason.
+    """
+
+    def __init__(self, parent, path, proposal, meshers=(), *, probe=None):
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        from widgets.new_project_route import ProjectRouteRows
+        self.setObjectName('foamCadRouteDialog')
+        self.setWindowTitle(tr('Load FoamCAD model'))
+        layout = QVBoxLayout(self)
+        note = QLabel(tr(
+            '{0} is loaded into a new case. Choose what the mesh is for and '
+            'the mesher that makes it.').format(Path(path).name), self)
+        note.setObjectName('foamCadRouteNote')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        holder = QWidget(self)
+        form = QFormLayout(holder)
+        form.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(holder)
+        self._rows = ProjectRouteRows(
+            form, 0, proposal, probe=probe, meshers=tuple(meshers) or None,
+            meshersReason=tr(
+                'This .foamcad carries no geometry for this mesher. Save the '
+                'model again in FoamCAD with it chosen.'))
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel, self)
+        self._buttons.setObjectName('foamCadRouteButtons')
+        load_button = self._buttons.button(QDialogButtonBox.StandardButton.Ok)
+        load_button.setObjectName('foamCadRouteLoad')
+        load_button.setText(tr('Load'))
+        self._buttons.button(
+            QDialogButtonBox.StandardButton.Cancel).setObjectName(
+                'foamCadRouteCancel')
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        layout.addWidget(self._buttons)
+        self.resize(560, self.sizeHint().height())
+
+    def routeRows(self):
+        return self._rows
+
+    def route(self):
+        return self._rows.route()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._rows._probeStarted:
+            self._rows.startProbes()
+
+
+def propose_route(handoff: dict, route: str | None = None):
+    """The pair proposed for a new case made from the model of *handoff*.
+
+    The mesher the file was saved for (``core.case.route.foamcad_proposal``)
+    and the target that goes with it; *route* (a caller naming the mesher)
+    wins over the file's.
+    """
+    from foammesh.core.case import route as case_route
+    try:
+        last = app.settings.getLastRoute()
+    except Exception:  # noqa: BLE001 - settings never stop a load
+        last = None
+    proposal = case_route.foamcad_proposal(handoff, last=last)
+    route = str(route or '').strip().lower()
+    if route and route != proposal.engine_id:
+        proposal = case_route.resolve(route, last=proposal)
+    return proposal
+
+
+async def choose_route(window, path, handoff: dict, proposal):
+    """Ask which target and mesher the new case is made with; the pair, or
+    None when the person cancelled (nothing is made or loaded then).
+
+    A stand-in window that is no widget cannot show a sheet: the proposal
+    is the answer there.
+    """
+    from foammesh.core.case import route as case_route
+    if not isinstance(window, QWidget):
+        return proposal
+    dialog = FoamCadRouteDialog(
+        window, path, proposal, case_route.foamcad_meshers(handoff))
+    if await dialogs.asyncExec(dialog) != QDialog.DialogCode.Accepted:
+        return None
+    return dialog.route()
+
+
 async def load(window, path, *, route: str | None = None) -> bool:
     """Load the ``.foamcad`` at *path* into *window*; True when it was applied.
 
-    *route* is the mesher to load it for (``gmsh`` or ``snappy``); left out,
-    it is the open case's engine on a re-import, else the route the file has
-    geometry for.
+    *route* is the mesher to load it for (``gmsh`` or ``snappy``). On a
+    re-import it is the open case's engine when left out. For a new case
+    (Plan 54 R1) the pair the file was saved for is proposed on a sheet and
+    can be changed before the load; a caller that gives *route* has chosen
+    and is not asked.
     """
     path = Path(path)
     try:
@@ -64,6 +163,18 @@ async def load(window, path, *, route: str | None = None) -> bool:
         await _refused(window, path, refusal.message)
         return False
     reimport = same_model_open(package.handoff)
+    chosen = None
+    if not reimport:
+        try:
+            chosen = propose_route(package.handoff, route)
+        except ValueError as error:
+            await _refused(window, path, str(error))
+            return False
+        if not route:
+            chosen = await choose_route(window, path, package.handoff, chosen)
+            if chosen is None:
+                return False
+        route = chosen.engine_id
     try:
         # What the load would refuse without reading the geometry is refused
         # here, before a case is made for it.
@@ -73,11 +184,15 @@ async def load(window, path, *, route: str | None = None) -> bool:
         await _refused(window, path, refusal.message)
         return False
     before = None if reimport else saved_case_open()
-    if not reimport and not await _new_case(window, path.stem):
+    if not reimport and not await _new_case(window, path.stem, chosen):
         return False
     parameters = {'file': str(path)}
     if route:
         parameters['route'] = route
+    if chosen is not None:
+        # The case was made with this pair; the load states it again so the
+        # one transaction that writes the model writes the target with it.
+        parameters['target_solver'] = chosen.target_solver
     report = await _run(window, path, parameters)
     if report is not None and report.get('status') == 'conflicts':
         choice = await ask_conflicts(window, path,
@@ -89,8 +204,26 @@ async def load(window, path, *, route: str | None = None) -> bool:
         if not reimport:
             await _leave_new_case(window, before)
         return False
+    show_loaded(window)
     announce(window, report)
     return True
+
+
+def show_loaded(window) -> None:
+    """The Geometry tree shows the rows the load wrote, with no other click.
+
+    DP-6678. The load writes the geometry rows by one facade operation, and
+    the window's refresh after a commit leaves the page on screen as it is;
+    the tree said "No geometry yet" beside a viewport that showed the model.
+    """
+    show = getattr(window, 'showStoredGeometry', None)
+    if not callable(show):
+        return
+    try:
+        show()
+    except Exception:  # noqa: BLE001 - the tree is not the load
+        logger.debug('the Geometry tree was not read again after a FoamCAD '
+                     'load', exc_info=True)
 
 
 def _document() -> dict:
@@ -165,13 +298,21 @@ async def _leave_new_case(window, before: Path | None) -> None:
         await answer
 
 
-async def _new_case(window, name: str) -> bool:
-    """Make the case the model is loaded into, named from the file."""
+async def _new_case(window, name: str, route=None) -> bool:
+    """Make the case the model is loaded into, named from the file, with
+    the target and mesher of *route* (Plan 54 R1)."""
     if open_case_is_empty():
         # Discard is the answer to "keep this untitled case?": it is empty.
         if not await window._closeProject(saveChanges=False):
             return False
-    return bool(await window._startScratchCase(name))
+    made = bool(await window._startScratchCase(name, route=route))
+    if made and route is not None:
+        try:
+            app.settings.updateLastRoute(route.engine_id, route.target_solver)
+        except Exception:  # noqa: BLE001 - a remembered default only
+            logger.debug('the last target and mesher were not remembered',
+                         exc_info=True)
+    return made
 
 
 async def _run(window, path: Path, parameters: dict) -> dict | None:
@@ -229,12 +370,42 @@ def conflict_lines(conflicts) -> list[str]:
     again: the surface or pair, then both values."""
     lines = []
     for item in conflicts:
+        mine, theirs = item.get('mine'), item.get('theirs')
+        if item.get('field') == 'type':
+            mine, theirs = _type_words(mine, theirs)
+        else:
+            mine, theirs = _worded(mine), _worded(theirs)
         lines.append(tr('{0} ({1}): mine {2}; FoamCAD {3}').format(
             item.get('name') or item.get('surface') or item.get('pair'),
             {'type': tr('type'), 'name': tr('name'),
              'pair': tr('pair')}.get(item.get('field'), item.get('field')),
-            _worded(item.get('mine')), _worded(item.get('theirs'))))
+            mine, theirs))
     return lines
+
+
+def _type_words(mine, theirs) -> tuple[str, str]:
+    """A surface type as a person reads it: the patch type, and beside it
+    only the parts that differ between the two sides (DP-6674, measured
+    live: the question read "role externalBoundary, category symmetry,
+    patch_type symmetry" against the same three keys for the file)."""
+    if not isinstance(mine, dict) or not isinstance(theirs, dict):
+        return _worded(mine), _worded(theirs)
+
+    def words(side, other) -> str:
+        patch = side.get('patch_type') or side.get('category') or ''
+        extra = []
+        if side.get('category') not in (None, '', patch) \
+                and side.get('category') != other.get('category'):
+            extra.append(tr('category {0}').format(side.get('category')))
+        if side.get('role') != other.get('role') and side.get('role'):
+            extra.append(tr('role {0}').format(side.get('role')))
+        if side.get('jump_kind') or other.get('jump_kind'):
+            extra.append(tr('jump {0}').format(
+                side.get('jump_kind') or tr('none')))
+        text = str(patch) or tr('not set')
+        return f'{text} ({", ".join(extra)})' if extra else text
+
+    return words(mine, theirs), words(theirs, mine)
 
 
 def _worded(value) -> str:

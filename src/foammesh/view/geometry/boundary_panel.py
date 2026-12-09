@@ -374,6 +374,12 @@ class BoundaryActions(QWidget, BoundaryOperations):
         # sub-surfaces come from: cut along the edges sharper than the angle,
         # one boundary per smooth piece, on both engines.
         self._angleAction = QAction(self.tr('Split by angle…'), self)
+        # DP-6661. A tool button reads the action's icon text, and Qt makes
+        # that from the text with a trailing ellipsis stripped (U+2026 too, in
+        # the Qt this ships on), so the row read 'Split by angle' while the
+        # menu read 'Split by angle…'. The button opens a dialog, so it keeps
+        # the ellipsis.
+        self._angleAction.setIconText(self._angleAction.text())
         self._angleAction.setToolTip(self.tr(SPLIT_BY_ANGLE_TOOLTIP))
         self._angleAction.triggered.connect(self._splitByFeatureAngle)
 

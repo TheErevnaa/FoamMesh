@@ -5,13 +5,14 @@ for splits a page's own help text into a purpose and a "How to" list
 (`step_help_dialog.split_help`). For most steps that is enough. For the ones
 below it was not:
 
-* Domain & regions, Quality (snappy), Sizing and Publish (Gmsh) carry a
+* Regions, Quality (snappy), Sizing and Publish (Gmsh) carry a
   long help text that mixes what the step is for with caveats, file
   locations and shortcuts; split by rule, the purpose stayed long and
   the first How-to bullet ("Declare the surfaces closed to override that.")
   lost what "that" referred to.
-* Geometry, Preparation and Mesh setup are not engine task pages, so they
-  had no help at all and the Help entry was grey.
+* Geometry and Preparation are not engine task pages, so they had no help
+  at all and the Help entry was grey. (Plan 54 W1: Mesh setup is no longer
+  a step; its questions are in Mesh settings, which has its own entry.)
 * Qualification summary and Export said what they do in internal words
   ("disposition", "the common target registry").
 
@@ -35,15 +36,19 @@ class StepHelp:
     prerequisites: str = ''
 
 
-#: The three steps before the engine's own tasks (ids as the completion
-#: lock knows them, `core.workflow.task_state_store.SETUP_STEPS`).
+#: The two steps before the mesher's own steps (ids as the completion lock
+#: knows them, `core.workflow.task_state_store.SETUP_STEPS`), and Mesh
+#: settings, which is no step (Plan 54 W1).
 SETUP_STEP_HELP = {
     'setup.geometry': StepHelp(
         'Geometry',
         'Bring in the shapes to mesh: import CAD or surface files, or add a '
         'simple shape. Every later step meshes the geometry listed here.',
-        ('Use Import to read CAD or surface files into the case.',
-         'Use Add to build a hex (box), cylinder or sphere.',
+        ('Use Import file… to read CAD or surface files into the case.',
+         'Use Build solid… to make solids from primitives and booleans, '
+         'and Outer domain… for the air volume around the model.',
+         'Use Rotating or porous zone… to make a zone a propeller or a '
+         'filter needs.',
          'Right-click a row to view, edit or remove that piece of '
          'geometry.',
          'Press Proceed when the list is complete; Preparation comes next.'),
@@ -60,24 +65,30 @@ SETUP_STEP_HELP = {
          'Use as-is: take the geometry unchanged when it needs no repair.',
          'Restore revision goes back to an earlier prepared geometry.'),
         'Requires: Geometry'),
-    'setup.mesh_setup': StepHelp(
-        'Mesh setup',
-        'Choose what the mesh is for and the meshing engine, snappyHexMesh '
-        'or Gmsh. An engine can be chosen once FoamMesh has found its '
-        'runtime on this computer.',
-        ('Pick the solver preset under "Preset: mesh for".',
-         'Pick the engine under "Meshing engine"; the line under each says '
-         'whether its runtime was found.',
-         'Open diagnostics to re-probe the runtimes or to see the OpenFOAM '
-         'runtime diagnostics.'),
-        'Requires: Preparation'),
+    # Plan 54 W1. Mesh setup is no longer a step; its questions are in
+    # Mesh settings…, opened from the header at the right of the step bar.
+    'mesh_settings': StepHelp(
+        'Mesh settings',
+        'What the mesh is for, the mesher, the mesh size and physics preset, '
+        'and how much of this machine a run may use. They are chosen when '
+        'the case is made; open Mesh settings… from the header at the right '
+        'of the step bar to change them.',
+        ('The header reads target · mesher · size; press it to open Mesh '
+         'settings… (Change mesher… is there).',
+         'The "N cores" control beside it changes mode and cores with no '
+         'sheet; a change applies to the next run.',
+         'Mesh size and physics preset are on the sizing step too (Base '
+         'grid on snappyHexMesh, Sizing on Gmsh).',
+         'Help → Diagnostics re-probes the runtimes and shows the runtime '
+         'diagnostics and the effective mesher plan.'),
+        ''),
 }
 
 #: Engine task pages whose own help text needed rewriting for this window,
 #: by task id. The page's prerequisites line is kept as the page writes it.
 TASK_HELP = {
     'snappy.domain_regions': StepHelp(
-        'Domain & regions',
+        'Regions',
         'Place region seeds. A seed is a point inside a space you want '
         'meshed: snappyHexMesh keeps only the cells it can reach from a '
         'seed, so a seed on the wrong side of a surface meshes the space '
@@ -156,5 +167,5 @@ def task_help(task_id) -> StepHelp | None:
 
 
 def setup_help(step_id) -> StepHelp | None:
-    """The help for a setup step (Geometry, Preparation, Mesh setup)."""
+    """The help for a setup step (Geometry, Preparation) or Mesh settings."""
     return SETUP_STEP_HELP.get(str(step_id or ''))

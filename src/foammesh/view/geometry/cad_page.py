@@ -60,6 +60,15 @@ class CadPanel(QWidget):
         # show the 0.1 mm a CAD part is faceted at by default.
         self._linear.setDecimals(6); self._linear.setRange(1e-6, 10.0)
         self._linear.setValue(TessellationParams().linear_deflection)
+        # Plan 54 T1. Until a person types a linear deflection, an import
+        # facets each CAD file at one derived from its own size; the box
+        # then shows what the last import used. A typed value wins.
+        self._linearTyped = False
+        self._settingLinear = False
+        self._linear.valueChanged.connect(self._linearEdited)
+        self._linear.setToolTip(self.tr(
+            'Left as it is, each CAD file is faceted at a deflection '
+            'derived from its own size. A value typed here is used instead.'))
         self._angular = CompactDoubleSpinBox()
         self._angular.setObjectName('cadAngularDeflection')
         self._angular.setRange(1.0, 179.0); self._angular.setValue(20.0)
@@ -82,13 +91,37 @@ class CadPanel(QWidget):
         self._retess.clicked.connect(self._emitRetessellate)
         layout.addWidget(self._retess)
 
+    def _linearEdited(self, _value) -> None:
+        if not self._settingLinear:
+            self._linearTyped = True
+
+    def linearTyped(self) -> bool:
+        """Whether a person has set the linear deflection (Plan 54 T1)."""
+        return self._linearTyped
+
     def params(self) -> TessellationParams:
+        """The deflection the boxes show, as numbers: what Re-tessellate
+        re-facets at."""
         return TessellationParams(
             linear_deflection=self._linear.value(),
             angular_deflection_deg=self._angular.value(),
             relative=self._relative.isChecked(),
             parallel=self._parallel.isChecked(),
         )
+
+    def importParams(self) -> TessellationParams:
+        """What the next CAD import is faceted at (Plan 54 T1).
+
+        As :meth:`params`, except that the linear deflection is ``None`` --
+        each file's own size decides it -- until a person types one. The
+        box showing what the last import used is not a typed value.
+        """
+        import dataclasses
+
+        params = self.params()
+        if not self._linearTyped:
+            params = dataclasses.replace(params, linear_deflection=None)
+        return params
 
     def setParams(self, values) -> None:
         """Show *values* (a mapping of TessellationParams fields) as the
@@ -97,8 +130,14 @@ class CadPanel(QWidget):
         if not values:
             return
         values = dict(values)
-        if 'linear_deflection' in values:
-            self._linear.setValue(float(values['linear_deflection']))
+        if values.get('linear_deflection') is not None:
+            self._settingLinear = True
+            try:
+                self._linear.setValue(float(values['linear_deflection']))
+            finally:
+                # Shown, not typed: an untouched box leaves the next import
+                # sized by its own file; a typed value stays typed.
+                self._settingLinear = False
         if 'angular_deflection_deg' in values:
             self._angular.setValue(float(values['angular_deflection_deg']))
         if 'relative' in values:

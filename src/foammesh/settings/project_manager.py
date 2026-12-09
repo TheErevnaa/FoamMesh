@@ -41,11 +41,15 @@ class ProjectManager(QObject):
         """Inspect a candidate case without creating files or acquiring locks."""
         return classify_case(path)
 
-    def createInPlaceCase(self, path):
+    def createInPlaceCase(self, path, route=None):
         """Create a FoamMesh sidecar in a new or empty native case directory.
 
         The caller is responsible for adding the minimum OpenFOAM skeleton.  It
         is intentionally separate from the authored ``createProject`` path.
+
+        Plan 54 R1. *route* (``core.case.route.Route``) is the mesher and the
+        target the case is made with: both are in the configuration before
+        this returns, and a failure to write them leaves no case behind.
         """
         path = Path(path)
         if path.exists():
@@ -54,7 +58,9 @@ class ProjectManager(QObject):
                 raise FileExistsError(f'new case directory is not empty: {path}')
         else:
             path.mkdir(parents=True)
-        return self._initializeInPlace(path, CaseKind.EMPTY)
+        if route is None:
+            return self._initializeInPlace(path, CaseKind.EMPTY)
+        return self._initializeInPlace(path, CaseKind.EMPTY, route=route)
 
     def openInPlaceCase(self, path):
         """Open/adopt a case whose native OpenFOAM root is *path*.
@@ -83,13 +89,57 @@ class ProjectManager(QObject):
             raise ValueError(f'cannot open case in place: {details}')
         return self._initializeInPlace(path, classification.kind, classification.poly_mesh_path)
 
-    def _initializeInPlace(self, path, kind, poly_mesh_path=None):
+    #: DP-6974. What a FoamMesh sidecar holds before its configuration and
+    #: ``project.json`` are written: the lock, its note and the local
+    #: settings, plus temporaries. A ``foammesh`` folder holding only these
+    #: is the leftover of a create that never finished, and is made again.
+    RECREATABLE_SIDECAR_FILES = frozenset({
+        'local.cfg', 'case.lock', 'case.lock.info.json'})
+
+    @classmethod
+    def _leftoverSidecar(cls, sidecar):
+        """DP-6974. ``(reusable, others)`` for an existing ``foammesh`` folder
+        with no ``project.json``: reusable when it holds nothing FoamMesh
+        would not write again itself; ``others`` names what else it holds."""
+        others = sorted(
+            entry.name for entry in sidecar.iterdir()
+            if not (entry.is_file() and (
+                entry.name in cls.RECREATABLE_SIDECAR_FILES
+                or entry.name.endswith('.tmp'))))
+        return not others, others
+
+    def _initializeInPlace(self, path, kind, poly_mesh_path=None, route=None):
         sidecar = path / 'foammesh'
-        sidecar.mkdir(exist_ok=False)
+        # DP-6974. A `foammesh` folder with no `project.json` raised a raw
+        # FileExistsError here. Empty, or holding only what an unfinished
+        # create leaves, it is made again in place; holding anything else it
+        # is refused in a sentence, and nothing in it is touched.
+        existing = None
+        if sidecar.is_dir():
+            reusable, others = self._leftoverSidecar(sidecar)
+            if not reusable:
+                shown = ', '.join(others[:5]) + (', ...' if len(others) > 5 else '')
+                raise ValueError(
+                    f'cannot open case in place: its "foammesh" folder has no '
+                    f'project.json, so it is not a FoamMesh case, and it holds '
+                    f'other files ({shown}) that FoamMesh will not overwrite. '
+                    f'Move or rename the "foammesh" folder in {path} (or put '
+                    f'its project.json back) and open the case again')
+            existing = {entry.name for entry in sidecar.iterdir()}
+        elif sidecar.exists():
+            raise ValueError(
+                f'cannot open case in place: {sidecar} is a file where '
+                f'FoamMesh keeps its "foammesh" folder. Move or rename it and '
+                f'open the case again')
+        else:
+            sidecar.mkdir(exist_ok=False)
         project = None
         try:
             project = Project(path, storage_path=sidecar, event_bus=self._eventBus)
             project.new()
+            if route is not None:
+                from foammesh.core.case import route as case_route
+                case_route.write_new(project.db(), route)
             if kind is CaseKind.RAW_POLY_MESH_CASE:
                 save_case_metadata(
                     path,
@@ -107,5 +157,15 @@ class ProjectManager(QObject):
             # native case, including constant/polyMesh, untouched.
             if project is not None:
                 project.close()
-            shutil.rmtree(sidecar, ignore_errors=True)
+            if existing is None:
+                shutil.rmtree(sidecar, ignore_errors=True)
+            else:
+                # DP-6974. A leftover sidecar this call reused: only what
+                # this call wrote goes again.
+                for entry in sidecar.iterdir():
+                    if entry.name not in existing:
+                        if entry.is_dir():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
             raise

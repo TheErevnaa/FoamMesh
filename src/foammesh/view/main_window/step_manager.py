@@ -230,6 +230,16 @@ class StepControlButtons(QObject):
         self.cancelButtonClicked.emit()
 
 
+def _geometry_item_lock() -> str | None:
+    """DP-6730. The later step that holds the geometry, read from the open
+    case, or ``None`` (no case, nothing locked)."""
+    try:
+        from foammesh.core.facade.facade import item_lock_task
+        return item_lock_task(app.facadeClient.session(), 'geometry')
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 class StepManager(QObject):
     displayStepChanged = Signal(Step)
     workingStepChanged = Signal(Step)
@@ -338,10 +348,13 @@ class StepManager(QObject):
         # need them and the domain they are written over both live here, so
         # the branch is handed the finished act rather than a second copy of
         # the rule.
+        # Plan 54 W1 (decision 3). Every stage run first records this
+        # machine's mode and cores in the case, so the writer is handed for
+        # every engine; only the engines that mesh from dictionaries write
+        # them too.
         self._methodBranch.stage_dictionaries = {
-            engine_id: self._generateDictionaries
+            engine_id: partial(self._prepareStageRun, engine_id)
             for engine_id in ENGINE_REGISTRY.ids()
-            if self._needsGeneratedDictionaries(engine_id)
         }
         self._methodBranch.pageRequested.connect(self._showBranchPage)
         # DP-1084. A lock that changes under a shown legacy page reaches it.
@@ -433,11 +446,14 @@ class StepManager(QObject):
             if branch is not None:
                 if step_id in StepManager._SETUP_STEP_IDS.values():
                     StepManager._rereadLocksWhenLanded(self, branch)
-                branch.requestUnlock(step_id)
+                if getattr(self, '_unlockConfirmed', False):
+                    # DP-6735. The page's chip already asked, inline.
+                    branch.requestUnlock(step_id, confirmed=True)
+                else:
+                    branch.requestUnlock(step_id)
             else:
                 self._requestSetupUnlock(step_id)
             return
-        self._navigation.requestBranch(METHOD_TOKEN)
 
     def _rereadLocksWhenLanded(self, branch) -> None:
         """Read the case's locks back once the branch's unlock lands.
@@ -483,8 +499,12 @@ class StepManager(QObject):
         if setup_id is not None:
             # Plan 43 LY9. Geometry and Preparation are finished by Proceed
             # like every other step, and locked with it.
-            return (setup_id if setup_id in getattr(
-                self, '_lockedStepIds', ()) else None)
+            if setup_id in getattr(self, '_lockedStepIds', ()):
+                return setup_id
+            # DP-6730. A later step that holds the geometry locks the page
+            # too: the facade refuses its edits all the same.
+            return (_geometry_item_lock() if step == Step.GEOMETRY
+                    else None)
         task_id = self._SNAPPY_STEP_TASKS.get(step)
         branch = self._methodBranch.branch
         if task_id is None or branch is None or branch.engine_id != 'snappy':
@@ -499,16 +519,12 @@ class StepManager(QObject):
         banner = getattr(self, '_prerequisiteBanner', None)
         if banner is None:
             return
-        blocked = (step in self._ENGINE_SPECIFIC_STEPS
-                   and not self._engineChosen())
-        locked = None if blocked else self._resultLockedTask(step)
-        if blocked:
-            banner.setText(self.tr(
-                'This page belongs to a specific meshing engine, and no '
-                'engine has been chosen yet. Its settings cannot be written '
-                'until you pick one on '
-                '<a href="#method">Mesh setup</a>.'))
-        elif locked:
+        # Plan 54 R5. Every case has a mesher (an old case without one is
+        # asked for it once, on open), so no page waits on "pick one on Mesh
+        # setup" any more.
+        blocked = False
+        locked = self._resultLockedTask(step)
+        if locked:
             banner.setText(self.tr(
                 'Locked: this step is finished and its settings are '
                 'protected, so the mesh always matches them. Unlocking '
@@ -544,7 +560,6 @@ class StepManager(QObject):
     #: The steps that are not engine tasks, and the ids the lock knows them by.
     _SETUP_STEP_IDS = {Step.GEOMETRY: 'setup.geometry',
                        Step.GEOMETRY_REPAIR: 'setup.preparation'}
-    _MESH_SETUP_ID = 'setup.mesh_setup'
 
     #: The locked step ids last read from the case (steps, not only tasks).
     _lockedStepIds: frozenset = frozenset()
@@ -552,9 +567,10 @@ class StepManager(QObject):
     def _lockEngineId(self) -> str:
         """The engine id a lock request is sent under.
 
-        The setup steps are finished before an engine is chosen and belong to
-        the case; any engine's store reads and writes the same file, so
-        ``snappy`` stands in while the engine is still ``unselected``.
+        The setup steps belong to the case; any engine's store reads and
+        writes the same file. Plan 54 R5: every new case has a mesher; only
+        an old case not yet answered (decision 12) has none, and ``snappy``
+        stands in for it until the open prompt is answered.
         """
         engine = self._engineId()
         return engine if engine not in ('', 'unselected') else 'snappy'
@@ -577,8 +593,10 @@ class StepManager(QObject):
         for step_id in ids:
             if step_id in by_setup:
                 steps.add(by_setup[step_id])
-            elif step_id == self._MESH_SETUP_ID:
-                tokens.add(METHOD_TOKEN)
+            elif step_id.startswith('setup.'):
+                # Plan 54 R5. `setup.mesh_setup` is an old case's lock of a
+                # step that is gone; it paints nothing.
+                continue
             else:
                 tokens.add(TASK_TOKEN_PREFIX + step_id)
                 if step_id in by_task:
@@ -665,6 +683,80 @@ class StepManager(QObject):
             return False
         self._onBannerLink(f'#unlock:{step_id}')
         return True
+
+    def _unlockFromChip(self, step_id: str) -> bool:
+        """DP-6735. A setup page's chip confirmed the unlock inline (two
+        presses, naming what goes): the branch does not ask again."""
+        self._unlockConfirmed = True
+        try:
+            return self.requestStepUnlock(step_id)
+        finally:
+            self._unlockConfirmed = False
+
+    def geometryLockTask(self) -> str | None:
+        """DP-6730. The lock that holds the Geometry page, or ``None``: its
+        own step's, else the later step's the facade refuses geometry edits
+        under."""
+        if self._SETUP_STEP_IDS[Step.GEOMETRY] in self._lockedStepIds:
+            return self._SETUP_STEP_IDS[Step.GEOMETRY]
+        return _geometry_item_lock()
+
+    def requestTaskUnlock(self, task_id: str) -> bool:
+        """DP-6730. Unlock ``task_id`` by the route its own Unlock takes: a
+        setup step by its banner link, an engine task by the branch (which
+        asks the user first)."""
+        if not task_id:
+            return False
+        if task_id in self._SETUP_STEP_IDS.values():
+            return self.requestStepUnlock(task_id)
+        branch = self._methodBranch.branch
+        if branch is None:
+            return False
+        branch.requestUnlock(task_id)
+        return True
+
+    def stepHeldByJob(self) -> bool:
+        """DP-6732. A page is shut because something is running, not because
+        a finished step is locked: no unlock is offered for that."""
+        try:
+            mutating = app.facadeClient.session().jobs.has_mutating_job
+        except Exception:       # noqa: BLE001 - no case open is not a lock
+            mutating = False
+        return bool(self._batchRunning or mutating)
+
+    def lockedRowTarget(self, token: str, step: int) -> str | None:
+        """DP-6729. The lock a step bar padlock stands for, or ``None``.
+
+        A setup step (Geometry, Preparation) by its step, an engine row by
+        the first locked task its press settles.
+        """
+        try:
+            setup = self._SETUP_STEP_IDS.get(Step(step)) if step >= 0 else None
+        except ValueError:
+            setup = None
+        if setup and setup in self._lockedStepIds:
+            return setup
+        if token and str(token).startswith(TASK_TOKEN_PREFIX):
+            method = getattr(self, '_methodBranch', None)
+            target = getattr(method, 'unlockTarget', None)
+            found = target(token) if callable(target) else None
+            if found:
+                return found
+            task = str(token)[len(TASK_TOKEN_PREFIX):]
+            if task in self._lockedStepIds:
+                return task
+        return None
+
+    def unlockLockedRow(self, label: str, token: str, step: int) -> bool:
+        """DP-6729. The padlock of a locked step was pressed: the step is
+        open; ask to unlock it by the route its own Unlock takes (the user
+        confirms before anything is discarded)."""
+        target = self.lockedRowTarget(token, step)
+        if target is None:
+            self._ui.statusbar.showMessage(
+                self.tr('{0} is not locked.').format(label), 5000)
+            return False
+        return StepManager.requestTaskUnlock(self, target)
 
     async def _lockStep(self, step_id: str) -> bool:
         """Proceed finished ``step_id``: lock it (section 2).
@@ -774,15 +866,20 @@ class StepManager(QObject):
         """Show geometry imported over the local API (DP-2730)."""
         return await self._pages[Step.GEOMETRY].adoptStoreGeometry()
 
-    async def openMeshSetup(self):
-        """Settle Geometry and Preparation and stand on Mesh setup (UXA8).
+    def showStoredGeometry(self):
+        """Read the Geometry tree again after a load wrote its rows
+        (DP-6678)."""
+        self._pages[Step.GEOMETRY].showStoredGeometry()
 
-        Plan 42 SG8 (D1) put Preparation between Geometry and Mesh setup, so
-        Proceed on Geometry now stops on Preparation. An example still opens
-        at Mesh setup, so the second press is Proceed on Preparation -- which
-        goes on only when the checks call the geometry ready and otherwise
-        stays on Preparation saying what must be fixed, as a user's press
-        would. Returns whether the walk stands on Mesh setup.
+    async def openFirstMeshStep(self):
+        """Settle Geometry and Preparation and stand on the mesher's first
+        step (UXA8; Plan 54 R5, where Mesh setup was).
+
+        Proceed on Geometry stops on Preparation; the second press is
+        Proceed on Preparation, which goes on only when the checks call the
+        geometry ready and otherwise stays on Preparation saying what must
+        be fixed, as a user's press would. Returns whether the walk stands
+        on an engine row.
         """
         await self._wizardProceed()
         repair = self._pages.get(Step.GEOMETRY_REPAIR)
@@ -792,8 +889,12 @@ class StepManager(QObject):
             if settled is not None:
                 await settled()
             await self._wizardProceed()
-        return (self._contentStack.currentWidget()
-                is getattr(self._methodBranch, 'methodPage', None))
+        branch = getattr(self._methodBranch, 'branch', None)
+        return (branch is not None
+                and self._contentStack.currentWidget() is branch)
+
+    #: Plan 54 R5. The old name; harnesses and the example open call it.
+    openMeshSetup = openFirstMeshStep
 
     @staticmethod
     def _strayTimes(case_root, output_time) -> list[str]:
@@ -870,6 +971,18 @@ class StepManager(QObject):
                 continue
             page.unload()
             page.load()
+        # DP-6731. `unload` forgets the page's lock and `load` does not put
+        # it back, so the page on screen read unlocked over controls still
+        # shut (undo/redo with Geometry open). Its lock is applied again.
+        shown = getattr(self, '_displayedStep', None)
+        page = self._pages.get(shown) if shown is not None else None
+        if page is not None and page is not keep:
+            if (self._stepLockHeld(shown)
+                    or shown in self._heldByResultLock()
+                    or self._resultLockedTask(shown)):
+                page.lock()
+            else:
+                page.unlock()
 
         # The engine branch needs an open case, so it is built here rather than
         # in __init__. A failure to build it must not block the Snappy journey.
@@ -880,15 +993,13 @@ class StepManager(QObject):
         try:
             hadBranch = getattr(self._methodBranch, 'branch', None) is not None
             branchFresh = bool(self._methodBranch.load()) and hadBranch
-            method_page = getattr(self._methodBranch, 'methodPage', None)
-            if (not self._methodProceedConnected
-                    and method_page is not None):
-                method_page.engineChanged.connect(
-                    self._onWizardMethodAccepted)
+            changed = getattr(self._methodBranch, 'engineChanged', None)
+            if not self._methodProceedConnected and changed is not None:
                 # Plan 42 SG1. The shared engine context hears the choice
-                # at once, not only on the next project event.
-                method_page.engineChanged.connect(
-                    lambda *_: engine_context(app).refresh())
+                # at once, not only on the next project event. Plan 54 W1:
+                # the choice is made by Change mesher… or the open prompt,
+                # and the branch says when it reads a new mesher.
+                changed.connect(lambda *_: engine_context(app).refresh())
                 self._methodProceedConnected = True
         except Exception:
             logger.exception('failed to build the meshing-method branch')
@@ -961,6 +1072,22 @@ class StepManager(QObject):
             if resume and step != Step.EXPORT:
                 self._resumeWhereWorkStopped()
         self._paintSetupRows()
+        # Plan 54 W1. The header reads the case's target, mesher and size.
+        refresh = getattr(getattr(app, 'window', None),
+                          'refreshMeshSettingsHeader', None)
+        if callable(refresh):
+            try:
+                refresh(opened=resume)
+            except Exception:                                # noqa: BLE001
+                logger.debug('the Mesh settings header was not read',
+                             exc_info=True)
+        if resume and self._engineId() == 'unselected':
+            # Plan 54 R5 (decision 12). An old case is asked once, on open.
+            try:
+                spawn(self.askRouteForOldCase(),
+                      what='Asking for the target and the mesher')
+            except RuntimeError:
+                pass  # no event loop (a headless caller): asked on Proceed
 
     def _resumeWhereWorkStopped(self) -> bool:
         """Stand a reopened case on the row after its last finished one.
@@ -980,19 +1107,19 @@ class StepManager(QObject):
         return bool(token) and bool(self.restoreRouteMemo(token))
 
     def _paintSetupRows(self) -> None:
-        """Tick `1. Geometry`, `2. Mesh setup` and `3. Preparation` from their records.
+        """Tick `1. Geometry` and `2. Preparation` from their records.
 
         DP-762. None of the three is an engine task, so nothing painted them
         anything but ready -- after an export on both engines the outline
         still read ``○`` against all three. The records asked are the ones
         Proceed already gates on: a geometry in the case, a meshing method
         that is no longer ``unselected``, and a geometry-preparation
-        decision that is current for this geometry.
+        decision that is current for this geometry. Plan 54 R5: Mesh setup
+        is no longer a step and has nothing to tick.
         """
         if self._externalMeshMode or app.facadeClient is None:
             return
         try:
-            engine = read_engine(configuration_view(app.facadeClient))
             records = (
                 (Step.GEOMETRY, self._pages[Step.GEOMETRY].isNextStepAvailable()),
                 (Step.GEOMETRY_REPAIR,
@@ -1003,8 +1130,6 @@ class StepManager(QObject):
             return
         for step, settled in records:
             self._navigation.setStepSettled(step, bool(settled))
-        self._navigation.setBranchNodeSettled(
-            METHOD_TOKEN, engine not in ('', 'unselected'))
 
     def _restoreBranchRoute(self) -> bool:
         """Put the panel back on the branch task it was on before a refresh.
@@ -1077,6 +1202,10 @@ class StepManager(QObject):
         self._routeHistory.clear()
         self._branchPage = None
         self._branchWidget = None
+        # DP-6740. The closed case's row is not carried into the next case.
+        forget = getattr(self._methodBranch, 'forgetRoute', None)
+        if callable(forget):
+            forget()
         for page in self._pages.values():
             page.unload()
         # DP-6125. A closed case kept its locks: the page said "Locked" over
@@ -1090,6 +1219,14 @@ class StepManager(QObject):
             setter(steps=(), tokens=())
         self._setCaseOpen(False)
         self._updateWizardActions()
+        # Plan 54 W1. The closed case's sheet and header go with it.
+        window = getattr(app, 'window', None)
+        drop = getattr(window, '_dropMeshSettingsSheet', None)
+        if callable(drop):
+            drop()
+        header = getattr(window, '_meshSettingsHeader', None)
+        if header is not None:
+            header.setVisible(False)
 
     def currentPage(self):
         if self._externalMeshMode:
@@ -1148,6 +1285,9 @@ class StepManager(QObject):
         if step is None or self._externalMeshMode:
             return
         page = self._pages.get(step)
+        banner = getattr(page, 'refreshLockBanner', None)
+        if callable(banner):
+            banner()                                        # DP-6732
         if page is None or self._stepLockHeld(step):
             return
         # Plan 37 UF5 DP-1084. The job ending is not the result lock ending:
@@ -1196,6 +1336,9 @@ class StepManager(QObject):
     def _connectSignalsSlots(self):
         self._navigation.currentStepChanged.connect(self._moveToStep)
         self._navigation.currentStepReactivated.connect(self._showWorkflowStep)
+        lock_press = getattr(self._navigation, 'lockUnlockRequested', None)
+        if lock_press is not None:
+            lock_press.connect(self.unlockLockedRow)
         # GEO-07. The outline no longer carries a `Scene / display` row, so
         # there is no navigation signal to route here. `_showScene` stays:
         # `_showExternalMesh` calls it, and an opened mesh reaching the
@@ -1632,7 +1775,15 @@ class StepManager(QObject):
         showing = getattr(self._contentStack, 'currentWidget', None)
         if branch is None or showing is None:
             return token
-        return token if showing() is branch else ''
+        if showing() is not branch:
+            return ''
+        # DP-6740. And of the branch, the row whose page is on screen: the
+        # remembered token could name a finished row (Quality) while the
+        # Export page stood under the Export row, and the footer read "Next".
+        reconcile = getattr(self._methodBranch, 'reconcileWithShownPage', None)
+        if callable(reconcile):
+            return str(reconcile() or token)
+        return token
 
     def _updateWizardActions(self):
         if not hasattr(self._ui, 'wizardBackButton'):
@@ -1968,31 +2119,13 @@ class StepManager(QObject):
         if not await self._requireSavedCaseBeforeProceed():
             return
         widget = self._contentStack.currentWidget()
-        method_page = self._methodBranch.methodPage
-        if widget is method_page:
-            # Plan 33 SETUP-05. This press is the whole commit of Mesh setup,
-            # and the page owns what that means: the target solver, the
-            # meshing method and the resource settings under them, in one
-            # order, awaited. The window's part is to press it and to say
-            # what came back -- three copies of the page's own rules used to
-            # live here, and the one that mattered (DP-251: the settings are
-            # saved before the method is applied, because applying it
-            # refreshes the page over whatever was pending) is now beside the
-            # settings it protects.
-            accepted, reason = await method_page.commitSelection()
-            if not accepted and reason:
-                self._ui.statusbar.showMessage(str(reason), 8000)
-            if accepted:
-                await self._lockStep(self._MESH_SETUP_ID)
-            return
-
         if widget is self._scenePage:
             self._open(Step.GEOMETRY_REPAIR)
             return
 
         # A stand-in for the branch (the Region B harnesses use one) has no
         # field pages to offer, and being asked for one must not be an error --
-        # the same reason `methodPage` is read through `getattr` above.
+        # so it is read through `getattr`.
         field_page_token = getattr(self._methodBranch, 'fieldPageToken', None)
         field_token = field_page_token(widget) if field_page_token else None
         if field_token is not None:
@@ -2017,9 +2150,8 @@ class StepManager(QObject):
                 # geometry for a method nobody had chosen -- and the method
                 # decides what preparing it means, because only Gmsh reads
                 # the import and healing settings that page now carries.
-                # Plan 42 SG8 (D1) reverses the old answer: the order is
-                # Geometry, Preparation, Mesh setup, and the method is chosen
-                # once the geometry is prepared.
+                # Plan 54 R5: the mesher is chosen when the case is made, so
+                # the order is Geometry, Preparation, then the mesher's rows.
                 await self._lockStep(self._SETUP_STEP_IDS[Step.GEOMETRY])
                 self._open(Step.GEOMETRY_REPAIR)
                 return
@@ -2057,17 +2189,9 @@ class StepManager(QObject):
                     self._ui.statusbar.showMessage(refusal, 12000)
                 return
             if self._engineId() == 'unselected':
-                # R52. Same walk as `openNextStep`, on the control that
-                # actually survives on this shell. MEASURED: Proceed on Region
-                # with no engine chosen settled nothing, found no next task
-                # (the facade publishes an empty task list until a method is
-                # picked) and reported "Every task in this pipeline has been
-                # addressed" -- on a case where none of them had been. Send
-                # the user to the one question that unblocks the rest instead.
-                self._navigation.requestBranch(METHOD_TOKEN)
-                self._ui.statusbar.showMessage(
-                    self.tr('Choose a meshing method first — the rest of the '
-                            'workflow belongs to one.'), 5000)
+                # R52 / Plan 54 R5 (decision 12). Only an old case has no
+                # mesher; it is asked for one, once, as on open.
+                await self.askRouteForOldCase()
                 return
             # DP-240. The legacy snappy pages run their stage through
             # `runInBatchMode`, so this press is a run too and is held the
@@ -2089,7 +2213,12 @@ class StepManager(QObject):
             # another row while this one commits (the Sizing commit takes a
             # second or two) used to have that row settled, locked and
             # stepped past: the token was read after the commit.
-            token = self._methodBranch.currentToken
+            # DP-6740. The row of the page on screen, which the remembered
+            # token is brought to, so the check below compares like with like.
+            reconcile = getattr(self._methodBranch, 'reconcileWithShownPage',
+                                None)
+            token = (reconcile(adopt=True) if callable(reconcile)
+                     else self._methodBranch.currentToken)
             if not await commit_page_edits(task_page, branch):
                 # DP-254. A press that will not move says why. It used to
                 # return here without a word, which read as a dead button.
@@ -2201,7 +2330,7 @@ class StepManager(QObject):
         blocked = self._methodBranch.firstBlockedTask()
         if blocked is None:
             self._ui.statusbar.showMessage(
-                self.tr('Every task in this pipeline has been addressed.'),
+                self.tr('Every step has been addressed.'),
                 5000)
             return
         token, label = blocked
@@ -2358,12 +2487,10 @@ class StepManager(QObject):
                         'meshers read the prepared revision, not the '
                         'import. Apply a repair plan, wrap it, or accept '
                         'it on the "Use as-is" tab.'))
-        # Plan 42 SG8 (D1). Preparation is walked before the engine is
-        # chosen, so there is nothing engine-specific to refuse here: the
-        # row this press opens is `3. Mesh setup`, which asks the one
-        # question that is left. The tasks hosted on this page belong to an
-        # engine and are settled when the engine is chosen
-        # (`_onWizardMethodAccepted`).
+        # Plan 54 R5. The mesher is chosen when the case is made (the start
+        # sheet), so the row this press opens is the mesher's first step.
+        # The tasks hosted on this page belong to the engine and are settled
+        # before it opens (`_openAfterMethodAccepted`).
         if verdict is not None and verdict.accept_as_is:
             # The same two facade operations the "Use as-is" tab submits, in
             # the same order, with the same parameters: there is one way to
@@ -2378,7 +2505,11 @@ class StepManager(QObject):
             # they never see is not one they made.
             self._ui.statusbar.showMessage(verdict.message, 8000)
         await self._lockStep(self._SETUP_STEP_IDS[Step.GEOMETRY_REPAIR])
-        self._navigation.requestBranch(METHOD_TOKEN)
+        if self._engineId() == 'unselected':
+            # Decision 12: an old case is asked for its mesher once.
+            await self.askRouteForOldCase()
+            return None
+        await self._openAfterMethodAccepted()
         return None
 
     @qasync.asyncSlot()
@@ -2776,6 +2907,23 @@ class StepManager(QObject):
         self._updateWizardActions()
         self._paintSetupRows()
 
+    async def _recordRunResources(self) -> None:
+        """Plan 54 W1 (decision 3). The header's mode and cores are this
+        machine's; a run starting writes them into the case's
+        mesh/execution keys, so the case records what it ran with."""
+        from foammesh.view.meshing_method import resources as machine
+        failure = await machine.write_to_case(
+            getattr(app, 'facadeClient', None))
+        if failure:
+            raise ValueError(failure)
+
+    async def _prepareStageRun(self, engine_id: str) -> None:
+        """What a stage run on ``engine_id`` writes first: the run's
+        resources, then (snappy) the dictionaries."""
+        await self._recordRunResources()
+        if self._needsGeneratedDictionaries(engine_id):
+            await self._generateDictionaries()
+
     async def _generateDictionaries(self) -> None:
         """Write this case's engine dictionaries over the current domain.
 
@@ -2811,12 +2959,38 @@ class StepManager(QObject):
                 'The base grid has no valid domain. Set it on the Base grid page.'))
         return values
 
+    _askingRoute = False
+
+    async def askRouteForOldCase(self) -> bool:
+        """Plan 54 R5 (decision 12). An old case with no mesher is asked for
+        its target and mesher once; the answer opens the mesher's first
+        step. Returns whether the case now has a mesher."""
+        if (getattr(self, '_askingRoute', False)
+                or self._engineId() != 'unselected'):
+            return self._engineId() not in ('', 'unselected')
+        from foammesh.view.meshing_method.mesh_settings_sheet import (
+            ask_route_for_old_case)
+        self._askingRoute = True
+        try:
+            answer = await ask_route_for_old_case(app.window)
+        except Exception as error:                           # noqa: BLE001
+            logger.exception('the mesher could not be set')
+            self._ui.statusbar.showMessage(str(error), 8000)
+            return False
+        finally:
+            self._askingRoute = False
+        if not answer.get('changed'):
+            self._ui.statusbar.showMessage(self.tr(
+                'This case has no mesher yet: its steps open once a target '
+                'and a mesher are chosen.'), 8000)
+            return False
+        return True
+
     def _onWizardMethodAccepted(self, _engine_id: str):
         """Publish the engine rows, then open the row that comes next.
 
-        Plan 42 SG8 (D1). The engine is chosen after Preparation, so by the
-        time this runs the geometry is prepared and the rows after `3. Mesh
-        setup` are the engine's own. The tasks hosted on Preparation (Gmsh
+        Plan 54 R5. Called once the mesher is known and Preparation is
+        finished: the rows after `2. Preparation` are the engine's own. The tasks hosted on Preparation (Gmsh
         `describe_geometry`) belong to the engine just chosen, and every
         Gmsh row depends on them, so they are settled here and then the
         first row that still wants something is opened. A case that reached
@@ -2837,8 +3011,8 @@ class StepManager(QObject):
             prepared = True
         if not prepared:
             self._ui.statusbar.showMessage(
-                self.tr('Prepare the geometry first — the engine rows read '
-                        'the prepared revision.'), 8000)
+                self.tr('Prepare the geometry first — the next steps read '
+                        'the prepared geometry.'), 8000)
             self._open(Step.GEOMETRY_REPAIR)
             return
         if not await self._settleHostedTasks():
@@ -2855,7 +3029,7 @@ class StepManager(QObject):
     # who chose a mesher meets the same word when the run reports.
     def _engineDisplayName(self, engine_id: str) -> str:
         return (humanise_option(engine_id) if str(engine_id)
-                else self.tr('The meshing engine'))
+                else self.tr('The mesher'))
 
     async def _showRunOutcome(self, payload: dict, result, engine_id: str):
         """The verdict and the run's own mesh, for any run that ended.
@@ -2948,6 +3122,7 @@ class StepManager(QObject):
         unsubscribe = None
         resumeChosen = False
         try:
+            await self._recordRunResources()
             if self._needsGeneratedDictionaries(engine_id):
                 await self._generateDictionaries()
             unsubscribe = app.facadeClient.subscribe(
@@ -2991,7 +3166,7 @@ class StepManager(QObject):
             elif result.status == 'accepted':
                 await AsyncMessageBox().information(
                     self._contentStack, self.tr('Process completed'),
-                    self.tr('The %s pipeline completed.') % name)
+                    self.tr('The %s run completed.') % name)
             elif cancelled:
                 resumeChosen = await self._reportPipelineCancelled(
                     name, payload, handle)
@@ -3316,7 +3491,7 @@ class StepManager(QObject):
         for warning in limits:
             if console is not None:
                 console.append(self.tr('Refinement: %s') % warning)
-        done = self.tr('The %s pipeline completed with a warning.') % name
+        done = self.tr('The %s run completed with a warning.') % name
         self._ui.statusbar.showMessage(
             done + ' ' + self.tr('See the Console.'), 10000)
         # DP-172: a warning icon never shares its title with the plain
@@ -3351,7 +3526,7 @@ class StepManager(QObject):
             self.tr('The mesh was measured and gave no reason.') if built
             else self.tr('The run was refused and gave no reason.'))
         headline = (self.tr('{0} mesh was not accepted') if built
-                    else self.tr('{0} pipeline did not run')).format(engine)
+                    else self.tr('{0} did not run')).format(engine)
         console = app.consoleView
         if console is not None:
             console.appendError('{0}: {1}'.format(headline, detail))

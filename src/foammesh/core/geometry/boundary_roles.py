@@ -59,7 +59,7 @@ UNKNOWN_ROLE = 'unclassified'
 #: layer would grow from: an internal face, a blocking baffle and a region
 #: interface. Shared with the Gmsh route
 #: (``core/gmsh/execution.role_surface_categories``).
-NOT_A_WALL_ROLES = ('internalFace', 'blockingBaffle',
+NOT_A_WALL_ROLES = ('internalFace', 'blockingBaffle', 'jumpSurface',
                     'regionInterfaceConformal', 'regionInterfaceNonConformal')
 
 #: The authored mesh patch types that are a category of their own, whatever

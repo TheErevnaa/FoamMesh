@@ -447,12 +447,17 @@ class ConstructPanel(QWidget):
 
 
 class ConstructDialog(QDialog):
-    """Geometry > Construct, in a window of its own."""
+    """Geometry > Build solid… (was Construct), in a window of its own.
+
+    Plan 54 W2/W4. On a Gmsh case the window also carries the Gmsh session
+    builder (points, curves, extrusions and booleans on the model Gmsh
+    holds), as a section under the solids; it is not there on snappyHexMesh.
+    """
 
     def __init__(self, panel: ConstructPanel, parent=None):
         super().__init__(parent)
         self.setObjectName('geometryConstructDialog')
-        self.setWindowTitle(self.tr('Construct geometry'))
+        self.setWindowTitle(self.tr('Build solid'))
         self.setModal(False)
         self.panel = panel
         panel.setParent(self)
@@ -460,3 +465,19 @@ class ConstructDialog(QDialog):
         layout.addWidget(panel)
         # DP-6616. About 480 px tall: the table is six rows, not 350 px.
         self.resize(560, 480)
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        sections.host(sections.BUILD, self._attachGmshBuilder, self)
+
+    def _attachGmshBuilder(self, section) -> None:
+        """Show the Gmsh session builder under the solids (Gmsh cases)."""
+        self.layout().addWidget(section)
+        section.setVisible(True)
+
+    def gmshBuilderSection(self):
+        """The Gmsh session builder section shown here, or ``None``."""
+        from foammesh.view.gmsh_workflow import geometry_sections as sections
+
+        section = sections.section(sections.BUILD)
+        return section if (section is not None
+                           and section.parent() is self) else None

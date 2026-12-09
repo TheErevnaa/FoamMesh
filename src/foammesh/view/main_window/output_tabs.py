@@ -181,7 +181,10 @@ class OutputTabRegistry:
 
 #: The header row, and the folded chip, are this tall (px).
 CONSOLE_HEADER_HEIGHT = 28
-#: ...of which the card's own 1 px top edge is one, so the row inside is this.
+#: The open header row. It was the 28 less the card's own 1 px top edge;
+#: DP-6587 took the edge away and the row kept its 27 px (the tab metrics in
+#: console.qss add up to it), so open the header reads 27 px from the card's
+#: top and folded the chip fills the 28 px card (DP-6648).
 CONSOLE_HEADER_ROW = CONSOLE_HEADER_HEIGHT - 1
 _EM_DASH = chr(0x2014)
 _UP_TRIANGLE = chr(0x25B4)
@@ -303,7 +306,10 @@ class ConsoleHeader(QObject):
         # The folded chip: "up-triangle Console" and the verdict.
         self.chip = QFrame(card)
         self.chip.setObjectName('consoleHeaderChip')
-        self.chip.setFixedHeight(CONSOLE_HEADER_ROW)
+        # DP-6648. The whole folded card: DP-6587 took the card's 1 px edge
+        # away, so a chip one pixel short of the 28 px card left a line of
+        # the log's colour under it, and the folded header read 27 px.
+        self.chip.setFixedHeight(CONSOLE_HEADER_HEIGHT)
         chip_row = QHBoxLayout(self.chip)
         chip_row.setContentsMargins(FORM_MARGIN, 0, FORM_MARGIN, 0)
         chip_row.setSpacing(GAP)

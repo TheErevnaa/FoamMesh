@@ -33,6 +33,8 @@ OPENFOAM_UTILITIES = frozenset({
     'decomposePar', 'reconstructPar', 'redistributePar',
     'surfaceRedistributePar', 'splitMeshRegions', 'createZones', 'createPatch',
     'createNonConformalCouples',
+    # DP-6678: a cell zone's interface is split into its pair of patches.
+    'createBaffles', 'splitBaffles',
     'extrudeMesh', 'collapseEdges', 'transformPoints', 'foamMeshToFluent',
     'foamFormatConvert', 'renumberMesh', 'subsetMesh', 'combinePatchFaces',
     'fluentMeshToFoam', 'gmshToFoam', 'gambitToFoam', 'ideasUnvToFoam',

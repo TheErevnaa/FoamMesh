@@ -42,6 +42,16 @@ from .run_narration import cell_limit_warnings, describe_result, newest_log
 from widgets import async_message_box as messages
 
 
+def _submit(client, operation, parameters, on_result):
+    """Run one facade operation on whichever path its handler needs.
+
+    Moved here from the retired Mesh setup page (Plan 54 R5), whose runs
+    this branch already started: the async handlers go through ``run``,
+    test doubles with only ``run_sync`` stay synchronous, and a facade
+    error reaches the callback as a failed result."""
+    return submit(client, operation, parameters, then=on_result)
+
+
 def stage_timeout_parameters() -> dict:
     """``timeout_seconds`` from Preferences > OpenFOAM runtime > Stage time
     limit, for every stage a guided press runs. Plan 37 #7: the presses sent
@@ -433,7 +443,7 @@ class EngineBranchView(QWidget):
         #: keyed by (task_id, transition), so a caller can wait for them.
         self._landing: dict = {}
         self.setObjectName('engineBranchView')
-        self.setAccessibleName(self.tr('Selected meshing engine tasks'))
+        self.setAccessibleName(self.tr('Steps of the mesher'))
 
         layout = QVBoxLayout(self)
         # Plan 44 MF5. The task name is the sheet header's title now; this
@@ -446,7 +456,7 @@ class EngineBranchView(QWidget):
         self._runAll = QPushButton(self.tr('Run to end'), self)
         self._runAll.setObjectName('branchRunCompleteMesh')
         self._runAll.setAccessibleDescription(self.tr(
-            'Run every stage of the selected engine in one go.'))
+            'Run every stage of the mesher in one go.'))
         self._runAll.setVisible(False)
         self._runAll.clicked.connect(
             lambda: self._on_run_requested(self._run_all_task_id()))
@@ -541,18 +551,19 @@ class EngineBranchView(QWidget):
 
         self.tasks = QListWidget(self)
         self.tasks.setObjectName('engineBranchTaskStateModel')
-        self.tasks.setAccessibleName(self.tr('Hidden engine task state model'))
+        self.tasks.setAccessibleName(self.tr('Hidden step state model'))
         self.tasks.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tasks.currentRowChanged.connect(self._on_row_changed)
         self.tasks.hide()
         self.stack = _ShownPageStack(self)
         self.stack.setObjectName('engineBranchPages')
         self.stack.setAccessibleName(
-            self.tr('Selected engine task settings page'))
+            self.tr('Settings page of the selected step'))
         layout.addWidget(self.stack, 1)
 
         self._empty = QLabel(
-            self.tr('Select a meshing method to see its tasks.'), self)
+            self.tr('Choose a mesher in Mesh settings to see its steps.'),
+            self)
         self._empty.setObjectName('engineBranchEmpty')
         self._empty.setWordWrap(True)
         layout.addWidget(self._empty)
@@ -604,7 +615,7 @@ class EngineBranchView(QWidget):
         ).encode('utf-8')).hexdigest()
         self._engine_id = engine_id
         self._engineName = (
-            workflow.get('display_name') or engine_id or self.tr('No engine'))
+            workflow.get('display_name') or engine_id or self.tr('No mesher'))
         self._updateHeading()
         if digest != self._workflow_digest:
             self._workflow_digest = digest
@@ -762,6 +773,15 @@ class EngineBranchView(QWidget):
         """Plan 45. One more page per event-loop turn until all exist."""
         pending = self._pages.pending()
         if not pending:
+            return
+        # DP-6893. The warm-up timer outlived the case: a branch whose case
+        # was closed between two turns built its next page against no
+        # session and raised NoOpenCaseError in the event loop.
+        from foammesh.view.facade_client import NoOpenCaseError
+        try:
+            getattr(self._client, 'case_id', None)
+        except NoOpenCaseError:
+            self._warmTimer.stop()
             return
         first = self._run_all_task_id()
         for task_id in ([first] if first in pending else []) + list(
@@ -949,7 +969,7 @@ class EngineBranchView(QWidget):
                     lambda _checked=False, cb=callback: cb())
 
     #: What "Run to end" says about itself when nothing refuses it.
-    RUN_ALL_DESCRIPTION = 'Run every stage of the selected engine in one go.'
+    RUN_ALL_DESCRIPTION = 'Run every stage of the mesher in one go.'
 
     def runAllRefusal(self) -> str:
         """Why the whole-pipeline run cannot start, asked of the page.
@@ -1024,7 +1044,7 @@ class EngineBranchView(QWidget):
                 if isinstance(record, dict)}
         except Exception:                                    # noqa: BLE001
             self._setStateNotice(self.tr(
-                'Saved task progress for this engine could not be read, so '
+                'Saved task progress for this mesher could not be read, so '
                 'the tasks below show as not yet run. Nothing on disk has '
                 'been changed.'))
             return graph
@@ -1043,7 +1063,7 @@ class EngineBranchView(QWidget):
                 graph.load(snapshot)
             except Exception:                                # noqa: BLE001
                 self._setStateNotice(self.tr(
-                    'Saved task progress for this engine did not match the '
+                    'Saved task progress for this mesher did not match the '
                     'current workflow, so the tasks below show as not yet '
                     'run. Meshes and reports are untouched.'))
         return graph
@@ -1868,8 +1888,6 @@ class EngineBranchView(QWidget):
 
     def _on_run_requested(self, task_id: str) -> None:
         """Run the selected engine's atomic stage; failures stay actionable."""
-        from foammesh.view.meshing_method.method_page import _submit
-
         # DP-123. A shut button is the first answer; this is the second, for
         # a state that changed after it was graded. Refusing here costs
         # nothing, and the run it replaces costs a WSL boot and an import.
@@ -1958,8 +1976,6 @@ class EngineBranchView(QWidget):
 
     def _on_stage_run_requested(self, task_id: str, stage: str) -> None:
         """Run one engine stage. WP5.2's alternative to implicit execution."""
-        from foammesh.view.meshing_method.method_page import _submit
-
         if not stage:
             return
         # checkMesh is not a `workflow.run_stage` stage: it is `mesh.check`,

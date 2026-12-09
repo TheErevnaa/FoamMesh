@@ -93,6 +93,21 @@ class InterfaceCoupling(Enum):
     NON_CONFORMAL = 'non_conformal'
 
 
+class PairForm(Enum):
+    """DP-6678. How the two sides of a pair meet.
+
+    ``conformal``: face to face, one mesh on both sides (an OpenFOAM
+    ``cyclic`` pair). ``nonConformal``: two meshes that do not match, joined
+    when the case is exported (``nonConformalCyclic``). A pair row holds it
+    in ``form``; a row that holds none has the form its meshing method makes
+    by itself (Gmsh conformal, snappyHexMesh non-conformal). Not tied to
+    periodic pairs: a pair of another kind stores the same two words.
+    """
+
+    CONFORMAL = 'conformal'
+    NON_CONFORMAL = 'nonConformal'
+
+
 class InterfaceTransform(Enum):
     COINCIDENT = 'coincident'
     TRANSLATIONAL = 'translational'
@@ -607,6 +622,19 @@ class MeshSizePreset(Enum):
     CUSTOM = 'custom'
 
 
+class PhysicsPreset(Enum):
+    """Plan 54 R1 (R0 decision 2): the physics preset chosen for the case.
+
+    The keys of ``core.presets.PRESETS`` and ``none``. Storing the choice
+    writes nothing else: Apply preset fills the untouched fields, as before.
+    """
+    NONE = 'none'
+    INTERNAL_FLOW = 'internal_flow'
+    EXTERNAL_AERO = 'external_aero'
+    HEAT_EXCHANGER = 'heat_exchanger'
+    ROTATING_ZONE = 'rotating_zone'
+
+
 class GradingFine(Enum):
     """Plan 37 UF12: which side of one direction the small cells go on.
 
@@ -743,6 +771,21 @@ class SurfaceRole(Enum):
     REGION_INTERFACE_NON_CONFORMAL = 'regionInterfaceNonConformal'
     #: An impermeable thin wall inside one region: two same-region walls.
     BLOCKING_BAFFLE = 'blockingBaffle'
+    #: DP-6678 (R19). Faces inside one region the flow passes with a pressure
+    #: jump (a fan, a porous sheet): meshed as an internal face, exported as
+    #: a coupled pair of patches.
+    JUMP_SURFACE = 'jumpSurface'
+
+
+class JumpKind(Enum):
+    """DP-6678 (R19). What a jump surface stands for.
+
+    The kind only: FoamMesh holds no pressure rise, fan curve or loss
+    coefficient. The solver set-up reads the kind from the hand-off and
+    asks for those.
+    """
+    FAN = 'fan'
+    POROUS = 'porous'
 
 
 class MeshPatchType(Enum):
@@ -1140,6 +1183,11 @@ geometry = {
     # and not lost. Recomputed on every commit (`Configurations.commit`).
     'intentState': EnumType(IntentState).setOptional().setDefault(None),
     'intentIssue': TextType().setOptional().setDefault(''),
+    # DP-6678 (R19). A jump surface's kind, and the form its pair of patches
+    # is exported in (unset: conformal, a ``cyclic`` pair). Unset on every
+    # other role.
+    'jumpKind': EnumType(JumpKind).setOptional().setDefault(None),
+    'couplingForm': EnumType(PairForm).setOptional().setDefault(None),
     'path': TextType().setOptional(),
     'point1': VectorComposite().schema(),
     'point2': VectorComposite().setDefault(1, 1, 1).schema(),
@@ -1333,6 +1381,8 @@ interfacePair = {
     'masterScopeToken': TextType(),
     'slaveScopeToken': TextType(),
     'coupling': EnumType(InterfaceCoupling).setDefault(InterfaceCoupling.CONFORMAL),
+    # DP-6678. A periodic (cyclic) pair's form; none = the method's own.
+    'form': EnumType(PairForm).setOptional().setDefault(None),
     'transform': EnumType(InterfaceTransform).setDefault(
         InterfaceTransform.COINCIDENT),
     'matchTolerance': FloatType().setLowLimit(0, False).setDefault(1e-6),
@@ -1398,6 +1448,14 @@ surfaceRelation = {
     # put back to `unverified` on the next commit.
     'verificationReason': TextType().setOptional().setDefault(''),
     'verificationKey': TextType().setOptional().setDefault(''),
+    # DP-6810. Set when the two separate sides of a conformal interface are
+    # known to lie on the same faces (a FoamCAD pair, coincident by
+    # construction): the patch identities of the two sides it is known for,
+    # ``<owner patch uuid>|<neighbour patch uuid>``. An edit that keeps the
+    # sides keeps it; any change of either side clears it on the next
+    # commit (`surface_intent.refresh_surface_intent`). snappyHexMesh builds
+    # such a pair as one shared surface; it reads this, not ``origin``.
+    'coincidentSides': TextType().setOptional().setDefault(''),
     'origin': EnumType(IntentOrigin).setDefault(IntentOrigin.AUTHORED),
     # Which legacy record a migrated relation was converted from
     # (`interfacePairs/<key>` or `geometry/<key>`), so a second open never
@@ -1408,10 +1466,13 @@ surfaceRelation = {
     # row's sides and transform into the relation
     # (`surface_intent.sync_periodic_relations`).
     'legacySource': TextType().setOptional().setDefault(''),
-    # FoamCAD hand-off (R3). The form a loaded periodic pair was given in
-    # the file: ``conformal`` or ``nonConformal`` (on the snappy route, which
-    # makes only that form, ``nonConformal``). Empty on a region interface,
-    # whose form is its kind, and on a relation made in FoamMesh.
+    # DP-6678. The form a periodic pair states: ``conformal`` or
+    # ``nonConformal``. Carried here on every commit from the pair row's
+    # ``form`` (`surface_intent.sync_periodic_relations`). Empty when the row
+    # states none: the pair then has the form its meshing method makes by
+    # itself (Gmsh conformal, snappyHexMesh non-conformal), which
+    # `surface_intent.relation_form` answers. Empty on a region interface,
+    # whose form is its kind.
     'couplingForm': TextType().setOptional().setDefault(''),
 }
 
@@ -1592,6 +1653,9 @@ gmshPeriodicPair = {
     'enabled': BoolType(True),
     'masterScopeToken': TextType(),
     'slaveScopeToken': TextType(),
+    # DP-6678. The pair's form; none = the method's own (Gmsh: conformal).
+    # An affine pair has no form: it is a native Gmsh periodicity only.
+    'form': EnumType(PairForm).setOptional().setDefault(None),
     'transform': EnumType(GmshPeriodicTransform).setDefault(
         GmshPeriodicTransform.TRANSLATION),
     'translation': VectorComposite().setDefault(0.0, 0.0, 0.0).schema(),
@@ -1625,6 +1689,11 @@ schema = {
         # (diagonal / 40), so nothing changes under it.
         'sizePreset': EnumType(MeshSizePreset).setDefault(
             MeshSizePreset.MEDIUM),
+        # Plan 54 R1 (R0 decision 2). The physics preset chosen, which was
+        # widget state only. Added without a version bump, as
+        # `mesh/targetSolver` was: an older case reads the default.
+        'physicsPreset': EnumType(PhysicsPreset).setDefault(
+            PhysicsPreset.NONE),
         # Plan 40 UXA2 (#31, F1c). The one feature angle of the project, in
         # degrees of turn from flat: an edge that turns by more than this is a
         # feature. core/facade/feature_angle.py derives the five places that

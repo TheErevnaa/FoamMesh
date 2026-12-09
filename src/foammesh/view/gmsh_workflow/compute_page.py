@@ -206,6 +206,13 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         return super().renders_field(field_id)
 
     def build_sections(self, layout) -> None:
+        # Plan 54 W5 (rule 2). Target, mesher and cores are set in Mesh
+        # settings; the run reads them, so Generate shows them read-only
+        # with the way to where they are set.
+        from foammesh.view.widgets.home_link import mesh_settings_link
+        self._meshSettingsLink = mesh_settings_link(
+            self, 'generateMeshSettings')
+        layout.addWidget(self._meshSettingsLink)
         self._gateNote = QLabel(self)
         self._gateNote.setObjectName('gmshLayerGateNote')
         self._gateNote.setWordWrap(True)
@@ -477,6 +484,9 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
 
     def refresh(self) -> None:
         super().refresh()
+        link = getattr(self, '_meshSettingsLink', None)
+        if link is not None:
+            link.refreshValue()
         if not hasattr(self, '_gateNote'):
             return
         for field_id in self.GATE_FIELDS:

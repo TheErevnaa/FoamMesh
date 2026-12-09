@@ -46,8 +46,9 @@ OPERATIONS = (
                 'task (a task id a failed check named), rail (a viewport '
                 'rail tool), output_tab (a tab of the lower region), '
                 'action (a menu action by object name) or button (a Gmsh '
-                'tools link button, gmshTools_*). Returns where the window '
-                'stands now.',
+                'tools link button, gmshTools_*, or a link from a value '
+                'shown read-only to the place it is set, homeLink_*). '
+                'Returns where the window stands now.',
         parameters_schema=_schema(
             ('kind',), kind={'type': 'string', 'enum': [
                 'step', 'branch', 'task', 'rail', 'output_tab', 'action',
@@ -100,7 +101,8 @@ OPERATIONS = (
                 'Refinement, Snap and Layer chart series.'),
     OperationDescriptor(
         'window.sheet', 'Settings sheet header', 'case', ImpactClass.READ,
-        summary='The sheet header as shown (title, subtitle, step chip, '
+        summary='The sheet header as shown (title, subtitle, the '
+                'question the step asks, step chip, '
                 'buttons) and its pin, side and minimise controls: set '
                 'mode (pinned or floating), side (left or right), '
                 'minimised, or reset to the standard layout.',
@@ -133,10 +135,11 @@ OPERATIONS = (
     OperationDescriptor(
         'window.export', 'Export page read-outs', 'case', ImpactClass.READ,
         summary='What the Export page shows: readiness, failed checks, the '
-                'record, the missing-destination warning, the target solver '
-                'and whether Change target applies, and the Gmsh script '
-                'panel. action change_target goes to the meshing-method '
-                'step; script shows or hides the Gmsh script panel.',
+                'export notes, the record, the missing-destination warning, the target '
+                'and whether its Mesh settings link applies, and the Gmsh '
+                'script panel. action change_target opens Mesh settings, '
+                'where the target and the mesher are set; script shows or '
+                'hides the Gmsh script panel.',
         parameters_schema=_schema(
             action={'type': 'string', 'enum': ['change_target', 'script']},
             shown=_BOOL)),
@@ -144,13 +147,21 @@ OPERATIONS = (
         'window.save', 'File → Save', 'case', ImpactClass.READ,
         summary='Save the case as File → Save does (the current page '
                 'first). A case changed outside FoamMesh is refused with '
-                'the reason; nothing is reloaded or copied.'),
+                'the reason; nothing is reloaded or copied. A version file '
+                '(Plan 54 Addendum A) has its changed parts packed: answers '
+                'path (the .foammesh file), working_folder (read-only) and '
+                'mesh_packed (false while the mesh is packed in the '
+                'background); each null for an untitled case.'),
     OperationDescriptor(
         'window.save_as', 'File → Save as', 'case',
         ImpactClass.READ,
-        summary='Save the FoamMesh state to a new case folder as File → '
+        summary='Save the FoamMesh state as a new project as File → '
                 'Save as does (native geometry and mesh files are not '
-                'copied); open_copy opens the copy afterwards.',
+                'copied); open_copy opens the copy afterwards. A path '
+                'ending .foammesh (<project>/FoamMesh/<model>-vN.foammesh) '
+                'is written as a version file; answers saved, path, '
+                'opened, working_folder (null unless opened) and '
+                'mesh_packed.',
         parameters_schema=_schema(('path',), path=_STRING, open_copy=_BOOL)),
     OperationDescriptor(
         'window.save_as.cancel', 'Cancel File → Save as', 'case',
@@ -159,6 +170,36 @@ OPERATIONS = (
                 'the Save as progress window does: the copy stops between '
                 'its writes and leaves no destination. Answers cancelled '
                 'false when no Save as is running.'),
+    OperationDescriptor(
+        'window.save_case', 'Save case into the project folder', 'case',
+        ImpactClass.READ,
+        summary='Save an untitled case as Save case does before Generate '
+                '(Plan 53): it becomes the next version file '
+                '<project>/FoamMesh/<model>-vN.foammesh (Plan 54 Addendum '
+                'A), which is opened. project names the project '
+                "folder; left out, the case's own (a reopened version, its "
+                'record, or the folder of the .foamcad it was loaded from) '
+                "is used, else location (the sheet's Project location box) "
+                'becomes the project folder. Never raises the sheet; with '
+                'neither it is refused with the reason. A saved case is '
+                'copied as Save case as does: to the next version of the '
+                'same folder, and that version is opened. A new case made '
+                'as a project version is File → New. Answers saved, path '
+                '(the .foammesh file), project, version, working_folder and '
+                'mesh_packed, and the engine_id and target_solver '
+                'of the case (chosen when it was made; not asked here).',
+        parameters_schema=_schema(project=_STRING, location=_STRING)),
+    OperationDescriptor(
+        'window.project', 'Project folder of the case', 'case',
+        ImpactClass.READ,
+        summary='The project folder of the open case (Plan 53), the '
+                'version it is (<model>-vN of its file in '
+                '<project>/FoamMesh, or null) and every version file '
+                '(<model>-vN.foammesh) in the project, each with name, '
+                'path, model and number. The answer and each version carry '
+                'engine_id and target_solver (the mesher and the target it '
+                'was made with); the answer also path, working_folder and '
+                'mesh_packed of the open version file.'),
     OperationDescriptor(
         'geometry.interface_pair.check', 'Interface pair contact check',
         'case', ImpactClass.READ,
@@ -329,6 +370,16 @@ def handlers():
         return _done(session, command, await _aguard(api.save_as(
             p['path'], bool(p.get('open_copy')))))
 
+    async def save_case(session, command):
+        p = _p(command)
+        api = _api(session)
+        return _done(session, command, await _aguard(api.save_case(
+            p.get('project'), p.get('location'))))
+
+    async def project(session, command):
+        api = _api(session)
+        return _done(session, command, _guard(api.project))
+
     async def save_as_cancel(session, command):
         api = _api(session)
         return _done(session, command, _guard(api.save_as_cancel))
@@ -375,6 +426,8 @@ def handlers():
         'window.save': save,
         'window.save_as': save_as,
         'window.save_as.cancel': save_as_cancel,
+        'window.save_case': save_case,
+        'window.project': project,
         'geometry.interface_pair.check': pair_check,
         'snappy.exclude_points.findings': findings,
         'snappy.region_seed.placement': seed,

@@ -283,7 +283,20 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         path = body.get('path')
         if not path or not path_allowed(path):
             raise SecurityPolicyError('path is missing or outside the configured roots')
-        session = facade.create_case(path)
+        # Plan 54 R1. A case is made with its mesher and target. Both are
+        # optional: left out, the pair is OpenFOAM + snappyHexMesh, and one
+        # given alone decides the other (SU2 gives Gmsh).
+        from foammesh.core.case import route as case_route
+        try:
+            route = case_route.resolve(body.get('engine_id'),
+                                       body.get('target_solver'))
+        except ValueError as error:
+            raise ValidationFailedError(str(error), details={
+                'engine_id': body.get('engine_id'),
+                'target_solver': body.get('target_solver')}) from error
+        session = facade.create_case(
+            path, engine_id=route.engine_id,
+            target_solver=route.target_solver)
         return facade.snapshot(session.case_id)
 
     @app.post('/api/v1/cases:open')

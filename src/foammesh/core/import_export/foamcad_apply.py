@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -35,13 +36,21 @@ from .foamcad_file import FoamCadRefusal, open_foamcad
 logger = logging.getLogger(__name__)
 
 ROUTES = ('gmsh', 'snappy')
+#: DP-6678. Added to the body index of a face of the sheets' geometry, so
+#: that it is never taken for a face of the solid with the same index.
+SHEET_BODIES = 100000
 OPERATION = 'geometry.import_foamcad'
 STEP_LABEL = 'Load FoamCAD model'
 
 #: The role name a fan or porous surface arrives under.
 JUMP_SURFACE = 'jumpSurface'
-JUMP_REASON = ('FoamMesh does not make the coupled patches of a fan or porous '
-               'surface yet')
+#: DP-6678 (R19). A fan or porous surface loads as a jump surface of its
+#: kind; one whose kind the model does not say is left for the person.
+JUMP_REASON = ('the model does not say whether this jump surface is a fan '
+               'or a porous surface')
+#: The FoamCAD role of a jump surface, and the kind it is.
+_JUMP_KINDS = {'fan_disk': model.JUMP_FAN, 'porous_jump': model.JUMP_POROUS,
+               'fan': model.JUMP_FAN, 'porous': model.JUMP_POROUS}
 
 KEEP_MINE = 'keep_mine'
 TAKE_THEIRS = 'take_theirs'
@@ -77,6 +86,50 @@ _MESHING_KEPT = {
     'refinementVolumes': 'refinement volumes',
     'gaps': 'gaps between surfaces',
 }
+#: DP-6676. Why each of them fills no field, in the words the load report
+#: uses: ``{key: {route or '*': sentence}}``. The value stays in the case's
+#: set-up data either way.
+_WHY_NOT_APPLIED = {
+    'curvaturePoints': {
+        'gmsh': 'Gmsh sizes from curvature for the whole model, not for one '
+                'surface; set the points per circle on the Gmsh sizing page '
+                '(Mesh size from curvature) if you want it.',
+        'snappy': 'it is used only with the smallest curvature radius of the '
+                  'same surface.'},
+    'minCurvatureRadius': {
+        'gmsh': 'a Gmsh surface takes one size; a radius is not turned into '
+                'a size on it.'},
+    'minFeatureSize': {
+        'gmsh': 'a Gmsh surface takes one size; the smallest feature is not '
+                'turned into a size on it.'},
+    'tessellationDeviation': {
+        '*': 'the geometry arrives already tessellated; FoamMesh does not '
+             're-tessellate it.'},
+    'wallThickness': {
+        '*': 'FoamMesh has no field for the thickness of a thin solid.'},
+    'featureEdges': {
+        'gmsh': 'Gmsh takes its curves from the geometry itself, not from an '
+                'edge file.',
+        'snappy': 'snappy takes its feature edges from the surfaces '
+                  '(surfaceFeatures, Feature angle), not from the FoamCAD '
+                  'edge file.'},
+    'refinementVolumes': {
+        'gmsh': 'the Gmsh route has no refinement box field to take a '
+                'volume; add a size box on the Gmsh page.',
+        'snappy': 'a refinement volume needs its own geometry, and the load '
+                  'adds none; add a refinement region on the Refinement '
+                  'page.'},
+    'gaps': {
+        '*': 'FoamMesh has no field for the gaps between surfaces.'},
+}
+
+
+def why_not_applied(key: str, route: str) -> str:
+    """The sentence the load report gives for *key* filling no field."""
+    found = _WHY_NOT_APPLIED.get(key) or {}
+    return found.get(route) or found.get('*') or         'FoamMesh has no field for it.'
+
+
 #: Never kept from a set-up block: the model states no motion.
 _MOTION_KEYS = frozenset({'speed', 'rpm', 'omega', 'angularVelocity',
                           'angularSpeed', 'motion', 'direction', 'gravity'})
@@ -112,6 +165,8 @@ class SurfacePlan:
     patch_type: str | None
     issue: str = ''
     jump: bool = False
+    #: DP-6678 (R19). ``fan`` or ``porous`` for a jump surface, else ''.
+    jump_kind: str = ''
     #: ``[{index, area, centroid}]`` of the BREP faces, as the file gives.
     faces: list = field(default_factory=list)
     step_name: str = ''
@@ -119,8 +174,11 @@ class SurfacePlan:
 
     def stated(self) -> dict:
         """The values a person can change after the load (R5)."""
-        return {'role': self.role or None, 'category': self.category,
-                'patch_type': self.patch_type}
+        stated = {'role': self.role or None, 'category': self.category,
+                  'patch_type': self.patch_type}
+        if self.jump_kind:
+            stated['jump_kind'] = self.jump_kind
+        return stated
 
 
 @dataclass
@@ -131,6 +189,9 @@ class BodyPlan:
     role: str
     inside_point: tuple | None
     surfaces: list
+    #: DP-6678. The id of the body this one is a cell zone inside (a
+    #: rotating or a porous body), '' for a body that is a region itself.
+    zone_of: str = ''
 
 
 @dataclass
@@ -190,8 +251,9 @@ def _vector(value) -> tuple | None:
 
 def _form(kind: str, relation_kind: str, route: str) -> str:
     if kind == 'cyclic':
-        # Snappy makes a periodic pair non-conformal; the form stays a field
-        # the person can change.
+        # Snappy makes a periodic pair non-conformal (the load says so in
+        # one line); on Gmsh the form is a field the person can change
+        # (DP-6678). ``cyclicNonConformal`` is non-conformal on both.
         return 'nonConformal' if route == 'snappy' else 'conformal'
     if kind == 'regionInterface':
         return ('conformal' if relation_kind == 'regionInterfaceConformal'
@@ -237,6 +299,127 @@ def _without_motion(value):
     return value
 
 
+#: The body roles FoamMesh makes a cell zone inside the region around them.
+ZONE_ROLES = ('rotating', 'porous')
+
+
+def _zone_parents(handoff: dict, pair_rows) -> tuple[dict, list]:
+    """``({body id: the id of the body it is a cell zone inside}, findings)``.
+
+    DP-6678. A rotating or a porous body is a cell zone inside the region
+    around it, not a region. The model names no parent: it is the body on
+    the other side of the one interface pair the body has (for a rotating
+    body, the pair that names it as its ``zone``). A body this cannot
+    settle -- no pair, several, a parent that is a zone itself or of the
+    other kind (fluid, solid) -- stays a region, and a finding says why.
+    """
+    rows = {str(row.get('id')): row for row in handoff.get('bodies') or ()
+            if isinstance(row, dict)}
+    roles = {identity: str(row.get('role') or '')
+             for identity, row in rows.items()}
+
+    def kind_of(row):
+        return 'solid' if row.get('regionType') == 'solid' else 'fluid'
+
+    parents, findings = {}, []
+    for identity, role in roles.items():
+        if role not in ZONE_ROLES:
+            continue
+        pairs = [row for row in pair_rows
+                 if _KINDS.get(str(row.get('relationKind') or ''))
+                 in (model.CONFORMAL, model.NON_CONFORMAL)
+                 and identity in (str(row.get('regionA') or ''),
+                                  str(row.get('regionB') or ''))]
+        named = [row for row in pairs
+                 if str(row.get('zone') or '') == identity]
+        pairs = named or pairs
+        others = {str(row.get(side) or '') for row in pairs
+                  for side in ('regionA', 'regionB')} - {identity, ''}
+        other = next(iter(others)) if len(others) == 1 else ''
+        reason = ''
+        if not pairs:
+            reason = 'no interface pair names it'
+        elif len(pairs) > 1 or not other:
+            reason = (f'it has {len(pairs)} interface pairs, and FoamMesh '
+                      'makes a cell zone with one interface to the region '
+                      'around it')
+        elif other not in rows:
+            reason = 'the body on the other side of its pair is not in the file'
+        elif roles.get(other) in ZONE_ROLES:
+            reason = ('the body on the other side of its pair is a '
+                      f'{roles[other]} body itself')
+        elif kind_of(rows[other]) != kind_of(rows[identity]):
+            reason = ('it and the body around it are not both fluid or '
+                      'both solid')
+        if reason:
+            name = str(rows[identity].get('name') or identity)
+            findings.append({
+                'code': 'ZONE_BODY_IS_A_REGION', 'severity': 'warning',
+                'message': f'{name} is a {role} body, and {reason}, so it '
+                           'is loaded as a region of its own, not as a cell '
+                           'zone inside another region.',
+                'ids': [identity]})
+            continue
+        parents[identity] = other
+    return parents, findings
+
+
+def _with_sides(handoff: dict, pair_rows: list[dict]) -> list[dict]:
+    """The pairs, each with ``regionA`` / ``regionB`` filled where the file
+    left them empty (DP-6714).
+
+    A side's region is the body its surface bounds: the surface's ``body``,
+    or else the one body whose ``boundarySurfaces`` lists it. A side no
+    single body owns stays empty, and the relation check still asks for it.
+    The rows of *handoff* are not changed.
+    """
+    bodies = [row for row in handoff.get('bodies') or ()
+              if isinstance(row, dict)]
+    known = {str(row.get('id')) for row in bodies}
+    owner = {}
+    for row in handoff.get('surfaces') or ():
+        if isinstance(row, dict) and str(row.get('body') or '') in known:
+            owner[str(row.get('id'))] = str(row['body'])
+    listing = {}
+    for body in bodies:
+        for surface in body.get('boundarySurfaces') or ():
+            listing.setdefault(str(surface), set()).add(str(body.get('id')))
+    for surface, held in listing.items():
+        if surface not in owner and len(held) == 1:
+            owner[surface] = next(iter(held))
+    filled = []
+    for row in pair_rows:
+        row = dict(row)
+        if _KINDS.get(str(row.get('relationKind') or '')) not in (
+                model.CONFORMAL, model.NON_CONFORMAL):
+            filled.append(row)
+            continue
+        for side, region in (('sideA', 'regionA'), ('sideB', 'regionB')):
+            if not str(row.get(region) or ''):
+                found = owner.get(str(row.get(side) or ''), '')
+                if found:
+                    row[region] = found
+        filled.append(row)
+    return filled
+
+
+def _pair_kind(row: dict, zone_of: dict, roles: dict) -> str | None:
+    """The relation kind of one pair of the file, ``None`` for a kind
+    FoamMesh has no relation for.
+
+    DP-6678. A porous body is a cell zone and nothing else: the faces to the
+    region around it stay internal, whatever form the file gave the pair.
+    """
+    kind = _KINDS.get(str(row.get('relationKind') or ''))
+    if kind == model.NON_CONFORMAL:
+        first, second = (str(row.get('regionA') or ''),
+                         str(row.get('regionB') or ''))
+        for body, other in ((first, second), (second, first)):
+            if zone_of.get(body) == other and roles.get(body) == 'porous':
+                return model.CONFORMAL
+    return kind
+
+
 def plan_import(handoff: dict, route: str) -> ImportPlan:
     """What loading *handoff* on *route* writes. Pure: reads nothing else.
 
@@ -246,11 +429,15 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
     if route not in ROUTES:
         raise ApplyRefusal('unknown_route',
                            f'The mesh route must be one of {", ".join(ROUTES)}.')
-    pair_rows = [row for row in handoff.get('pairs') or ()
-                 if isinstance(row, dict)]
+    pair_rows = _with_sides(handoff, [row for row in handoff.get('pairs') or ()
+                                      if isinstance(row, dict)])
+    zone_of, zone_findings = _zone_parents(handoff, pair_rows)
+    body_roles = {str(row.get('id')): str(row.get('role') or '')
+                  for row in handoff.get('bodies') or ()
+                  if isinstance(row, dict)}
     relation_of = {}
     for row in pair_rows:
-        kind = _KINDS.get(str(row.get('relationKind') or ''))
+        kind = _pair_kind(row, zone_of, body_roles)
         if kind is None:
             continue
         for side in (row.get('sideA'), row.get('sideB')):
@@ -258,17 +445,30 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
 
     unsupported = [dict(item) for item in handoff.get('unsupported') or ()
                    if isinstance(item, dict)]
+    # DP-6678 (R19). The kind of a jump surface: its FoamCAD role
+    # (``fan_disk``, ``porous_jump``), else its ``setup.jumpSurfaces`` row.
+    listed_kinds = {
+        str(item.get('surface')): _JUMP_KINDS.get(str(item.get('kind')), '')
+        for item in (handoff.get('setup') or {}).get('jumpSurfaces') or ()
+        if isinstance(item, dict)}
     surfaces = []
     for row in handoff.get('surfaces') or ():
         role = str(row.get('surfaceRole') or '')
         issue = ''
         jump = role == JUMP_SURFACE
+        jump_kind = ''
         coupled = relation_of.get(row.get('id'))
         if jump:
-            issue, role = JUMP_REASON, ''
-            unsupported.append({'id': row.get('id'), 'kind': JUMP_SURFACE,
-                                'name': row.get('name'),
-                                'message': JUMP_REASON})
+            jump_kind = (_JUMP_KINDS.get(str(row.get('foamcadRole')), '')
+                         or listed_kinds.get(str(row.get('id')), ''))
+            if jump_kind:
+                role = model.JUMP
+            else:
+                issue, role = JUMP_REASON, ''
+                unsupported.append({'id': row.get('id'),
+                                    'kind': JUMP_SURFACE,
+                                    'name': row.get('name'),
+                                    'message': JUMP_REASON})
         elif coupled is not None:
             # The pair says what its sides are: a periodic side stays an
             # external boundary, an interface side takes the relation's kind.
@@ -297,23 +497,29 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
             id=str(row.get('id')), name=str(row.get('name') or row.get('id')),
             body=str(row.get('body') or ''), role=role, category=category,
             patch_type=patch_type, issue=issue, jump=jump,
+            jump_kind=jump_kind,
             faces=[dict(item) for item in
                    (source.get('brep') or {}).get('faces') or ()],
             step_name=str((source.get('step') or {}).get('faceName') or ''),
             stl_file=str((source.get('stl') or {}).get('file') or '')))
 
+    # DP-6678 (R19). A jump surface lies inside its body; it is not one of
+    # the surfaces that bound it, whether or not the file lists it there.
+    inside = {surface.id for surface in surfaces if surface.jump}
     bodies = [BodyPlan(
         id=str(row.get('id')), name=str(row.get('name') or row.get('id')),
         region_type='solid' if row.get('regionType') == 'solid' else 'fluid',
         role=str(row.get('role') or ''),
         inside_point=_vector(row.get('insidePoint')),
-        surfaces=[str(item) for item in row.get('boundarySurfaces') or ()])
+        surfaces=[str(item) for item in row.get('boundarySurfaces') or ()
+                  if str(item) not in inside],
+        zone_of=zone_of.get(str(row.get('id')), ''))
         for row in handoff.get('bodies') or () if isinstance(row, dict)]
 
     relations = []
     for row in pair_rows:
         relation_kind = str(row.get('relationKind') or '')
-        kind = _KINDS.get(relation_kind)
+        kind = _pair_kind(row, zone_of, body_roles)
         if kind is None:
             unsupported.append({
                 'id': row.get('id'), 'kind': 'pair', 'name': row.get('name'),
@@ -323,7 +529,10 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
         relations.append(RelationPlan(
             id=str(row.get('id')), name=str(row.get('name') or row.get('id')),
             kind=kind,
-            form=_form(str(row.get('kind') or ''), relation_kind, route),
+            # A region interface's form is its kind (DP-6678: a porous
+            # body's pair is conformal whatever the file called it).
+            form=('conformal' if kind == model.CONFORMAL else
+                  _form(str(row.get('kind') or ''), relation_kind, route)),
             file_kind=str(row.get('kind') or ''),
             owner=str(row.get('sideA')), neighbour=str(row.get('sideB')),
             owner_region=str(row.get('regionA') or ''),
@@ -346,8 +555,16 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
             'The set-up data of this .foamcad names a pair the file does '
             'not describe (' + ', '.join(unknown) + '). Save the model '
             'again in FoamCAD.', unknown)
+    # DP-6678 (R19). Every jump surface has its set-up row, with its kind.
+    kinds = {surface.id: surface.jump_kind for surface in surfaces
+             if surface.jump}
     for item in setup.get('jumpSurfaces') or ():
-        if isinstance(item, dict):
+        if not isinstance(item, dict):
+            continue
+        kind = kinds.get(str(item.get('surface')))
+        if kind:
+            item['kind'] = kind
+        elif kind == '':
             item.setdefault('reason', JUMP_REASON)
     listed = {str(item.get('surface')) for item in
               setup.get('jumpSurfaces') or () if isinstance(item, dict)}
@@ -355,7 +572,8 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
         if surface.jump and surface.id not in listed:
             setup.setdefault('jumpSurfaces', []).append(
                 {'surface': surface.id, 'name': surface.name,
-                 'reason': JUMP_REASON})
+                 **({'kind': surface.jump_kind} if surface.jump_kind
+                    else {'reason': JUMP_REASON})})
 
     meshing = setup.get('meshing') if isinstance(
         setup.get('meshing'), dict) else {}
@@ -395,7 +613,7 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
         warnings=[dict(item) if isinstance(item, dict) else
                   {'message': str(item)}
                   for item in (handoff.get('validation') or {})
-                  .get('findings') or ()])
+                  .get('findings') or ()] + zone_findings)
 
 
 def _items(value):
@@ -676,10 +894,15 @@ class FoamCadApply:
     """
 
     def __init__(self, session, path, *, route: str | None = None,
-                 resolve=None, keys=None, fail_at=None):
+                 resolve=None, keys=None, fail_at=None,
+                 target_solver: str | None = None):
         self.session = session
         self.path = Path(path)
         self.route = route
+        #: Plan 54 R1. The target the case is loaded for, written with the
+        #: route in the load's one transaction; None keeps the case's own.
+        self.target_solver = (str(target_solver).strip().lower()
+                              if target_solver else None)
         self.resolve = resolve
         self._keys = keys
         self._fail_at = fail_at or (lambda step: None)
@@ -692,6 +915,9 @@ class FoamCadApply:
         self._digest = ''
         #: ``{target: Proposal}`` of the sizing values this load filled.
         self._proposals: dict = {}
+        #: DP-6705. The targets of earlier fills the model no longer asks
+        #: for: their record leaves ``sizing/proposals.json``.
+        self._dropped: set = set()
         self._snapshot = None
         #: The store entries this load made. One on Gmsh; on snappy one for
         #: the boundaries and one for each surface snappyHexMesh reads from
@@ -725,7 +951,8 @@ class FoamCadApply:
         # The route becomes the case's meshing method, so a route the case's
         # solver cannot read is refused the way that choice is.
         unreadable = engine_incompatibility(
-            route, configured_target_solver(self.session.state.db))
+            route, self.target_solver
+            or configured_target_solver(self.session.state.db))
         if unreadable:
             raise ApplyRefusal(
                 'route_incompatible',
@@ -805,6 +1032,9 @@ class FoamCadApply:
                     or None,
                     'patch_type': model._text(row.get('meshPatchType'))
                     or None}
+            if model.jump_kind(row):
+                # DP-6678 (R19): a jump surface's kind is part of its type.
+                mine['jump_kind'] = model.jump_kind(row)
             theirs = surface.stated()
             if model._text(row.get('intentOrigin')) != model.IMPORTED \
                     and mine != theirs:
@@ -812,7 +1042,13 @@ class FoamCadApply:
                     'id': f'{surface.id}:type', 'surface': surface.id,
                     'name': model._text(row.get('name')), 'field': 'type',
                     'key': key, 'mine': mine, 'theirs': theirs})
-            was = str((before.get(surface.id) or {}).get('name') or '')
+            # DP-6674, measured live: a name kept with "Keep mine" was
+            # stored as the name loaded, so the next load saw nothing
+            # edited and put the file's name back without asking. The name
+            # the file gave is kept beside it and is what an edit is told
+            # against; a record from before that has only the name shown.
+            held = before.get(surface.id) or {}
+            was = str(held.get('fileName') or held.get('name') or '')
             now = model._text(row.get('name'))
             if was and now != was and now != surface.name:
                 conflicts.append({
@@ -832,8 +1068,7 @@ class FoamCadApply:
                                   relation.fields)
             mine = _pair_values(
                 model._text(record.get('kind')),
-                stored_form(record.get('kind'), record.get('couplingForm')),
-                record)
+                held_form(record, self.route), record)
             # A periodic pair is edited through its row in the pair table,
             # which leaves the relation's origin as it was; so a pair counts
             # as edited when it no longer holds what the last load wrote.
@@ -855,6 +1090,12 @@ class FoamCadApply:
         """Unpack the section and take the route's geometry into the store."""
         from foammesh.core.geometry import GeometryArtifactStore
 
+        if any(body.zone_of for body in self.plan.bodies):
+            # DP-6678. This runs off the window's thread: the modules the
+            # Export page's note of a cell-zone body reads with are loaded
+            # here, not in the page's first read.
+            from foammesh.core.geometry.zone_bodies import warm
+            warm()
         store = GeometryArtifactStore(self.session.case_path)
         self._snapshot = _StoreSnapshot(store.root)
         section = store.root / 'foamcad' / uuid4().hex[:12]
@@ -862,8 +1103,8 @@ class FoamCadApply:
         self._fail_at('extracted')
         stem = Path(self.plan.document or self.path.name).stem
         if self.route == 'gmsh':
-            entry, groups, bodies = self._stage_cad(store, files, budget)
-            staged = [(stem, entry, groups)]
+            staged, bodies = self._stage_cad(store, files, section, stem,
+                                             budget)
         else:
             staged, bodies = self._stage_stl(store, files, section, budget)
         self._fail_at('imported')
@@ -924,19 +1165,43 @@ class FoamCadApply:
                 '.foamcad: ' + ', '.join(absent) + '.')
         self._fail_at('stored')
 
-    def _stage_cad(self, store, files, budget):
+    def _stage_cad(self, store, files, section: Path, stem: str, budget):
+        """The CAD geometry as the Gmsh route reads it.
+
+        The model's solids are one geometry. Its faces of no solid -- a
+        fan disk, a porous sheet, a baffle inside a region -- are a second
+        one, ``<name>_sheets`` (DP-6678): Gmsh reads only the solids of a
+        file that holds any, and embeds a sheet it is given in a file of
+        its own (:mod:`foammesh.core.geometry.cad.sheets`).
+        """
+        from foammesh.core.geometry.cad.sheets import sheets_apart
         from foammesh.core.geometry.diagnostics.budget import Cancelled
 
         entry = None
+        sheets = None
+        apart = None
+        stranded = False
         used = ''
         problem = ''
         for name in ('geometry.brep', 'geometry.step'):
             if name not in files:
                 continue
             try:
-                entry = store.import_file(
-                    files[name], budget=budget,
-                    unit='m' if name.endswith('.brep') else None)
+                apart = sheets_apart(files[name], section / 'apart')
+                apart = apart if apart.get('sheets') else None
+                if apart is not None and not name.endswith('.brep'):
+                    # Only geometry.brep is written apart (it is in metres;
+                    # a STEP file's unit is its own), and Gmsh reads no face
+                    # of no solid from a file that holds a solid.
+                    stranded = True
+                    break
+                if apart is None:
+                    entry = store.import_file(
+                        files[name], budget=budget,
+                        unit='m' if name.endswith('.brep') else None)
+                else:
+                    entry = store.import_file(apart['rest']['path'],
+                                              budget=budget, unit='m')
                 used = name
                 break
             except Cancelled:
@@ -944,6 +1209,26 @@ class FoamCadApply:
             except Exception as error:  # noqa: BLE001 - the next file is tried
                 problem = f'{name} could not be read ({error})'
                 logger.warning('FoamCAD load: %s', problem)
+        if stranded:
+            raise ApplyRefusal(
+                'sheets_need_brep',
+                'This .foamcad holds surfaces inside a region (a fan, a '
+                'porous sheet or a baffle), and the Gmsh method reads them '
+                'from geometry.brep, which '
+                + ('could not be read' if problem else 'is not in the file')
+                + '. Save the model again in FoamCAD, or load it for '
+                  'snappyHexMesh.')
+        if entry is not None and apart is not None:
+            try:
+                sheets = store.import_file(apart['sheets']['path'],
+                                           budget=budget, unit='m')
+            except Cancelled:
+                raise
+            except Exception as error:  # noqa: BLE001 - said to the person
+                raise ApplyRefusal(
+                    'geometry_unreadable',
+                    'The surfaces inside the regions of this .foamcad could '
+                    f'not be read: {error}.') from error
         if entry is None:
             raise ApplyRefusal(
                 'geometry_unreadable',
@@ -956,23 +1241,41 @@ class FoamCadApply:
                 + 'geometry.step was used instead.')
         from foammesh.core.geometry.patches import manifest
 
-        factor = float(store._unit_factor(entry.get('reader_unit')) or 1.0) \
-            if entry.get('cad_unit_factor', 1.0) == 1.0 else 1.0
+        home_of = {}
         held = []
-        for record in manifest.records(entry):
-            ref = record.get('source_ref') or {}
-            order = record.get('face_order')
-            centroid = record.get('centroid')
-            held.append({
-                'key': str(record['patch_uuid']),
-                'index': int(record.get('map_index')
-                             or (order + 1 if isinstance(order, int) else 0)),
-                'body': ref.get('body_index'),
-                'name': str(ref.get('xde_name') or record.get('name') or ''),
-                'area': (float(record['area']) * factor * factor
-                         if record.get('area') is not None else None),
-                'centroid': ([float(value) * factor for value in centroid]
-                             if centroid else None)})
+        # (the geometry, the index its faces have in the model's own file,
+        # what sets its bodies apart from the other geometry's)
+        parts = [(entry, (apart or {}).get('rest'), 0)]
+        if sheets is not None:
+            parts.append((sheets, apart['sheets'], SHEET_BODIES))
+        for part, written, body_base in parts:
+            factor = float(store._unit_factor(part.get('reader_unit'))
+                           or 1.0) \
+                if part.get('cad_unit_factor', 1.0) == 1.0 else 1.0
+            numbers = list((written or {}).get('faces') or ())
+            for record in manifest.records(part):
+                ref = record.get('source_ref') or {}
+                order = record.get('face_order')
+                centroid = record.get('centroid')
+                index = int(record.get('map_index')
+                            or (order + 1 if isinstance(order, int) else 0))
+                if written is not None:
+                    # Its index in geometry.brep, which the model names.
+                    index = (numbers[index - 1]
+                             if 1 <= index <= len(numbers) else 0)
+                body = ref.get('body_index')
+                home_of[str(record['patch_uuid'])] = part['geometry_id']
+                held.append({
+                    'key': str(record['patch_uuid']),
+                    'index': index,
+                    'body': (None if body is None
+                             else body_base + int(body)),
+                    'name': str(ref.get('xde_name') or record.get('name')
+                                or ''),
+                    'area': (float(record['area']) * factor * factor
+                             if record.get('area') is not None else None),
+                    'centroid': ([float(value) * factor for value in centroid]
+                                 if centroid else None)})
         box = entry.get('bbox') or [0, 0, 0, 0, 0, 0]
         diagonal = math.dist(box[0::2], box[1::2])
         wanted = [{'surface': surface.id, 'name': surface.name,
@@ -993,24 +1296,42 @@ class FoamCadApply:
                          if item['name'] == surface.step_name]
                 if named:
                     groups[surface.id] = named
-        body_of_patch = {item['key']: item['body'] for item in held}
+        # A body is a region of the solids' geometry; a sheet inside it is
+        # not one of the faces that say which.
+        body_of_patch = {item['key']: item['body'] for item in held
+                         if home_of[item['key']] == entry['geometry_id']}
         regions = {index: region for index, region in
                    enumerate(entry.get('regions') or ())}
         bodies = []
         for body in self.plan.bodies:
-            homes = {body_of_patch.get(value)
-                     for surface in body.surfaces
-                     for value in groups.get(surface, ())} - {None}
-            region = regions.get(next(iter(homes))) if len(homes) == 1 \
-                else None
+            region = regions.get(_home_solid(body.surfaces, groups,
+                                             body_of_patch))
             bodies.append({'foamcad_id': body.id, 'name': body.name,
                            'region_type': body.region_type,
                            'surfaces': body.surfaces,
                            'region_uuid': (region or {}).get('region_uuid')})
-        return entry, [
-            {'foamcad_id': surface.id, 'name': surface.name,
-             'patch_uuids': list(dict.fromkeys(groups[surface.id]))}
-            for surface in self.plan.surfaces if surface.id in groups], bodies
+        staged = []
+        for part, name in ((entry, stem), (sheets, f'{stem}_sheets')):
+            if part is None:
+                continue
+            members = []
+            for surface in self.plan.surfaces:
+                found_here = list(dict.fromkeys(
+                    value for value in groups.get(surface.id, ())
+                    if home_of[value] == part['geometry_id']))
+                if not found_here:
+                    continue
+                if len(found_here) != len(set(groups[surface.id])):
+                    raise ApplyRefusal(
+                        'surface_spans_bodies',
+                        f'{surface.name} is made of faces of a solid and of '
+                        'faces that bound none. Make them two surfaces in '
+                        'FoamCAD and save the model again.', [surface.id])
+                members.append({'foamcad_id': surface.id,
+                                'name': surface.name,
+                                'patch_uuids': found_here})
+            staged.append((name, part, members))
+        return staged, bodies
 
     @staticmethod
     def _match_step(wanted, held, diagonal) -> dict:
@@ -1050,7 +1371,7 @@ class FoamCadApply:
 
         texts = {}
         for surface in self.plan.surfaces:
-            name = f'surfaces/{surface.stl_file}' if surface.stl_file else ''
+            name = _stl_entry(surface.stl_file, files)
             if name not in files:
                 raise ApplyRefusal(
                     'missing_surface',
@@ -1202,7 +1523,11 @@ class FoamCadApply:
                 data.removeElement('geometry', key)
 
         # Bodies: a volume row, a region of the mesh and, on Gmsh, its type.
+        # DP-6678: a rotating or a porous body is a cell zone inside the
+        # region around it -- Type "Cell zone", no region row, a Gmsh solid
+        # left untyped -- which the person changes with those same controls.
         volume_key, region_name, stored_bodies = {}, {}, {}
+        zone_volume = {}
         for body in plan.bodies:
             region = regions[body.id]
             before = old_bodies.get(body.id) or {}
@@ -1210,12 +1535,17 @@ class FoamCadApply:
             if key is None:
                 element = data.newElement('geometry')
                 element.setValue('gType', 'volume')
-                element.setValue('name', unique('geometry', body.name))
+                row_name = unique('geometry', body.name)
+                element.setValue('name', row_name)
                 element.setValue('shape', 'triSurfaceMesh')
-                element.setValue('cfdType', 'none')
+                element.setValue('cfdType',
+                                 'cellZone' if body.zone_of else 'none')
                 key = str(data.addElement('geometry', element))
                 if self.reimport:
                     report['added'].append(body.name)
+            else:
+                row_name = model._text(
+                    (document['geometry'].get(key) or {}).get('name'))
             path = f'geometry/{key}'
             data.setValue(f'{path}/geometryId', geometry_id)
             data.setValue(f'{path}/regionUuid', str(region['region_uuid']))
@@ -1223,38 +1553,78 @@ class FoamCadApply:
                 set_point(path, 'zoneInsidePoint', body.inside_point)
                 data.setValue(f'{path}/zoneInsidePointSet', True)
             volume_key[body.id] = key
+            # What the model says the body is (a region, or a cell zone in
+            # one) is written when the body is new, or when the model says
+            # something else than at the last load. Otherwise what the case
+            # holds stays: a person may have changed it.
+            restated = bool(before) and (bool(before.get('zoneOf'))
+                                         != bool(body.zone_of))
             name = str(before.get('regionName') or '')
-            if name in region_rows:
-                row_key = region_rows[name]
-            else:
-                name = unique('region', body.name)
-                row_key, element = data.addNewElement('region')
-                element.setValue('name', name)
-                row_key = str(row_key)
-            data.setValue(f'region/{row_key}/type', body.region_type)
-            if body.inside_point is not None:
-                set_point(f'region/{row_key}', 'point', body.inside_point)
-            region_name[body.id] = name
             control = controls.get(str(before.get('regionUuid') or ''))
-            if control is None and self.route == 'gmsh':
-                control, element = data.addNewElement('gmsh/volumeControls')
-                element.setValue('name', name)
-                element.setValue('enabled', True)
-                element.setValue('included', True)
-            if control is not None:
-                # The body's Gmsh row follows it on either route, so a load
-                # for the other route and back finds the same row.
-                base = f'gmsh/volumeControls/{control}'
-                data.setValue(f'{base}/scopeToken',
-                              str(region['region_uuid']))
-                data.setValue(f'{base}/volumeType', body.region_type)
+            base = None
+            if body.zone_of:
+                zone_volume[body.id] = key
+                if restated:
+                    data.setValue(f'{path}/cfdType', 'cellZone')
+                    if name in region_rows:
+                        data.removeElement('region', region_rows.pop(name))
+                name = ''
+                if control is None and self.route == 'gmsh':
+                    control, element = data.addNewElement(
+                        'gmsh/volumeControls')
+                    element.setValue('name', row_name)
+                    element.setValue('enabled', True)
+                    element.setValue('included', True)
+                if control is not None:
+                    base = f'gmsh/volumeControls/{control}'
+                    data.setValue(f'{base}/scopeToken',
+                                  str(region['region_uuid']))
+                    if restated:
+                        data.setValue(f'{base}/volumeType', None)
+            else:
+                if restated:
+                    data.setValue(f'{path}/cfdType', 'none')
+                if name in region_rows:
+                    row_key = region_rows[name]
+                else:
+                    name = unique('region', body.name)
+                    row_key, element = data.addNewElement('region')
+                    element.setValue('name', name)
+                    row_key = str(row_key)
+                data.setValue(f'region/{row_key}/type', body.region_type)
+                if body.inside_point is not None:
+                    set_point(f'region/{row_key}', 'point', body.inside_point)
+                region_name[body.id] = name
+                if control is None and self.route == 'gmsh':
+                    control, element = data.addNewElement(
+                        'gmsh/volumeControls')
+                    element.setValue('name', name)
+                    element.setValue('enabled', True)
+                    element.setValue('included', True)
+                if control is not None:
+                    # The body's Gmsh row follows it on either route, so a
+                    # load for the other route and back finds the same row.
+                    base = f'gmsh/volumeControls/{control}'
+                    data.setValue(f'{base}/scopeToken',
+                                  str(region['region_uuid']))
+                    data.setValue(f'{base}/volumeType', body.region_type)
             stored_bodies[body.id] = {
-                'name': body.name, 'regionName': name,
+                'name': body.name, 'regionName': name or None,
                 'regionUuid': str(region['region_uuid']),
                 'regionType': body.region_type, 'role': body.role}
             report['zones'].append({
-                'id': body.id, 'name': name, 'type': body.region_type,
-                'role': body.role})
+                'id': body.id, 'name': name or row_name,
+                'type': body.region_type, 'role': body.role})
+            if body.zone_of:
+                # The body this one is a cell zone inside, by its id, and
+                # the name its cell zone takes (its volume row's).
+                stored_bodies[body.id].update(
+                    zoneOf=body.zone_of, cellZone=row_name)
+                report['zones'][-1]['zone_of'] = body.zone_of
+        for item in report['zones']:
+            # Said by name: the region a cell-zone body lies in.
+            if item.get('zone_of'):
+                item['zone_of'] = region_name.get(item['zone_of'])
 
         # Surfaces.
         surface_key, stored_surfaces = {}, {}
@@ -1308,7 +1678,14 @@ class FoamCadApply:
                     'intentOrigin': model.IMPORTED,
                     'intentState': (model.UNRESOLVED if surface.issue
                                     else model.VALID),
-                    'intentIssue': surface.issue}
+                    'intentIssue': surface.issue,
+                    # DP-6678 (R19). The kind of a jump surface. The form
+                    # its pair is exported in is the person's, not the
+                    # model's: it is kept on a jump surface and cleared
+                    # from any other.
+                    'jumpKind': surface.jump_kind or None}
+                if surface.role != model.JUMP:
+                    values['couplingForm'] = None
                 if surface.role:
                     values.update(legacy_fields(document, key, surface.role))
                 else:
@@ -1320,12 +1697,15 @@ class FoamCadApply:
             surface_key[surface.id] = key
             shown = model._text(document['geometry'][key].get('name'))
             stored_surfaces[surface.id] = {'name': shown,
+                                           'fileName': surface.name,
                                            'patchUuid': patch_uuid}
             report['surfaces'].append({
                 'id': surface.id, 'name': shown, 'key': key,
                 'role': surface.role or None,
                 'patch_type': surface.patch_type,
                 'category': surface.category,
+                **({'jump_kind': surface.jump_kind} if surface.jump_kind
+                   else {}),
                 **({'issue': surface.issue} if surface.issue else {})})
 
         # Faces of the geometry no surface of the model names.
@@ -1359,6 +1739,17 @@ class FoamCadApply:
                     for key, item in (document.get('surfaceRelations')
                                       or {}).items() if isinstance(item, dict)}
         asked = {item['id'] for item in self.conflicts}
+
+        def side_reference(body_id) -> str:
+            """How a relation names the body on one of its sides: a region
+            of the mesh by its name, a cell-zone body by its volume row
+            (DP-6678; SR1's ``geometry:<key>``)."""
+            if body_id in region_name:
+                return model.mesh_region_ref(region_name[body_id])
+            if body_id in zone_volume:
+                return model.region_ref(zone_volume[body_id])
+            return ''
+
         for relation in plan.relations:
             owner, neighbour = (surface_key.get(relation.owner),
                                 surface_key.get(relation.neighbour))
@@ -1369,6 +1760,14 @@ class FoamCadApply:
             keep = (key is not None and conflict in asked
                     and self.choices.get(conflict, TAKE_THEIRS) == KEEP_MINE)
             source = ''
+            # DP-6678. The form a person gave a periodic pair stays theirs,
+            # unless they answered "Take FoamCAD's" for this pair.
+            form, chosen = relation.form, ''
+            if not interface and key is not None \
+                    and (keep or conflict not in asked):
+                form, chosen = self._person_form(
+                    document, document['surfaceRelations'][key], before,
+                    relation)
             if keep:
                 # The person's pair stays as it is. Its sides were pointed at
                 # the new faces with every other reference (_follow_patches).
@@ -1382,8 +1781,7 @@ class FoamCadApply:
                 source = self._periodic_row(
                     data, document, model._text(before.get('formSource')),
                     relation.name,
-                    _pair_values(relation.kind, relation.form,
-                                 relation.fields),
+                    _pair_values(relation.kind, form, relation.fields),
                     model._text((document['geometry'].get(owner) or {})
                                 .get('patchUuid')),
                     model._text((document['geometry'].get(neighbour) or {})
@@ -1395,33 +1793,46 @@ class FoamCadApply:
                 owner_row=document['geometry'].get(owner),
                 neighbour_key=neighbour,
                 neighbour_row=document['geometry'].get(neighbour),
-                owner_region=(model.mesh_region_ref(
-                    region_name[relation.owner_region])
-                    if interface and relation.owner_region in region_name
-                    else ''),
-                neighbour_region=(model.mesh_region_ref(
-                    region_name[relation.neighbour_region])
-                    if interface and relation.neighbour_region in region_name
-                    else ''),
+                owner_region=side_reference(relation.owner_region)
+                if interface else '',
+                neighbour_region=side_reference(relation.neighbour_region)
+                if interface else '',
                 name=relation.name, legacy_source=source,
                 transform={name: value for name, value in loaded.items()
                            if name not in ('kind', 'form')})
             record['origin'] = model.IMPORTED
+            # DP-6810. FoamCAD writes the contact of two bodies as one
+            # surface per side on the same faces: a conformal pair with no
+            # transform is coincident by construction. The marker holds
+            # that for these two sides through any edit that keeps them
+            # (the origin does not: an edit makes it authored).
+            if (interface and relation.kind == model.CONFORMAL
+                    and model._text(record.get('transform'))
+                    in ('', 'coincident')):
+                model.mark_coincident(record)
+            else:
+                record[model.COINCIDENT_SIDES] = ''
             # A region interface's form is its kind: the role its two
-            # surfaces hold, where a person changes it. Only a periodic
-            # pair, which has no such field, keeps the form it arrived in.
-            record['couplingForm'] = (relation.form if not interface else '')
-            if (not interface and self.route == 'gmsh'
-                    and relation.form == 'nonConformal'):
+            # surfaces hold, where a person changes it. A periodic pair's
+            # form is the ``form`` field of its row (DP-6678), written above
+            # and carried into the relation on every commit.
+            record['couplingForm'] = (form if not interface else '')
+            if (not interface and self.route == 'snappy'
+                    and relation.file_kind == 'cyclic'):
                 self.notes.append(
-                    f'Pair {relation.name} is non-conformal in the model. '
-                    'The Gmsh method meshes a periodic pair conformal '
-                    '(cyclic).')
+                    f'Pair {relation.name} is cyclic in the model. '
+                    'snappyHexMesh makes it non-conformal.')
             if keep:
+                loaded = dict(before.get('loaded') or loaded)
                 if not interface:
+                    self._write_row_form(data, document, source, form)
                     data.setValue(f'surfaceRelations/{key}/couplingForm',
-                                  relation.form)
-                loaded = before.get('loaded') or loaded
+                                  form)
+                    if not chosen:
+                        # The form follows the model: that is what was
+                        # loaded, so the next load does not read it as an
+                        # edit.
+                        loaded['form'] = relation.form
             elif key is not None:
                 record['relationId'] = before['relationId']
                 for name, value in record.items():
@@ -1440,13 +1851,23 @@ class FoamCadApply:
                 'name': relation.name, 'kind': relation.file_kind,
                 'relationKind': relation.kind, 'form': relation.form,
                 'zone': relation.zone or None,
-                'zoneRegion': region_name.get(relation.zone),
+                # The region the zone's cells are in: its own when the
+                # body is a region, else the region it is a cell zone in.
+                'zoneRegion': (region_name.get(relation.zone)
+                               or region_name.get(
+                                   (plan.body(relation.zone)
+                                    or BodyPlan('', '', '', '', None, []))
+                                   .zone_of)),
                 # Which side of the relation lies on the zone's body: that
                 # side's region (ownerRegion or neighbourRegion) names it.
                 'zoneSide': ({relation.owner_region: 'owner',
                               relation.neighbour_region: 'neighbour'}
                              .get(relation.zone) if relation.zone else None),
                 'check': relation.check, 'sectorCount': relation.sector_count,
+                # DP-6678. The form a person gave the pair, remembered so a
+                # change of method that happens to agree with it does not
+                # turn it into the model's.
+                'chosenForm': chosen or None,
                 'formSource': source or None, 'loaded': loaded,
                 'source': 'foamcad', 'edited': keep}
         for identity, before in old_pairs.items():
@@ -1462,8 +1883,7 @@ class FoamCadApply:
                       or (isinstance(loaded, dict) and not _same_values(
                           _pair_values(
                               model._text(record.get('kind')),
-                              stored_form(record.get('kind'),
-                                          record.get('couplingForm')),
+                              held_form(record, self.route),
                               record), loaded)))
             source = model._text(record.get('legacySource'))
             if edited:
@@ -1496,10 +1916,27 @@ class FoamCadApply:
         from foammesh.core.engine import EngineSelectionService
 
         engine_changed = EngineSelectionService().stage(data, self.route)
+        target_changed = False
+        if self.target_solver:
+            # Plan 54 R1. The target chosen with the mesher, in this
+            # transaction: the case is never written with one and not the
+            # other.
+            from foammesh.core.engine.registry import configured_target_solver
+            from foammesh.db.configurations_schema import TargetSolver
+            if configured_target_solver(data) != self.target_solver:
+                data.setValue('mesh/targetSolver',
+                              TargetSolver(self.target_solver))
+                target_changed = True
 
         self._fail_at('before_commit')
-        state.commit(data, action='load FoamCAD model', source=Source.GUI,
-                     target='geometry', reason=self.path.name)
+        # DP-6676. The fills of this load are recorded once it has landed
+        # (just below), so the follower of filled sizes leaves this commit.
+        from foammesh.core.sizing import foamcad_fill
+
+        with foamcad_fill.paused(self.session):
+            state.commit(data, action='load FoamCAD model',
+                         source=Source.GUI, target='geometry',
+                         reason=self.path.name)
         self._record_fills()
         replaced = sorted(old_geometry - set(geometry_ids))
         if self.reimport and replaced:
@@ -1527,6 +1964,10 @@ class FoamCadApply:
         return {
             'status': 'applied', 'applied': True, 'reimport': self.reimport,
             'route': self.route, 'engine': self.route,
+            'engine_id': self.route,
+            'target_solver': model._text(
+                (final.get('mesh') or {}).get('targetSolver')) or None,
+            'target_changed': target_changed,
             'engine_changed': engine_changed, 'file': str(self.path),
             'model': plan.document, 'geometry_id': geometry_id,
             'geometry_ids': geometry_ids,
@@ -1579,6 +2020,9 @@ class FoamCadApply:
         data.setValue(f'{base}/enabled', True)
         data.setValue(f'{base}/masterScopeToken', owner)
         data.setValue(f'{base}/slaveScopeToken', neighbour)
+        # DP-6678. The pair's form, in the field a person changes it in.
+        data.setValue(f'{base}/form',
+                      model.stated_form(values.get('form')) or None)
         if root == model.GMSH_PERIODIC:
             data.setValue(f'{base}/transform',
                           model._GMSH_WORD[model._text(values['transform'])])
@@ -1614,6 +2058,48 @@ class FoamCadApply:
         data.setValue(f'surfaceRelations/{relation_key}/legacySource', moved)
         return moved
 
+    def _person_form(self, document, record, before, relation) -> tuple:
+        """DP-6678. ``(form, chosen)`` for a periodic pair loaded before.
+
+        The form a person gave the pair in FoamMesh is kept where this
+        method and target can build it: *chosen* is that form, remembered
+        in the setup so it outlives a load whose own form happens to agree
+        with it. Where the person changed nothing, or what they chose cannot
+        be built here (said in one line), the form is the model's as this
+        method builds it and *chosen* is ''.
+        """
+        loaded = before.get('loaded')
+        loaded_form = (model._text(loaded.get('form'))
+                       if isinstance(loaded, dict) else '')
+        mine = model.stated_form(record.get('couplingForm'))
+        changed = bool(mine and loaded_form and mine != loaded_form)
+        remembered = bool(mine and mine == model._text(
+            before.get('chosenForm')))
+        if not changed and not remembered:
+            return relation.form, ''
+        if mine == relation.form:
+            return mine, mine
+        from foammesh.core.engine import surface_capabilities as capabilities
+
+        refusal = capabilities.form_refusal(
+            mine, self.route, capabilities.route_target_of(document)[1])
+        if refusal is None:
+            return mine, mine
+        words = {'conformal': 'conformal', 'nonConformal': 'non-conformal'}
+        self.notes.append(
+            f'Pair {relation.name} was set {words[mine]} in FoamMesh. '
+            f'{refusal["reason"]} It is '
+            f'{words.get(relation.form, relation.form)} here.')
+        return relation.form, ''
+
+    @staticmethod
+    def _write_row_form(data, document, source: str, form: str) -> None:
+        """Set ``form`` on the periodic pair row *source* names, if any."""
+        root, _slash, key = model._text(source).rpartition('/')
+        if root in model.PERIODIC_SOURCES and key in _rows_at(document, root):
+            data.setValue(f'{root}/{key}/form',
+                          model.stated_form(form) or None)
+
     @staticmethod
     def _follow_patches(data, document, remap: dict) -> None:
         """Point what named a replaced face by its identity at the new one."""
@@ -1641,6 +2127,14 @@ class FoamCadApply:
                     data.setValue(
                         f'surfaceRelations/{key}/{prefix}PatchUuid',
                         remap[token])
+            # DP-6810. The coincidence marker names the same sides by
+            # their identity: a replaced face is the same side.
+            marker = model._text((record or {}).get(model.COINCIDENT_SIDES))
+            if marker and any(part in remap for part in marker.split('|')):
+                data.setValue(
+                    f'surfaceRelations/{key}/{model.COINCIDENT_SIDES}',
+                    '|'.join(remap.get(part, part)
+                             for part in marker.split('|')))
 
     # -- R4: FoamMesh's own measurement of each pair ------------------------- #
 
@@ -1760,11 +2254,20 @@ class FoamCadApply:
                                   store, filled, used)
         else:
             self._fill_snappy_levels(data, names, hints, store, filled, used)
-        not_applied = [label for key, label in _SURFACE_HINTS.items()
-                       if key not in used and any(
-                           key in hint for hint in self.plan.hints.values())]
+        self._clear_dropped(data, store, self._asked_targets(
+            document, records, names, hints))
+        keys = [key for key in _SURFACE_HINTS
+                if key not in used and any(
+                    key in hint for hint in self.plan.hints.values())]
+        keys += [key for key, label in _MESHING_KEPT.items()
+                 if label in self.plan.meshing_kept]
+        labels = {**_SURFACE_HINTS, **_MESHING_KEPT}
+        # DP-6676. Each one is said in words, with why it fills no field.
         return {'filled': filled,
-                'not_applied': not_applied + list(self.plan.meshing_kept)}
+                'not_applied': [labels[key] for key in keys],
+                'refused': [{'item': labels[key], 'key': key,
+                             'reason': why_not_applied(key, self.route)}
+                            for key in keys]}
 
     def _fill_gmsh_sizes(self, data, document, records, names, hints, store,
                          filled, used) -> None:
@@ -1815,7 +2318,8 @@ class FoamCadApply:
                            'field': 'gmsh/surfaceSizes/targetSize',
                            'value': float(size)})
             self._proposed(target, float(size), 'gmsh',
-                           'size set on the surface', f'{float(size):g} m')
+                           'size set on the surface', f'{float(size):g} m',
+                           size=float(size))
 
     def _fill_snappy_levels(self, data, names, hints, store, filled,
                             used) -> None:
@@ -1827,8 +2331,16 @@ class FoamCadApply:
         set, else FoamMesh's own cells per radius). Levels are counted from
         the cell the case's base grid gives, as FoamMesh's own sizing counts
         them, and stay within the field's range.
+
+        DP-6676. The size each level was counted from is kept with the fill
+        (``_proposed``), in metres, with how it was counted: the level is
+        counted again from it when the base grid changes
+        (``core.sizing.foamcad_fill``, which also does the counting here, so
+        a load and a later count give the same level from the same cell).
         """
-        from foammesh.core.sizing import service, snappy_mapping
+        from foammesh.core.sizing import foamcad_fill, service, snappy_mapping
+        from foammesh.core.sizing.proposals import (
+            COUNT_CEILING, COUNT_NEAREST)
 
         bounds = self._bounds()
         base = (service.user_base_cell(self.session.state.db, bounds)
@@ -1836,30 +2348,32 @@ class FoamCadApply:
         if not base or not hints:
             return
 
-        def needed(size):
-            return max(0, int(math.ceil(math.log2(base / size) - 1e-9)))
-
         for identity, hint in hints.items():
             name = names[identity]
             size = hint.get('sizeHint')
             feature = hint.get('minFeatureSize')
             radius = hint.get('minCurvatureRadius')
             points = hint.get('curvaturePoints')
-            low = (None if size is None
-                   else snappy_mapping.level_for(base, size))
-            levels = {} if low is None else {'sizeHint': low}
+            # ``{what FoamCAD states: (the size it asks a cell of, how the
+            # level is counted from it)}``.
+            sizes = {}
+            if size is not None:
+                sizes['sizeHint'] = (float(size), COUNT_NEAREST)
             if feature is not None:
-                levels['minFeatureSize'] = needed(feature)
+                sizes['minFeatureSize'] = (float(feature), COUNT_CEILING)
             if radius is not None:
                 if points is not None and points >= 3:
-                    levels['curvaturePoints'] = levels[
-                        'minCurvatureRadius'] = needed(
-                            2.0 * math.pi * radius / points)
+                    sizes['curvaturePoints'] = sizes['minCurvatureRadius'] = (
+                        2.0 * math.pi * radius / points, COUNT_CEILING)
                 else:
-                    levels['minCurvatureRadius'] = needed(
-                        radius / snappy_mapping.CELLS_PER_RADIUS)
+                    sizes['minCurvatureRadius'] = (
+                        radius / snappy_mapping.CELLS_PER_RADIUS,
+                        COUNT_CEILING)
+            levels = {key: foamcad_fill.level_of(base, *item)
+                      for key, item in sizes.items()}
             if not levels:
                 continue
+            low = levels.get('sizeHint')
             key = service._safe(name)
             low_target, high_target = (
                 snappy_mapping.row_target(
@@ -1868,6 +2382,9 @@ class FoamCadApply:
                 for element in ('minimumLevel', 'maximumLevel'))
             wanted = {} if low is None else {low_target: low}
             wanted[high_target] = max(levels.values())
+            kept = {high_target: foamcad_fill.governing(sizes.values())}
+            if low is not None:
+                kept[low_target] = sizes['sizeHint']
             path, _reason = service.resolve_target(data, high_target)
             if path is None:
                 if any(target in store.entries for target in wanted):
@@ -1906,7 +2423,8 @@ class FoamCadApply:
                 level = writes[target]
                 self._proposed(
                     target, level, 'snappy', 'sizes of the surface',
-                    f'level {level}')
+                    f'level {level}', size=kept[target][0],
+                    count=kept[target][1])
                 if str(current.get(target)) == str(level):
                     continue
                 element = target.rpartition('.')[2]
@@ -1915,6 +2433,114 @@ class FoamCadApply:
                     'field': 'castellation/refinementSurfaces/'
                              f'surfaceRefinement/{element}',
                     'value': level})
+
+    def _asked_targets(self, document, records, names, hints) -> set:
+        """DP-6705. The sizing targets this model still asks a value for.
+
+        Whatever the base cell and whatever the case holds: on Gmsh the size
+        row of every surface the model gives a size, by the surface's name
+        and by the name of the row already made for it; on snappy the
+        minimum level of a surface given a size and the maximum level of a
+        surface given any size, smallest feature or curvature radius.
+        """
+        from foammesh.core.sizing import service, snappy_mapping
+
+        asked = set()
+        if self.route == 'gmsh':
+            rows = (document.get('gmsh') or {}).get('surfaceSizes') or {}
+            sized = {model._text(row.get('surfaceRef')): row
+                     for row in rows.values() if isinstance(row, dict)}
+            for identity, hint in hints.items():
+                if hint.get('sizeHint') is None:
+                    continue
+                asked.add(_size_target(service, names[identity]))
+                row = sized.get(str(records[identity].get('patch_uuid')))
+                if row is not None:
+                    asked.add(_size_target(
+                        service, model._text(row.get('name'))))
+            return asked
+        for identity, hint in hints.items():
+            key = service._safe(names[identity])
+            low, high = (snappy_mapping.row_target(
+                snappy_mapping.SURFACES, key, f'surfaceRefinement.{element}')
+                for element in ('minimumLevel', 'maximumLevel'))
+            if hint.get('sizeHint') is not None:
+                asked.add(low)
+            if any(hint.get(item) is not None for item in (
+                    'sizeHint', 'minFeatureSize', 'minCurvatureRadius')):
+                asked.add(high)
+        return asked
+
+    def _clear_dropped(self, data, store, asked: set) -> None:
+        """DP-6705. Clear the fills of an earlier load the model dropped.
+
+        A re-import whose model no longer gives a surface a size (or a
+        smallest feature, or a curvature radius) left the value the earlier
+        load filled in place, marked as the model's. A fill still as that
+        load wrote it is cleared: on Gmsh the size row the load made goes,
+        unless the person changed another column of it, when the row is
+        theirs and only loses its mark; on snappy the level goes back to
+        what a new group holds, and the range stays a range. A value a
+        person typed, or a locked one, is never touched.
+        """
+        from foammesh.core.sizing import foamcad_fill, service
+
+        engine = 'gmsh' if self.route == 'gmsh' else 'snappy'
+        stale = [target for target, entry in store.entries.items()
+                 if entry.from_model and entry.engine == engine
+                 and target not in asked and target not in self._proposals]
+        resets, cleared, kept = {}, [], []
+        for target in stale:
+            path, _reason = service.resolve_target(data, target)
+            if path is None:
+                # Its field went with its surface or its group.
+                self._dropped.add(target)
+                continue
+            if not _filled_here(store, target, service._get(data, path)):
+                continue            # the person's, or locked
+            self._dropped.add(target)
+            name = _target_name(target)
+            if engine == 'gmsh':
+                root, _slash, rest = path.rpartition('/targetSize')[0] \
+                    .rpartition('/')
+                row = _rows_at_data(data, root, rest)
+                if row is not None and not _row_edited(row):
+                    data.removeElement(root, rest)
+                    cleared.append(name)
+                else:
+                    kept.append(name)
+                continue
+            resets[target] = service.default_of(target)
+        if resets:
+            writes = {}
+            for target, level in resets.items():
+                match = foamcad_fill._END.match(target)
+                low = match.group('end') == foamcad_fill.LOW
+                other = (f"{match.group('row')}.surfaceRefinement."
+                         f"{foamcad_fill.HIGH if low else foamcad_fill.LOW}")
+                if other in resets:
+                    beside = resets[other]
+                else:
+                    held = service.current_values(data, [other])[0]
+                    beside = held.get(other)
+                try:
+                    level, beside = int(float(level)), int(float(beside))
+                except (TypeError, ValueError):
+                    writes[target] = level
+                    continue
+                writes[target] = min(level, beside) if low else max(
+                    level, beside)
+            done, _failed = service.write_values(data, data, writes)
+            cleared += sorted({_target_name(target) for target in done})
+        for names_of, sentence in (
+                (cleared, 'The FoamCAD model no longer sizes {0}: the '
+                          'sizing it filled there was cleared.'),
+                (kept, 'The FoamCAD model no longer sizes {0}: its size '
+                       'row was changed in FoamMesh and is kept, no longer '
+                       'marked as the model\'s.')):
+            names_of = sorted(set(names_of))
+            if names_of:
+                self.notes.append(sentence.format(', '.join(names_of)))
 
     def _bounds(self) -> tuple | None:
         """The box around every face of the loaded geometry."""
@@ -1926,12 +2552,15 @@ class FoamCadApply:
                      for axis, pick in enumerate((min, max) * 3))
 
     def _proposed(self, target: str, value, engine: str, rule: str,
-                  badge: str) -> None:
+                  badge: str, size: float | None = None,
+                  count: str = '') -> None:
+        """Note a fill. *size* is the size in metres it stands for and
+        *count* how a snappy level is counted from it (DP-6676)."""
         from foammesh.core.sizing.proposals import Proposal
 
         self._proposals[target] = Proposal(
             target, value, f'{SIZING_RULE}: {rule}', f'FoamCAD: {badge}',
-            applied=value, engine=engine)
+            applied=value, engine=engine, size=size, count=count)
 
     def _record_fills(self) -> None:
         """Record what the load filled as proposed values.
@@ -1941,12 +2570,15 @@ class FoamCadApply:
         one, and when FoamMesh's sizing has a value for it that value takes
         its place at the next Apply. A field the person edits is theirs.
         """
-        if not self._proposals:
+        if not self._proposals and not self._dropped:
             return
         from foammesh.core.sizing import service
 
         try:
             store = service.store_for(self.session.case_path)
+            # DP-6705. A fill the model no longer asks for is no longer one.
+            for target in self._dropped - set(self._proposals):
+                store.entries.pop(target, None)
             store.entries.update(self._proposals)
             store.save()
         except OSError:
@@ -1970,6 +2602,12 @@ class FoamCadApply:
                     item.setdefault('surfaceName', surfaces[value]['name'])
                 elif value in bodies:
                     item.setdefault('regionUuid', bodies[value]['regionUuid'])
+                    # DP-6678. A body that is a cell zone inside a region:
+                    # the zone by name, and the region its cells are in.
+                    inside = bodies.get(bodies[value].get('zoneOf') or '')
+                    if inside is not None:
+                        item.setdefault('cellZone', bodies[value]['cellZone'])
+                        item.setdefault('regionName', inside['regionName'])
                     item.setdefault('regionName', bodies[value]['regionName'])
                 elif value in pairs:
                     item.setdefault('relationId', pairs[value]['relationId'])
@@ -2023,6 +2661,45 @@ def _own_file(role) -> bool:
 def count_of(surfaces) -> str:
     """``1 surface`` or ``N surfaces``."""
     return f'{len(surfaces)} surface' + ('' if len(surfaces) == 1 else 's')
+
+
+def _home_solid(surfaces, groups, body_of_patch):
+    """The one solid of the model's geometry a body is, or ``None``.
+
+    DP-6719. A surface may hold faces of more than one solid: FoamCAD writes
+    a duct's side walls as one ``walls`` surface over both of its solids and
+    lists it under one body. Taking every surface's solids made that body
+    two solids, so it matched none, got a region of its own, and the solid
+    it is stayed beside it as a third region ("Body 1"). The surfaces that
+    lie on one solid say which solid the body is; only when none does are
+    the shared ones read.
+    """
+    alone, every = set(), set()
+    for surface in surfaces:
+        homes = {body_of_patch.get(value)
+                 for value in groups.get(surface, ())} - {None}
+        every |= homes
+        if len(homes) == 1:
+            alone |= homes
+    homes = alone or every
+    return next(iter(homes)) if len(homes) == 1 else None
+
+
+def _stl_entry(stl_file: str, files) -> str:
+    """The section entry of a surface's ``in.stl.file``, or ``''``.
+
+    The hand-off contract gives the path under ``FoamMesh/``
+    (``surfaces/inlet.stl``, as FoamCAD writes it); a bare file name is
+    read under ``surfaces/`` (DP-6713). A name that leaves the section is
+    never matched.
+    """
+    text = str(stl_file or '')
+    if (not text or '\\' in text or ':' in text or text.startswith('/')
+            or any(part in ('', '.', '..') for part in text.split('/'))):
+        return ''
+    if text in files:
+        return text
+    return f'surfaces/{text}'
 
 
 def _wind_outward(path: Path) -> bool:
@@ -2104,6 +2781,42 @@ def _size_target(service, name: str) -> str:
     return f'gmsh.surface_sizes.controls[{service._safe(name)}].targetSize'
 
 
+def _target_name(target: str) -> str:
+    """The row a sizing target names (``...[inlet].x`` is ``inlet``)."""
+    match = re.search(r'\[([^\]]*)\]', target)
+    return match.group(1) if match else target
+
+
+def _rows_at_data(data, root: str, key: str):
+    """The checked-out row *key* of the list at *root*, or ``None``."""
+    try:
+        return data.getElement(root, key)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+#: DP-6705. The columns of a Gmsh size row a load leaves at their defaults.
+_GMSH_SIZE_ROW_DEFAULTS = {'enabled': True, 'blendDistance': 0.0,
+                           'priority': 0}
+
+
+def _row_edited(row) -> bool:
+    """Whether a person changed a column of a size row a load made."""
+    from foammesh.core.sizing.proposals import _same
+
+    for column, default in _GMSH_SIZE_ROW_DEFAULTS.items():
+        try:
+            held = row.value(column)
+        except Exception:                                   # noqa: BLE001
+            continue
+        if isinstance(default, bool):
+            if str(held).strip().lower() not in ('true', '1'):
+                return True
+        elif not _same(held, default):
+            return True
+    return False
+
+
 def _filled_here(store, target: str, held) -> bool:
     """Whether *held* is a value an earlier load filled and nobody changed.
 
@@ -2132,9 +2845,10 @@ def stored_form(kind, coupling_form='') -> str:
     """The form a relation has: ``conformal`` or ``nonConformal``.
 
     A region interface's form is its kind, which is the role its two
-    surfaces hold and where a person changes it. A periodic pair has no such
-    field: its form is the one it was loaded in (*coupling_form*; '' for a
-    pair made in FoamMesh).
+    surfaces hold and where a person changes it. A periodic pair's form is
+    the ``form`` field of its row (DP-6678), which its relation carries as
+    *coupling_form*: '' for a pair that states none and so has the form its
+    meshing method makes by itself (``surface_intent.relation_form``).
     """
     kind = model._text(kind)
     if kind == model.CONFORMAL:
@@ -2142,6 +2856,22 @@ def stored_form(kind, coupling_form='') -> str:
     if kind == model.NON_CONFORMAL:
         return 'nonConformal'
     return model._text(coupling_form)
+
+
+def held_form(record, route: str) -> str:
+    """The form the pair *record* has now, for the comparison with what a
+    load wrote.
+
+    DP-6678. A periodic pair whose row states no form (``form`` empty: a
+    client set it to null, or the row was made by hand) has the form its
+    meshing method makes by itself. Read as '' it never equalled the form
+    the load had written, so the next load took an untouched pair for an
+    edited one and asked about it.
+    """
+    form = stored_form(record.get('kind'), record.get('couplingForm'))
+    if form or model._text(record.get('kind')) != model.PERIODIC:
+        return form
+    return model._text(model.relation_form(record, route))
 
 
 def _rows_at(document, root: str) -> dict:
@@ -2182,7 +2912,8 @@ def _same_values(first: dict, second: dict) -> bool:
 
 
 def apply(session, path, *, route: str | None = None, resolve=None,
-          keys=None, fail_at=None, budget=None) -> dict:
+          keys=None, fail_at=None, budget=None,
+          target_solver: str | None = None) -> dict:
     """Load the ``.foamcad`` at *path* into *session*'s case; the report.
 
     All or nothing: a refusal or a failure at any step leaves the project,
@@ -2191,7 +2922,8 @@ def apply(session, path, *, route: str | None = None, resolve=None,
     *resolve* answers them.
     """
     job = FoamCadApply(session, path, route=route, resolve=resolve,
-                       keys=keys, fail_at=fail_at)
+                       keys=keys, fail_at=fail_at,
+                       target_solver=target_solver)
     pending = job.open()
     if pending is not None:
         return pending
@@ -2226,6 +2958,9 @@ def summary_lines(report: dict) -> list[str]:
         lines.append('Not built: {0}: {1}'.format(
             item.get('name') or item.get('id') or item.get('kind'),
             item.get('message')))
+    for item in (report.get('sizing') or {}).get('refused') or ():
+        lines.append("Kept, not applied: FoamCAD's {0}: {1}".format(
+            item.get('item'), item.get('reason')))
     for item in report.get('warnings') or ():
         lines.append('FoamCAD: ' + str(
             item.get('message') or item.get('code') or item))

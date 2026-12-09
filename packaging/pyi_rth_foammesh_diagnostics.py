@@ -53,7 +53,9 @@ def _foammesh_early_diagnostics():
             problems.append(f'native capture failed to install: {error!r}')
 
     arguments = sys.argv[1:]
-    if '--crash-helper' in arguments or '--worker' in arguments:
+    # DP-6690: `--filter-process` is the viewport's filter child.
+    if ('--crash-helper' in arguments or '--worker' in arguments
+            or '--filter-process' in arguments):
         return
 
     try:

@@ -18,6 +18,7 @@ from foammesh.core.geometry.interface_contact import (
 from foammesh.core.geometry.periodic_match import periodic_match
 from foammesh.view.facade_client import query
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
+from foammesh.view.workflow_controls.pair_form import FORM_KEY, PairFormMixin
 from widgets import async_message_box as messages
 
 _MASTER, _SLAVE = 'master_scope_token', 'slave_scope_token'
@@ -28,6 +29,8 @@ _MASTER, _SLAVE = 'master_scope_token', 'slave_scope_token'
 #: refuses the two here by name (``field_retired``).
 CYCLIC = 'cyclic'
 _KEPT_ON_SURFACES = ('conformal', 'non_conformal')
+#: DP-6678. The form a row kept from before DP-6008 reads as in the table.
+_KEPT_FORMS = {'conformal': 'conformal', 'non_conformal': 'nonConformal'}
 
 
 def _camel(name: str) -> str:
@@ -36,8 +39,13 @@ def _camel(name: str) -> str:
     return head + ''.join(part[:1].upper() + part[1:] for part in rest)
 
 
-class InterfacePairPanel(ChildControlPanel):
-    """``geometry.interface_pairs``, proposing and checking the two faces."""
+class InterfacePairPanel(PairFormMixin, ChildControlPanel):
+    """``geometry.interface_pairs``, proposing and checking the two faces.
+
+    DP-6678. A periodic pair's Form (conformal or non-conformal) is the
+    shared ``PairFormMixin`` field, the same control the Periodic page
+    has.
+    """
 
     #: Plan 44 FIT (DP-2667/2668). Most cases have no pair; one empty row is
     #: the empty state, and the second took Geometry past the 1280x800 sheet.
@@ -83,6 +91,17 @@ class InterfacePairPanel(ChildControlPanel):
         if key == 'coupling':
             return CYCLIC
         return super().fresh_value(key, descriptor)
+
+    def _read_rows(self) -> list[dict]:
+        rows = super()._read_rows()
+        for row in rows:
+            # DP-6678. A row kept from before DP-6008 is an interface, and
+            # its form is its coupling, not the method's periodic form.
+            coupling = row.get('coupling')
+            kept = _KEPT_FORMS.get(str(getattr(coupling, 'value', coupling)))
+            if kept:
+                row[FORM_KEY] = kept
+        return rows
 
     def selectedCoupling(self) -> str:
         index = self._selected_index()

@@ -281,6 +281,9 @@ class ChildControlPanel(QGroupBox):
     #: longer repeats the name the box above it already shows; it still
     #: says when nothing usable is selected or several are.
     SCOPE_ECHO = True
+    #: DP-6678. Fields offered as a list of plain values (a pair's form),
+    #: not of things in the viewport: they get no `Use selected in viewport`.
+    PLAIN_CHOICE_FIELDS = frozenset()
 
     def editor_field_widgets(self) -> dict:
         """``key -> widget`` the row editor draws in place of that editor's
@@ -353,6 +356,10 @@ class ChildControlPanel(QGroupBox):
         # brought up to date before they are, and again on every refresh.
         self._live = False
         self._scope_fingerprints: dict[str, tuple] = {}
+        # DP-6678. What the table's cells last read of the catalogue, and
+        # whether a catalogue change may redraw them now.
+        self._tableScopeDrawn: tuple = ()
+        self._catalogueRedraws = True
         self._synchronizePreparedCase()
         # CURVE-01/FIELD-02. Whatever changes the catalogue -- preparing the
         # geometry again, opening another case -- changes what this picker
@@ -698,6 +705,13 @@ class ChildControlPanel(QGroupBox):
         try:
             self._followCatalogue()
             self._updateScopeReadiness()
+            # DP-6678. The table printed each row's scope as the catalogue
+            # knew it when it was drawn. A table drawn before the catalogue
+            # held the case's groups read "Needs scope" and a stable id for
+            # every row, and kept reading it after the groups arrived.
+            if (self._catalogueRedraws
+                    and self._tableScopeState() != self._tableScopeDrawn):
+                self.refresh()
         except RuntimeError:
             # The panel was destroyed and the catalogue outlived it.
             try:
@@ -903,6 +917,7 @@ class ChildControlPanel(QGroupBox):
             # the schema default (see ``fresh_value``).
             editor.set_value(self.fresh_value(key, editor.descriptor))
         dialog = self.editor_dialog()
+        self.refreshRowNotes()
         # `set_value` blocks signals, so the rows do not re-evaluate on their
         # own. The dialog is reused, and one opened on a rotational pair would
         # otherwise still be showing rotation rows over a coincident one.
@@ -911,6 +926,21 @@ class ChildControlPanel(QGroupBox):
         self.refreshScopeChips()
         self._openingTarget = ('add', None)               # DP-6575
         self._run_editor(dialog, self.add_child)
+
+    def refreshRowNotes(self) -> None:
+        """Let each note read the row the editors now hold (DP-6676).
+
+        `set_value` blocks signals and the editor is reused, so a note that
+        speaks for one row (the ``*`` of a filled value) kept what it said
+        for the row opened before: a filled level opened after an unfilled
+        one showed no mark. A note that follows the row offers ``followRow``;
+        it is called before the rows are judged, so a note that has nothing
+        to say gives its row's height back.
+        """
+        for widget in self._annotations.values():
+            follow = getattr(widget, 'followRow', None)
+            if callable(follow):
+                follow()
 
     def refreshScopeChips(self) -> None:
         """Say what each scope field now holds (DP-6125).
@@ -936,6 +966,7 @@ class ChildControlPanel(QGroupBox):
         self.refreshChoices()
         self._load_selected()
         dialog = self.editor_dialog()
+        self.refreshRowNotes()                            # DP-6676
         dialog.applyRelevance()
         dialog.refreshGuard()                             # DP-6620
         self.refreshScopeChips()
@@ -1030,9 +1061,54 @@ class ChildControlPanel(QGroupBox):
     def rows(self) -> list[dict]:
         return list(self._rows)
 
+    def _tableScopeState(self) -> tuple:
+        """DP-6678. What the drawn cells read of the catalogue: for each
+        row's scope, whether the catalogue knows it, by what name and in
+        what state. A plain selection change leaves it as it was."""
+        fields = self._scope_fields()
+        state = []
+        for row in self._rows:
+            for key in fields:
+                scope = str(row.get(key) or '').strip()
+                entity = (app.selectionService.entity(scope) if scope
+                          else None)
+                state.append((scope, None if entity is None else (
+                    str(getattr(entity, 'label', '') or ''),
+                    getattr(entity, 'status', None))))
+        if self._unscopedNote:
+            # Whether there is prepared geometry at all: `_awaitsItsSides`.
+            state.append(('prepared', bool(self._scope_choices())))
+        return tuple(state)
+
+    def _awaitsItsSides(self, row) -> bool:
+        """DP-6678. True for a row whose scopes are all set, in a case
+        whose geometry is not prepared yet.
+
+        MEASURED in the window on the snappyHexMesh route: a periodic pair
+        read from a .foamcad file names its two sides, and the catalogue
+        holds no prepared surface until the geometry is prepared. The
+        Geometry page's table read "Needs scope: sector" in red, for a row
+        that had nothing left to choose. Such a row is drawn by its name;
+        once prepared surfaces are there, it is judged against them.
+        """
+        if not self._unscopedNote:
+            return False
+        fields = [key for key in self._scope_fields()
+                  if self._applies(key, row)]
+        if not fields or any(not str(row.get(key) or '').strip()
+                             for key in fields):
+            return False
+        return not self._scope_choices(fields[0])
+
     def refresh(self) -> None:
         if self._live:
-            self.refreshChoices()
+            # DP-6678. The catalogue may answer from inside this call; the
+            # rows are drawn once, just below.
+            self._catalogueRedraws = False
+            try:
+                self.refreshChoices()
+            finally:
+                self._catalogueRedraws = True
         # DP-1029. The selection is a group, not a position: the rows are
         # rebuilt by position below, so the key selected before is re-selected
         # after, wherever it has moved to.
@@ -1045,9 +1121,14 @@ class ChildControlPanel(QGroupBox):
             # with no case left to read: the panel keeps what it drew and the
             # next case's open rebuilds it.
             return
+        # DP-6678. What the cells drawn below read of the catalogue, noted
+        # before them: re-selecting a row further down makes the catalogue
+        # speak, and that must find the table already up to date.
+        self._tableScopeDrawn = self._tableScopeState()
         self.table.setRowCount(len(self._rows))
         for index, row in enumerate(self._rows):
-            scope_problem = self._scope_problem(row)
+            waiting = self._awaitsItsSides(row)
+            scope_problem = '' if waiting else self._scope_problem(row)
             for column, key in enumerate(self._columns):
                 value = row.get(key, '')
                 display, detail = self._cell_text(key, value)
@@ -1056,6 +1137,10 @@ class ChildControlPanel(QGroupBox):
                 item = QTableWidgetItem(display)
                 if detail:
                     item.setToolTip(detail)
+                elif waiting and column == 0:
+                    item.setToolTip(self.tr(
+                        'Its sides are set. They are checked when the '
+                        'geometry is prepared.'))
                 if scope_problem:
                     item.setForeground(QColor('#ff5f56'))
                     item.setToolTip(scope_problem)
@@ -1855,7 +1940,7 @@ def _addQuietScopePickers(panel) -> None:
     for key in tuple(panel._editors):
         if not (panel._is_scope_field(key) or key in panel._choices):
             continue
-        if key in panel._annotations:
+        if key in panel._annotations or key in panel.PLAIN_CHOICE_FIELDS:
             continue
         panel._annotations[key] = QuietScopePickRow(
             panel, key, panel.editorHost())

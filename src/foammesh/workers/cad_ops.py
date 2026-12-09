@@ -56,7 +56,10 @@ def import_stage(source, unit=None, tessellation=None) -> dict:
     """
     from foammesh.core.geometry.cad import read_cad
     from foammesh.core.geometry.cad.formats import detect_format
-    from foammesh.core.geometry.cad.tessellate import tessellate
+    from foammesh.core.geometry.cad.tessellate import (
+        DEFLECTION_FROM_SIZE, DEFLECTION_TYPED, deviations_of, resolve_params,
+        tessellate,
+    )
     from foammesh.core.geometry.store import (
         GeometryArtifactStore, _scaled_shape, tessellation_params,
     )
@@ -88,11 +91,20 @@ def import_stage(source, unit=None, tessellation=None) -> dict:
     # 0.1 mm, and the same panel's Re-tessellate, which goes through the
     # repair route on a shape already in metres, at 0.1 m.
     shape_unit = 'm' if cad_scale != 1.0 else model.unit
-    polydata = tessellate(shape, params, unit_factor=(
-        GeometryArtifactStore._unit_factor(shape_unit)))
+    unit_factor = GeometryArtifactStore._unit_factor(shape_unit)
+    # Plan 54 T1. A deflection nobody typed comes from this file's own
+    # size, and what is recorded is the number that was used.
+    source = (DEFLECTION_TYPED if params.linear_deflection is not None
+              else DEFLECTION_FROM_SIZE)
+    params = resolve_params(shape, params, unit_factor)
+    polydata = tessellate(shape, params, unit_factor=unit_factor)
+    # Plan 54 T2. The facet error OCCT measured per face, in metres.
+    deviations = [value * float(unit_factor or 1.0)
+                  for value in deviations_of(polydata)]
     return {'shape': shape, 'model': model, 'polydata': polydata,
             'cad_scale': float(cad_scale), 'shape_unit': shape_unit,
-            'params': params}
+            'params': params, 'deflection_source': source,
+            'face_deviations_m': deviations}
 
 
 def face_orders(polydata) -> list[int]:
@@ -172,6 +184,9 @@ def _cad_import(parameters: dict) -> dict:
                          'points': int(polydata.GetNumberOfPoints())},
         'cad_scale': stage['cad_scale'], 'shape_unit': stage['shape_unit'],
         'params': dataclasses.asdict(stage['params']),
+        # Plan 54 T1/T2.
+        'deflection_source': stage['deflection_source'],
+        'face_deviations_m': list(stage['face_deviations_m']),
         'diagnostics': {
             'faces': int(model.n_faces), 'bodies': int(model.n_bodies),
             'faces_without_facets': sorted(walked - faceted),
@@ -275,9 +290,18 @@ def _export_dataset(parameters: dict) -> dict:
     return {'result': dict(_to_payload(result))}
 
 
+def _cad_sheets_apart(parameters: dict) -> dict:
+    """DP-6678. A CAD file's faces of no solid, written apart from its
+    solids (:mod:`foammesh.core.geometry.cad.sheets`)."""
+    from foammesh.core.geometry.cad.sheets import set_apart
+
+    return set_apart(parameters['source'], _output(parameters))
+
+
 _OPERATIONS = {
     'cad.import': _cad_import,
     'cad.check': _cad_check,
+    'cad.sheets_apart': _cad_sheets_apart,
     'cad.solids': _cad_solids,
     'cad.tessellate_file': _cad_tessellate_file,
     'cad.repair_preview': _cad_repair_preview,

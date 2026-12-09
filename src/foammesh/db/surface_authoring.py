@@ -27,8 +27,8 @@ from dataclasses import dataclass, field
 
 from . import surface_intent as model
 from .surface_intent import (BAFFLE, CONFORMAL, EXTERNAL, INTERFACE_ROLES,
-                             INTERNAL, NON_CONFORMAL, PERIODIC, ROLES,
-                             SURROUNDING_REGION, UNRESOLVED)
+                             INTERNAL, JUMP, JUMP_KINDS, NON_CONFORMAL,
+                             PERIODIC, ROLES, SURROUNDING_REGION, UNRESOLVED)
 
 #: "Leave this as it is" -- the value of a control that shows a mixed
 #: multi-selection and was not touched.
@@ -75,12 +75,25 @@ class EditRefused(ValueError):
     CODES = ('not_a_surface', 'unknown_role', 'no_role',
              'surface_role_conflict', 'partner_for_many', 'own_partner',
              'partner_not_surface', 'partner_periodic', 'partner_taken',
-             'sides_differ')
+             'sides_differ',
+             # DP-6738. One surface as both sides of a sliding interface.
+             'shared_needs_zone',
+             # DP-6678 (R19). The kind and form of a jump surface.
+             'needs_jump_surface', 'needs_jump_kind', 'unknown_jump_kind',
+             'unknown_form',
+             # Plan 54 R3. An interface form the case's mesher and target
+             # cannot build (plan section 4.3).
+             'interface_form_unsupported')
 
-    def __init__(self, message, *, code: str = 'refused', conflict=None):
+    def __init__(self, message, *, code: str = 'refused', conflict=None,
+                 details=None):
         super().__init__(message)
         self.code = code
         self.conflict = dict(conflict) if conflict else None
+        #: Plan 54 R3. What the rule adds to the sentence, for the local
+        #: API: for ``interface_form_unsupported`` the form, route, target,
+        #: surface, reason and remedy.
+        self.details = dict(details) if details else None
 
 
 @dataclass
@@ -95,6 +108,11 @@ class SurfaceEdit:
     #: surface's side and on the partner's side, or KEEP.
     own_region: object = KEEP
     partner_region: object = KEEP
+    #: DP-6678 (R19). A jump surface's kind (``fan``, ``porous``) and the
+    #: form of the pair of patches the export makes of it (``conformal``,
+    #: ``nonConformal``, or ``None`` for the default, conformal), or KEEP.
+    jump_kind: object = KEEP
+    form: object = KEEP
 
 
 @dataclass
@@ -178,6 +196,48 @@ def region_choices(document) -> list[tuple[str, str]]:
     return choices
 
 
+def region_aliases(document) -> dict[str, list[str]]:
+    """``{offered ref: [other refs naming the same region]}``.
+
+    DP-6940. A mesh region whose name a volume already offers is not offered
+    twice (DP-6062): the volume's entry stands for it. But a relation may
+    hold the region in the mesh region's own form, ``region:<name>`` --
+    the FoamCAD load writes a body that is a region that way -- and that
+    form was then neither offered nor accepted, so the region the relation
+    holds could not be chosen again. It is the same region as the entry
+    that stands for it, and is accepted and shown as that entry.
+    """
+    volumes = {}
+    for key, row in model._sorted_items(_geometry(document)):
+        if (isinstance(row, dict)
+                and model._text(row.get('gType')) == 'volume'):
+            volumes.setdefault(model._text(row.get('name')) or str(key),
+                               model.region_ref(key))
+    aliases: dict[str, list[str]] = {}
+    for name in model.mesh_region_names(document):
+        if name in volumes:
+            aliases.setdefault(volumes[name], []).append(
+                model.mesh_region_ref(name))
+    return aliases
+
+
+def offered_region(document, reference) -> str | None:
+    """The offered ref (:func:`region_choices`) that *reference* names, or
+    ``None`` when it names no region the case offers.
+
+    DP-6940. A ref that is offered is itself; a hidden mesh region form
+    (:func:`region_aliases`) is the entry that stands for it.
+    """
+    reference = model._text(reference)
+    offered = {ref for ref, _label in region_choices(document)}
+    if reference in offered:
+        return reference
+    for ref, others in region_aliases(document).items():
+        if reference in others and ref in offered:
+            return ref
+    return None
+
+
 def zone_region(document, key) -> str:
     """The region the cell zone a surface bounds stands for, or ``''``."""
     row = _row(document, key)
@@ -251,7 +311,8 @@ def legacy_fields(document, key, role) -> dict:
     current = model._text(row.get('cfdType')) or 'boundary'
     if role == EXTERNAL:
         cfd, switches = 'boundary', (False, False)
-    elif role == INTERNAL:
+    elif role in (INTERNAL, JUMP):
+        # A jump surface is meshed exactly as an internal face.
         cfd, switches = 'none', (False, False)
     elif role == CONFORMAL:
         zoned = bool(zone_region(document, key))
@@ -280,9 +341,50 @@ def legacy_fields(document, key, role) -> dict:
 # Planning an edit
 # --------------------------------------------------------------------------- #
 
-def _role_fields(document, key, role, category, patch_type) -> dict:
+def _jump_fields(document, key, role, jump_kind, form) -> dict:
+    """The kind and form *role* leaves on the row (DP-6678, R19).
+
+    A jump surface keeps the kind and form it has unless the edit gives
+    others; it must have a kind. Every other role holds neither.
+    """
+    row = _row(document, key) or {}
+    if role != JUMP:
+        if any(value not in (KEEP, None, '') for value in (jump_kind, form)):
+            raise EditRefused(
+                f'{_name(document, key)}: a kind and a form belong to a jump '
+                'surface. Make the surface a jump surface first.',
+                code='needs_jump_surface')
+        values = {}
+        if model._text(row.get('jumpKind')):
+            values['jumpKind'] = None
+        if model._text(row.get('couplingForm')):
+            values['couplingForm'] = None
+        return values
+    kind = model.jump_kind(row) if jump_kind is KEEP else jump_kind
+    if kind in (None, ''):
+        raise EditRefused(
+            f'{_name(document, key)}: a jump surface needs its kind. '
+            'Choose fan or porous.', code='needs_jump_kind')
+    if kind not in JUMP_KINDS:
+        raise EditRefused(
+            f'"{kind}" is not a kind of jump surface; it is fan or porous',
+            code='unknown_jump_kind')
+    values = {'jumpKind': kind}
+    if form is not KEEP:
+        stated = model.stated_form(form)
+        if form not in (None, '') and not stated:
+            raise EditRefused(
+                f'"{form}" is not a form; it is conformal or nonConformal',
+                code='unknown_form')
+        values['couplingForm'] = stated or None
+    return values
+
+
+def _role_fields(document, key, role, category, patch_type,
+                 jump_kind=KEEP, form=KEEP) -> dict:
     row = _row(document, key) or {}
     values = {'surfaceRole': role, 'intentOrigin': model.AUTHORED}
+    values.update(_jump_fields(document, key, role, jump_kind, form))
     if role == EXTERNAL:
         stored = model._text(row.get('boundaryCategory')) or None
         if category is KEEP:
@@ -327,7 +429,7 @@ def plan_edit(document, keys, edit: SurfaceEdit) -> EditPlan:
 
     untouched = all(value is KEEP for value in (
         edit.role, edit.category, edit.patch_type, edit.partner,
-        edit.own_region, edit.partner_region))
+        edit.own_region, edit.partner_region, edit.jump_kind, edit.form))
     for key in keys:
         if untouched:
             break
@@ -340,7 +442,8 @@ def plan_edit(document, keys, edit: SurfaceEdit) -> EditPlan:
                               code='unknown_role')
         if role is None:
             if any(value is not KEEP for value in (
-                    edit.category, edit.patch_type, edit.partner)):
+                    edit.category, edit.patch_type, edit.partner,
+                    edit.jump_kind, edit.form)):
                 raise EditRefused(
                     f'{_name(document, key)} has no role: choose one first',
                     code='no_role')
@@ -368,7 +471,7 @@ def plan_edit(document, keys, edit: SurfaceEdit) -> EditPlan:
             if stored_type in (None, default_patch_type(stored_category)):
                 patch_type = default_patch_type(category)
         plan.rows[key] = _role_fields(document, key, role, category,
-                                      patch_type)
+                                      patch_type, edit.jump_kind, edit.form)
 
         relation_key, relation = interface_relation(document, key)
         if role not in INTERFACE_ROLES:
@@ -393,7 +496,138 @@ def plan_edit(document, keys, edit: SurfaceEdit) -> EditPlan:
                 raise EditRefused(conflict['message'],
                                   code='surface_role_conflict',
                                   conflict=conflict)
+        _refuse_unbuildable_form(document, trial, keys, edit)
     return plan
+
+
+# --------------------------------------------------------------------------- #
+# Plan 54 R3: the interface forms the case's mesher builds
+# --------------------------------------------------------------------------- #
+
+def _form_of(document, key) -> tuple:
+    """``(role, partner)`` of surface *key*: what an interface form is."""
+    role = model._text((_row(document, key) or {}).get('surfaceRole'))
+    _relation_key, relation = interface_relation(document, key)
+    return role, (partner_of(relation, key) if relation is not None else None)
+
+
+def _refuse_unbuildable_form(document, trial, keys, edit) -> None:
+    """Refuse an edit that gives a surface an interface form the case's
+    mesher and target cannot build (plan section 4.3).
+
+    Plan 54 R3. Before, such a form was saved and refused at Generate. It
+    is judged on *trial*, the edited copy, by the run's own judge
+    (``surface_capabilities.interface_form_refusal``), and only when the
+    edit changes the form (the role or the partner): a form a project
+    already holds -- chosen before the mesher was, or loaded from a file --
+    is not locked against its other edits; it stays the issue the tab
+    shows.
+    """
+    if edit.role is KEEP and edit.partner is KEEP:
+        return
+    from foammesh.core.engine import surface_capabilities as capabilities
+    route, _target = capabilities.route_target_of(trial)
+    if route not in capabilities.ROUTES:
+        return
+    for key in keys:
+        after = _form_of(trial, key)
+        if after[0] not in INTERFACE_ROLES or after == _form_of(document,
+                                                                key):
+            continue
+        refusal = capabilities.interface_form_refusal(trial, key)
+        if refusal is None:
+            continue
+        reason = refusal['reason'].rstrip('. ')
+        raise EditRefused(
+            f'{_name(trial, key)}: {reason}. {refusal["remedy"]}'.strip(),
+            code=refusal['code'], details=refusal)
+
+
+def interface_role_states(document) -> dict:
+    """``{role: {'supported', 'reason', 'short', 'remedy'}}`` for the two
+    region-interface roles on the case's mesher and target.
+
+    Plan 54 R3. A role none of whose forms is built (a region interface
+    for SU2) is greyed in the surface tab, with ``short`` beside its name
+    and ``reason`` under the controls.
+    """
+    from foammesh.core.engine import surface_capabilities as capabilities
+    route, target = capabilities.route_target_of(
+        document if isinstance(document, dict) else {})
+    states = {}
+    for role in INTERFACE_ROLES:
+        refusal = capabilities.interface_role_refusal(role, route, target)
+        states[role] = {'supported': refusal is None,
+                        'reason': (refusal or {}).get('reason', ''),
+                        'short': (refusal or {}).get('short', ''),
+                        'remedy': (refusal or {}).get('remedy', '')}
+    return states
+
+
+def partner_choices(document, key, role, own_region=KEEP,
+                    partner_region=KEEP) -> list[dict]:
+    """The partners the surface tab lists for surface *key* as an
+    interface of *role*, each offered or greyed with its reason.
+
+    Plan 54 R3. One row per entry of the Partner box -- ``value``
+    (:data:`SHARED` or a surface's row key), ``label``, ``supported``,
+    ``reason`` (one sentence), ``short`` (the few words the greyed entry
+    carries) and ``remedy``. A partner is greyed when the form it makes is
+    one the case's mesher cannot build (plan section 4.3): on
+    snappyHexMesh, another surface as the partner of a conformal interface,
+    unless one side is a cell zone. The partner the surface already has is
+    never greyed (the form is stored; the tab shows its issue).
+    *own_region* and *partner_region* are the regions chosen in the tab
+    (``KEEP``: as stored, or the region each surface bounds). The entry
+    chosen is judged again by :func:`plan_edit`, which is the rule.
+    """
+    from foammesh.core.engine import surface_capabilities as capabilities
+    document = document if isinstance(document, dict) else {}
+    key = str(key)
+    route, target = capabilities.route_target_of(document)
+    judged = route in capabilities.ROUTES and role in INTERFACE_ROLES
+    _relation_key, relation = interface_relation(document, key)
+    stored_role, stored = _form_of(document, key)
+    stored_own, stored_other = (regions_of(relation, key) if relation
+                                else ('', ''))
+    own = (stored_own or zone_region(document, key)) if own_region is KEEP \
+        else (own_region or '')
+
+    def verdict(shared, partner):
+        if not judged:
+            return None
+        form = capabilities.interface_form(role, shared)
+        entry = capabilities.interface_form_capability(form, route, target)
+        if entry.supported:
+            return None
+        if stored_role == role and stored == partner:
+            return None
+        if not shared and role == CONFORMAL:
+            other = partner_region
+            if other is KEEP:
+                other = ((stored_other if stored == partner else '')
+                         or zone_region(document, partner))
+            if _is_cell_zone_region(document, own) or _is_cell_zone_region(
+                    document, other or ''):
+                return None
+        return entry
+
+    def row(value, label, entry):
+        reason = (entry.reason.rstrip('. ') + '.') if entry else ''
+        return {'value': value, 'label': label, 'supported': entry is None,
+                'reason': reason,
+                'short': capabilities._short(route, target) if entry else '',
+                'remedy': entry.remedy if entry else ''}
+
+    rows = [row(SHARED, 'This surface (both sides)', verdict(True, SHARED))]
+    for other_key, other_row in model._sorted_items(_geometry(document)):
+        other_key = str(other_key)
+        if other_key == key or not _is_surface(other_row):
+            continue
+        rows.append(row(other_key,
+                        model._text(other_row.get('name')) or other_key,
+                        verdict(False, other_key)))
+    return rows
 
 
 def _remove_relation(document, plan, relation_key, relation, key, affected):
@@ -409,6 +643,16 @@ def _remove_relation(document, plan, relation_key, relation, key, affected):
         affected.append(partner)
 
 
+def _is_cell_zone_region(document, reference) -> bool:
+    """DP-6738. Does the region *reference* name a volume typed cell zone?"""
+    volume = model.region_key(reference)
+    row = _row(document, volume) if volume is not None else None
+    if not isinstance(row, dict):
+        return False
+    kind = row.get('cfdType')
+    return str(getattr(kind, 'value', kind)) == 'cellZone'
+
+
 def _plan_interface(document, plan, keys, key, role, edit, relation_key,
                     relation, affected):
     if relation_key in plan.relation_removed:
@@ -421,7 +665,14 @@ def _plan_interface(document, plan, keys, key, role, edit, relation_key,
     if edit.partner is not KEEP and len(keys) > 1:
         raise EditRefused('a partner pairs one surface: choose it for one '
                           'surface at a time', code='partner_for_many')
-    if partner == key or (partner == SHARED and role == NON_CONFORMAL):
+    # DP-6738. One surface may be both sides of a non-conformal interface
+    # when it bounds a cell zone (a rotating part drawn as one cylinder):
+    # the export makes the face zone from the cell zone and splits it into
+    # the pair (createZones, createBaffles, splitBaffles,
+    # createNonConformalCouples), on both routes. Naming the surface itself
+    # as its partner is still refused; "This surface (both sides)" is the
+    # way to say it, and the zone rule is checked below.
+    if partner == key:
         if role == NON_CONFORMAL:
             raise EditRefused(
                 f'{_name(document, key)} cannot be its own partner: a '
@@ -471,6 +722,16 @@ def _plan_interface(document, plan, keys, key, role, edit, relation_key,
         edit.own_region or '')
     partner_region = partner_default if edit.partner_region is KEEP else (
         edit.partner_region or '')
+
+    if partner == SHARED and role == NON_CONFORMAL and not (
+            _is_cell_zone_region(document, own_region)
+            or _is_cell_zone_region(document, partner_region)):
+        raise EditRefused(
+            f'{_name(document, key)} cannot be both sides of a '
+            'non-conformal interface here: one surface makes a sliding '
+            'interface only around a cell zone, whose cells the export '
+            'splits from the region around them',
+            code='shared_needs_zone')
 
     if current_partner not in (None, SHARED, partner):
         affected.append(current_partner)  # left with a role and no relation
@@ -579,6 +840,7 @@ class Issue:
 
 _REMEDIES = (
     ('needs a mesh type', 'Choose a mesh type.'),
+    ('needs its kind', 'Choose fan or porous.'),
     ('needs its relation', 'Choose the partner and the region on each side.'),
     ('regions on its two sides are not recorded',
      'Choose the region on each side.'),
@@ -588,6 +850,10 @@ _REMEDIES = (
     ('was replaced', 'Choose the partner again.'),
     ('more than one relation', 'Give each side one partner.'),
     ('has no role yet', 'Give the partner a role.'),
+    # DP-6790. One surface on both sides of a sliding interface whose zone
+    # is no longer a cell zone.
+    ('neither of its regions is a cell zone',
+     'Make the solid on one side a cell zone, or choose a partner surface.'),
 )
 
 

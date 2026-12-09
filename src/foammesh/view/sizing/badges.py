@@ -18,36 +18,56 @@ from foammesh.view.facade_client import query
 
 _SAFE = re.compile(r'[^A-Za-z0-9_.-]+')
 ROW_BADGE_NAME = 'fieldRowBadge'
+#: DP-6676. The column a row is named by: a snappy group, a Gmsh size row.
+NAME_KEYS = ('group_name', 'name')
 
 
 def safe_key(name) -> str:
     return _SAFE.sub('_', str(name).strip()).strip('_') or 'surface'
 
 
-def read_badges(client) -> dict:
-    """``{target: badge text}`` of the proposals still owned by the field."""
+def read_marks(client) -> tuple:
+    """``({target: badge text}, {target: tooltip})`` of the marked values.
+
+    DP-6676. A value a FoamCAD model filled carries the same ``*`` as one
+    FoamMesh's sizing proposed; its tooltip says where it came from. A target
+    with no tooltip of its own keeps the sizing one.
+    """
     if client is None:
-        return {}
+        return {}, {}
     try:
         result = query(client, 'sizing.proposals.get', {'badges_only': True})
     except Exception:                                        # noqa: BLE001
-        return {}
+        return {}, {}
     payload = getattr(result, 'payload', None)
     if not isinstance(payload, dict):
-        return {}
+        return {}, {}
     found = payload.get('badges')
-    return dict(found) if isinstance(found, dict) else {}
+    tips = payload.get('tips')
+    return (dict(found) if isinstance(found, dict) else {},
+            dict(tips) if isinstance(tips, dict) else {})
 
 
-def apply_to_editors(editors: dict, badges: dict) -> int:
+def read_badges(client) -> dict:
+    """``{target: badge text}`` of the proposals still owned by the field."""
+    return read_marks(client)[0]
+
+
+def apply_to_editors(editors: dict, badges: dict,
+                     tips: dict | None = None) -> int:
     """Set the badge on each scalar editor; returns how many show one."""
     shown = 0
+    tips = tips or {}
     for field_id, editor in editors.items():
         setter = getattr(editor, 'setFieldBadge', None)
         if setter is None:
             continue
         text = badges.get(field_id, '')
-        setter(text)
+        tip = tips.get(field_id, '') if text else ''
+        if tip:
+            setter(text, tip)
+        else:
+            setter(text)
         shown += 1 if text else 0
     return shown
 
@@ -59,14 +79,14 @@ def apply_to_page(page) -> int:
     if client is None or (not editors and not getattr(
             page, 'sizingBadgePanels', None)):
         return 0
-    badges = read_badges(client)
-    shown = apply_to_editors(editors, badges)
+    badges, tips = read_marks(client)
+    shown = apply_to_editors(editors or {}, badges, tips)
     panels = list(getattr(page, '_panels', ()) or ())
     extra = getattr(page, 'sizingBadgePanels', None)
     if callable(extra):
         panels += list(extra() or ())
     for panel in panels:
-        attach_row_badges(panel, badges)
+        attach_row_badges(panel, badges, tips)
     return shown
 
 
@@ -92,15 +112,23 @@ class RowBadgeLabel(QLabel):
         self.setProperty('foammeshStatus', 'info')
         self.setWordWrap(True)
         self._badges: dict = {}
+        self._tips: dict = {}
         self.refresh()
 
-    def setBadges(self, badges: dict) -> None:
+    def setBadges(self, badges: dict, tips: dict | None = None) -> None:
         self._badges = dict(badges)
+        self._tips = dict(tips or {})
+        self.refresh()
+
+    def followRow(self) -> None:
+        """The editor holds another row now: say that row's mark (DP-6676)."""
         self.refresh()
 
     def target(self) -> str:
         editor = self._panel.editor(self._key)
-        name_editor = self._panel.editor('group_name')
+        name_editor = next(
+            (found for found in map(self._panel.editor, NAME_KEYS)
+             if found is not None), None)
         if editor is None or name_editor is None:
             return ''
         element = element_of(editor, self._panel.collection_id)
@@ -113,10 +141,13 @@ class RowBadgeLabel(QLabel):
         """The row's ``*`` (Plan 47 SZ11); the rule stays in ``detail``."""
         from foammesh.view.workflow_controls.field_widgets import (
             PROPOSED_MARK, PROPOSED_TIP)
-        text = self._badges.get(self.target(), '')
+        target = self.target()
+        text = self._badges.get(target, '')
+        tip = (self._tips.get(target) or PROPOSED_TIP) if text else ''
         self.detail = text
         self.setText(PROPOSED_MARK if text else '')
-        self.setToolTip(PROPOSED_TIP if text else '')
+        self.setToolTip(tip)
+        self.setAccessibleName(tip)
         self.setVisible(bool(text))
         return text
 
@@ -125,7 +156,7 @@ class RowBadgeLabel(QLabel):
         super().showEvent(event)
 
 
-def attach_row_badges(panel, badges: dict) -> int:
+def attach_row_badges(panel, badges: dict, tips: dict | None = None) -> int:
     """A badge note under every column of *panel*'s row editor that the
     field has proposed for some row. Returns the notes attached."""
     if not all(hasattr(panel, name) for name in (
@@ -138,7 +169,7 @@ def attach_row_badges(panel, badges: dict) -> int:
     prefix = f'{panel.collection_id}['
     wanted = {target for target in badges if target.startswith(prefix)}
     for key in tuple(getattr(panel, '_editors', {})):
-        if key in labels or key == 'group_name':
+        if key in labels or key in NAME_KEYS:
             continue
         editor = panel.editor(key)
         element = element_of(editor, panel.collection_id) if editor else ''
@@ -149,5 +180,5 @@ def attach_row_badges(panel, badges: dict) -> int:
         panel.addAnnotation(key, label)
         labels[key] = label
     for label in labels.values():
-        label.setBadges(badges)
+        label.setBadges(badges, tips)
     return len(labels)

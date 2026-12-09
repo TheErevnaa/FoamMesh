@@ -232,6 +232,12 @@ class GmshSizeFieldsPage(GmshTaskPage):
         column.addWidget(self.native_panel)
         return section
 
+    def sizingBadgePanels(self) -> list:
+        """DP-6676. The table whose rows a FoamCAD model fills: its row
+        editor shows the ``*`` under the target size, as snappy's does."""
+        panel = getattr(self, 'surface_panel', None)
+        return [] if panel is None else [panel]
+
     def scopePanels(self) -> tuple:
         """The three tables, in the order they are painted."""
         return tuple(

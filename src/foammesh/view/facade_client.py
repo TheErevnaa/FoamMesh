@@ -110,15 +110,40 @@ class DesktopFacadeClient:
         return Command(operation, case_id, parameters, self._actor, CommandSource.GUI,
                        scope=scope, expected_revision=expected_revision)
 
+    # DP-6973. Every command built above is executed through one of these two,
+    # which tell the lifecycle record the operation is running until it
+    # answers. A session that dies then names only an unfinished operation
+    # (the banner said "during workflow.run_pipeline" for a run long done).
+
+    def _running_token(self, command: Command):
+        operation = getattr(command, 'operation', None)
+        if not operation or self._is_query(operation):
+            return None
+        return lifecycle.begin_running(operation)
+
+    async def _execute(self, command: Command) -> OperationResult:
+        token = self._running_token(command)
+        try:
+            return await self._facade.execute(command)
+        finally:
+            lifecycle.end_running(token)
+
+    def _execute_sync(self, command: Command) -> OperationResult:
+        token = self._running_token(command)
+        try:
+            return self._facade.execute_sync(command)
+        finally:
+            lifecycle.end_running(token)
+
     async def apply_fields(self, patch: dict, *, expected_revision: int | None = None
                            ) -> OperationResult:
         """Submit a batch configuration edit as one human GUI command."""
         command = self._command('configuration.patch', {'patch': patch},
                                  expected_revision=expected_revision)
-        return await self._facade.execute(command)
+        return await self._execute(command)
 
     async def dry_run(self, patch: dict) -> OperationResult:
-        return await self._facade.execute(self._command('configuration.dry_run', {'patch': patch}))
+        return await self._execute(self._command('configuration.dry_run', {'patch': patch}))
 
     def checkout(self, path: str = ''):
         """Return an editable working copy of the case configuration.
@@ -143,7 +168,7 @@ class DesktopFacadeClient:
                                   reason: str | None = None, target: str | None = None
                                   ) -> OperationResult:
         """Commit an edited working copy (from :meth:`checkout`) via the facade."""
-        return await self._facade.execute(self._command(
+        return await self._execute(self._command(
             'configuration.commit_working_copy',
             {'working_copy': working_copy, 'action': action,
              'reason': reason, 'target': target}))
@@ -167,14 +192,14 @@ class DesktopFacadeClient:
         }
 
     async def presentation(self, operation: str, parameters: dict | None = None) -> OperationResult:
-        return await self._facade.execute(
+        return await self._execute(
             self._command(operation, parameters or {}, scope='presentation'))
 
     async def undo(self) -> OperationResult:
-        return await self._facade.execute(self._command('history.undo', {}))
+        return await self._execute(self._command('history.undo', {}))
 
     async def redo(self) -> OperationResult:
-        return await self._facade.execute(self._command('history.redo', {}))
+        return await self._execute(self._command('history.redo', {}))
 
     # -- synchronous path for Qt sync slots (dialog accept) ----------------- #
 
@@ -193,7 +218,7 @@ class DesktopFacadeClient:
         Undo and Redo are ordinary scheduled writes now, so nothing was left
         that had to skip the queue to record a history move.
         """
-        return self._facade.execute_sync(self._command(
+        return self._execute_sync(self._command(
             'configuration.commit_working_copy',
             {'working_copy': working_copy, 'action': action,
              'reason': reason, 'target': target}))
@@ -219,7 +244,7 @@ class DesktopFacadeClient:
         path re-baselines the project fingerprint afterwards, which walks the
         case directory, and a read has nothing to re-baseline.
         """
-        result = self._facade.execute_sync(self._command(operation, parameters or {}))
+        result = self._execute_sync(self._command(operation, parameters or {}))
         self._resync_external_baseline()
         return result
 
@@ -239,7 +264,7 @@ class DesktopFacadeClient:
             raise RuntimeError(
                 f'{operation} is a {getattr(kind, "value", kind)}, not a query: '
                 'use run_sync() or the asynchronous run().')
-        return self._facade.execute_sync(self._command(operation, parameters or {}))
+        return self._execute_sync(self._command(operation, parameters or {}))
 
     async def query_async(self, operation: str,
                           parameters: dict | None = None) -> OperationResult:
@@ -253,7 +278,7 @@ class DesktopFacadeClient:
             raise RuntimeError(
                 f'{operation} is a {getattr(kind, "value", kind)}, not a query: '
                 'use the asynchronous run().')
-        return await self._facade.execute(
+        return await self._execute(
             self._command(operation, parameters or {}))
 
     async def cancel_active_jobs(self) -> OperationResult:
@@ -263,7 +288,7 @@ class DesktopFacadeClient:
         are showing was started as one facade command -- so Cancel asks the
         facade to stop the case's jobs rather than one named job (F-09).
         """
-        return await self._facade.execute(
+        return await self._execute(
             self._command('job.cancel_active', {}))
 
     async def run(self, operation: str, parameters: dict | None = None) -> OperationResult:
@@ -273,7 +298,7 @@ class DesktopFacadeClient:
         are async facade handlers; routing them through :meth:`run_sync`
         raises ``RuntimeError`` by design.
         """
-        result = await self._facade.execute(self._command(operation, parameters or {}))
+        result = await self._execute(self._command(operation, parameters or {}))
         # DP-2712. The re-baseline hashes every polyMesh file (and the
         # triSurface directory). MEASURED on the guided pipe walk: it ran on
         # the GUI thread right after blockMesh, under the "Running Base grid"
@@ -312,7 +337,7 @@ class DesktopFacadeClient:
         if not action:
             return result
         retried = retry_parameters(parameters, action, offer)
-        again = await self._facade.execute(self._command(operation, retried))
+        again = await self._execute(self._command(operation, retried))
         self._resync_external_baseline()
         return again
 

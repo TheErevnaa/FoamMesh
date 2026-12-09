@@ -83,3 +83,22 @@ def startup_case_path(arguments: Sequence[str]) -> Path | None:
     if not arguments or arguments[0].startswith('-'):
         return None
     return Path(arguments[0]).expanduser()
+
+
+#: DP-6970. A FoamMesh file: the project a double-click opens (the installer
+#: registers ``FoamMesh.exe "%1"`` for it), or a mesh hand-off.
+PROJECT_FILE_SUFFIX = '.foammesh'
+
+
+def startup_foammesh_file(arguments: Sequence[str]) -> Path | None:
+    """The ``.foammesh`` file a start was given as its case, made absolute.
+
+    A double-click on a ``.foammesh`` starts ``FoamMesh.exe "<file>"``; the
+    file is the positional :func:`startup_case_path` reads. Absolute against
+    this process's directory, because it may be handed to a FoamMesh window
+    that is already running (DP-6970). None for any other start.
+    """
+    path = startup_case_path(arguments)
+    if path is None or path.suffix.lower() != PROJECT_FILE_SUFFIX:
+        return None
+    return path.absolute()

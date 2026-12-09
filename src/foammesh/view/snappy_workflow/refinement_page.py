@@ -106,6 +106,7 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
             page.setObjectName(f'refinementHosted_{task_id.split(".")[-1]}')
             page.dirtyChanged.connect(self._on_hosted_dirty)
             self._hosted[task_id] = page
+            self._followLock(page)
         layout.addWidget(castellation)
         layout.addWidget(snap)
         self._refinementControlsFold = self._fold_guided(castellation)
@@ -131,6 +132,13 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
     # -- the page body ----------------------------------------------------- #
 
     def build_sections(self, layout) -> None:
+        # Plan 54 W5 (rule 2). The press runs snappyHexMesh with the target,
+        # mesher and cores set in Mesh settings; they are shown read-only
+        # here with the way to where they are set.
+        from foammesh.view.widgets.home_link import mesh_settings_link
+        self._meshSettingsLink = mesh_settings_link(
+            self, 'refinementMeshSettings')
+        layout.addWidget(self._meshSettingsLink)
         super().build_sections(layout)
         area = QWidget(self._body)
         area.setObjectName('refinementHostedSections')
@@ -138,6 +146,12 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
         inner.setContentsMargins(0, 0, 0, 0)
         self._hostedArea = area
         layout.addWidget(area)
+
+    def refresh(self) -> None:
+        super().refresh()
+        link = getattr(self, '_meshSettingsLink', None)
+        if link is not None:
+            link.refreshValue()
 
     def _fold_guided(self, castellation):
         """The Castellation page's own settings behind one closed fold.
@@ -179,6 +193,44 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
     def hostedPages(self) -> dict:
         """``task_id -> page`` for the pages this one carries."""
         return dict(self._hosted)
+
+    # -- one lock chip for the row (DP-6734) -------------------------------- #
+
+    def _followLock(self, page) -> None:
+        """Refresh the row's chip whenever a carried page's lock changes.
+
+        DP-6734. A carried page's own chip is in a hidden holder (`_embed`),
+        and the host showed its chip for its own task only: with Castellation
+        or Snap locked and Surface features open, the page was read-only
+        below the first card and nothing on it offered the unlock.
+        """
+        own = page.setResultLocked
+
+        def set_locked(locked, own=own):
+            own(locked)
+            self._refreshRowLock()
+        page.setResultLocked = set_locked
+
+    def setResultLocked(self, locked: bool) -> None:
+        super().setResultLocked(locked)
+        self._refreshRowLock()
+
+    def lockedRowTask(self) -> str | None:
+        """The first locked task of the row, in run order, or ``None``."""
+        if self.isResultLocked():
+            return self.task_id
+        for task_id, page in getattr(self, '_hosted', {}).items():
+            if page.isResultLocked():
+                return task_id
+        return None
+
+    def _unlockTaskId(self) -> str:
+        return self.lockedRowTask() or self.task_id
+
+    def _refreshRowLock(self) -> None:
+        chip = getattr(self, '_resultLock', None)
+        if chip is not None and not self.isResultLocked():
+            chip.setVisible(self.lockedRowTask() is not None)
 
     def _hosted_pages(self):
         return tuple(getattr(self, '_hosted', {}).values())

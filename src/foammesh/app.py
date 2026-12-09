@@ -165,9 +165,16 @@ class App(QObject):
     def qApplication(self, application):
         self._qApplication = application
         from foammesh.view.theming import ThemeManager
+        from foammesh.view.theming.host_theme_watch import host_theme, host_theme_file
+        # DP-6971. Started from Erevnaa_AI, its theme is shown for this run
+        # (never saved) and its theme file followed; otherwise nothing changes.
+        host = host_theme()
         self._themeManager = ThemeManager(
-            application, configured_mode=self._settings.getTheme(), persist=self._settings.setTheme)
+            application, configured_mode=self._settings.getTheme(), persist=self._settings.setTheme,
+            host=host)
         self._themeManager.apply()
+        if host is not None:
+            self._themeManager.follow_host_file(host_theme_file())
 
     @property
     def themeManager(self):
@@ -363,19 +370,24 @@ class App(QObject):
             self.closeProject()
             raise
 
-    def createInPlaceCase(self, path):
-        """Create a new native OpenFOAM case with FoamMesh state in its sidecar."""
+    def createInPlaceCase(self, path, route=None):
+        """Create a new native OpenFOAM case with FoamMesh state in its sidecar.
+
+        Plan 54 R1. *route* (``core.case.route.Route``) is the mesher and the
+        target the case is written with; the window's doors always give one.
+        """
         assert self._project is None
 
         self._events.publish(Event.PROJECT_OPENING, case_id=str(Path(path).resolve()), path=str(Path(path).resolve()))
         try:
-            return self._adoptInPlaceCase(*self._buildInPlaceCase(path))
+            return self._adoptInPlaceCase(
+                *self._buildInPlaceCase(path, route))
         except Exception as error:
             self._events.publish(Event.PROJECT_ERROR, case_id=str(Path(path).resolve()), error=str(error))
             self.closeProject()
             raise
 
-    async def createInPlaceCaseAsync(self, path):
+    async def createInPlaceCaseAsync(self, path, route=None):
         """:meth:`createInPlaceCase` with its disk work off the GUI thread.
 
         DP-2714. MEASURED (2026-10-20, dev build, loaded D: drive): creating a
@@ -392,14 +404,15 @@ class App(QObject):
         resolved = Path(path).resolve()
         self._events.publish(Event.PROJECT_OPENING, case_id=str(resolved), path=str(resolved))
         try:
-            built = await asyncio.to_thread(self._buildInPlaceCase, path)
+            built = await asyncio.to_thread(
+                self._buildInPlaceCase, path, route)
             return self._adoptInPlaceCase(*built)
         except Exception as error:
             self._events.publish(Event.PROJECT_ERROR, case_id=str(resolved), error=str(error))
             self.closeProject()
             raise
 
-    def _buildInPlaceCase(self, path):
+    def _buildInPlaceCase(self, path, route=None):
         """The disk half of creating a case: no events, no widgets (DP-2714).
 
         Safe on a worker thread. The project is handed back to the GUI
@@ -407,7 +420,9 @@ class App(QObject):
         """
         from PySide6.QtCore import QCoreApplication, QThread
 
-        project = self._projectManager.createInPlaceCase(path)
+        project = (self._projectManager.createInPlaceCase(path, route=route)
+                   if route is not None
+                   else self._projectManager.createInPlaceCase(path))
         try:
             instance = QCoreApplication.instance()
             move = getattr(project, 'moveToThread', None)
@@ -438,7 +453,7 @@ class App(QObject):
         self._events.publish(Event.PROJECT_OPENED, case_id=str(self._project.path), path=str(self._project.path))
         return self._project
 
-    def createScratchCase(self, name='untitled'):
+    def createScratchCase(self, name='untitled', route=None):
         """A real case in a temporary directory, for work that has no home yet.
 
         The single backend for every door that opens without one: File > New
@@ -453,7 +468,7 @@ class App(QObject):
         """
         from foammesh.core.case import create_scratch_dir
 
-        return self.createInPlaceCase(create_scratch_dir(name))
+        return self.createInPlaceCase(create_scratch_dir(name), route=route)
 
     def isScratchCase(self) -> bool:
         """Whether the open case still lives in the temporary directory."""

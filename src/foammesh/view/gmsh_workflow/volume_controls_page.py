@@ -513,7 +513,7 @@ class GmshVolumeControlsPage(SessionTiers, GmshTaskPage):
             # obstacle, and the fluid is the space around them. Plan 37
             # UF13: it names the far field's shape, not always the box.
             heading = self.tr(
-                'Solids (the far-field {0} cuts them out: they are the '
+                'Solids (the outer domain {0} cuts them out: they are the '
                 'obstacle, and the fluid is the space around them):'
             ).format(shape)
         self._solidsLabel.setText(

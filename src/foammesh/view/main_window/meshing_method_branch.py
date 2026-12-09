@@ -20,7 +20,8 @@ from .navigation_view import BASE_LABEL_ROLE, TOKEN_ROLE, WorkflowRowState
 from widgets.async_dialog import popupMenu
 
 
-#: Token for the Mesh setup node itself. The string is unchanged from when the
+#: Token for the mesher's band (once the Mesh setup node). Plan 54 R5: the
+#: band is no longer a step; routing to it opens the first open engine row. The string is unchanged from when the
 #: row was called Meshing Method: it is persisted in every saved case through
 #: `routeMemo`, so renaming it would strand them.
 METHOD_TOKEN = 'meshing_method'
@@ -44,10 +45,12 @@ LEGACY_TOKEN_ALIASES = {
     # step that now holds the table.
     TASK_TOKEN_PREFIX + 'gmsh.curve_controls':
         TASK_TOKEN_PREFIX + 'gmsh.global_sizing',
-    # Plan 42 SG11 (D4). The import and healing values are asked on the Gmsh
-    # `Edit geometry` row, after the engine is chosen, not on Preparation.
-    TASK_TOKEN_PREFIX + 'gmsh.describe_geometry':
-        TASK_TOKEN_PREFIX + 'gmsh.geometry',
+    # Plan 54 W2 (Q8). Gmsh's `Edit geometry` row is merged away: the import
+    # and healing values are asked on Preparation, and picking, groups, build
+    # and import are sections of `1. Geometry`. Neither task has a row, so a
+    # case saved on either reopens on the numbered step that hosts it.
+    TASK_TOKEN_PREFIX + 'gmsh.describe_geometry': None,
+    TASK_TOKEN_PREFIX + 'gmsh.geometry': None,
     # Plan 41 GN18 (section 4.1, row 2). Global sizing, the size fields and
     # the curve controls are one row, `Sizing`; a case saved while the size
     # fields row was open reopens on the row that now holds them.
@@ -62,10 +65,18 @@ LEGACY_TOKEN_ALIASES = {
         TASK_TOKEN_PREFIX + 'snappy.surface_features',
 }
 
+#: Plan 54 W2. The numbered step that hosts a retired row's questions, for a
+#: caller that addresses the row by its old token (`window.navigate`).
+HOSTED_STEPS = {
+    TASK_TOKEN_PREFIX + 'gmsh.describe_geometry': Step.GEOMETRY_REPAIR,
+    TASK_TOKEN_PREFIX + 'gmsh.geometry': Step.GEOMETRY,
+}
+
 #: Tasks whose settings are hosted on another row's page, so they get no outline
 #: row of their own. The task still exists, still has prerequisites and still
 #: has to be settled -- it is settled from the page that hosts it.
-HOSTED_TASKS = frozenset({'gmsh.describe_geometry'})
+#: Plan 54 W2: `gmsh.geometry` (the old `Edit geometry` row) is hosted too.
+HOSTED_TASKS = frozenset({'gmsh.describe_geometry', 'gmsh.geometry'})
 
 #: Plan 32 §4.2/§4.3. One outline row, in order, settles these tasks.
 #:
@@ -100,12 +111,12 @@ ROW_TASKS: dict[str, dict[str, tuple[str, ...]]] = {
                       'common.resolution', 'common.summary'),
         'common.export': ('common.export',),
     },
-    # Plan 41 GN18 (section 4.1). The eight rows of the Gmsh route, in the
-    # order they are walked: Geometry, Sizing, Structure, Layers, Periodic,
-    # Generate, Quality, Export. Sizing is one row for the three tasks that
-    # answer how fine the mesh is and where.
+    # Plan 41 GN18 (section 4.1), Plan 54 W2. The seven rows of the Gmsh
+    # route, in the order they are walked: Sizing, Structure, Layers,
+    # Periodic, Generate, Quality, Export. Sizing is one row for the three
+    # tasks that answer how fine the mesh is and where. Periodic is a
+    # conditional row (`CONDITIONAL_ROWS`, Plan 54 W3).
     'gmsh': {
-        'gmsh.geometry': ('gmsh.geometry',),
         'gmsh.global_sizing': ('gmsh.global_sizing',
                                'common.reference_readiness',
                                'gmsh.size_fields', 'gmsh.curve_controls'),
@@ -120,11 +131,65 @@ ROW_TASKS: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
-#: What the first engine row is numbered. The three rows above it are the
-#: shared ones -- `1. Geometry`, `2. Mesh setup`, `3. Preparation` -- so the
-#: engine rows continue the count the outline already started rather than
-#: sitting under it unnumbered.
-ROW_NUMBER_BASE = 4
+#: Plan 54 W3 (Q9). Rows shown only when the model needs them: the row's
+#: task -> the row whose press settles it while it is hidden. A hidden row's
+#: tasks go behind its host's press, exactly as a substep's do, so an
+#: optional step nobody is shown is still settled (recorded as a skip).
+CONDITIONAL_ROWS: dict[str, dict[str, str]] = {
+    'gmsh': {'gmsh.periodic': 'gmsh.boundary_layers'},
+}
+
+#: The conditional rows hidden just now, as ``(engine_id, task_id)``. One
+#: window shows one case, and `MeshingMethodBranch._syncChildren` writes this
+#: from that case each time it paints the outline; `row_tasks`, `owning_row`
+#: and `substep_tasks` read it, so the footer, the status sentences and the
+#: outline agree about which rows exist.
+_hidden_rows: set[tuple[str, str]] = set()
+
+
+def set_row_hidden(engine_id: str, task_id: str, hidden: bool) -> bool:
+    """Hide or show a conditional row; True when that changed anything."""
+    if task_id not in (CONDITIONAL_ROWS.get(engine_id) or {}):
+        return False
+    key = (engine_id, task_id)
+    if hidden == (key in _hidden_rows):
+        return False
+    if hidden:
+        _hidden_rows.add(key)
+    else:
+        _hidden_rows.discard(key)
+    return True
+
+
+def row_hidden(engine_id: str, task_id: str) -> bool:
+    return (engine_id, task_id) in _hidden_rows
+
+
+def effective_rows(engine_id: str) -> dict[str, tuple[str, ...]]:
+    """`ROW_TASKS` of the engine with every hidden conditional row folded
+    into the row that hosts it."""
+    rows = ROW_TASKS.get(engine_id) or {}
+    hidden = [task for task in (CONDITIONAL_ROWS.get(engine_id) or {})
+              if (engine_id, task) in _hidden_rows and task in rows]
+    if not hidden:
+        return rows
+    folded = {row: entry for row, entry in rows.items() if row not in hidden}
+    for task in hidden:
+        host = CONDITIONAL_ROWS[engine_id][task]
+        if host in folded:
+            folded[host] = folded[host] + rows[task]
+        else:
+            folded[task] = rows[task]
+    return folded
+
+
+#: What the first engine row is numbered. The two rows above it are the
+#: shared ones -- `1. Geometry`, `2. Preparation` -- so the engine rows
+#: continue the count the outline already started rather than sitting under
+#: it unnumbered. Plan 54 W1/R5: `3. Mesh setup` is no longer a step (its
+#: questions are in Mesh settings… and on the Sizing step), so the engine's
+#: first row is 3.
+ROW_NUMBER_BASE = 3
 
 #: Plan 32 §4.2/§4.3's other column: what the forward button says on each row,
 #: and what it says about itself when the pointer rests on it.
@@ -162,10 +227,6 @@ PROCEED_LABELS: dict[str, dict[str, tuple[str, str]]] = {
             'Writes the mesh to the destination this step names'),
     },
     'gmsh': {
-        'gmsh.geometry': (
-            'Proceed',
-            'Keeps the geometry you built here, or records a skip when you '
-            'built nothing, then opens the next step'),
         'gmsh.global_sizing': (
             'Proceed',
             'Saves the global sizing, the size fields and the edge controls, '
@@ -225,7 +286,7 @@ def row_tasks(engine_id: str, task_id: str) -> tuple[str, ...]:
     it answers with the task alone, which is what the outline did for every
     task before the map existed.
     """
-    rows = ROW_TASKS.get(engine_id) or {}
+    rows = effective_rows(engine_id)
     entry = rows.get(task_id)
     if entry is not None:
         return entry
@@ -257,16 +318,17 @@ def row_locked(branch, engine_id: str, row: str) -> bool:
 
 def owning_row(engine_id: str, task_id: str) -> str | None:
     """The row whose press settles ``task_id``, or ``None`` if no row does."""
-    for row, entry in (ROW_TASKS.get(engine_id) or {}).items():
+    for row, entry in effective_rows(engine_id).items():
         if task_id in entry:
             return row
     return None
 
 
 #: Plan 40 UXB4 (#12, #13). What a sentence calls a task that is hosted on
-#: another row and has none of its own: the row that hosts it. Plan 42 SG11:
-#: the Gmsh import and healing values live on `Edit geometry`.
-HOSTED_ROW_TITLE = 'Edit geometry'
+#: another row and has none of its own: the row that hosts it. Plan 54 W2:
+#: the Gmsh import and healing values live on Preparation, whose press
+#: settles both hosted tasks.
+HOSTED_ROW_TITLE = 'Preparation'
 
 
 def visible_title(engine_id: str, task_id: str, titles: dict) -> str:
@@ -293,9 +355,26 @@ def visible_titles(engine_id: str, task_ids, titles: dict) -> list[str]:
     return names
 
 
+def _refreshHistoryMenu(*_args) -> None:
+    """DP-6678. Ask the window to read the Edit menu's Undo and Redo again.
+
+    Looked up through ``app.window``: this module is mounted in windows a
+    test assembles without one, and there is then nothing to refresh.
+    """
+    from foammesh.app import app
+    refresh = getattr(getattr(app, 'window', None), '_scheduleMenuRefresh',
+                      None)
+    if not callable(refresh):
+        return
+    try:
+        refresh()
+    except RuntimeError:                 # the window is being torn down
+        pass
+
+
 def substep_tasks(engine_id: str) -> frozenset[str]:
     """Every task that is settled by another row's press, so has no row."""
-    rows = ROW_TASKS.get(engine_id) or {}
+    rows = effective_rows(engine_id)
     return frozenset(task_id
                      for entry in rows.values()
                      for task_id in entry[1:])
@@ -357,6 +436,8 @@ class MeshingMethodBranch(QObject):
     """Owns the Meshing Method node, its engine pages, and their routing."""
 
     pageRequested = Signal(object)
+    #: Plan 54 W1. The case's mesher changed (the branch read a new engine).
+    engineChanged = Signal(str)
     #: Plan 37 UF5 DP-1084. The engine branch's set of result-locked tasks
     #: changed (an unlock, an undo, or a run that published a stage).
     resultLocksChanged = Signal()
@@ -408,13 +489,15 @@ class MeshingMethodBranch(QObject):
         # defaults. Both are bands of this node's page now (see
         # LEGACY_TOKEN_ALIASES), and neither is a step.
         # Plan 42 SG8 (D1). The engine is chosen after Preparation, so the
-        # node is anchored on Preparation and the outline reads `1. Geometry`,
-        # `2. Preparation`, `3. Mesh setup`, then the engine rows from 4.
+        # node is anchored on Preparation; since Plan 54 R5 the outline reads
+        # `1. Geometry`, `2. Preparation`, then the engine rows from 3.
         # Import, surface names and Preparation are the same for both
         # engines because nothing has been chosen when they are walked. The
         # token is unchanged, so a saved `routeMemo` still finds the node.
+        # Plan 54 W1/R5. The node is the mesher's band, unnumbered and not a
+        # step: the ribbon and the palette list its rows, never the node.
         self._node = navigation.installBranchNode(
-            self.tr('3. Mesh setup'), METHOD_TOKEN, Step.GEOMETRY_REPAIR)
+            self.tr('Mesher'), METHOD_TOKEN, Step.GEOMETRY_REPAIR)
         navigation.branchRequested.connect(self._onBranchRequested)
         # Plan 37 UF5 DP-1043. A locked step is unlocked from its own row:
         # right-click, "Unlock and discard later results...". The outline is
@@ -433,7 +516,9 @@ class MeshingMethodBranch(QObject):
 
     @property
     def methodPage(self):
-        return self._methodPage
+        """Plan 54 R5. There is no Mesh setup page any more; always None.
+        Kept so callers reading it through ``getattr`` keep working."""
+        return None
 
     @property
     def branch(self):
@@ -445,6 +530,61 @@ class MeshingMethodBranch(QObject):
     @property
     def currentToken(self) -> str:
         return self._currentToken
+
+    def forgetRoute(self) -> None:
+        """DP-6740. A closed case's row is not the next case's row.
+
+        The token is this window's memory of the last branch row it routed
+        to, and it outlived the case: a snappy leg ended on its Export row,
+        and the Gmsh case opened next in the same window began with that
+        token. A case that opens starts from the mesher's band (its first
+        open row) until it routes.
+        """
+        self._currentToken = METHOD_TOKEN
+
+    def reconcileWithShownPage(self, adopt: bool = False) -> str:
+        """DP-6740. The row of the page the branch shows, as a token.
+
+        Asked only while the branch is the page on screen (the footer and its
+        press). The remembered token and the branch's own page can part: a
+        Gmsh leg run after a snappy leg in the same window stood on the
+        Export page, under the Export row, with the token still naming the
+        finished and locked Quality row, so the footer read "Next" and its
+        press settled Quality again instead of exporting. The page on screen
+        is the row the press belongs to: when the token names a different
+        row, the page's token is returned, and with ``adopt`` (the press)
+        the remembered token is brought to it. A token that names the same
+        row (a substep, a hosted task) is kept as it is. The footer only
+        reads, so a refresh that has not yet put the branch back on its row
+        does not lose the row it is to be put back on.
+        """
+        token = self._currentToken
+        branch = self._branch
+        current = getattr(branch, 'currentTask', None)
+        if not callable(current):
+            return token
+        try:
+            shown = str(current() or '')
+        except Exception:                                    # noqa: BLE001
+            return token
+        if not shown:
+            return token
+        engine_id = str(getattr(branch, 'engine_id', '') or '')
+        if str(token).startswith(TASK_TOKEN_PREFIX):
+            named = self.resolveToken(token) or ''
+            task_id = str(named)[len(TASK_TOKEN_PREFIX):]
+            host = getattr(branch, 'hostTask', None)
+            try:
+                hosted = host(task_id) if callable(host) else task_id
+            except Exception:                                # noqa: BLE001
+                hosted = task_id
+            if task_id and (hosted == shown or (
+                    owning_row(engine_id, task_id) or task_id) == (
+                    owning_row(engine_id, shown) or shown)):
+                return token
+        if adopt:
+            self._currentToken = TASK_TOKEN_PREFIX + shown
+        return TASK_TOKEN_PREFIX + shown
 
     def proceedLabel(self, token: str) -> tuple[str, str]:
         """What the forward button says on ``token``'s row, and why.
@@ -503,11 +643,10 @@ class MeshingMethodBranch(QObject):
             client.case_id
         except Exception:
             return False
-        if self._methodPage is None:
-            from foammesh.view.meshing_method.method_page import MeshingMethodPage
+        if self._branch is None:
+            # Plan 54 R5. No Mesh setup page is built: target, mesher, size
+            # and resources are in Mesh settings… (the step bar's header).
             from .engine_branch import EngineBranchView
-            self._methodPage = MeshingMethodPage(client, self._ui.content)
-            self._ui.content.addWidget(self._methodPage)
             self._branch = EngineBranchView(client, self._ui.content)
             self._branch.pipeline_runners = dict(self.pipeline_runners)
             self._branch.stage_dictionaries = dict(self.stage_dictionaries)
@@ -517,21 +656,23 @@ class MeshingMethodBranch(QObject):
             # otherwise have armed only half of the door.
             self._branch.lockBypass = self.lockBypass
             self._ui.content.addWidget(self._branch)
-            self._methodPage.engineChanged.connect(self._onEngineChanged)
+            self._branch.engineChanged.connect(self._onBranchEngineChanged)
             # Task acceptance/revert must re-sync the tree labels and lock
             # state; without this the navigation goes stale until an engine
             # switch or full reload.
             self._branch.taskChanged.connect(lambda _tid: self._syncChildren())
+            # DP-6678. A recorded transition is a step of the undo history
+            # ("Accept Periodic", after the page's own edit); the Edit
+            # menu's Undo names the newest step, so it is read again.
+            self._branch.taskChanged.connect(_refreshHistoryMenu)
             # DP-6664. The row of the stage a run is in opens while it runs.
             running = getattr(self._branch, 'runningRowChanged', None)
             if running is not None:
                 running.connect(lambda _tid: self._syncChildren())
             self._branch.resultLocksChanged.connect(self.resultLocksChanged)
         else:
-            # force=False: a runtime probe is a fact about the machine and
-            # is already cached; re-opening this node must not re-boot WSL.
-            self._methodPage.refresh(force=False)
             self._branch.refresh()
+        self._labelBand()
         self._syncChildren()
         return True
 
@@ -565,6 +706,33 @@ class MeshingMethodBranch(QObject):
         except Exception:                                    # noqa: BLE001
             pass
 
+    def _labelBand(self) -> None:
+        """Plan 54 R5. The band carries the mesher's name, unnumbered."""
+        node = getattr(self, '_node', None)
+        if node is None:
+            return
+        engine = str(getattr(self._branch, 'engine_id', '') or '')
+        if engine and engine != 'unselected':
+            from foammesh.core.case import route as case_route
+            label = case_route.display_name(engine)
+        else:
+            label = self.tr('Mesher')
+        try:
+            node.setText(label)
+            node.setData(label, BASE_LABEL_ROLE)
+            node.setAccessibleText(label)
+        except RuntimeError:
+            pass
+
+    def _onBranchEngineChanged(self, engine_id: str) -> None:
+        """Plan 54 W1. The branch read a new mesher (Change mesher…, the
+        prompt on an old case, an undo): clear the old engine's overlays,
+        relabel the band, renumber the rows and say so."""
+        MeshingMethodBranch._clearEngineOverlays(self)
+        self._labelBand()
+        self._syncChildren()
+        self.engineChanged.emit(str(engine_id or ''))
+
     def _onEngineChanged(self, _engine_id: str) -> None:
         # Switching engines replaces the visible branch; the previous engine's
         # state is retained by the facade, not by these widgets.
@@ -579,6 +747,7 @@ class MeshingMethodBranch(QObject):
         # arrived after this module -- folds no rows away and numbers what it
         # has, rather than emptying the outline or raising inside a repaint.
         engine_id = str(getattr(self._branch, 'engine_id', '') or '')
+        self._syncConditionalRows(engine_id)
         substeps = substep_tasks(engine_id)
         entries = []
         graph = self._branch.graph
@@ -687,6 +856,40 @@ class MeshingMethodBranch(QObject):
                 row_state.value, strip))
         self._navigation.setBranchChildren(METHOD_TOKEN, entries)
         self._restoreBranchHighlight()
+
+    def _syncConditionalRows(self, engine_id: str) -> None:
+        """Plan 54 W3 (Q9). Hide a conditional row the model does not need.
+
+        Periodic is a row only while the case holds a periodic pair (one made
+        on Geometry, or a Gmsh-only pair of the Periodic step itself). The
+        row the reader is standing on is never taken away under them, and a
+        case that cannot be read keeps every row.
+        """
+        conditional = CONDITIONAL_ROWS.get(engine_id) or {}
+        if not conditional:
+            return
+        from foammesh.view.gmsh_workflow.periodic_page import (
+            periodic_step_needed)
+        try:
+            client = getattr(self._branch, '_client', None)
+            needed = periodic_step_needed(client.configuration())
+        except Exception:                                    # noqa: BLE001
+            needed = True
+        current = ''
+        try:
+            current = str(self._branch.currentTask() or '')
+        except Exception:                                    # noqa: BLE001
+            pass
+        on_screen = self._currentToken == TASK_TOKEN_PREFIX + current
+        for task_id in conditional:
+            # Only `gmsh.periodic` is conditional today; the rule is its.
+            hidden = not needed and not (on_screen and current == task_id)
+            set_row_hidden(engine_id, task_id, hidden)
+
+    def refreshConditionalRows(self) -> None:
+        """Read the conditional rows again (a pair was added or removed)."""
+        if self._branch is not None:
+            self._syncChildren()
 
     def _restoreBranchHighlight(self) -> None:
         """Put the outline's highlight back on the page that is on screen.
@@ -1047,6 +1250,14 @@ class MeshingMethodBranch(QObject):
         token = self.resolveToken(token)
         if token is None:
             return False
+        if token == METHOD_TOKEN:
+            # Plan 54 R5. Mesh setup is no longer a step; the band's token
+            # (a saved routeMemo, an old harness) opens the first open row.
+            if not self.isLoaded() and not self.load():
+                return False
+            token = self.firstAvailableTaskToken()
+            if not token:
+                return False
         if self.isLocked(token) and not self.lockBypass:
             self._reportLocked(token)
             return False
@@ -1210,8 +1421,10 @@ class MeshingMethodBranch(QObject):
         if token is None:
             return None
         if token == METHOD_TOKEN:
-            self._navigation.setBranchCurrent(token)
-            return self._methodPage
+            # Plan 54 R5. The band is not a page: it opens its first open row.
+            token = self.firstAvailableTaskToken()
+            if not token:
+                return None
         if token.startswith(TASK_TOKEN_PREFIX):
             task_id = token[len(TASK_TOKEN_PREFIX):]
             if self._branch.select(task_id):
