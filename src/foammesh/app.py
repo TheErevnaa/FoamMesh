@@ -605,7 +605,9 @@ class App(QObject):
         """
         assert self._project is not None
         if self._caseSession is not None:
-            self._facade.detach(self._caseSession.case_id, save=False)
+            # DP-6981: a re-attach keeps the case's project file open.
+            self._facade.detach(self._caseSession.case_id, save=False,
+                                close_file=False)
         # DP-2714: a journal set up off the GUI thread is handed over.
         prepared = {} if journal is None else {'journal': journal}
         self._caseSession = CaseSession.from_state(
@@ -659,12 +661,17 @@ class App(QObject):
                     logger.exception('run-record sweep failed for %s', case_path)
             threading.Thread(target=run, name='foammesh-run-sweep', daemon=True).start()
 
-    def closeProject(self):
+    def closeProject(self, *, closeFile: bool = True):
+        """Close the open case. Its project file (Plan 54 AA4) is closed
+        last, after the autosave journal, so its working folder can go; the
+        window passes ``closeFile=False`` and closes the file itself once
+        its case log is shut too (DP-6981)."""
         closing = self._project.path if self._project else None
         if closing is not None:
             self._events.publish(Event.PROJECT_CLOSING, case_id=str(closing), path=str(closing))
         if self._caseSession is not None:
-            self._facade.detach(self._caseSession.case_id, save=False)
+            self._facade.detach(self._caseSession.case_id, save=False,
+                                close_file=False)
             self._caseSession = None
         if self._project:
             self._project.close()
@@ -675,6 +682,9 @@ class App(QObject):
             WorkflowMode.NONE, MeshOrigin.NONE, ArtifactState.ABSENT, 'no case is open')
         if closing is not None:
             self._events.publish(Event.PROJECT_CLOSED, case_id=str(closing), path=str(closing))
+        if closing is not None and closeFile:
+            from foammesh.core.case import project_files
+            project_files.close_file(closing, save=False, remove=True)
 
     def _refreshWorkflowResolution(self):
         if self._project is None or self._fileSystem is None:

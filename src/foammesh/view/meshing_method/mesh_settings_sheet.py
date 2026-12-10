@@ -1,7 +1,7 @@
 """Plan 54 W1: the Mesh settings sheet (Q12 a, Q13 a; R0 decisions 3-6).
 
 One sheet, shown when a project is made and reopened any time from the
-header at the right-hand end of the step bar:
+header in the title bar row:
 
 * the route as a fact (``meshSettingsRouteFact``) with **Change mesher…**
   (``meshSettingsChangeMesher``), which asks for the target and the mesher
@@ -9,9 +9,9 @@ header at the right-hand end of the step bar:
   window's ``changeMesher`` (section 5);
 * Mesh size and Physics preset (``MeshSizePage``: the same fields the sizing
   step shows, ``mesh.size_preset`` and ``mesh.physics_preset``);
-* Mode and cores (``meshSettingsSheetMode``, ``meshSettingsSheetCores``):
-  this machine's, the same values as the header's control; they apply to
-  the next run and unlock nothing;
+* no Mode and cores rows: those are the header's cores control only
+  (user, 2026-12-10, "this is duplication"); the sheet reads the same
+  machine values to decide whether Advanced is offered;
 * Advanced (``meshSettingsAdvanced``), for snappyHexMesh in Parallel mode:
   the decomposition and keep-whole settings and the weight field, and
   *Change core count of the mesh…* when a decomposed mesh exists
@@ -27,7 +27,7 @@ values through the app settings store.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
     QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget)
@@ -276,12 +276,15 @@ class RouteDialog(QDialog):
             self._rows.startProbes()
 
 
+#: The Mesh settings sheet's width; it widens only for what it holds.
+WIDTH = 520
+
+
 class MeshSettingsSheet(QDialog):
     """Mesh settings…, from the header."""
 
     #: Change mesher… was answered: ``(engine_id, target_solver)``.
     changeMesherRequested = Signal(str, str)
-    resourcesChanged = Signal(dict)
     statusMessage = Signal(str)
 
     def __init__(self, client, parent=None, *, settings=None, probe=None):
@@ -296,6 +299,7 @@ class MeshSettingsSheet(QDialog):
         self.setModal(False)
         outer = QVBoxLayout(self)
         scroll = QScrollArea(self)
+        self._scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         body = QWidget(scroll)
@@ -327,19 +331,9 @@ class MeshSettingsSheet(QDialog):
         self._size.setEmbedded(True)
         layout.addWidget(self._size)
 
-        # -- mode and cores ------------------------------------------------- #
-        resources = QWidget(body)
-        resources.setObjectName('meshSettingsResources')
-        form = QFormLayout(resources)
-        form.setContentsMargins(0, 0, 0, 0)
-        heading = QLabel(self.tr('Resources'), resources)
-        # Heading type comes from the theme's one heading rule (DP-187, DP-219).
-        heading.setObjectName('meshSettingsResourcesTitle')
-        form.addRow(heading)
-        self._resources = ResourcesRows(form, resources, settings=settings)
-        self._resources.changed.connect(self._resourcesEdited)
-        self._resources.statusMessage.connect(self.statusMessage)
-        layout.addWidget(resources)
+        # Mode and cores are the header's cores control only (user,
+        # 2026-12-10): this sheet reads the machine values, never shows them.
+        self._engine = 'snappy'
 
         # -- Advanced: snappyHexMesh + Parallel ----------------------------- #
         from foammesh.view.widgets.folder_header import FolderHeader
@@ -353,6 +347,8 @@ class MeshSettingsSheet(QDialog):
         self._advanced.setObjectName('meshSettingsAdvancedPage')
         self._advancedHeader.setContents(self._advanced)
         layout.addWidget(self._advancedHeader)
+        self._advancedHeader.toggled.connect(
+            lambda _open: QTimer.singleShot(0, self.fitToContents))
         layout.addWidget(self._advanced)
 
         self._showOnOpen = QCheckBox(
@@ -363,15 +359,15 @@ class MeshSettingsSheet(QDialog):
                                     else False)
         self._showOnOpen.toggled.connect(self._showOnOpenToggled)
         layout.addWidget(self._showOnOpen)
-        layout.addStretch(1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close,
                                    self)
         buttons.setObjectName('meshSettingsButtons')
         buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
-        self.resize(520, 560)
+        self._body = body
         self.refresh()
+        self.fitToContents()
 
     # -- reading the case --------------------------------------------------- #
 
@@ -391,7 +387,7 @@ class MeshSettingsSheet(QDialog):
             self._size.reload(discard_pending=False)
         except Exception:                                    # noqa: BLE001
             pass
-        self._resources.setEngine(engine or 'snappy')
+        self._engine = engine or 'snappy'
         self._advanced.setEngine(engine)
         try:
             self._advanced.reload(discard_pending=False)
@@ -399,8 +395,34 @@ class MeshSettingsSheet(QDialog):
             pass
         self._syncAdvanced()
 
+    def resources(self) -> machine.Resources:
+        """This machine's mode and cores, as the header's control holds them."""
+        return machine.current(self._settings)
+
+    def fitToContents(self) -> None:
+        """As tall as what it shows (user, 2026-12-10: "make the dialog
+        short"), no taller than the screen; the scroll area takes over when
+        Advanced opens past that."""
+        outer = self.layout()
+        margins = outer.contentsMargins()
+        frame = 2 * self._scroll.frameWidth()
+        width = max(WIDTH, self._body.minimumSizeHint().width() + frame
+                    + margins.left() + margins.right())
+        inner = width - frame - margins.left() - margins.right()
+        body = self._body.layout()
+        tall = (body.heightForWidth(inner) if body.hasHeightForWidth()
+                else self._body.sizeHint().height())
+        buttons = self.findChild(QDialogButtonBox, 'meshSettingsButtons')
+        wanted = (max(tall, self._body.sizeHint().height()) + frame
+                  + outer.spacing() + buttons.sizeHint().height()
+                  + margins.top() + margins.bottom())
+        screen = self.screen()
+        if screen is not None:
+            wanted = min(wanted, int(screen.availableGeometry().height() * 0.9))
+        self.resize(width, wanted)
+
     def _syncAdvanced(self) -> None:
-        mode = self._resources.resources().mode
+        mode = self.resources().mode
         self._advanced.setMachineMode(mode)
         shown = self.advancedOffered()
         self._advancedHeader.setVisible(shown)
@@ -412,11 +434,7 @@ class MeshSettingsSheet(QDialog):
         # (Plan 42 SG1).
         from foammesh.view.engine_context import WHEN_SNAPPY, engine_holds
         return (engine_holds(self._route.get('engine_id'), *WHEN_SNAPPY)
-                and self._resources.resources().mode == 'parallel')
-
-    def _resourcesEdited(self, record: dict) -> None:
-        self._syncAdvanced()
-        self.resourcesChanged.emit(dict(record))
+                and self.resources().mode == 'parallel')
 
     def _showOnOpenToggled(self, shown: bool) -> None:
         setter = getattr(self._settings, 'setShowMeshSettingsOnOpen', None)
@@ -427,9 +445,6 @@ class MeshSettingsSheet(QDialog):
 
     def sizePage(self):
         return self._size
-
-    def resourcesRows(self) -> ResourcesRows:
-        return self._resources
 
     def advancedPage(self):
         return self._advanced
@@ -485,7 +500,7 @@ class MeshSettingsSheet(QDialog):
         return True
 
     def readout(self) -> dict:
-        held = self._resources.resources()
+        held = self.resources()
         return {'shown': self.isVisible(),
                 'route_fact': self.routeFact(),
                 **self._route,

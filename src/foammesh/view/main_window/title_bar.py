@@ -58,6 +58,8 @@ ICON_SIZE = 16
 ICON_CELL_WIDTH = 32
 #: Space between the end of the menus and the title text.
 TITLE_GAP = 12
+#: The gap between a trailing control row and the window buttons.
+TRAILING_GAP = 8
 
 
 class _ElidedTitle(QWidget):
@@ -456,6 +458,33 @@ class TitleBar(QWidget):
         refuses."""
         handle = self._window.windowHandle()
         return bool(handle is not None and handle.startSystemMove())
+
+    def setTrailing(self, widget: QWidget) -> None:
+        """Plan 54 W1 (user, 2026-12-10). A control row at the right-hand
+        end of the title bar row, just left of the window buttons: the Mesh
+        settings header (route text and cores). It is a child of the bar,
+        so :meth:`region_at` reads it as 'client' and a press on it never
+        moves the window. Its shown or hidden state is kept."""
+        hidden = widget.isHidden()
+        layout = self.layout()
+        if layout.indexOf(widget) >= 0:
+            return
+        widget.setParent(self)
+        index = layout.count() - len(BUTTONS)
+        layout.insertWidget(index, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.insertSpacing(index + 1, TRAILING_GAP)
+        widget.setHidden(hidden)
+
+    def trailing(self) -> list[QWidget]:
+        """The controls :meth:`setTrailing` placed, left to right."""
+        known = {self._icon, self._title, self.menubar, *self._buttons.values()}
+        layout = self.layout()
+        found = []
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if widget is not None and widget not in known:
+                found.append(widget)
+        return found
 
     def _fit_menubar(self) -> None:
         """The menu bar is exactly as wide as its titles, so Qt never puts

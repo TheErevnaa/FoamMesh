@@ -829,6 +829,7 @@ class MainWindow(QMainWindow):
         bar.set_app_name(meshAppProperties.fullName)
         self.setMenuWidget(bar)
         self._titleBar = bar
+        self._placeMeshSettingsHeader()
 
     def _dropTitleBar(self) -> None:
         """Back to the native caption and a menu row of its own."""
@@ -845,9 +846,16 @@ class MainWindow(QMainWindow):
         menubar.setSizePolicy(policy)
         menubar.setMinimumWidth(minimum)
         menubar.setMaximumWidth(maximum)
+        # The header leaves the row before setMenuBar deletes the row.
+        header = getattr(self, '_meshSettingsHeader', None)
+        if header is not None and header.parent() is bar:
+            hidden = header.isHidden()
+            header.setParent(self)
+            header.setHidden(hidden)
         # setMenuBar deletes the row it replaces.
         self.setMenuBar(menubar)
         menubar.show()
+        self._placeMeshSettingsHeader()
 
     def _installWindowChrome(self) -> None:
         """Tell the window system about the title bar row: before the first
@@ -1369,20 +1377,37 @@ class MainWindow(QMainWindow):
 
     def _installMeshSettingsHeader(self, ribbon) -> None:
         """The route text and the cores control at the right-hand end of
-        the step bar; the route text opens Mesh settings…."""
+        the title bar row, left of the window buttons (user, 2026-12-10: the
+        step bar keeps its whole width for the steps); the route text opens
+        Mesh settings…."""
         from foammesh.view.main_window.mesh_settings_header import (
             MeshSettingsHeader)
-        header = MeshSettingsHeader(ribbon, settings=app.settings)
+        header = MeshSettingsHeader(self, settings=app.settings)
         self._meshSettingsHeader = header
         self._meshSettingsSheet = None
-        setter = getattr(ribbon, 'setHeader', None)
-        if callable(setter):
-            setter(header)
+        header.setVisible(False)
+        self._placeMeshSettingsHeader()
         header.settingsRequested.connect(self.showMeshSettings)
         header.statusMessage.connect(
             lambda text: self.statusBar().showMessage(text, 8000))
         header.resourcesChanged.connect(self._meshResourcesChanged)
-        header.setVisible(False)
+
+    def _placeMeshSettingsHeader(self) -> None:
+        """Into the title bar row, or, under the native caption, the menu
+        row's right-hand corner. Called again when the row changes."""
+        header = getattr(self, '_meshSettingsHeader', None)
+        if header is None:
+            return
+        menubar = self.menuBar()
+        bar = self.titleBar()
+        if bar is not None:
+            if menubar.cornerWidget(Qt.Corner.TopRightCorner) is header:
+                menubar.setCornerWidget(None, Qt.Corner.TopRightCorner)
+            bar.setTrailing(header)
+            return
+        hidden = header.isHidden()
+        menubar.setCornerWidget(header, Qt.Corner.TopRightCorner)
+        header.setHidden(hidden)
 
     def meshSettingsHeader(self):
         return getattr(self, '_meshSettingsHeader', None)
@@ -1445,8 +1470,6 @@ class MainWindow(QMainWindow):
             sheet.changeMesherRequested.connect(self._sheetChangeMesher)
             sheet.statusMessage.connect(
                 lambda text: self.statusBar().showMessage(text, 8000))
-            sheet.resourcesChanged.connect(
-                lambda _values: self.refreshMeshSettingsHeader())
             self._meshSettingsSheet = sheet
         return sheet
 
@@ -8833,7 +8856,7 @@ class MainWindow(QMainWindow):
             # DP-6914. The case made in the working folder is closed and
             # the folder removed: nothing is left open on a file that is
             # not there.
-            app.closeProject()
+            app.closeProject(closeFile=False)
             self._projectClosed()
             self._clear()
             await asyncio.to_thread(project_files.discard_failed_create,
@@ -8960,7 +8983,7 @@ class MainWindow(QMainWindow):
         if app.project is None:
             return
         path = app.project.path
-        app.closeProject()  # Reload explicitly discards the conflicted in-memory state.
+        app.closeProject(closeFile=False)  # Reload explicitly discards the conflicted in-memory state.
         self._projectClosed()
         self._clear()
         try:
@@ -9891,7 +9914,7 @@ class MainWindow(QMainWindow):
         from foammesh.core.jobs import run_listing
         await asyncio.to_thread(run_listing.flush, 60)
         closing = Path(app.project.path)
-        app.closeProject()
+        app.closeProject(closeFile=False)
         self._projectClosed()
         self._clear()
         # Plan 54 Addendum A (AA2). The project file is packed and its

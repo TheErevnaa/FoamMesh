@@ -1061,8 +1061,12 @@ def read_work_info(home) -> WorkInfo | None:
 
 
 def _try_lock(home: Path) -> FileLock | None:
-    """The lock of *home*, held; None when another holder has it."""
-    lock = FileLock(str(home / WORK_LOCK_FILE))
+    """The lock of *home*, held; None when another holder has it.
+
+    DP-6981: not thread-local. The window opens a file on one worker thread
+    and closes it on another; a thread-local lock released there did
+    nothing, so ``work.lock`` stayed open and its folder could not go."""
+    lock = FileLock(str(home / WORK_LOCK_FILE), thread_local=False)
     try:
         lock.acquire(timeout=0)
     except Timeout:

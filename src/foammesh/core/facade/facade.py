@@ -1022,7 +1022,8 @@ class FoamMeshFacade:
         except (AttributeError, FileNotFoundError, OSError, ValueError):
             pass
 
-    def detach(self, case_id: str, *, save: bool = True) -> None:
+    def detach(self, case_id: str, *, save: bool = True,
+               close_file: bool = True) -> None:
         session = self._cases.pop(case_id, None)
         if session is not None:
             from foammesh.core.jobs import stage_snapshots
@@ -1031,9 +1032,13 @@ class FoamMeshFacade:
             # Plan 54 Addendum A (AA4). A case opened from a .foammesh file
             # has its changed parts packed into it and its working folder
             # removed (after save=False the file keeps what was saved).
-            from foammesh.core.case import project_files
-            project_files.close_file(session.case_path, save=save,
-                                     remove=True)
+            # DP-6981: the desktop closes the file itself (close_file=False),
+            # once its autosave journal and case log have let their files
+            # go; removed here, Windows kept both and the folder survived.
+            if close_file:
+                from foammesh.core.case import project_files
+                project_files.close_file(session.case_path, save=save,
+                                         remove=True)
 
     def case(self, case_id: str) -> CaseSession:
         try:
