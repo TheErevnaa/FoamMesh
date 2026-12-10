@@ -1191,6 +1191,12 @@ class StepManager(QObject):
     def unload(self):
         # DP-5711. The next load opens a case: it resumes where work stopped.
         self._resumeOnOpen = True
+        # DP-6982. A "Target and mesher" question asked of the closing case
+        # goes with it; left open it kept the window from quitting.
+        from foammesh.view.meshing_method.mesh_settings_sheet import (
+            dismiss_route_question)
+        if app.window is not None:
+            dismiss_route_question(app.window)
         self._externalMeshMode = False
         self._sceneVisible = False
         self._navigation.setExternalMeshMode(False)
@@ -2971,14 +2977,25 @@ class StepManager(QObject):
         from foammesh.view.meshing_method.mesh_settings_sheet import (
             ask_route_for_old_case)
         self._askingRoute = True
+        asked = app.project
+
+        def stillAsked() -> bool:
+            # DP-6982. The same case is open and still has no mesher.
+            return (app.project is asked
+                    and self._engineId() in ('', 'unselected'))
         try:
-            answer = await ask_route_for_old_case(app.window)
+            answer = await ask_route_for_old_case(app.window,
+                                                  still_asked=stillAsked)
         except Exception as error:                           # noqa: BLE001
             logger.exception('the mesher could not be set')
             self._ui.statusbar.showMessage(str(error), 8000)
             return False
         finally:
             self._askingRoute = False
+        if answer.get('superseded'):
+            # DP-6982. Chosen another way, or the case closed: nothing to say.
+            return app.project is asked and self._engineId() not in (
+                '', 'unselected')
         if not answer.get('changed'):
             self._ui.statusbar.showMessage(self.tr(
                 'This case has no mesher yet: its steps open once a target '

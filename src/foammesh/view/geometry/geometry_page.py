@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import logging
 
 import qasync
 import shiboken6
@@ -2715,9 +2716,22 @@ class GeometryPage(StepPage):
     def unload(self):
         """DP-6731. ``StepPage.unload`` forgets the lock; the controls the lock
         shut are opened with it, so flag and controls agree until the window
-        applies the lock again."""
+        applies the lock again.
+
+        DP-6982. The Build solid window belongs to the closing case (its
+        work folder is the case's): it closes with it, and the next case
+        builds its own. Left open it kept the window from quitting."""
         super().unload()
         self._enableStep()
+        dialog, self._constructDialog = self._constructDialog, None
+        if dialog is not None:
+            try:
+                dialog.panel.closeSession()
+            except Exception:                                # noqa: BLE001
+                logging.getLogger(__name__).exception(
+                    'the Build solid session did not close')
+            dialog.close()
+            dialog.deleteLater()
 
     def _lockedDialogNote(self, dialog) -> None:
         """DP-6733. A read-only editor says why, and offers the unlock, as a

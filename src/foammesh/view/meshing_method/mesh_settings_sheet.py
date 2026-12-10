@@ -522,9 +522,36 @@ OLD_CASE_NOTE = (
     'mesher.')
 
 
-async def ask_route_for_old_case(window, *, route=None, probe=None) -> dict:
+#: DP-6982. The open question's object name: the window closes it with the
+#: case.
+ROUTE_QUESTION_NAME = 'meshRouteOldCaseDialog'
+
+
+def dismiss_route_question(window) -> bool:
+    """DP-6982. Close an open "Target and mesher" question without an
+    answer (its case closed, or got its mesher another way). Returns whether
+    one was open."""
+    from PySide6.QtWidgets import QDialog as _Dialog
+    found = False
+    children = getattr(window, 'findChildren', None)
+    if not callable(children):
+        return False
+    for dialog in children(_Dialog, ROUTE_QUESTION_NAME):
+        if dialog.isVisible():
+            found = True
+            dialog.reject()
+    return found
+
+
+async def ask_route_for_old_case(window, *, route=None, probe=None,
+                                 still_asked=None) -> dict:
     """R0 decision 12. A case with no mesher (``unselected``, an old case)
     is asked, once, for its target and mesher with the start sheet's rows.
+
+    ``still_asked`` (DP-6982): read every second while the box is open;
+    once it answers False (the case got its mesher another way, or closed)
+    the box closes unanswered (``superseded``), so no question is left over
+    a case that no longer has it, holding the window open.
 
     ``route`` answers without a box (the local API, tests). The answer is
     applied by the window's Change mesher… door, here and with no question
@@ -535,20 +562,40 @@ async def ask_route_for_old_case(window, *, route=None, probe=None) -> dict:
     if route is None:
         dialog = RouteDialog(window, window.tr('Target and mesher'),
                              window.tr(OLD_CASE_NOTE), probe=probe)
-        dialog.setObjectName('meshRouteOldCaseDialog')
+        dialog.setObjectName(ROUTE_QUESTION_NAME)
         loop = asyncio.get_event_loop()
         answered = loop.create_future()
+        superseded = []
 
         def done(result):
             if not answered.done():
                 answered.set_result(result)
         dialog.finished.connect(done)
+        watch = None
+        if still_asked is not None:
+            from PySide6.QtCore import QTimer
+
+            def check():
+                try:
+                    wanted = bool(still_asked())
+                except Exception:                            # noqa: BLE001
+                    wanted = True
+                if not wanted and dialog.isVisible():
+                    superseded.append(True)
+                    dialog.reject()
+            watch = QTimer(dialog)
+            watch.setInterval(1000)
+            watch.timeout.connect(check)
+            watch.start()
         dialog.open()
         result = await answered
+        if watch is not None:
+            watch.stop()
         chosen = dialog.route()
         dialog.deleteLater()
         if result != QDialog.DialogCode.Accepted:
             return {'changed': False, 'cancelled': True,
+                    'superseded': bool(superseded),
                     'engine_id': '', 'target_solver': ''}
         engine_id, target = chosen.engine_id, chosen.target_solver
     else:
