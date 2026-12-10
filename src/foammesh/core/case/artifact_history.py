@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from foammesh.support.utils import replace_retrying
+
 
 ARTIFACT_HISTORY_FILE = 'artifact_history.json'
 
@@ -66,7 +68,11 @@ class ArtifactHistoryStore:
         entries = [item.to_dict() for item in self.entries()]
         entries.append(entry.to_dict())
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix('.json.tmp')
+        # DP-6984. Each writer has its own temporary file, and the replace is
+        # retried while a reader on Windows still holds the history open
+        # ([WinError 5] stopped a Base grid run on ERE-5, walk58).
+        temporary = self.path.with_name(
+            f'{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
         try:
             with temporary.open('w', encoding='utf-8', newline='\n') as output:
                 json.dump({'schema_version': 1, 'entries': entries}, output,
@@ -74,7 +80,7 @@ class ArtifactHistoryStore:
                 output.write('\n')
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temporary, self.path)
+            replace_retrying(temporary, self.path)
         finally:
             if temporary.exists():
                 temporary.unlink()

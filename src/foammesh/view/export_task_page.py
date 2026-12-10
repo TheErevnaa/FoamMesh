@@ -934,14 +934,22 @@ class GmshExportPage(ExportTaskPage):
 
     def sessionController(self):
         """The Generate page's session controller, once a stage has run."""
-        from foammesh.view.gmsh_workflow.compute_page import GmshComputePage
+        from foammesh.view.gmsh_workflow.compute_page import (
+            GmshComputePage, _same_case)
 
         window = getattr(app, 'window', None)
         if window is None:
             return None
+        try:
+            case_path = self._client.case_path
+        except Exception:                                    # noqa: BLE001
+            case_path = None
         for page in window.findChildren(GmshComputePage):
             controller = getattr(page, '_generateController', None)
-            if controller is not None:
+            # DP-6986. A Generate page of a case opened before (not yet
+            # deleted) holds that case's controller, whose session ended
+            # with it: only the open case's controller is the one.
+            if controller is not None and _same_case(controller, case_path):
                 return controller
         # SG15A: the controller the Export page made to load the run's mesh.
         from foammesh.view.gmsh_workflow.compute_page import (
