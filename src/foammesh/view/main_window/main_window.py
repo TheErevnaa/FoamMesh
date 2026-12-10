@@ -8768,10 +8768,13 @@ class MainWindow(QMainWindow):
         # the case is made as the folder's first free version.
         # Plan 54 R1: the sheet also asks for the target and the mesher,
         # starting from the pair last used; the case is written with them.
+        # DP-6987: projectVersion='' (no model: the folder's own name). None
+        # left the sheet out of project mode, so projectFolder() gave None
+        # and OK raised Path(None) in createProjectCase with nothing shown.
         self._dialog = NewProjectDialog(
             self, self.tr('New case'),
             Path(app.settings.getRecentLocation()).resolve(),
-            projectVersion=None, mode='create',
+            projectVersion='', mode='create',
             route=app.settings.getLastRoute())
         dialog = self._dialog
         dialog.pathSelected.connect(
