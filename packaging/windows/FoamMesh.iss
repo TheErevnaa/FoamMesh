@@ -1,5 +1,5 @@
 #define AppName "FoamMesh"
-#define AppVersion "1.1.13"
+#define AppVersion "1.1.14"
 #define AppPublisher "Erevnaa"
 #define AppExeName "FoamMesh.exe"
 
