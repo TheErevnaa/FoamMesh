@@ -552,7 +552,10 @@ def run_foam_utility(case: Path, utility: str, profile=None, *,
         from .launch_profiles import configured_profiles
         profile = configured_profiles({})[0]
     runtime_case = profile.translate_host_path(case)
-    script = (f'source /opt/openfoam13/etc/bashrc >/dev/null 2>&1; '
+    # Plan 56. The bashrc the solver environment names, not a fixed path.
+    from foammesh.core import solver_environment
+    bashrc = solver_environment.resolve().bashrc
+    script = (f'source {shlex.quote(bashrc)} >/dev/null 2>&1; '
               f'cd {shlex.quote(runtime_case)} && {utility} {arguments}')
     argv = (*profile._wsl_prefix(), 'bash', '-c', script)
     try:

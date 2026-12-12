@@ -140,7 +140,7 @@ class SeedClassifier:
     """
 
     def __init__(self, components: Iterable):
-        from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+        from foammesh.core.geometry.facets import distance_to
         from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
 
         surfaces = [surface for surface in components
@@ -186,8 +186,7 @@ class SeedClassifier:
             # surface as well keeps it alive for as long as the tester is.
             self._testers.append((tester, surface))
 
-        self._distance = vtkImplicitPolyDataDistance()
-        self._distance.SetInput(assembled)
+        self._distance = distance_to(assembled)
         self._assembled = assembled
 
     @property

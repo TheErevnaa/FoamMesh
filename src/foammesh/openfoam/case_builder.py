@@ -29,6 +29,7 @@ from .dict_format import format_dictionary_file
 from foammesh.core.layer_patterns import (
     PatternError, matching_patches, quoted_key)
 from foammesh.core.quantities import agreeing, count_text, format_group
+from foammesh.core.mesh import fine_zone
 from foammesh.core.mesh.zone_names import cell_zone_word  # noqa: F401 - CHT2: one rule, re-exported
 from .snappy_controls import (
     BACKGROUND_PATCH_GROUP, BOUNDARY_FACES, DEBUG_FLAGS, WRITE_FLAGS)
@@ -204,6 +205,32 @@ def staged_surface_plan(prepared_geometry) -> tuple[dict, ...]:
             'groups': tuple(by_geometry.get(source['geometry_id'], ())),
             'geometry_id': source['geometry_id']})
     return tuple(planned)
+
+
+def _closes(triangles, coordinates) -> bool:
+    """Is the surface closed: does every edge lie on two triangles?
+
+    Corners are matched by place, to a millionth of the surface's size, since
+    an STL file repeats them for every triangle.
+    """
+    if not triangles:
+        return False
+    low = [min(point[axis] for point in coordinates) for axis in range(3)]
+    high = [max(point[axis] for point in coordinates) for axis in range(3)]
+    step = math.dist(low, high) * 1e-6
+    if not step > 0.0:
+        return False
+    where = [tuple(round((point[axis] - low[axis]) / step)
+                   for axis in range(3)) for point in coordinates]
+    edges: dict[tuple, int] = {}
+    for triangle in triangles:
+        corners = [where[node] for node in triangle]
+        if len(set(corners)) < 3:
+            continue
+        for first, second in zip(corners, corners[1:] + corners[:1]):
+            edge = (min(first, second), max(first, second))
+            edges[edge] = edges.get(edge, 0) + 1
+    return bool(edges) and all(count % 2 == 0 for count in edges.values())
 
 
 class CaseBuilder:
@@ -434,7 +461,12 @@ class CaseBuilder:
         if not self._first_layer_height_mode():
             for key in self.FIRST_LAYER_KEYS:
                 add_layers.pop(key, None)
-        block_mesh = {'baseGrid': document.get('baseGrid', {})}
+        base_grid = dict(document.get('baseGrid', {}) or {})
+        if self._fine_zone_method() == fine_zone.NONE:
+            # Plan 58. Not read, so not hashed: a grid without a fine zone
+            # keeps the fingerprint it recorded.
+            base_grid.pop('fineZone', None)
+        block_mesh = {'baseGrid': base_grid}
         # Plan 50 IP26 (DP-6425). The derived block's default clearance
         # depends on whether the geometry is closed, which baseGrid does not
         # say; it is hashed only where it applies, so every other project
@@ -731,6 +763,8 @@ class CaseBuilder:
     NEAR_BODY_MARGIN = 0.25
     #: ... and is written to ``geometry{}`` under this key.
     NEAR_BODY_KEY = 'farfield_near_bodies'
+    #: ... or this one when it is the fine zone the user set (Plan 58).
+    FINE_ZONE_KEY = 'fine_zone'
     #: The far field keeps at least this many coarse cells across its
     #: smallest span (twice the farfield's own "too coarse" line).
     FARFIELD_MIN_COARSE_ACROSS = 16
@@ -750,7 +784,47 @@ class CaseBuilder:
             return None
         return target if math.isfinite(target) and target > 0 else None
 
+    # -- Plan 58: the fine zone ------------------------------------------ #
+
+    def _fine_zone_method(self) -> str:
+        return str(self._enum_value(self._v(
+            'baseGrid/fineZone/method', fine_zone.NONE)) or fine_zone.NONE)
+
+    def _fine_zone(self):
+        """The fine zone this block is written with, or ``None``.
+
+        It places the target cell size, so it applies to a target size only:
+        with cell counts, or blocks written by hand, it is not used and said.
+        """
+        if self._fine_zone_method() == fine_zone.NONE:
+            return None
+        authored = self._authored_background() is not None
+        if authored or not self._target_mode():
+            self.warn(
+                'base_grid.fine_zone.not_used',
+                'the fine zone was not used: '
+                + ('the blocks are written by hand' if authored else
+                   'the base grid is divided by cell counts; it needs a '
+                   'target cell size'),
+                field_id='meshing.base_grid.fine_zone.method',
+                requested=self._fine_zone_method(), applied=fine_zone.NONE)
+            return None
+        return fine_zone.read(
+            lambda name: self._v(f'baseGrid/fineZone/{name}'),
+            None if self.bbox is None else self._bbox_tuple(self.bbox))
+
+    def _fine_target(self, bounds) -> float | None:
+        """The target cell size, typed or Auto from *bounds*, without a word.
+
+        Auto is the fine zone's diagonal / 40, not the block's: the zone is
+        what the target fills, so a larger domain does not make it coarser.
+        """
+        zone = self._fine_zone()
+        return self._farfield_cell(bounds if zone is None else zone.bounds)
+
     def _uniform_grading(self) -> bool:
+        if self._fine_zone() is not None:
+            return True                 # the ratios are not used (Plan 58)
         try:
             return all(
                 float(self._v(f'baseGrid/grading/{axis}', 1) or 1) == 1.0
@@ -774,7 +848,9 @@ class CaseBuilder:
         on the bodies is unchanged.
 
         Only a typed target with uniform grading is coarsened: Auto already
-        scales with the block, and counts are the user's own. Keys: ``block``
+        scales with the block, and counts are the user's own. Plan 58: a fine
+        zone the user asked for is written with Auto as well, at the zone and
+        the levels they set. Keys: ``block``
         (builder order), ``level`` (``k``), ``cell`` (the block's cell edge),
         ``target``, ``near`` (the box), ``block_cells``, ``near_cells`` (the
         box at the target) and ``uniform_cells`` (the block filled at the
@@ -805,6 +881,18 @@ class CaseBuilder:
                 'cell': self._farfield_cell(block), 'target': None,
                 'near': None, 'block_cells': None, 'near_cells': None,
                 'uniform_cells': None}
+        zone = self._fine_zone()
+        if zone is not None:
+            target = self._fine_target(block)
+            if zone.method == fine_zone.BANDS:
+                plan.update(target=target, cell=target, block=tuple(
+                    float(f'{value:.12g}') for value in
+                    snappy_farfield.enclosing_bounds(
+                        base, farfield.primitive, zone.largest(target))))
+            else:
+                plan.update(self._coarsened(
+                    base, block, farfield, target, zone))
+            return plan
         target = self._typed_target()
         if target is not None and self._uniform_grading():
             plan.update(self._coarsened(base, block, farfield, target))
@@ -818,7 +906,14 @@ class CaseBuilder:
             total *= max(1, math.ceil(span / cell - 1e-9))
         return total
 
-    def _coarsened(self, base, block, farfield, target) -> dict:
+    def _coarsened(self, base, block, farfield, target, zone=None,
+                   fixed=False) -> dict:
+        """The levels *block* is coarsened by and the box refined back.
+
+        Plan 58: *farfield* is ``None`` for a block that holds no Outer
+        domain, *zone* is the fine zone the user set, and *fixed* says the
+        block is the user's own Hex6, whose corners stay.
+        """
         from foammesh.core.mesh import snappy_farfield
 
         reach = self.NEAR_BODY_MARGIN * max(
@@ -827,25 +922,46 @@ class CaseBuilder:
                      for value in (
                          max(block[2 * axis], base[2 * axis] - reach),
                          min(block[2 * axis + 1], base[2 * axis + 1] + reach)))
+        if zone is not None:
+            near = tuple(float(f'{value:.12g}') for axis in range(3)
+                         for value in (
+                             max(block[2 * axis], zone.bounds[2 * axis]),
+                             min(block[2 * axis + 1],
+                                 zone.bounds[2 * axis + 1])))
+            if any(near[2 * axis] >= near[2 * axis + 1] for axis in range(3)):
+                raise ValueError(
+                    'the fine zone lies outside the base grid; move it, or '
+                    'leave From and To blank to follow the geometry')
         near_cells = self._cells_at(near, target)
         uniform_cells = self._cells_at(block, target)
 
         def snapped(level):
             cell = target * 2 ** level
-            raw = snappy_farfield.enclosing_bounds(
-                base, farfield.primitive, cell)
+            raw = block if farfield is None else (
+                snappy_farfield.enclosing_bounds(
+                    base, farfield.primitive, cell))
             result = []
             for axis in range(3):
                 low, high = raw[2 * axis], raw[2 * axis + 1]
                 count = max(1, math.ceil((high - low) / cell - 1e-9))
-                pad = (count * cell - (high - low)) / 2.0
-                result.extend((low - pad, low - pad + count * cell))
+                pad = 0.0 if fixed else (count * cell - (high - low)) / 2.0
+                result.extend((low - pad, high if fixed
+                               else low - pad + count * cell))
             return tuple(float(f'{value:.12g}') for value in result), cell
 
+        def across(cell):
+            if farfield is not None:
+                return snappy_farfield.cells_across(farfield.primitive, cell)
+            return min(block[2 * axis + 1] - block[2 * axis]
+                       for axis in range(3)) / cell
+
         chosen = 0
-        for level in range(1, self._MAX_FARFIELD_LEVEL + 1):
-            if (snappy_farfield.cells_across(
-                    farfield.primitive, target * 2 ** level)
+        wanted = zone.levels if zone is not None else None
+        if wanted:
+            chosen = wanted
+        for level in (() if wanted else
+                      range(1, self._MAX_FARFIELD_LEVEL + 1)):
+            if (across(target * 2 ** level)
                     < self.FARFIELD_MIN_COARSE_ACROSS):
                 break
             chosen = level
@@ -859,6 +975,9 @@ class CaseBuilder:
         coarse_block, cell = snapped(chosen)
         return {'block': coarse_block, 'level': chosen, 'cell': cell,
                 'target': target, 'near': near,
+                'counts': None if not fixed else tuple(
+                    max(1, math.ceil((block[2 * axis + 1] - block[2 * axis])
+                                     / cell - 1e-6)) for axis in range(3)),
                 'block_cells': self._cells_at(coarse_block, cell),
                 'near_cells': near_cells, 'uniform_cells': uniform_cells}
 
@@ -932,7 +1051,15 @@ class CaseBuilder:
         return self.BLOCK_SCALE
 
     def _farfield_coarsening(self) -> dict | None:
-        """The farfield plan when the derived block is coarsened, else None."""
+        """The plan when the block is meshed coarser than the target, else
+        ``None``: the far field, or (Plan 58) outside the user's fine zone."""
+        zone = self._fine_zone()
+        if zone is not None and zone.method == fine_zone.BANDS:
+            return None
+        if zone is not None:
+            plan = self._zoned_block(zone)
+            if plan is not None:
+                return plan if plan['level'] > 0 else None
         try:
             if (self._authored_background() is not None
                     or self._bounding_hex6_key() is not None):
@@ -942,9 +1069,51 @@ class CaseBuilder:
         plan = self.farfield_plan(self._stood_off_bbox())
         return plan if plan is not None and plan['level'] > 0 else None
 
+    def _zoned_block(self, zone, b=None, standoff=None) -> dict | None:
+        """The coarse plan of a block with no Outer domain, or ``None`` when
+        it has one (`farfield_plan` answers that).
+
+        *b* is a derived block before its clearance, as `cubic_bounds` is
+        given it; left out, the block is this case's own.
+        """
+        fixed = b is None and self._bounding_hex6_key() is not None
+        if b is None:
+            if not fixed and self.farfield_plan(
+                    self._stood_off_bbox()) is not None:
+                return None
+            b = self._effective_bbox()
+        if b is None:
+            return None
+        target = self._fine_target(self._bbox_tuple(b))
+        if not fixed:
+            b = self._with_default_clearance(b, target, standoff)
+        block = self._bbox_tuple(b)
+        plan = {'block': block, 'level': 0, 'cell': target}
+        plan.update(self._coarsened(
+            block, block, None, target, zone, fixed=fixed))
+        return plan
+
+    def _banded_axes(self, zone, b=None, standoff=None):
+        """The three graded axes of the block (Plan 58), as ``(axes, target)``."""
+        fixed = b is None and self._bounding_hex6_key() is not None
+        if b is None:
+            b = self._effective_bbox()
+        farfield = (None if fixed
+                    else self.farfield_plan(self._stood_off_bbox()))
+        if farfield is not None:
+            target = farfield['target']
+        else:
+            target = self._fine_target(self._bbox_tuple(b))
+            if not fixed:
+                b = self._with_default_clearance(b, target, standoff)
+        return fine_zone.block_bands(
+            self._bbox_tuple(b), zone, target, keep_ends=fixed), target
+
     @staticmethod
     def _coarse_counts(plan) -> tuple[int, int, int]:
         block, cell = plan['block'], plan['cell']
+        if plan.get('counts'):
+            return tuple(plan['counts'])
         return tuple(max(1, int(round(
             (block[2 * axis + 1] - block[2 * axis]) / cell)))
             for axis in range(3))
@@ -969,6 +1138,14 @@ class CaseBuilder:
                         cell=None, block_cells=cells, estimate=cells,
                         uniform_cells=cells)
         plan = self._farfield_coarsening()
+        zone = self._fine_zone()
+
+        def source():
+            if self._bounding_hex6_key() is not None:
+                return 'hex6'
+            return ('farfield' if self.farfield_plan(self._stood_off_bbox())
+                    else 'geometry')
+
         if plan is not None:
             counts = self._coarse_counts(plan)
             block_cells = counts[0] * counts[1] * counts[2]
@@ -976,15 +1153,24 @@ class CaseBuilder:
                 plan['near_cells'] * (1.0 - 1.0 / 8 ** plan['level'])))
             plan.update(source='farfield', counts=counts,
                         block_cells=block_cells, estimate=estimate)
+            if zone is not None:
+                plan.update(source=source(), method=zone.method)
             return plan
-        source = 'hex6' if self._bounding_hex6_key() is not None else (
-            'farfield' if self.farfield_plan(self._stood_off_bbox())
-            else 'geometry')
         b, counts = self._derived_block()
         bounds = self._bbox_tuple(b)
         counts = tuple(int(value) for value in counts)
         cells = counts[0] * counts[1] * counts[2]
-        return dict(empty, source=source, block=bounds, counts=counts,
+        if zone is not None and zone.method == fine_zone.BANDS:
+            # Plan 58. The levels on the bodies count from the target, the
+            # cell of the fine zone; the bands around it are larger.
+            axes, target = self._banded_axes(zone)
+            return dict(empty, source=source(), block=bounds, counts=counts,
+                        method=fine_zone.BANDS, cell=target, target=target,
+                        largest=max(axis.largest for axis in axes),
+                        block_cells=cells,
+                        estimate=cells,
+                        uniform_cells=self._cells_at(bounds, target))
+        return dict(empty, source=source(), block=bounds, counts=counts,
                     cell=max((bounds[2 * axis + 1] - bounds[2 * axis])
                              / counts[axis] for axis in range(3)),
                     block_cells=cells, estimate=cells, uniform_cells=cells)
@@ -1016,6 +1202,14 @@ class CaseBuilder:
         cell = None
         if box is not None:
             cell = self._farfield_cell(box.bounds)
+            zone = self._fine_zone()
+            if zone is not None:        # Plan 58: the cells out there
+                coarse = self._farfield_coarsening()
+                cell = self._fine_target(box.bounds)
+                if zone.method == fine_zone.BANDS:
+                    cell = zone.largest(cell)
+                elif coarse is not None:
+                    cell = coarse['cell']
             if box.source in (BLOCKS, HEX6):
                 problem = snappy_farfield.enclosure_problem(
                     farfield.primitive, box.bounds, cell)
@@ -1354,10 +1548,32 @@ class CaseBuilder:
         :attr:`LEVEL0_ASPECT_LIMIT` are warned about.
         """
         b = self._effective_bbox()
+        zone = self._fine_zone()
+        if zone is not None and self._typed_target() is None:
+            self._auto_target_cell_size(b)      # say what Auto came to
+        if zone is not None and zone.method == fine_zone.BANDS:
+            axes, target = self._banded_axes(zone)
+            self._check_bands(zone, axes, target)
+            from foammesh.core.geometry import BBox
+            return (BBox(*(value for axis in axes
+                           for value in (axis.low, axis.high))),
+                    tuple(axis.cells for axis in axes))
         coarse = self._farfield_coarsening()
         if coarse is not None:
             # Plan 37 #7: already snapped to whole coarse cells.
-            return b, self._coarse_counts(coarse)
+            if zone is None or self._bounding_hex6_key() is not None:
+                return b, self._coarse_counts(coarse)
+            from foammesh.core.geometry import BBox
+            return BBox(*coarse['block']), self._coarse_counts(coarse)
+        if zone is not None:
+            self.warn(
+                'base_grid.fine_zone.no_room',
+                'the fine zone changed nothing: the cells outside it would '
+                'be too few to make them larger, so the whole block is '
+                'filled at the target cell size. Make the block larger, the '
+                'zone smaller, or set Coarser outside by hand',
+                field_id='meshing.base_grid.fine_zone.method',
+                requested=zone.method, applied=fine_zone.NONE)
         typed_box = self._bounding_hex6_key() is not None
         if self._target_mode():
             target = self._target_cell_size(b)
@@ -1369,7 +1585,55 @@ class CaseBuilder:
         else:
             counts = self._background_cell_counts(b)
         self._check_level0_shape(b, counts, typed_box)
+        self._check_graded_farfield(counts)
         return b, counts
+
+    def _check_graded_farfield(self, counts) -> None:
+        """DP-7026. Say what a grading ratio costs round an Outer domain.
+
+        MEASURED: a 4.5 m body in a 27 m domain at a 0.1 m target went from
+        135,629 to 16,060,240 background cells when the ratio on X was set to
+        1.5, because a graded block is never meshed coarser away from the
+        bodies, and the only word about it was the aspect ratio.
+        """
+        if self._typed_target() is None or self._uniform_grading():
+            return
+        plan = (None if self._bounding_hex6_key() is not None
+                else self.farfield_plan(self._stood_off_bbox()))
+        if plan is None:
+            return
+        axes = [axis for axis in 'xyz' if self._number(
+            f'baseGrid/grading/{axis}', 1) != '1']
+        cells = int(counts[0]) * int(counts[1]) * int(counts[2])
+        self.warn(
+            'base_grid.grading.fills_the_farfield',
+            f'the grading ratio on {", ".join(axes)} keeps the base grid '
+            f'from being meshed coarser away from the bodies, so the whole '
+            f'block is filled at the target cell size: {cells:,} background '
+            f'cells. Set the ratio back to 1, or choose Graded bands, which '
+            f'grows the cells away from the bodies',
+            field_id=f'meshing.base_grid.grading.{axes[0]}',
+            requested=cells)
+
+    def _check_bands(self, zone, axes, target) -> None:
+        """Say when a body reaches out of the fine stretch (Plan 58): the
+        refinement levels on it then count from larger cells."""
+        if self.bbox is None:
+            return
+        bounds = self._bbox_tuple(self.bbox)
+        outside = [name for index, (name, axis) in enumerate(zip('xyz', axes))
+                   if bounds[2 * index] < axis.fine[0] - 1e-6 * target
+                   or bounds[2 * index + 1] > axis.fine[1] + 1e-6 * target]
+        if outside:
+            self.warn(
+                'base_grid.fine_zone.body_outside',
+                f'the geometry reaches out of the fine zone on '
+                f'{", ".join(outside)}; there the base cells are larger than '
+                f'the target, and so is every size a refinement level gives. '
+                f'Widen the zone, or leave From and To blank to follow the '
+                f'geometry',
+                field_id=f'meshing.base_grid.fine_zone.from.{outside[0]}',
+                requested=list(zone.bounds))
 
     def cubic_bounds(self, b, standoff=None):
         """*b*, a derived block, as :meth:`_derived_block` writes it: in
@@ -1384,6 +1648,18 @@ class CaseBuilder:
         """
         if not self._target_mode():
             return b
+        zone = self._fine_zone()
+        if zone is not None:
+            from foammesh.core.geometry import BBox
+            if zone.method == fine_zone.BANDS:
+                axes, _target = self._banded_axes(zone, b, standoff)
+                return BBox(*(value for axis in axes
+                              for value in (axis.low, axis.high)))
+            if self.farfield_plan(self._stood_off_bbox()) is not None:
+                return b                # whole coarse cells already
+            plan = self._zoned_block(zone, b, standoff)
+            if plan is not None and plan['level'] > 0:
+                return BBox(*plan['block'])
         target = self._target_cell_size(b)
         b = self._with_default_clearance(b, target, standoff)
         return self._padded_to_cells(
@@ -1496,6 +1772,9 @@ class CaseBuilder:
     def _level0_gradings(self):
         """Each axis's grading spec, or ``None`` when one cannot be read
         (the dictionary writer says why)."""
+        zone = self._fine_zone()
+        if zone is not None:
+            return [background_mesh.GradingSpec(1.0)] * 3
         specs = []
         for axis in 'xyz':
             try:
@@ -1577,8 +1856,10 @@ class CaseBuilder:
         from foammesh.core.mesh.sizing import auto_target_cell_size
 
         divisor = self._size_divisor()
+        zone = self._fine_zone()
         size = auto_target_cell_size(
-            (b.xmin, b.xmax, b.ymin, b.ymax, b.zmin, b.zmax), divisor)
+            (b.xmin, b.xmax, b.ymin, b.ymax, b.zmin, b.zmax)
+            if zone is None else zone.bounds, divisor)
         if size is None:
             raise ValueError(
                 'base-grid target cell size is Auto, and the background '
@@ -1586,8 +1867,9 @@ class CaseBuilder:
                 'size')
         self.warn(
             'base_grid.target_cell_size.auto',
-            f'target cell size {size:.4g} m derived from the background '
-            f'block diagonal (/ {divisor:g}); type a size '
+            f'target cell size {size:.4g} m derived from the '
+            f'{"background block" if zone is None else "fine zone"} '
+            f'diagonal (/ {divisor:g}); type a size '
             f'to override it',
             field_id='meshing.base_grid.target_cell_size',
             requested='Auto', applied=size, severity='info')
@@ -1652,12 +1934,16 @@ class CaseBuilder:
             # and the side is chosen beside it. Start (and every ratio of
             # one) writes the ratio exactly as typed, so the default is
             # the byte it always was.
-            grading = ' '.join(
+            zone = self._fine_zone()
+            grading = '1 1 1' if zone is not None else ' '.join(
                 background_mesh.preset_text(
                     self._v(f'baseGrid/gradingFine/{axis}', None)
                     or background_mesh.FINE_START,
                     self._number(f'baseGrid/grading/{axis}', 1))
                 for axis in 'xyz')
+            if zone is not None and zone.method == fine_zone.BANDS:
+                grading = ' '.join(
+                    axis.grading() for axis in self._banded_axes(zone)[0])
             authored = background_mesh.single_block(
                 [[b.xmin, b.ymin, b.zmin], [b.xmax, b.ymin, b.zmin],
                  [b.xmax, b.ymax, b.zmin], [b.xmin, b.ymax, b.zmin],
@@ -2924,13 +3210,11 @@ class CaseBuilder:
         """Distance from *point* to the nearest staged surface, or ``None``."""
         if not surfaces:
             return None
-        from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+        from foammesh.core.geometry.facets import distance_to
 
         nearest = math.inf
         for polydata in surfaces:
-            implicit = vtkImplicitPolyDataDistance()
-            implicit.SetInput(polydata)
-            nearest = min(nearest, abs(float(implicit.EvaluateFunction(
+            nearest = min(nearest, abs(float(distance_to(polydata).EvaluateFunction(
                 tuple(float(value) for value in point)))))
         return nearest if math.isfinite(nearest) else None
 
@@ -3649,6 +3933,12 @@ class CaseBuilder:
         seed = None
         if mode == 'inside' and carving:
             seed = self._interface_seed(geometry, refinement, volume=volume)
+            if seed is None and zone_volume is not None:
+                # DP-6738. A body whose own surfaces close around it says
+                # itself where its inside is.
+                point = self._body_inside_point(zone_volume)
+                if point is not None:
+                    seed = {'mode': 'insidePoint', 'insidePoint': point}
         if seed is not None:
             return {'faceZone': name, 'cellZone': zone, **seed}
         if legacy == 'interface' and mode == 'inside':
@@ -3724,8 +4014,13 @@ class CaseBuilder:
                 and (len(faces) == 1 or 'cellZone' in lifted)):
             if len(faces) > 1:
                 # One conformal zone boundary in several pieces: one face
-                # zone, named after the surface.
-                lifted['faceZone'] = foam_word(surface['name'])
+                # zone, named after the surface. Around a cell zone it has
+                # the name the export makes that zone's faces under
+                # (``zone_split``, DP-6738), so the exported mesh holds them
+                # once.
+                lifted['faceZone'] = (
+                    foam_word(f'{lifted["cellZone"]}_interface')
+                    if 'cellZone' in lifted else foam_word(surface['name']))
             regions = {region: {key: value for key, value in entry.items()
                                 if key not in self._SURFACE_ONLY_KEYS}
                        for region, entry in group_entries.items()}
@@ -4039,6 +4334,80 @@ class CaseBuilder:
                 f'cell zone lies on')
         return {'mode': 'insidePoint', 'insidePoint': coordinates}
 
+    def _body_inside_point(self, volume_key) -> list[float] | None:
+        """A point inside the body row *volume_key*, read off the triangles
+        of its own surfaces as they are staged, or ``None``.
+
+        DP-6738. A cylinder imported beside a box and typed *Cell zone* has
+        no point recorded: neither editor asks for one, and the surface says
+        it already. Nothing is guessed: the point is checked to lie inside
+        the closed surface (``interface_split.interior_point``), and a body
+        whose surfaces leave a gap gets none, so the run still asks for it.
+        """
+        from foammesh.core.geometry.body_regions import (
+            _solid_triangles, _triangles)
+        from foammesh.core.geometry.interface_split import interior_point
+
+        rows = {str(key) for key, row in self._elements('geometry').items()
+                if self._item_value(row, 'gType') == 'surface'
+                and str(self._item_value(row, 'volume')) == str(volume_key)}
+        if not rows:
+            return None
+        keys = self._group_geometry_binding_keys()
+        triangles, coordinates = [], []
+        for surface in self.surfaces:
+            groups = self._surface_groups(surface)
+            own = [group for group in groups
+                   if keys.get(group['solver_name']) in rows]
+            if not own:
+                continue
+            path = self._surface_file(surface)
+            if path is None:
+                return None
+            names = {str(name) for group in own for name in (
+                group.get('source_regions') or (group['source_region'],))}
+            part = None
+            if len(own) < len(groups):
+                part = _solid_triangles(path, names)
+                if part is None:
+                    return None         # its part of the file is not known
+            if part is None:
+                part = _triangles([path])
+            base = len(coordinates)
+            coordinates.extend(part[1])
+            triangles.extend(tuple(base + node for node in item)
+                             for item in part[0])
+        if not triangles or not _closes(triangles, coordinates):
+            return None
+        point = interior_point(triangles, coordinates)
+        return None if point is None else [float(value) for value in point]
+
+    def _surface_file(self, surface) -> Path | None:
+        """The STL of one surface: as staged in the case, else (a dry pass,
+        which stages nothing) as the prepared revision holds it."""
+        if Path(str(surface.get('file') or '')).suffix.lower() != '.stl':
+            return None
+        if self.case_dir:
+            path = (Path(self.case_dir) / 'constant' / 'triSurface'
+                    / str(surface['file']))
+            if path.is_file():
+                return path
+        prepared = self.prepared_geometry
+        if isinstance(prepared, dict):
+            root = (prepared.get('reference') or {}).get('root')
+            manifest = prepared.get('manifest') or {}
+        else:
+            root = getattr(getattr(prepared, 'reference', None), 'root', None)
+            manifest = getattr(prepared, 'manifest', None) or {}
+        for source in manifest.get('sources') or () if root else ():
+            if source.get('geometry_id') != surface.get('geometry_id'):
+                continue
+            path = Path(root) / 'sources' / str(
+                source.get('surface_prepared_name')
+                or source.get('prepared_name') or '')
+            return path if path.is_file() else None
+        return None
+
     def _zone_selection(self, refinement, group) -> dict:
         """``mode`` (and ``insidePoint`` when it needs one) for a cell zone."""
         mode = str(self._enum_value(
@@ -4171,6 +4540,9 @@ class CaseBuilder:
     def _largest_background_cell(self) -> float | None:
         """The longest edge of a background cell, or ``None``."""
         try:
+            zone = self._fine_zone()
+            if zone is not None and zone.method == fine_zone.BANDS:
+                return zone.largest(self._banded_axes(zone)[1])
             topology = self.background_topology()
             scale = float(getattr(topology, 'scale', 1) or 1)
             largest = 0.0
@@ -4302,7 +4674,7 @@ class CaseBuilder:
             return cached
         names: list[str] = []
         try:
-            from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+            from foammesh.core.geometry.facets import distance_to
 
             distances = {}
             for name, zone in sorted(zoned.items()):
@@ -4314,8 +4686,7 @@ class CaseBuilder:
                     if other == name:
                         continue
                     if other not in distances:
-                        distances[other] = vtkImplicitPolyDataDistance()
-                        distances[other].SetInput(staged[other][0])
+                        distances[other] = distance_to(staged[other][0])
                     measure = distances[other].EvaluateFunction
                     if any(abs(float(measure(point))) < needed
                            for point in samples):
@@ -4653,9 +5024,13 @@ class CaseBuilder:
         layers = (d.get('addLayersControls') or {}).get('layers') or {}
         try:
             b, counts = self._derived_block()
-            base = min((float(b.xmax) - float(b.xmin)) / counts[0],
-                       (float(b.ymax) - float(b.ymin)) / counts[1],
-                       (float(b.zmax) - float(b.zmin)) / counts[2])
+            zone = self._fine_zone()
+            if zone is not None and zone.method == fine_zone.BANDS:
+                base = self._banded_axes(zone)[1]
+            else:
+                base = min((float(b.xmax) - float(b.xmin)) / counts[0],
+                           (float(b.ymax) - float(b.ymin)) / counts[1],
+                           (float(b.zmax) - float(b.zmin)) / counts[2])
         except Exception:                                    # noqa: BLE001
             return
         if not math.isfinite(base) or base <= 0:
@@ -5558,11 +5933,12 @@ class CaseBuilder:
                 entry['level'] = [distance, int(level) + k]
             elif 'level' in entry:
                 entry['level'] = int(entry['level']) + k
-        key = self.NEAR_BODY_KEY
+        zoned = self._fine_zone() is not None
+        stem = key = self.FINE_ZONE_KEY if zoned else self.NEAR_BODY_KEY
         taken = set(d['geometry']) | set(castellated['refinementRegions'])
         suffix = 1
         while key in taken:
-            key = f'{self.NEAR_BODY_KEY}_{suffix}'
+            key = f'{stem}_{suffix}'
             suffix += 1
         near = plan['near']
         d['geometry'][key] = {
@@ -5571,13 +5947,14 @@ class CaseBuilder:
             'max': [near[1], near[3], near[5]]}
         castellated['refinementRegions'][key] = {'mode': 'inside', 'level': k}
         self.warn(
-            'base_grid.farfield.coarsened',
-            f'the far field is meshed at {plan["cell"]:.4g} m cells (2^{k} x '
+            'base_grid.fine_zone.coarsened' if zoned
+            else 'base_grid.farfield.coarsened',
+            f'{"the base grid outside the fine zone" if zoned else "the far field"} is meshed at {plan["cell"]:.4g} m cells (2^{k} x '
             f'the {plan["target"]:g} m target) and refined back to '
-            f'{plan["target"]:g} m inside a box {self._extent_text(near)} '
-            f'around the bodies; every refinement level is written {k} '
+            f'{plan["target"]:g} m inside a box {self._extent_text(near)}'
+            f'{"" if zoned else " around the bodies"}; every refinement level is written {k} '
             f'higher so the sizes on the bodies are the ones set. Filling '
-            f'the far field at the target would have been '
+            f'{"the block" if zoned else "the far field"} at the target would have been '
             f'{plan["uniform_cells"]:,} background cells',
             field_id='meshing.base_grid.target_cell_size',
             requested=plan['target'], applied=plan['cell'], severity='info')

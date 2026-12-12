@@ -22,8 +22,8 @@ import re
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QBoxLayout, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QHBoxLayout, QLabel, QScrollArea, QSpinBox, QVBoxLayout,
-    QWidget,
+    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 from foammesh.core.gmsh import fields as _gmsh_fields
@@ -53,11 +53,15 @@ _DOCKED_FORM_HEIGHT = 420
 #: one-row X, Y, Z vector is drawn, so the three fit a settings column.
 _COMPONENT_MIN_WIDTH = 52
 
+#: DP-7028. The narrowest a text box of a docked form is drawn: "Size field 1"
+#: is read whole.
+_TEXT_MIN_WIDTH = 130
+
 
 #: Plan 30 WP12 (F-43). The size-field branches come from the Gmsh control
 #: register, so the form and the runner cannot disagree about which parameter
 #: belongs to which field type.
-_SIZE_FIELD_TYPES = tuple(_gmsh_fields.FIELD_PARAMETERS)
+_SIZE_FIELD_TYPES = tuple(_gmsh_fields.EDITOR_FIELD_PARAMETERS)
 _size_field_keys = _gmsh_fields.editor_keys_for_field_type
 
 
@@ -391,6 +395,8 @@ class ChildEditorDialog(QDialog):
         #: DP-6620. ``liveGuard()`` returns the sentence that keeps OK grey
         #: (or ``''``); it is judged again on every change of any field.
         self.liveGuard = None
+        #: DP-7027. As ``liveGuard``, for what every panel asks: a name.
+        self.missingGuard = None
         self._liveProblem = ''
         self._guardSources: list = []
         self.setWindowTitle(title)
@@ -428,7 +434,13 @@ class ChildEditorDialog(QDialog):
 
         rows = 0
         for base, keys in component_groups(editors):
-            if len(keys) > 1:
+            if len(keys) > 1 and self._fieldWidgets.get(base) is not None:
+                # Plan 58. One widget for the three boxes of a vector (a
+                # direction is picked, not typed); the boxes keep the value.
+                form.addRow(vector_title(base, editors[keys[0]]),
+                            self._replaced(editors[keys[0]],
+                                           self._fieldWidgets[base]))
+            elif len(keys) > 1:
                 form.addRow(vector_title(base, editors[keys[0]]),
                             self._vector(keys))
             else:
@@ -446,12 +458,23 @@ class ChildEditorDialog(QDialog):
                             or editor.label.text()))
                     editor.editor.setToolTip(editor.label.toolTip())
                     editor.label.setVisible(False)
-                    form.addRow('', self._scalar(editor))
+                    # DP-7028. With a label of its own, empty and no line
+                    # high, a box that does not fit starts at the left edge.
+                    blank = QLabel(form_host)
+                    blank.setMaximumHeight(0)
+                    form.addRow(blank, self._scalar(editor))
+                    editor.editor.setMinimumWidth(
+                        editor.editor.sizeHint().width())
                 else:
                     # The editor's own label carries the schema's title and
                     # its tooltip; reusing it keeps documentation attached to
                     # the field.
                     form.addRow(editor.label, self._scalar(editor))
+                    if (self._twoColumn
+                            and isinstance(editor.editor, QLineEdit)):
+                        # DP-7028. Docked, a name had 60 px and read
+                        # "e field 1"; now its row goes under the label.
+                        editor.editor.setMinimumWidth(_TEXT_MIN_WIDTH)
             self._rowKeys.append(frozenset(keys))
             rows += 1
             # C31-11. A note that belongs to one field is placed under that
@@ -562,9 +585,11 @@ class ChildEditorDialog(QDialog):
         is said under the fields, in the refusal line.
         """
         problem = ''
-        if self.liveGuard is not None:
+        for guard in (self.liveGuard, self.missingGuard):
+            if guard is None or problem:
+                continue
             try:
-                problem = str(self.liveGuard() or '')
+                problem = str(guard() or '')
             except RuntimeError:
                 problem = ''
         self._liveProblem = problem
@@ -768,6 +793,13 @@ class ChildEditorDialog(QDialog):
                     caption.setMinimumWidth(width)
         # DP-6620. Stacked or unstacked, the form's height moved.
         self._fitDockedHeight()
+        host = self.parentWidget()
+        if (host is not None and host.layout() is not None
+                and self.width() > host.contentsRect().width()):
+            # DP-7028. Rows that appear side by side widen the form for a
+            # moment; stacked, it needs less, and nothing laid it out again:
+            # it stayed wider than the column and was cut at its edge.
+            host.layout().update()
 
     def vectorRowsStacked(self) -> list:
         """True per X, Y, Z row that is stacked (for the tests and harness)."""

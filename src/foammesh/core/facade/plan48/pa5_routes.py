@@ -151,7 +151,11 @@ OPERATIONS = (
                 '(Plan 54 Addendum A) has its changed parts packed: answers '
                 'path (the .foammesh file), working_folder (read-only) and '
                 'mesh_packed (false while the mesh is packed in the '
-                'background); each null for an untitled case.'),
+                'background); each null for an untitled case. '
+                'handoff_set_aside is true when the mesh changed since the '
+                'last Export to FoamMesh file: that export moved to the '
+                "file's one earlier copy, so FoamFlow is handed no mesh "
+                'until the case is exported again (DP-7037).'),
     OperationDescriptor(
         'window.save_as', 'File → Save as', 'case',
         ImpactClass.READ,
@@ -184,7 +188,8 @@ OPERATIONS = (
                 'neither it is refused with the reason. A saved case is '
                 'copied as Save case as does: to the next version of the '
                 'same folder, and that version is opened. A new case made '
-                'as a project version is File → New. Answers saved, path '
+                'as a project version is File\u00a0→\u00a0New case in folder. '
+                'Answers saved, path '
                 '(the .foammesh file), project, version, working_folder and '
                 'mesh_packed, and the engine_id and target_solver '
                 'of the case (chosen when it was made; not asked here).',

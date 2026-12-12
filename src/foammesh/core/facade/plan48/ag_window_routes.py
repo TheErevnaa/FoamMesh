@@ -24,6 +24,8 @@ from foammesh.core.facade.policy import ImpactClass
 
 _BOOL = {'type': 'boolean'}
 _STRING = {'type': 'string'}
+#: A place in metres; null is the middle of the model.
+_PLACE = {'type': ['number', 'null']}
 _NAME = {'type': 'string', 'minLength': 1}
 
 
@@ -118,6 +120,21 @@ OPERATIONS = (
                 'settings not changed and lists them.',
         parameters_schema=_schema(preset=_STRING, apply=_BOOL)),
     OperationDescriptor(
+        'window.grid_lines', 'Grid lines of the base grid', 'case',
+        ImpactClass.READ,
+        summary='The lines of the base grid in the viewport, which show '
+                'while the Base grid step is open. slices is 0 (Off), 1 '
+                '(One slice, across axis) or 3 (Three slices); x, y and z '
+                'put a slice at that many metres and null puts it back in '
+                'the middle of the model. Answers the choice, where each '
+                'slice on show stands, the note under the controls, and for '
+                'each slice the number of lines drawn; left_out says some '
+                'are left out at this zoom.',
+        parameters_schema=_schema(
+            slices={'type': 'integer', 'enum': [0, 1, 3]},
+            axis={'type': 'string', 'enum': ['x', 'y', 'z']},
+            x=_PLACE, y=_PLACE, z=_PLACE)),
+    OperationDescriptor(
         'window.page_filter', 'Filter settings on the page shown', 'case',
         ImpactClass.READ,
         summary='The filter box of the page the sheet shows and the field '
@@ -156,6 +173,7 @@ def handlers():
         'window.expert_settings': call('expert_settings'),
         'window.preparation_choice': call('preparation_choice'),
         'window.mesh_size': call('mesh_size'),
+        'window.grid_lines': call('grid_lines'),
         'window.page_filter': call('page_filter'),
         'window.help': call('help'),
     }

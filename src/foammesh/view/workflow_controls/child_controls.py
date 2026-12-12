@@ -871,6 +871,7 @@ class ChildControlPanel(QGroupBox):
                 greyed=greying_rules(self.collection_id),
                 twoColumn=self.TWO_COLUMN_EDITOR,
                 fieldWidgets=self.editor_field_widgets())
+            self._dialog.missingGuard = self.missingName
             for widget in self._annotations.values():
                 changed = getattr(widget, 'unreadChanged', None)
                 if changed is not None:
@@ -878,6 +879,21 @@ class ChildControlPanel(QGroupBox):
             if self._rowsLocked:
                 self._dialog.setLockedNote(self._lockNote)
         return self._dialog
+
+    def missingName(self) -> str:
+        """Why OK would be refused for want of a name, or ``''`` (DP-7027).
+
+        OK closed the form, the store answered "entity value failed
+        validation", and every number typed was gone.
+        """
+        editor = self._editors.get('name')
+        descriptor = self._descriptors.get('name')
+        if editor is None or not getattr(descriptor, 'required', True):
+            return ''
+        values = self.child_values()
+        if 'name' not in values or str(values['name'] or '').strip():
+            return ''
+        return self.tr('Type a name.')
 
     def unread_rows(self) -> frozenset:
         """Plan 43 LY13 D1. Field keys the row being edited does not read.

@@ -510,11 +510,10 @@ def _boundary_samples(polydata, limit: int = 50) -> list[list[float]]:
 
 
 def _deviation(source, wrapped, limit: int = 200_000) -> dict:
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+    from .facets import distance_to
     distances = []
     for left, right in ((source, wrapped), (wrapped, source)):
-        implicit = vtkImplicitPolyDataDistance()
-        implicit.SetInput(right)
+        implicit = distance_to(right)
         step = max(1, left.GetNumberOfPoints() // limit)
         distances.extend(abs(float(implicit.EvaluateFunction(left.GetPoint(index))))
                          for index in range(0, left.GetNumberOfPoints(), step))
@@ -535,9 +534,8 @@ def _deviation(source, wrapped, limit: int = 200_000) -> dict:
 
 
 def _new_skin_fraction(source, wrapped, threshold: float, limit: int = 10_000) -> float:
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
-    implicit = vtkImplicitPolyDataDistance()
-    implicit.SetInput(source)
+    from .facets import distance_to
+    implicit = distance_to(source)
     step = max(1, wrapped.GetNumberOfPoints() // limit)
     distances = [abs(float(implicit.EvaluateFunction(wrapped.GetPoint(index))))
                  for index in range(0, wrapped.GetNumberOfPoints(), step)]

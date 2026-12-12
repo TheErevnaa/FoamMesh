@@ -809,7 +809,7 @@ def _rim(excluded):
 def _label(surface, box, h, key, *, cancelled=None, progress=None,
            domain=None):
     from vtkmodules.util.numpy_support import vtk_to_numpy
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+    from foammesh.core.geometry.facets import distance_to
     from vtkmodules.vtkImagingGeneral import vtkImageEuclideanDistance
 
     from foammesh.core.geometry.occupancy import narrow_band_distance
@@ -835,8 +835,7 @@ def _label(surface, box, h, key, *, cancelled=None, progress=None,
     _check(cancelled, 'start')
     _stage(progress, 'distance', 0.0)
     began = time.perf_counter()
-    implicit = vtkImplicitPolyDataDistance()
-    implicit.SetInput(surface)
+    implicit = distance_to(surface)
     try:
         wall, distance, evaluated = narrow_band_distance(
             surface, centres, dims, band, coarse_factor=COARSE_FACTOR,
@@ -1299,10 +1298,9 @@ def _inside_point(shell):
         if enclosed]
     if not inside:
         return None
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+    from foammesh.core.geometry.facets import distance_to
 
-    distance = vtkImplicitPolyDataDistance()
-    distance.SetInput(shell)
+    distance = distance_to(shell)
     depths = [abs(float(distance.EvaluateFunction(*point)))
               for point, _half in inside]
     best = max(range(len(inside)), key=depths.__getitem__)

@@ -176,14 +176,20 @@ class OcctHealingBackend:
         # without risking any persisted artifact.
         return shape
 
-    def split_bodies(self, shape) -> list:
-        from OCC.Core.TopAbs import TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_SHELL, TopAbs_SOLID
+    def split_bodies(self, shape, *, loose_faces: bool = True) -> list:
+        from OCC.Core.TopAbs import (
+            TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_FACE, TopAbs_SHELL,
+            TopAbs_SOLID)
         from OCC.Core.TopoDS import TopoDS_Iterator
         bodies = []
 
         def visit(item):
             kind = item.ShapeType()
-            if kind in {TopAbs_SOLID, TopAbs_SHELL}:
+            # DP-7004. A face on its own is geometry too: beside a solid it
+            # was left out here, and every repair deleted it. It is no body,
+            # so the check of which bodies overlap asks without it.
+            if (kind in {TopAbs_SOLID, TopAbs_SHELL}
+                    or kind == TopAbs_FACE and loose_faces):
                 bodies.append(item)
                 return  # do not count a solid's nested shells as extra bodies
             if kind in {TopAbs_COMPOUND, TopAbs_COMPSOLID}:
@@ -194,7 +200,7 @@ class OcctHealingBackend:
 
         visit(shape)
         solids = [item for item in bodies if item.ShapeType() == TopAbs_SOLID]
-        shells = [item for item in bodies if item.ShapeType() == TopAbs_SHELL]
+        shells = [item for item in bodies if item.ShapeType() != TopAbs_SOLID]
         if solids and shells:
             return [*solids, self.combine_bodies(shells)]
         if solids:
@@ -241,7 +247,8 @@ class OcctHealingBackend:
                 sewing = BRepBuilderAPI_Sewing(tol)
                 sewing.Add(body)
                 sewing.Perform()
-                return sewing, sewing.SewedShape()
+                return sewing, _solid_again(
+                    body, sewing.SewedShape(), tol)
 
             sewing, output = _sew(tolerance)
             delta = self._delta(body, output, tolerance, {'tolerance': stated})
@@ -320,13 +327,74 @@ class OcctHealingBackend:
 
     def patch_map(self, before_shape, after_shape, patches: list[dict],
                   working_tolerance: float) -> dict:
-        mapped = history_patch_map(
-            before_shape, after_shape, patches,
-            getattr(self, '_history_steps', ()))
+        steps = getattr(self, '_history_steps', ())
+        mapped = (history_patch_map(before_shape, after_shape, patches, steps)
+                  if steps else
+                  carried_patch_map(before_shape, after_shape, patches))
         # DP-530. The working tolerance is in metres; the shapes are not.
-        return mapped or geometric_patch_map(
+        mapped = mapped or geometric_patch_map(
             before_shape, after_shape, patches,
             float(working_tolerance) / self.unit_factor)
+        from .cad_importer import gmsh_numbers
+        # DP-6994. Where Gmsh counts the healed solid's faces.
+        numbers = gmsh_numbers(after_shape)
+        return {**mapped, **({'gmsh_faces': {
+            str(face): list(where) for face, where in numbers.items()}}
+            if numbers else {})}
+
+
+def _solid_again(before, sewn, tolerance: float):
+    """*sewn* as a solid when *before* was one and its shells are closed.
+
+    DP-6996. Sewing works on faces and gives back shells: a solid part came
+    out as a closed shell with no solid in it, which Gmsh has no volume for.
+    A part that is not a solid, and one the sewing leaves open, are returned
+    as sewn. A solid that holds another volume than the part did is refused,
+    so the repair fails in words and the part stays as it was.
+    """
+    from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+    from OCC.Core.BRepGProp import brepgprop
+    from OCC.Core.GProp import GProp_GProps
+    from OCC.Core.TopAbs import TopAbs_SHELL, TopAbs_SOLID
+    from OCC.Core.TopExp import TopExp_Explorer
+    from OCC.Core.TopoDS import topods
+
+    if before.ShapeType() != TopAbs_SOLID or _count(sewn, TopAbs_SOLID):
+        return sewn
+    shells = []
+    explorer = TopExp_Explorer(sewn, TopAbs_SHELL)
+    while explorer.More():
+        shells.append(topods.Shell(explorer.Current()))
+        explorer.Next()
+    if not shells or not all(shell.Closed() for shell in shells):
+        return sewn
+
+    def measure(shape, kind) -> float:
+        props = GProp_GProps()
+        kind(shape, props)
+        return float(props.Mass())
+
+    # The largest shell is the outside and the others are the voids in it.
+    sized = sorted(((measure(BRepBuilderAPI_MakeSolid(shell).Solid(),
+                             brepgprop.VolumeProperties), index)
+                    for index, shell in enumerate(shells)),
+                   key=lambda item: -abs(item[0]))
+    maker = BRepBuilderAPI_MakeSolid()
+    for place, (volume, index) in enumerate(sized):
+        shell = shells[index]
+        inward = volume < 0
+        maker.Add(topods.Shell(shell.Reversed())
+                  if inward != (place > 0) else shell)
+    solid = maker.Solid()
+    was = abs(measure(before, brepgprop.VolumeProperties))
+    now = measure(solid, brepgprop.VolumeProperties)
+    allowed = 1e-6 * was + tolerance * measure(
+        before, brepgprop.SurfaceProperties)
+    if abs(now - was) > allowed:
+        raise ValueError(
+            'Sewing left faces that no longer enclose the part, so the part '
+            'was kept as it was. Try a smaller tolerance.')
+    return solid
 
 
 def _count(shape, kind) -> int:
@@ -479,6 +547,34 @@ def geometric_patch_map(before_shape, after_shape, patches: list[dict],
             'method': 'geometric_match'}
 
 
+def carried_patch_map(before_shape, after_shape,
+                      patches: list[dict]) -> dict | None:
+    """DP-6854. The map when no rung replaced a face, as a re-tessellation.
+
+    Every face is still itself, though not always at its old position: the
+    healed bodies are put back together solids first. ``None`` when a face is
+    not found, for the geometric match to answer.
+    """
+    final_faces = _faces(after_shape)
+    free = list(range(len(final_faces)))
+    preserved = []
+    for old_id, face in enumerate(_faces(before_shape)):
+        new_id = next((index for index in free
+                       if final_faces[index].IsSame(face)), None)
+        if new_id is None:
+            return None
+        free.remove(new_id)
+        patch_uuid = _patch_uuid(patches, old_id)
+        if patch_uuid:
+            preserved.append({'patch_uuid': patch_uuid,
+                              'new_face_ids': [new_id]})
+    return {'preserved': preserved, 'split': [], 'merged': [], 'lost': [],
+            'created': [{'new_face_id': index,
+                         'assigned_patch': f'repair_fill_{number + 1}'}
+                        for number, index in enumerate(free)],
+            'unmapped_triangles': 0, 'method': 'topology_preserved'}
+
+
 def history_patch_map(before_shape, after_shape, patches: list[dict],
                       history_steps) -> dict | None:
     """Compose OCCT reshape/sewing/history relations across healing rungs."""
@@ -534,6 +630,24 @@ def history_patch_map(before_shape, after_shape, patches: list[dict],
             by_final.setdefault(final_id, []).append(old_id)
     preserved, split, merged, lost = [], [], [], []
     consumed_old, consumed_new = set(), set()
+    # DP-6993. A face two solids share stands twice in the walk, once in each
+    # solid, and each listing has a patch of its own. It is one face before
+    # and after, so every old listing leads to every new one: they are the
+    # same listings, not patches that became one.
+    listings = {}
+    for final_id, old_ids in sorted(by_final.items()):
+        listings.setdefault(tuple(old_ids), []).append(final_id)
+    for old_ids, final_ids in listings.items():
+        if len(old_ids) < 2 or len(final_ids) != len(old_ids):
+            continue
+        for old_id, final_id in zip(old_ids, final_ids):
+            patch_uuid = _patch_uuid(patches, old_id)
+            if patch_uuid:
+                preserved.append({'patch_uuid': patch_uuid,
+                                  'new_face_ids': [final_id]})
+                consumed_new.add(final_id)
+            consumed_old.add(old_id)
+            by_final.pop(final_id)
     for final_id, old_ids in sorted(by_final.items()):
         if len(old_ids) < 2:
             continue

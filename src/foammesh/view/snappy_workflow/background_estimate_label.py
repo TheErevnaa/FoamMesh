@@ -92,6 +92,32 @@ def current(client=None, pending=None, db=None, want_budget=False):
     return found
 
 
+def grid_shape(client, pending=None, db=None):
+    """Plan 58 GL. The base grid as the writer would write it now, with the
+    page's edits: ``(shape, reason)``, one of them empty.
+
+    *db* is a working copy the caller keeps while a side is pulled, so that
+    not every step of the mouse copies the whole case.
+    """
+    from foammesh.core.mesh import grid_lines
+
+    bounds = geometry_bounds()
+    if db is None:
+        try:
+            db = client.checkout()
+        except Exception:                                   # noqa: BLE001
+            return None, ''
+    overlay(db, pending)
+    try:
+        shape = grid_lines.shape_for(db, bounds)
+    except Exception:                                       # noqa: BLE001
+        # A value the writer refuses; the page says which, where it is typed.
+        return None, ''
+    if shape is None:
+        return None, 'Blocks written by hand are not drawn.'
+    return shape, ''
+
+
 def prepare(label: QLabel, object_name: str) -> QLabel:
     """Name and wrap a page's estimate label; it stays hidden until there is
     an estimate to show."""

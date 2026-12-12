@@ -1090,6 +1090,11 @@ class EngineTaskPage(QWidget):
                    if field_id not in declared]
         self._populate_fields(fields)
         self._populate_calculated(self._task.get('fields', []))
+        # DP-7029. The tables of rows are part of the page too: in the next
+        # case opened in the window they listed the rows of the one before.
+        from .child_controls import ChildControlPanel
+        for panel in self.findChildren(ChildControlPanel):
+            panel.refresh()
         self._update_empty_sections()
         # Plan 41 GN25c. "field: 4" beside every control the size field has
         # proposed a value for.

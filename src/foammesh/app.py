@@ -104,6 +104,10 @@ class App(QObject):
         self._selectionService = SelectionService()
         self._capabilities = CapabilityRegistry()
         self._facade = FoamMeshFacade(capabilities=self._capabilities)
+        # Plan 56. A change through the API reaches the same three steps as
+        # one made in Preferences.
+        self._facade.application.solver_environment_host = (
+            self.solverEnvironmentChanged)
         self._caseSession = None
         #: DP-2745. The window's renderer for presentation ops (set by the
         #: main window); None in a process with no window.
@@ -244,33 +248,27 @@ class App(QObject):
         runtime changes (DP-759), so a new distribution or bashrc is probed
         without a restart.
         """
-        from foammesh.core.openfoam_runtime import OpenFoamLaunchProfile
+        from foammesh.core import solver_environment
         try:
-            runtime = self._settings.getOpenFoamRuntime()
-        except (AssertionError, TypeError):
+            profile_id = self._settings.getOpenFoamRuntime()['profile_id']
+        except (AssertionError, TypeError, KeyError):
             # Lightweight embedders may supply a load stub; retain the exact
             # production defaults without falling back to host OpenFOAM.
-            runtime = {
-                'profile_id': 'wsl-ubuntu22-openfoam-13',
-                'wsl_distro': 'OpenFOAM13Runtime',
-                'wsl_user': 'foamuser',
-                'bashrc': '/opt/openfoam13/etc/bashrc',
-            }
-        self._capabilities.configure_profiles((
-            OpenFoamLaunchProfile(
-                runtime['profile_id'], 'wsl',
-                distribution=runtime['wsl_distro'],
-                user=runtime['wsl_user'],
-                bashrc=runtime['bashrc'],
-                expected_project='OpenFOAM',
-                expected_version='13',
-            ),
-        ))
-        # Gmsh runs in the same distribution, so it follows the same setting.
+            profile_id = ''
+        # Plan 56: what was stored, under what this session was started with.
+        in_use = solver_environment.resolve(settings=self._settings)
+        self._capabilities.configure_profiles(
+            (solver_environment.openfoam_profile(in_use, profile_id),))
+        # Gmsh runs in the same place, so it follows the same setting.
         from foammesh.core.gmsh.launch_profiles import use_runtime
-        use_runtime(runtime['wsl_distro'], runtime['wsl_user'])
+        use_runtime(in_use.distribution, in_use.user, in_use.gmsh_python,
+                    in_use.kind)
         # CR6: the health banner watches the distribution the runtime is in.
-        self._wslHealth.configure(runtime['wsl_distro'])
+        self._wslHealth.configure(in_use.distribution or None)
+        forget = getattr(getattr(getattr(self, '_facade', None), 'domain', None),
+                         'forget_runtime_probes', None)
+        if forget is not None:
+            forget()
 
     # -- plan 35 CR6: WSL health ------------------------------------------ #
 
@@ -286,7 +284,11 @@ class App(QObject):
         self._events.publish(Event.WSL_HEALTH_CHANGED, **snapshot)
 
     async def _afterWslRecovered(self, _monitor):
-        """The runtime is back: forget what was probed and ask again, off-thread.
+        """The runtime is back: forget what was probed and ask again."""
+        await App.reprobeRuntime(self)
+
+    async def reprobeRuntime(self):
+        """Forget what was probed and ask again, off-thread.
 
         Clearing the caches is cheap and stays here, where the capability
         listeners (Qt) may run; the re-probe itself -- a WSL round trip -- goes
@@ -306,13 +308,33 @@ class App(QObject):
             logging.getLogger(__name__).warning(
                 'capability re-probe after WSL recovery failed', exc_info=True)
 
+    def solverEnvironmentChanged(self, search: bool = False):
+        """Plan 56. Use the new solver environment now, and return the work
+        that asks it again: the probes, then the menus, which follow the
+        capability registry.
+
+        The switch is done before this returns, so a run started straight
+        after ``solver_environment.set`` answers is on the new machine.
+        """
+        self.applyOpenFoamRuntime()
+        return self._askNewEnvironment(search)
+
+    async def _askNewEnvironment(self, search: bool):
+        if search:
+            await self.detectOpenFoamRuntime()
+        await self.reprobeRuntime()
+
     def findOpenFoamRuntime(self):
         """Look through WSL for OpenFOAM 13 and Gmsh; blocking, so off the GUI thread.
 
         The stored distribution and user are tried first, then every other
         distribution as ``foamuser`` and then as its default user.
         """
+        from foammesh.core import solver_environment
         from foammesh.core.openfoam_runtime.detect import detect
+        if solver_environment.managed_by():
+            # Plan 56: the host said which machine; nothing is searched.
+            return None
         runtime = self._settings.getOpenFoamRuntime()
         return detect(runtime['wsl_distro'], runtime['wsl_user'])
 
@@ -333,7 +355,9 @@ class App(QObject):
         stored, so a runtime installed later is found on the next start.
         """
         import asyncio
-        if self._settings is None or self._settings.hasOpenFoamRuntime():
+        from foammesh.core import solver_environment
+        if self._settings is None or self._settings.hasOpenFoamRuntime() \
+                or not solver_environment.may_search(self._settings):
             return None
         from foammesh.support import wsl_executor   # DP-6456 (DP-6403)
         found = await wsl_executor.run_wsl(self.findOpenFoamRuntime)

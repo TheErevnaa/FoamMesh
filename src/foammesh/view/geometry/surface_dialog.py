@@ -22,6 +22,7 @@ from foammesh.db import surface_authoring as authoring
 from foammesh.db import surface_intent as intent
 from foammesh.rendering.vtk_loader import polyDataToActor
 from foammesh.view.theming.vtk_theme import rgb
+from .move_rows import move_rows
 from .surface_dialog_ui import Ui_SurfaceDialog
 from .transform_widget import TransformWidget
 from foammesh.view.widgets.limited_inputs import tidy_number
@@ -113,12 +114,6 @@ def _patchTypeText(patchType) -> str:
     return patchType
 
 
-def _plainName(name) -> str:
-    """A geometry name as the database and the artifact store would both spell it."""
-    import re
-    return re.sub(r'\W+', '_', str(name or ''), flags=re.ASCII).strip('_').lower()
-
-
 class SurfaceDialog(QDialog):
     def __init__(self, parent, renderingView):
         super().__init__(parent)
@@ -137,6 +132,8 @@ class SurfaceDialog(QDialog):
 
         self._editable = True
         self._transformed = False
+        #: OK moved the surfaces: every row and drawn surface is read again.
+        self.geometryMoved = False
 
         # Plan 49 SR2. One role, a purpose and a mesh type for an external
         # boundary, a partner and the region on each side for an interface.
@@ -256,6 +253,8 @@ class SurfaceDialog(QDialog):
                         inline_error.show(self, str(error))
                         return
 
+                if not await self._moveGeometry():
+                    return
                 db = app.facadeClient.checkout()
 
                 # Planned against the copy that is committed, so a rename
@@ -268,14 +267,7 @@ class SurfaceDialog(QDialog):
                     return
                 authoring.write_plan(db, plan)
 
-                if self._transformed:
-                    for gId, polyData in self._sources.items():
-                        surface = db.getElement('geometry', gId)
-                        db.updateGeometryPolyData(surface.value('path'), polyData)
-
                 await app.facadeClient.commit_working_copy(db, action='edit surface')
-                if self._transformed:
-                    await self._transformArtifacts(db)
 
                 super().accept()
             except CONFLICT_ERRORS as error:
@@ -356,50 +348,24 @@ class SurfaceDialog(QDialog):
 
         self._loadIntent()
 
-    async def _transformArtifacts(self, db):
-        """Apply the transform to the artifacts the mesher reads, too.
+    async def _moveGeometry(self):
+        """Move the surfaces everywhere they are stored (DP-7006, DP-6998).
 
-        The dialog moved the surfaces on screen and in the geometry database;
-        the artifact store, which is what Gmsh meshes and what the snappy
-        surfaces are written from, kept the untransformed copy, so the mesh
-        came out where the geometry used to be. Artifacts are matched to the
-        edited surfaces by the name they were imported under.
+        What is drawn, the triangles snappyHexMesh reads and the CAD solid
+        Gmsh reads, and of a file with several surfaces only the edited ones.
+        ``False`` when they are joined to others and the user does not want
+        the whole model moved; nothing has been written then.
         """
-        from foammesh.core.facade.errors import FacadeError
-
         operations = self._transformWidget.operations()
-        project = getattr(app, 'project', None)
-        if not operations or project is None or getattr(project, 'path', None) is None:
-            return
-        try:
-            from foammesh.core.geometry import GeometryArtifactStore
-            entries = GeometryArtifactStore(project.path).entries()
-        except Exception:  # noqa: BLE001 - no artifact store, nothing to keep in step
-            return
-
-        names = set()
-        for gId in self._sources:
-            element = db.getElement('geometry', gId)
-            names.add(_plainName(element.value('name')))
-            volumeId = element.value('volume')
-            if volumeId is not None:
-                names.add(_plainName(db.getElement('geometry', volumeId).value('name')))
-
-        for entry in entries:
-            artifact = _plainName(entry.get('name'))
-            if not any(name == artifact or (name.startswith(artifact)
-                                            and name[len(artifact):].isdigit())
-                       for name in names):
-                continue
-            try:
-                await app.facadeClient.run('geometry.transform', {
-                    'geometry_id': entry['geometry_id'], 'operations': operations})
-            except FacadeError as error:
-                await AsyncMessageBox().warning(
-                    self, self.tr('Transform'),
-                    self.tr('The mesher\'s copy of {0} was not transformed: {1}')
-                    .format(entry.get('name', ''), error))
-                return
+        if not self._transformed or not operations:
+            return True
+        if not await move_rows(self, self._keys(), operations):
+            return False
+        self.geometryMoved = True
+        self._transformed = False
+        # A second OK, after a refused commit, must not move it again.
+        self._transformWidget.setMeshes(self._sources)
+        return True
 
     def _showMeasurements(self):
         """Say how big the surface being edited is and where it sits.

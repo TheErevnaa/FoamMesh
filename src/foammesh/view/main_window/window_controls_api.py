@@ -250,6 +250,36 @@ class WindowControlsMixin:
         state['readout'] = page.readoutText()
         return state
 
+    # -- the base grid's lines --------------------------------------------- #
+
+    def grid_lines(self, slices=None, axis=None, **places) -> dict:
+        from foammesh.core.mesh.grid_lines import AXES
+        from foammesh.view.snappy_workflow.grid_lines_box import GridLinesBox
+
+        if slices is not None and (isinstance(slices, bool)
+                                   or slices not in GridLinesBox.SLICES):
+            raise ValueError('slices is 0, 1 or 3')
+        if axis is not None and axis not in AXES:
+            raise ValueError('axis is x, y or z')
+        if set(places) - set(AXES):
+            raise ValueError('a place is x, y or z')
+        for at in places.values():
+            if at is not None and (isinstance(at, bool)
+                                   or not isinstance(at, (int, float))
+                                   or at != at or abs(at) == float('inf')):
+                raise ValueError('a place is a number of metres, or null')
+        box = self._find(GridLinesBox, 'the Base grid step')
+        box.choose(slices, axis)
+        for name, at in places.items():
+            box.place(name, at)
+        drawn = box.drawn()
+        return {'slices': box.slices(), 'axis': box.axis(),
+                'at': box.positions(), 'note': box.note(),
+                'lines': {} if drawn is None else {
+                    name: int(actor.GetMapper().GetInput().GetNumberOfLines())
+                    for name, actor in drawn.actors().items()},
+                'left_out': drawn is not None and drawn.isThinned()}
+
     # -- the page filter --------------------------------------------------- #
 
     def _filtered_page(self):

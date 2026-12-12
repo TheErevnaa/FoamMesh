@@ -69,10 +69,10 @@ def is_foamcad(path) -> bool:
     return Path(str(path)).suffix.lower() == FOAMCAD_SUFFIX
 
 
-#: The FoamMesh file (``.foammesh``). Since Plan 54 it is either a FoamMesh
-#: project (a double-click opens it, DP-6970) or a mesh hand-off for FoamFlow
-#: and SU2Flow, which Load mesh brings back as a case's mesh
-#: (``mesh.import.foammesh``).
+#: The FoamMesh file (``.foammesh``): the project file, which also holds the
+#: mesh hand-off FoamFlow and SU2Flow read (Plan 54 A2, DP-7036). A file of
+#: 1.1.13 or older may hold a hand-off alone: it opens as a new case, and
+#: Load mesh brings it into the open one (``mesh.import.foammesh``).
 FOAMMESH_SUFFIX = '.foammesh'
 FOAMMESH_IMPORT_FORMAT_ID = 'mesh.foammesh.import'
 FOAMMESH_EXPORT_FORMAT_ID = 'mesh.foammesh.export'
@@ -165,8 +165,8 @@ _SPECS = (
                (FOAMMESH_SUFFIX,),
                FormatKind.MESH, 'FoamMesh core', 'core', FormatMaturity.STABLE, False,
                'AuthoredExportService.run_foammesh', FormatDirection.EXPORT,
-               'One encrypted file holding the mesh and everything recorded '
-               'about it, for FoamFlow.'),
+               "Updates the case's own project file with the mesh and "
+               'everything recorded about it, for FoamFlow.'),
     FormatSpec('mesh.openfoam.export', 'OpenFOAM case (native)', (), FormatKind.MESH,
                'FoamMesh core', 'core', FormatMaturity.STABLE, False,
                'ImportExportService.export_native_case', FormatDirection.EXPORT,

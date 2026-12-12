@@ -404,13 +404,10 @@ _LOWERED_PERIODIC = ('translation', 'rotation')
 
 
 def _prepared_mapping(prepared):
-    if prepared is None or isinstance(prepared, dict):
-        return prepared
-    to_dict = getattr(prepared, 'to_dict', None)
-    try:
-        return to_dict() if callable(to_dict) else None
-    except (OSError, ValueError, TypeError):
-        return None
+    """The prepared geometry with its manifests, whether a run's reference
+    or a page's whole revision was given (DP-7020)."""
+    from foammesh.core.geometry.interface_contact import prepared_in_full
+    return prepared_in_full(prepared)
 
 
 def periodic_relation_rows(db, prepared=None) -> tuple[list, list]:

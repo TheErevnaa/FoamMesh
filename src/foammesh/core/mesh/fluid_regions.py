@@ -199,14 +199,24 @@ def detection_box(db, case_path, geometry_bounds):
     return tuple(box)
 
 
-def base_cell_size(db, box) -> float | None:
-    """The smallest background-cell edge the writer would use, or ``None``."""
+def base_cell_size(db, box, geometry_bounds=None) -> float | None:
+    """The smallest background-cell edge the writer would use, or ``None``.
+
+    Plan 58: with a fine zone it is the target the zone holds, which an Auto
+    size takes from the zone, so *geometry_bounds* says what the zone is
+    fitted to.
+    """
     if db is None or box is None:
         return None
     try:
         from foammesh.core.geometry import BBox
         from foammesh.openfoam.case_builder import CaseBuilder
 
+        if geometry_bounds is not None:
+            builder = CaseBuilder(
+                db, BBox(*(float(value) for value in geometry_bounds)))
+            if builder._fine_zone() is not None:
+                return builder._fine_target(geometry_bounds)
         extent = [BBox(*(float(value) for value in box))]
         counts = CaseBuilder(db, extent[0])._background_cell_counts(extent[0])
     except Exception:  # noqa: BLE001 - no configuration to size a grid from

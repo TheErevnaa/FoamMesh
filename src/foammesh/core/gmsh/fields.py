@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from .size_patterns import PATTERN_PARAMETERS
+
 
 #: Consumers. A control is only worth shipping if one of these reads it.
 RUNNER = 'runner'          #: handed to Gmsh as an option or API call
@@ -572,6 +574,65 @@ CONTROLS = _register(
                 'gmsh.size_fields.v1', native_kind=API,
                 note='validated by name and costed across the domain before '
                      'a job is accepted'),
+    # Plan 58. The size patterns: `size_patterns.compile_pattern` writes these
+    # into the formula of one MathEval field.
+    GmshControl('gmsh/sizeFields/{id}/direction/x', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: where the flow, the normal or the line points; only its direction is read'),
+    GmshControl('gmsh/sizeFields/{id}/direction/y', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: where the flow, the normal or the line points; only its direction is read'),
+    GmshControl('gmsh/sizeFields/{id}/direction/z', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: where the flow, the normal or the line points; only its direction is read'),
+    GmshControl('gmsh/sizeFields/{id}/growthMin/x', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward -X, -Y and -Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthMin/y', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward -X, -Y and -Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthMin/z', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward -X, -Y and -Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthMax/x', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward +X, +Y and +Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthMax/y', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward +X, +Y and +Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthMax/z', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth toward +X, +Y and +Z'),
+    GmshControl('gmsh/sizeFields/{id}/growthBefore', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth ahead of the body or the band'),
+    GmshControl('gmsh/sizeFields/{id}/growthAfter', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth in the wake or past the band'),
+    GmshControl('gmsh/sizeFields/{id}/growth', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: growth away from the fine zone'),
+    GmshControl('gmsh/sizeFields/{id}/wakeWidening', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: how much wider the wake gets on each side per unit of length'),
+    GmshControl('gmsh/sizeFields/{id}/bandAxis', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: the axis the band or the change runs along'),
+    GmshControl('gmsh/sizeFields/{id}/bandFrom', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: where the band or the change starts'),
+    GmshControl('gmsh/sizeFields/{id}/bandTo', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: where the band or the change ends'),
+    GmshControl('gmsh/sizeFields/{id}/planeHeight', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: the smallest size holds this far either side of the plane'),
+    GmshControl('gmsh/sizeFields/{id}/sizeStart', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: the size at From'),
+    GmshControl('gmsh/sizeFields/{id}/sizeEnd', DERIVATION, 'MathEval.F',
+                'gmsh.size_fields.v1', native_kind=API,
+                note='size patterns: the size at To'),
 
     # -- per-surface sizes -------------------------------------------------- #
     # Plan 29 WP8. Each row is compiled into a Distance+Threshold pair by
@@ -773,7 +834,9 @@ FIELD_PARAMETERS_ALWAYS = frozenset({
 #: Parameters that are points or directions. The editor spells each component
 #: as its own field (``centre.x``), so a mapping to editor keys has to expand
 #: them; the runner reads the whole triple.
-FIELD_VECTOR_PARAMETERS = frozenset({'centre', 'axis', 'boxMin', 'boxMax'})
+FIELD_VECTOR_PARAMETERS = frozenset({
+    'centre', 'axis', 'boxMin', 'boxMax', 'direction', 'growthMin',
+    'growthMax'})
 
 FIELD_PARAMETERS: dict = MappingProxyType({
     'distance_threshold': frozenset({
@@ -792,6 +855,12 @@ FIELD_PARAMETERS: dict = MappingProxyType({
         'centre', 'axis', 'radius', 'radiusEnd', 'sizeInside', 'sizeOutside'}),
     'math_eval': frozenset({'expression'}),
 })
+
+#: Every type the list offers: the runner's own, and the Plan 58 patterns,
+#: which reach the runner as the `math_eval` formula they are written into and
+#: so have no branch there.
+EDITOR_FIELD_PARAMETERS: dict = MappingProxyType(
+    {**PATTERN_PARAMETERS, **FIELD_PARAMETERS})
 
 #: Parameters the runner computes rather than the user authoring them. They
 #: belong in :data:`FIELD_PARAMETERS` because the runner reads them, and in no
@@ -820,7 +889,7 @@ def editor_keys_for_field_type(field_type) -> frozenset:
     """
     token = str(getattr(field_type, 'value', field_type) or '').split('.')[-1]
     keys = set()
-    for parameter in FIELD_PARAMETERS.get(token, frozenset()):
+    for parameter in EDITOR_FIELD_PARAMETERS.get(token, frozenset()):
         if parameter in FIELD_PARAMETERS_DERIVED:
             continue
         key = _editor_key(parameter)

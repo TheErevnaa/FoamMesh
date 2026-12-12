@@ -141,6 +141,7 @@ PEAK_FACTORS: dict[str, dict[str, float]] = {
 PEAK_FACTORS.update({
     'cad.import': {'file': 200.0, 'fixed': 768 * MIB},
     'cad.check': {'file': 100.0, 'fixed': 512 * MIB},
+    'cad.move_solid': {'file': 200.0, 'fixed': 512 * MIB},
     'cad.repair_preview': {'file': 200.0, 'fixed': 768 * MIB},
     'cad.sheets_apart': {'file': 100.0, 'fixed': 256 * MIB},
     'cad.solids': {'file': 100.0, 'fixed': 256 * MIB},
@@ -524,6 +525,10 @@ def default_wsl_vm_memory() -> WslVmMemory | None:
         limit = wsl_vm_limit()
         if limit is not None:
             return WslVmMemory(limit[0], limit[0], False, limit[1])
+    limit = wsl_vm_limit()
+    if limit is not None and limit[1] == 'wslconfig':
+        # Plan 56. Not probed yet, but .wslconfig says what it can never pass.
+        return WslVmMemory(limit[0], limit[0], False, 'wslconfig-unread')
     return None
 
 
@@ -560,6 +565,9 @@ class MesherBudget:
         if vm.running:
             vm_text = 'the WSL VM has {0} available of {1}'.format(
                 format_bytes(vm.available), format_bytes(vm.total))
+        elif vm.source == 'wslconfig-unread':
+            vm_text = 'WSL may use at most {0} (.wslconfig)'.format(
+                format_bytes(vm.total))
         else:
             vm_text = 'the WSL VM is stopped and may grow to {0} ({1})'.format(
                 format_bytes(vm.total),
@@ -570,6 +578,14 @@ class MesherBudget:
                     vm_text, format_bytes(self.windows_room),
                     format_bytes(windows.available),
                     format_bytes(windows.reserve))
+
+    def limit_place(self) -> str:
+        """Plan 56. Where WSL's memory limit is set, when it is the one that
+        binds; '' when Windows' free memory does."""
+        if self.limited_by != 'wsl':
+            return ''
+        from foammesh.core import solver_environment
+        return solver_environment.memory_limit_place()
 
 
 def mesher_budget(windows: MemorySnapshot, vm: WslVmMemory | None, *,
@@ -661,11 +677,31 @@ def mesher_memory_refusal(engine: str, cells: int | float,
     needed = mesher_memory_needed(engine, cells)
     if needed <= budget.budget:
         return None
-    return ('a mesh of about {0:,} {1} needs about {2} of RAM and {3} is free '
+    text = ('a mesh of about {0:,} {1} needs about {2} of RAM and {3} is free '
             '({4})').format(int(cells),
                             'elements' if engine == 'gmsh' else 'cells',
                             format_bytes(needed), format_bytes(budget.budget),
                             budget.describe())
+    place = budget.limit_place()
+    return f'{text}. {place.rstrip(".")}' if place else text
+
+
+def mesher_memory_now() -> tuple[int, str]:
+    """``(bytes a mesher may take now, what WSL limits it to)`` for an
+    estimate; ``(0, '')`` when no memory figure can be read. The second is ''
+    unless WSL's own limit is the one that binds (Plan 56)."""
+    try:
+        windows = quick_snapshot()
+        if not windows.forced and windows.total <= 0:
+            return 0, ''
+        budget = mesher_budget_now(windows)
+    except Exception:                                       # noqa: BLE001
+        logger.warning('No memory reading for the estimate', exc_info=True)
+        return 0, ''
+    place = budget.limit_place()
+    if not place:
+        return max(1, int(windows.available)), ''
+    return max(1, budget.budget), place
 
 
 #: Plan 50 IP3 (DP-6231). The largest cell count FoamMesh writes as a mesher

@@ -8,6 +8,8 @@ this is the single switch the dock adds to the view.
 """
 from __future__ import annotations
 
+import shiboken6
+
 from foammesh.view import engine_context as ec
 
 
@@ -23,6 +25,15 @@ def on_gmsh(engine_context) -> bool:
 
 def follow(engine_context, apply) -> None:
     """Call ``apply(on_gmsh)`` now and whenever the engine changes."""
-    engine_context.engineChanged.connect(
-        lambda _engine: apply(on_gmsh(engine_context)))
+    window = getattr(getattr(apply, '__self__', None), 'window', None)
+
+    def changed(_engine):
+        # The context belongs to the application and outlives a window.
+        if (isinstance(window, shiboken6.Object)
+                and not shiboken6.isValid(window)):
+            engine_context.engineChanged.disconnect(changed)
+            return
+        apply(on_gmsh(engine_context))
+
+    engine_context.engineChanged.connect(changed)
     apply(on_gmsh(engine_context))

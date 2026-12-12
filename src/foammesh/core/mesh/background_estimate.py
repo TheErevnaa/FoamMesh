@@ -44,10 +44,24 @@ class BackgroundEstimate:
     #: DP-2400. Whether the background cells are strongly anisotropic
     #: (`core.mesh.sizing.background_estimate`'s own test, ratio above 3).
     anisotropic: bool = False
+    #: Plan 56. Where the limit is set when WSL's own memory is the one that
+    #: binds ('' when it is this machine's free RAM).
+    limit_place: str = ''
+    #: Plan 58. The fine zone the grid is written with ('' when none), and
+    #: the largest cell its graded bands reach.
+    method: str = ''
+    largest_cell: float | None = None
+    #: DP-7026. What the writer will warn about the zone or the grading, in
+    #: its own words: until the run it was said in no place a user reads.
+    notes: tuple = ()
 
     @property
     def over_ram(self) -> bool:
         return self.available_bytes > 0 and self.ram_bytes > self.available_bytes
+
+
+#: The writer's warnings this page repeats (DP-7026).
+NOTED = ('base_grid.fine_zone.', 'base_grid.grading.')
 
 
 def estimate(db, geometry_bounds, *, available_bytes: int | None = None
@@ -64,15 +78,24 @@ def estimate(db, geometry_bounds, *, available_bytes: int | None = None
     try:
         bbox = None if geometry_bounds is None else BBox(
             *(float(value) for value in geometry_bounds))
-        plan = CaseBuilder(db, bbox).background_plan()
+        builder = CaseBuilder(db, bbox)
+        plan = builder.background_plan()
     except Exception:                                       # noqa: BLE001
         return None
+    try:
+        builder.block_mesh_dict()
+    except Exception:                                       # noqa: BLE001
+        pass                # refused at the run; the page says that itself
+    notes = tuple(dict.fromkeys(
+        item['message'] for item in builder.warnings
+        if item['code'].startswith(NOTED)))
     cells = int(plan.get('estimate') or 0)
     ratio, anisotropic = _anisotropy(plan)
     level = int(plan.get('level') or 0)
     cell = plan.get('cell')
+    limit_place = ''
     if available_bytes is None:
-        available_bytes = resource_budget.physical_memory()[1]
+        available_bytes, limit_place = resource_budget.mesher_memory_now()
     return BackgroundEstimate(
         source=str(plan.get('source') or ''), cells=cells,
         block_cells=int(plan.get('block_cells') or 0),
@@ -82,7 +105,9 @@ def estimate(db, geometry_bounds, *, available_bytes: int | None = None
         level=level,
         ram_bytes=resource_budget.mesher_memory_needed('snappy', cells),
         available_bytes=int(available_bytes or 0),
-        aspect_ratio=ratio, anisotropic=anisotropic)
+        aspect_ratio=ratio, anisotropic=anisotropic, limit_place=limit_place,
+        method=str(plan.get('method') or ''), largest_cell=plan.get('largest'),
+        notes=notes)
 
 
 def _anisotropy(plan) -> tuple[float, bool]:
@@ -91,7 +116,9 @@ def _anisotropy(plan) -> tuple[float, bool]:
     from foammesh.core.mesh import sizing
 
     block, counts = plan.get('block'), plan.get('counts')
-    if not block or not counts:
+    if not block or not counts or plan.get('largest'):
+        # Graded bands are stretched on purpose (Plan 58); a span over its
+        # count is no cell there.
         return 0.0, False
     try:
         found = sizing.background_estimate(
@@ -127,7 +154,16 @@ def describe(found: BackgroundEstimate | None, *,
     if found is None:
         return 'Cell-count estimate unavailable until the geometry is loaded.'
     lines = []
-    if found.level and found.cell and found.near_cell:
+    if found.cell and (found.largest_cell or 0) > 1.01 * found.cell:
+        lines.append(
+            'The fine zone holds {0} cells; they grow to {1} outside '
+            'it.'.format(_length(found.cell), _length(found.largest_cell)))
+    elif found.method and found.level and found.cell and found.near_cell:
+        lines.append(
+            'Meshed at {0} ({1} levels coarser) outside the fine zone, and '
+            'refined back to {2} inside it.'.format(
+                _length(found.cell), found.level, _length(found.near_cell)))
+    elif found.level and found.cell and found.near_cell:
         lines.append(
             'Far field meshed at {0} ({1} levels coarser); the box around the '
             'bodies is refined back to {2}.'.format(
@@ -138,9 +174,13 @@ def describe(found: BackgroundEstimate | None, *,
         'Castellation starts from about {0:,} cells before surface '
         'refinement and needs at least {1} of RAM.'.format(
             found.cells, format_bytes(found.ram_bytes)))
-    if found.level and found.uniform_cells > found.cells:
+    if found.method and found.uniform_cells > found.cells:
+        lines.append('Filled at the target size the block would have held '
+                     '{0:,} cells.'.format(found.uniform_cells))
+    elif found.level and found.uniform_cells > found.cells:
         lines.append('Filled at the target size the far field would have '
                      'held {0:,} cells.'.format(found.uniform_cells))
+    lines.extend(f'Warning: {note}.' for note in found.notes)
     if found.anisotropic:
         lines.append(
             'Warning: background cells are strongly anisotropic (the longest '
@@ -154,10 +194,27 @@ def describe(found: BackgroundEstimate | None, *,
             '{1:,} cells. Warning: refinement has little remaining '
             'global-cell budget. Raise maxGlobalCells if the mesh is meant '
             'to be that large.'.format(max_global_cells, found.cells))
-    if found.over_ram:
-        lines.append(
-            'Warning: that is more than the {0} of RAM free now; castellation '
+    warning = memory_warning(found)
+    if warning:
+        lines.append(warning)
+    return '\n'.join(lines)
+
+
+def memory_warning(found: BackgroundEstimate | None) -> str:
+    """Said before a run that needs more RAM than the mesher has; '' when it
+    fits. It names WSL's limit and where it is set when that one binds."""
+    from foammesh.support.resource_budget import format_bytes
+
+    if found is None or not found.over_ram:
+        return ''
+    if found.limit_place:
+        return (
+            'Warning: that is more than the {0} of RAM WSL has free for the '
+            'mesher; castellation may run for hours or fail. {1} A larger '
+            'target cell size or a smaller far field keeps it in '
+            'memory.'.format(format_bytes(found.available_bytes),
+                             found.limit_place))
+    return ('Warning: that is more than the {0} of RAM free now; castellation '
             'may run for hours or fail. A larger target cell size or a '
             'smaller far field keeps it in memory.'.format(
                 format_bytes(found.available_bytes)))
-    return '\n'.join(lines)

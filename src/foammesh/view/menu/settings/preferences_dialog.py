@@ -17,6 +17,13 @@ standard* button and a *Reset* menu, the WSL distribution is an editable list
 of the installed distributions (DP-6608), and Diagnostics, Geometry
 qualification and Connections share one tab, *Checks and connections*
 (DP-6609).  Every preference still reads and writes the same setting.
+
+Plan 56: the OpenFOAM runtime page is the solver environment
+(``core/solver_environment.py``): the WSL machine FoamMesh uses or finds
+itself, its user, the bashrc, the Python that imports Gmsh and the most cores
+Auto may take. *Validate* looks at what the fields say and stores nothing. A
+field that a start-up variable or a host program fixed is shown, greyed, with
+who set it, and is never written to the stored settings.
 """
 from __future__ import annotations
 
@@ -35,6 +42,7 @@ from PySide6.QtWidgets import (
 from foammesh.view.widget_factory import make
 from widgets import async_message_box as messages
 from foammesh.core.geometry.diagnostics.budget import BudgetPolicy
+from foammesh.core import solver_environment
 from foammesh.core.jobs import stage_snapshots
 from foammesh.core.naming import humanise_option
 from foammesh.core.quality.qualification import QualificationMode
@@ -196,10 +204,13 @@ class PreferencesDialog(QDialog):
     runtimeFound = Signal(object)
     #: DP-6608. The installed WSL distributions were listed.
     distributionsListed = Signal(list)
+    #: Plan 56. Validate answered: the document, or the text of a failure.
+    validated = Signal(object)
 
     def __init__(self, parent=None, *, settings, themeManager,
                  applyRuntime=None, findRuntime=None, privacy=None,
-                 listDistributions=None):
+                 listDistributions=None, searchRuntime=None,
+                 validateRuntime=None):
         super().__init__(parent)
         self.setObjectName('preferencesDialog')
         self.setWindowTitle(self.tr('Preferences'))
@@ -207,6 +218,11 @@ class PreferencesDialog(QDialog):
         self._themes = themeManager
         self._applyRuntime = applyRuntime
         self._findRuntime = findRuntime
+        #: Plan 56. Called instead of *applyRuntime* when the machine is to be
+        #: found again; and what Validate asks (off the GUI thread).
+        self._searchRuntime = searchRuntime or applyRuntime
+        self._validateRuntime = validateRuntime
+        self.validated.connect(self._showValidated)
         self.runtimeFound.connect(self._showFoundRuntime)
         self.distributionsListed.connect(self._showDistributions)
         # DP-6608. The distributions are listed with the app's own WSL
@@ -215,7 +231,7 @@ class PreferencesDialog(QDialog):
             from foammesh.core.openfoam_runtime import detect
             listDistributions = detect.list_distributions
         self._listDistributions = listDistributions
-        self._runtime = settings.getOpenFoamRuntime()
+        self._runtime = self._readRuntime()
         #: Plan 44 MF26. The page forms, laid on the 78 px label column.
         self._forms: list[QFormLayout] = []
 
@@ -468,10 +484,66 @@ class PreferencesDialog(QDialog):
             self.gpuNote.setText(self.tr(
                 'The graphics choice takes effect after restart.'))
 
+    def _readRuntime(self) -> dict:
+        """What the runtime page shows: the stored runtime, with the solver
+        environment as it counts in this session put over it."""
+        runtime = dict(self._settings.getOpenFoamRuntime())
+        #: Plan 56. False on an embedder's settings, which have none of it.
+        self._hasEnvironment = hasattr(self._settings, 'updateSolverEnvironment')
+        now = solver_environment.values(self._settings)
+        self._native = self._hasEnvironment and now['exec_mode'] == 'native'
+        self._fixed = (solver_environment.fixed_keys()
+                       if self._hasEnvironment else {})
+        if self._native:
+            runtime['bashrc'] = now['bashrc']       # empty: OpenFOAM on PATH
+        elif self._hasEnvironment:
+            in_use = solver_environment.resolve(now)
+            runtime.update(wsl_distro=in_use.distribution,
+                           wsl_user=in_use.user, bashrc=in_use.bashrc)
+        self._environment = {key: now[key]
+                             for key in ('wsl_mode', 'gmsh', 'max_cores')}
+        return runtime
+
+    def _fixedText(self) -> str:
+        """Who fixed which field, or ''."""
+        names = {
+            'wsl_mode': self.tr('WSL machine'),
+            'wsl_distro': self.tr('WSL distribution'),
+            'wsl_user': self.tr('WSL user'),
+            'bashrc': self.tr('OpenFOAM 13 bashrc'),
+            'gmsh': self.tr('Gmsh Python'),
+            'max_cores': self.tr('Most cores for Auto'),
+        }
+        if self._native:
+            for key in ('wsl_mode', 'wsl_distro', 'wsl_user'):
+                names.pop(key)
+        by: dict = {}
+        for key, who in self._fixed.items():
+            if key in names:
+                by.setdefault(who, []).append(names[key])
+        return '\n'.join(
+            self.tr('Set by {0}: {1}. Used until FoamMesh closes; the stored '
+                    'settings stay as they are.').format(who, ', '.join(keys))
+            for who, keys in by.items())
+
     def _runtimePage(self) -> QWidget:
         page = QWidget()
         form = self._form(page)
         runtime = self._runtime
+        self.fixedNote = _note(self._fixedText())
+        self.fixedNote.setObjectName('preferencesRuntimeSetBy')
+        self.fixedNote.setVisible(bool(self.fixedNote.text()))
+        form.addRow(self.fixedNote)
+        self.machineMode = QComboBox(page)
+        self.machineMode.setObjectName('preferencesWslMode')
+        self.machineMode.addItem(self.tr('Found by FoamMesh'), 'auto')
+        self.machineMode.addItem(self.tr('The one named here'), 'existing')
+        self.machineMode.setCurrentIndex(
+            max(self.machineMode.findData(self._environment['wsl_mode']), 0))
+        self.machineMode.setToolTip(self.tr(
+            'Found by FoamMesh: it looks through WSL for OpenFOAM 13 and Gmsh '
+            'and keeps what it finds. The one named here: it uses that '
+            'distribution and looks at no other.'))
         self.distroEdit = _DistroCombo(str(runtime['wsl_distro']), page)
         self.distroEdit.setObjectName('preferencesWslDistro')
         self.distroEdit.setToolTip(self.tr(
@@ -486,6 +558,21 @@ class PreferencesDialog(QDialog):
         self.bashrcNote.setObjectName('preferencesBashrcNote')
         self.bashrcNote.setProperty('foammeshTone', 'danger')
         self.bashrcEdit.textChanged.connect(self._checkBashrc)
+        self.gmshEdit = QLineEdit(str(self._environment['gmsh']), page)
+        self.gmshEdit.setObjectName('preferencesGmshPython')
+        self.gmshEdit.setPlaceholderText(solver_environment.DEFAULT_PYTHON)
+        self.gmshEdit.setToolTip(self.tr(
+            'The Python that imports Gmsh, in the same place as OpenFOAM: a '
+            'command such as python3, or a full Linux path. Empty: python3.'))
+        self.maxCores = CompactSpinBox(page)
+        self.maxCores.setObjectName('preferencesMaxCores')
+        self.maxCores.setRange(0, 4096)
+        self.maxCores.setSpecialValueText(self.tr('No limit'))
+        self.maxCores.setToolTip(self.tr(
+            'Auto takes the physical cores less one, and no more than this, '
+            'for snappyHexMesh and Gmsh alike. A count typed on the Meshing '
+            'resources page is not limited.'))
+        self.maxCores.setValue(int(self._environment['max_cores'] or 0))
         self.stageTimeout = CompactSpinBox(page)
         self.stageTimeout.setObjectName('preferencesStageTimeout')
         # Plan 37 #7. 0 is no limit at all; every guided stage press reads
@@ -496,14 +583,55 @@ class PreferencesDialog(QDialog):
             'How long one meshing stage may run before it is stopped. '
             '0 means no limit.'))
         self.stageTimeout.setValue(int(runtime['stage_timeout']))
-        form.addRow(self.tr('WSL distribution'), self.distroEdit)
-        form.addRow(self.tr('WSL user'), self.userEdit)
+        if self._hasEnvironment and not self._native:
+            form.addRow(self.tr('WSL machine'), self.machineMode)
+        else:
+            self.machineMode.hide()
+        if self._native:
+            # Linux: no WSL here. Nothing to pick, so nothing is shown.
+            self.distroEdit.hide()
+            self.userEdit.hide()
+            self.bashrcEdit.setPlaceholderText(self.tr('OpenFOAM on PATH'))
+        else:
+            form.addRow(self.tr('WSL distribution'), self.distroEdit)
+            form.addRow(self.tr('WSL user'), self.userEdit)
         form.addRow(self.tr('OpenFOAM 13 bashrc'), self.bashrcEdit)
         form.addRow('', self.bashrcNote)
         self._checkBashrc()
+        if self._hasEnvironment:
+            form.addRow(self.tr('Gmsh Python'), self.gmshEdit)
+            form.addRow(self.tr('Most cores for Auto'), self.maxCores)
+        else:
+            self.gmshEdit.hide()
+            self.maxCores.hide()
+        for key, widget in self._environmentFields().items():
+            if key in self._fixed:
+                widget.setEnabled(False)
+                widget.setToolTip(self.tr('Set by {0}.').format(
+                    self._fixed[key]))
+        # Naming another machine, or another user, means that one.
+        self.distroEdit.editTextChanged.connect(self._namedAMachine)
+        self.userEdit.textChanged.connect(self._namedAMachine)
+        self.machineMode.activated.connect(self._pickedMode)
         form.addRow(self.tr('Stage time limit'), unit_cell(self.stageTimeout, 's', page))
         self._diskRows(page, form)
-        if self._findRuntime is not None:
+        self.validateButton = QPushButton(self.tr('Validate'), page)
+        self.validateButton.setObjectName('preferencesValidateRuntime')
+        self.validateButton.setToolTip(self.tr(
+            'Look for the OpenFOAM 13 utilities and Gmsh where these fields '
+            'point. Nothing is stored.'))
+        self.validateButton.clicked.connect(self.validateRuntime)
+        self.validateNote = _note()
+        self.validateNote.setObjectName('preferencesValidateRuntimeNote')
+        if self._validateRuntime is not None:
+            form.addRow(self.validateButton, self.validateNote)
+        else:
+            self.validateButton.hide()
+            self.validateNote.hide()
+        # Plan 56. A host that looks after the environment says which machine
+        # it is, and Linux has no WSL to look through.
+        if self._findRuntime is not None and not self._native \
+                and not solver_environment.managed_by():
             self.findRuntimeButton = QPushButton(self.tr('Find automatically'), page)
             self.findRuntimeButton.setObjectName('preferencesFindRuntime')
             self.findRuntimeButton.setToolTip(self.tr(
@@ -621,7 +749,8 @@ class PreferencesDialog(QDialog):
         self._policy = policy
 
     def _checkBashrc(self, *_args) -> str:
-        problem = bashrc_problem(self.bashrcEdit.text())
+        problem = ('' if self._native and not self.bashrcEdit.text().strip()
+                   else bashrc_problem(self.bashrcEdit.text()))
         self.bashrcNote.setText(self.tr(problem) if problem else '')
         self.bashrcNote.setVisible(bool(problem))
         buttons = getattr(self, 'buttons', None)
@@ -790,8 +919,122 @@ class PreferencesDialog(QDialog):
         self.distroEdit.setText(found.distribution)
         self.userEdit.setText(found.user)
         self.bashrcEdit.setText(found.bashrc)
+        self.machineMode.setCurrentIndex(
+            self.machineMode.findData('existing'))
         self._findNote.setText(self.tr('Found {0}. Apply or OK to use it.').format(
             found.describe()))
+
+    # The solver environment (Plan 56) --------------------------------------
+    def _environmentFields(self) -> dict:
+        return {'wsl_mode': self.machineMode, 'wsl_distro': self.distroEdit,
+                'wsl_user': self.userEdit, 'bashrc': self.bashrcEdit,
+                'gmsh': self.gmshEdit, 'max_cores': self.maxCores}
+
+    def _namedAMachine(self, *_args) -> None:
+        if (self.distroEdit.text().strip() != str(self._runtime['wsl_distro'])
+                or self.userEdit.text().strip()
+                != str(self._runtime['wsl_user'])):
+            self.machineMode.setCurrentIndex(
+                self.machineMode.findData('existing'))
+
+    def _pickedMode(self, _index) -> None:
+        if self.machineMode.currentData() == 'auto':
+            # FoamMesh finds the machine: a name typed here counts no more.
+            self.distroEdit.setText(str(self._runtime['wsl_distro']))
+            self.userEdit.setText(str(self._runtime['wsl_user']))
+            self.bashrcEdit.setText(str(self._runtime['bashrc']))
+
+    def _environmentValues(self) -> dict:
+        return {'wsl_mode': self.machineMode.currentData(),
+                'gmsh': self.gmshEdit.text().strip(),
+                'max_cores': self.maxCores.value() or None}
+
+    def _changedEnvironment(self) -> dict:
+        """The solver environment keys the person changed on this page."""
+        if not self._hasEnvironment:
+            return {}
+        runtime = self._runtimeValues()
+        given = {key: runtime[key]
+                 for key in ('wsl_distro', 'wsl_user', 'bashrc')
+                 if runtime[key] != self._runtime[key]}
+        given.update({key: value
+                      for key, value in self._environmentValues().items()
+                      if value != self._environment[key]})
+        if self._native:
+            for key in ('wsl_mode', 'wsl_distro', 'wsl_user'):
+                given.pop(key, None)
+        if given.get('wsl_distro') or given.get('wsl_mode') == 'existing':
+            # The machine named here is the one shown, with the user and
+            # bashrc beside it, also when they read as they did.
+            given.setdefault('wsl_distro', runtime['wsl_distro'])
+            given.setdefault('wsl_user', runtime['wsl_user'])
+            given.setdefault('bashrc', runtime['bashrc'])
+        return {key: value for key, value in given.items()
+                if key not in self._fixed}
+
+    def _environmentRefusal(self) -> str:
+        if not self._hasEnvironment:
+            return ''
+        refusals = solver_environment.check_change(
+            self._changedEnvironment(), self._settings)[2]
+        return self.tr(refusals[0].text) if refusals else ''
+
+    def validateRuntime(self) -> None:
+        """Look at what the fields say, off the GUI thread."""
+        refusal = self._environmentRefusal()
+        if refusal:
+            self.validateNote.setText(refusal)
+            return
+        given = self._changedEnvironment()
+        self.validateButton.setEnabled(False)
+        self.validateNote.setText(self.tr(
+            'Looking; a stopped WSL machine can take a minute to start…'))
+
+        def look():
+            try:
+                found = self._validateRuntime(given)
+            except Exception as error:                  # noqa: BLE001
+                found = str(error) or type(error).__name__
+            try:
+                self.validated.emit(found)
+            except RuntimeError:
+                pass                                    # the dialog has gone
+
+        threading.Thread(target=look, name='validate-solver-environment',
+                         daemon=True).start()
+
+    def _showValidated(self, found) -> None:
+        from foammesh.core import solver_environment_check
+        self.validateButton.setEnabled(True)
+        self.validateNote.setText(
+            found if isinstance(found, str)
+            else solver_environment_check.describe(found))
+
+    def _writeRuntime(self, runtime: dict) -> None:
+        """Store what changed on the runtime page and have it used.
+
+        A fixed key is the session's: it is never stored, and neither is the
+        default of one nobody set.
+        """
+        current = {key: self._runtime.get(key) for key in runtime}
+        current['stage_timeout'] = int(current['stage_timeout'])
+        given = self._changedEnvironment()
+        if runtime == current and not given:
+            return
+        search = False
+        if runtime != current:
+            if self._fixed or self._native:
+                self._settings.setOpenFoamStageTimeout(
+                    runtime['stage_timeout'])
+            else:
+                self._settings.updateOpenFoamRuntime(**runtime)
+        if given:
+            search = solver_environment.change(given, self._settings)['search']
+        self._runtime = dict(runtime)
+        self._environment = self._environmentValues()
+        apply = self._searchRuntime if search else self._applyRuntime
+        if apply is not None:
+            apply()
 
     # Writing --------------------------------------------------------------
     def _runtimeValues(self) -> dict:
@@ -807,7 +1050,7 @@ class PreferencesDialog(QDialog):
         for key, name in (('wsl_distro', self.tr('WSL distribution')),
                           ('wsl_user', self.tr('WSL user')),
                           ('bashrc', self.tr('OpenFOAM 13 bashrc'))):
-            if not runtime[key]:
+            if not runtime[key] and not self._native:
                 return self.tr('Enter the {0}.').format(name)
         return ''
 
@@ -816,7 +1059,8 @@ class PreferencesDialog(QDialog):
         runtime = self._runtimeValues()
         policy = self._diskValues()
         refusal = (self._refusal(runtime) or self._diskRefusal(policy)
-                   or self.tr(bashrc_problem(runtime['bashrc'])))
+                   or self.tr(self._checkBashrc())
+                   or self._environmentRefusal())
         self.problem.setText(refusal)
         self.problem.setVisible(bool(refusal))
         if refusal:
@@ -835,13 +1079,7 @@ class PreferencesDialog(QDialog):
             if getattr(self._themes, 'host', None) is None:
                 self.hostThemeNote.hide()
 
-        current = {key: self._runtime.get(key) for key in runtime}
-        current['stage_timeout'] = int(current['stage_timeout'])
-        if runtime != current:
-            self._settings.updateOpenFoamRuntime(**runtime)
-            self._runtime = dict(runtime)
-            if self._applyRuntime is not None:
-                self._applyRuntime()
+        self._writeRuntime(runtime)
         self._writePolicy(policy)
         work = self._workFolderValue()
         if work != getattr(self, '_workFolder', '') and hasattr(

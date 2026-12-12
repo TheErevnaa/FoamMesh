@@ -352,6 +352,126 @@ def _cell_level(mesh) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- #
+# Is a surface of the mesh turned about an axis?  (Plan 55, R14)
+# --------------------------------------------------------------------------- #
+
+#: A flat face of a round surface is off the true normal by at most half the
+#: angle it spans. This much more, in degrees, is still the meshing.
+REVOLUTION_SLACK_DEG = 5.0
+#: A face whose normal is within 60 degrees of square to the axis is on the
+#: side of the surface; the others are its ends.
+_SIDE_NORMAL = 0.5
+
+
+def revolution(points, vertices, offsets, ids, origin, axis) -> dict:
+    """How far the faces *ids* are from a surface of revolution about the
+    line through *origin* along *axis*.
+
+    * ``offShare``: the share of the area whose normal has a part along the
+      turn (tangential) larger than a flat face of a round surface can have.
+      A box round the axis has most of its area there.
+    * ``offset``: how far the axis of the side faces is from the line, in
+      metres, the larger of the two ends (``None`` when the faces go less
+      than half way round, or there are no side faces). Where a round
+      surface is off centre by ``d`` its radius is ``r + d cos(angle)``, so
+      the offset is the first harmonic of the radius.
+    * ``radius`` (mean, of the side) and ``maxRadius`` (of every point).
+    """
+    origin = np.asarray(origin, dtype=float)
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    ids = np.asarray(ids, dtype=np.int64)
+    off = total = largest = 0.0
+    side = []
+    for first, last in _blocks(0, int(ids.size)):
+        block = _Block(points, vertices, offsets, 0, 0, origin,
+                       ids=ids[first:last])
+        areas = block.areas
+        good = areas > 0.0
+        along = block.centres @ axis
+        radial = block.centres - along[:, None] * axis
+        radius = np.linalg.norm(radial, axis=1)
+        good &= radius > 0.0
+        outward = radial / np.where(radius > 0.0, radius, 1.0)[:, None]
+        turn = np.cross(axis, outward)
+        normal = block.area_vectors / np.where(areas > 0.0, areas,
+                                               1.0)[:, None]
+        # Half the angle each face spans, seen from the axis.
+        sizes = np.diff(np.append(block.starts, len(block.points)))
+        own = np.repeat(np.arange(block.count), sizes)
+        x = np.einsum('ij,ij->i', block.points, outward[own])
+        y = np.einsum('ij,ij->i', block.points, turn[own])
+        half = np.maximum.reduceat(np.abs(np.arctan2(y, x)), block.starts)
+        allowed = np.sin(np.minimum(
+            half + np.radians(REVOLUTION_SLACK_DEG), 0.5 * np.pi))
+        tangential = np.abs(np.einsum('ij,ij->i', normal, turn))
+        total += float(areas[good].sum())
+        off += float(areas[good & (tangential > allowed)].sum())
+        away = block.points - (block.points @ axis)[:, None] * axis
+        largest = max(largest, float(np.linalg.norm(away, axis=1).max(
+            initial=0.0)))
+        use = good & (np.abs(normal @ axis) < _SIDE_NORMAL)
+        side.append(np.column_stack([outward[use], radius[use], along[use],
+                                     areas[use]]))
+    side = np.concatenate(side) if side else np.zeros((0, 6))
+    record = {'faces': int(ids.size), 'area': total,
+              'offShare': off / total if total > 0.0 else None,
+              'radius': None, 'maxRadius': largest, 'offset': None}
+    if not len(side):
+        return record
+    weight = side[:, 5]
+    radius, along = side[:, 3], side[:, 4]
+    mean = float((weight * radius).sum() / weight.sum())
+    record['radius'] = mean
+    first_axis = side[0, :3]
+    second_axis = np.cross(axis, first_axis)
+    cosine, sine = side[:, :3] @ first_axis, side[:, :3] @ second_axis
+    angles = np.sort(np.arctan2(sine, cosine))
+    gap = np.diff(np.append(angles, angles[0] + 2.0 * np.pi)).max()
+    if gap > np.pi or len(side) < 8:
+        return record
+    low, high = float(along.min()), float(along.max())
+    reach = 0.5 * (high - low)
+    place = ((along - 0.5 * (low + high)) / reach if reach > 1e-9 * mean
+             else np.zeros(len(side)))
+    terms = [np.ones(len(side)), cosine, sine]
+    if reach > 1e-9 * mean:
+        terms += [place, place * cosine, place * sine]
+    root = np.sqrt(weight)
+    found, *_rest = np.linalg.lstsq(np.column_stack(terms) * root[:, None],
+                                    radius * root, rcond=1e-9)
+    ends = [found[1:3]]
+    if len(terms) == 6:
+        ends = [found[1:3] + found[4:6], found[1:3] - found[4:6]]
+    record['offset'] = max(float(np.linalg.norm(end)) for end in ends)
+    return record
+
+
+def _about(result, about, boundary, mesh) -> None:
+    """The :func:`revolution` of each surface *about* asks for."""
+    for wanted in about or ():
+        ids = None
+        if wanted['kind'] == 'patch':
+            patch = next((patch for patch in boundary.patches
+                          if patch.name == wanted['name']), None)
+            if patch is not None and patch.n_faces:
+                first = patch.start_face - boundary.face_base
+                ids = np.arange(first, first + patch.n_faces)
+            source = boundary
+        elif mesh is not None:
+            zone = next((zone for zone in mesh.face_zones
+                         if zone.name == wanted['name']), None)
+            if zone is not None:
+                ids = np.asarray(zone.labels, dtype=np.int64)
+                ids = ids[(ids >= 0) & (ids < mesh.face_count)]
+            source = mesh
+        if ids is not None and len(ids):
+            result['about'][wanted['key']] = revolution(
+                source.points, source.face_vertices, source.face_offsets,
+                ids, wanted['origin'], wanted['axis'])
+
+
 def cell_level_bytes(counts) -> int:
     """Peak memory the cell level needs for a mesh with these header counts."""
     factors = CELL_LEVEL_FACTORS
@@ -379,12 +499,17 @@ def _megabytes(value: int) -> str:
 # --------------------------------------------------------------------------- #
 
 def measure(poly_mesh, *, cell_level: str = 'auto',
-            free_bytes: int | None = None) -> dict:
+            free_bytes: int | None = None, about=()) -> dict:
     """The details of the polyMesh folder *poly_mesh*.
 
     ``cell_level`` is ``'auto'`` (read the whole mesh when its estimated
     memory fits what is free), ``'always'`` or ``'never'``. *free_bytes*
     replaces the measured free memory, for tests.
+
+    *about* lists the surfaces to hold against an axis, each ``{'key',
+    'kind': 'patch' | 'faceZone', 'name', 'origin', 'axis'}``; what
+    :func:`revolution` found is in ``about`` by key. A face zone needs the
+    cell level.
 
     Never raises for a mesh it cannot read: the result then has
     ``level: 'none'`` and says why in ``notes``, so an export is not lost to
@@ -394,7 +519,7 @@ def measure(poly_mesh, *, cell_level: str = 'auto',
     result = {'level': 'none', 'counts': None, 'boundingBox': None,
               'volume': None, 'centre': None, 'patches': {},
               'cellSize': None, 'cellZones': {}, 'faceZones': {},
-              'notes': []}
+              'about': {}, 'notes': []}
     try:
         counts = read_counts(poly_mesh)
     except (PolyMeshReadError, OSError) as error:
@@ -432,6 +557,7 @@ def measure(poly_mesh, *, cell_level: str = 'auto',
                                                layout_expectation='any')
         result.update(_boundary_level(boundary))
         result['level'] = 'boundary'
+        _about(result, about, boundary, mesh)
         if mesh is not None:
             del boundary
             result.update(_cell_level(mesh))

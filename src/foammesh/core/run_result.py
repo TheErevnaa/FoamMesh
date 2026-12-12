@@ -398,14 +398,20 @@ def decode_exit(returncode, *, transport_lost: bool = False, log_tail: str = '',
     if number == 8:
         return ExitDecoding('fpe', 'floating-point error', name, ('retry',))
     if number == 9:
+        from foammesh.core import solver_environment       # Plan 56
         memory = wsl_memory_limit(wslconfig)
+        owner = solver_environment.current_keeper()
+        raise_it = (
+            f'Raise WSL memory in {solver_environment.where_to_repair(owner)}; '
+            'or ask for a coarser mesh.' if owner else
+            'Raise WSL memory: set memory= under [wsl2] in '
+            '%USERPROFILE%\\.wslconfig, then restart WSL; or ask for a '
+            'coarser mesh.')
         limit = (f'the WSL memory limit is {memory} (.wslconfig)' if memory
                  else 'WSL has its default memory limit (no memory= in .wslconfig)')
         return ExitDecoding(
             'oom', f'killed, most likely out of memory in WSL; {limit}', name,
-            ('retry', 'raise_wsl_memory'),
-            'Raise WSL memory: set memory= under [wsl2] in %USERPROFILE%\\.wslconfig, '
-            'then restart WSL; or ask for a coarser mesh.')
+            ('retry', 'raise_wsl_memory'), raise_it)
     if number:
         return ExitDecoding('signal', f'killed by {name}', name, ('retry',))
     return ExitDecoding('exit', f'exited with code {code}', actions=('retry',))

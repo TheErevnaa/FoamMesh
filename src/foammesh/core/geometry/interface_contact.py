@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = ('FaceContact', 'contacting_face_pairs', 'face_contact',
-           'face_triangles', 'group_manifest_of')
+           'face_triangles', 'group_manifest_of', 'prepared_in_full')
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,43 @@ class FaceContact:
 
     touching: bool | None
     reason: str
+
+
+def prepared_in_full(prepared) -> dict | None:
+    """The prepared geometry as ``{reference, manifest, group_manifest}``.
+
+    DP-7020. A run is handed the *reference* of the prepared revision
+    (``PreparedGeometryRef``: its paths, not its manifests), as the object or
+    as its plain mapping, where a page is handed the whole revision. The
+    measuring functions here read the whole revision only, so a reference had
+    no faces at all: on the Gmsh route no periodic pair could be measured
+    when a run began, and a pair whose stored verdict was stale (a moved
+    model) was refused with "a face is not in the prepared geometry". Every
+    carrier is brought to the one shape here, the two manifests read from
+    the reference's own paths.
+    """
+    import json
+
+    if prepared is not None and not isinstance(prepared, Mapping):
+        to_dict = getattr(prepared, 'to_dict', None)
+        try:
+            prepared = to_dict() if callable(to_dict) else None
+        except (OSError, ValueError, TypeError):
+            return None
+    if not isinstance(prepared, Mapping):
+        return None
+    if prepared.get('group_manifest') or 'groups' in prepared \
+            or not prepared.get('group_manifest_path'):
+        return dict(prepared)
+    whole = {'reference': dict(prepared)}
+    for key, name in (('manifest', 'manifest_path'),
+                      ('group_manifest', 'group_manifest_path')):
+        try:
+            whole[key] = json.loads(Path(str(prepared.get(name) or ''))
+                                    .read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            whole[key] = {}
+    return whole
 
 
 def group_manifest_of(prepared: Mapping | None) -> dict:
@@ -473,6 +510,7 @@ def face_contact(prepared: Mapping, master: str, slave: str,
     tessellated on their own, and their triangles stand off one another by
     up to that deflection although the CAD faces are one surface.
     """
+    prepared = prepared_in_full(prepared) or {}
     manifest = group_manifest_of(prepared)
     groups = _groups(manifest)
     first, second = groups.get(str(master)), groups.get(str(slave))

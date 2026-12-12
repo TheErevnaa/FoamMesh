@@ -40,6 +40,9 @@ def _open(path):
     """
     facade = FoamMeshFacade()
     case_path = Path(path)
+    from foammesh.core.case.project_files import is_project_file_path
+    if is_project_file_path(case_path):
+        return facade, facade.open_case(case_path)
     from foammesh.db.configurations import FILE_NAME
     configured = ((case_path / 'foammesh' / FILE_NAME).is_file()
                   or (case_path / FILE_NAME).is_file())

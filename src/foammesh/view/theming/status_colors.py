@@ -293,21 +293,6 @@ def style_progress_strip(widget) -> None:
         ' border-bottom: 1px solid palette(mid); }' % widget.objectName())
 
 
-def style_resource_overlay(widget) -> None:
-    """VI13's CPU and RAM panel: light text on a translucent dark plate."""
-    widget.setStyleSheet(
-        '#%s { background: rgba(30, 30, 30, 170);'
-        ' border-radius: 4px; }'
-        '#%s QLabel { color: #f0f0f0; }'
-        '#%s QToolButton { color: #f0f0f0; border: none; }'
-        % ((widget.objectName(),) * 3))
-
-
-def set_text_colour(label, colour: str) -> None:
-    """Draw ``label``'s text in ``colour`` (VI13's amber when RAM is short)."""
-    label.setStyleSheet('color: {0};'.format(colour))
-
-
 def set_bold_text(label) -> None:
     """Draw ``label``'s text bold (UXC5's notification title and warnings)."""
     label.setStyleSheet('font-weight: bold;')

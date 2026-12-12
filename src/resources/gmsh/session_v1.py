@@ -629,8 +629,13 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         gmsh = self.gmsh
         build = gmsh.option.getString('General.BuildInfo') if hasattr(
             gmsh.option, 'getString') else ''
+        try:    # Plan 56: who looks after this machine, if anybody
+            with open('/etc/erevnaa-runtime.json') as handle:
+                marker = handle.read(4096)
+        except (OSError, ValueError):
+            marker = ''
         return {
-            'protocol': PROTOCOL, 'pid': os.getpid(),
+            'protocol': PROTOCOL, 'pid': os.getpid(), 'marker': marker,
             'python': sys.version.split()[0],
             'version': gmsh.option.getString('General.Version'),
             'threads': gmsh.option.getNumber('General.NumThreads'),

@@ -1211,8 +1211,20 @@ class GeometryManager(ActorManager):
             except Exception:  # noqa: BLE001 - an element without the field
                 return None
 
+        block = (x1, x2, y1, y2, z1, z2)
+        mode = stored('sizingMode')
+        if str(getattr(mode, 'value', mode)) == 'target_size' and str(getattr(
+                stored('fineZone/method'), 'value',
+                stored('fineZone/method')) or 'none') not in ('none', 'None'):
+            from foammesh.core.mesh import fine_zone
+            # The surfaces' extent, as the writer takes it (DP-821).
+            extent = self.getSurfaceBounds()
+            zone = None if extent is None else fine_zone.of_grid(
+                lambda path: stored(path.split('/', 1)[1]), extent.toTuple())
+            if zone is not None:
+                block = zone.bounds     # Plan 58: Auto comes from the zone
         return base_cell_size(
-            (x1, x2, y1, y2, z1, z2), mode=stored('sizingMode'),
+            block, mode=mode,
             target=stored('targetCellSize'),
             counts=tuple(baseGrid.float(f'numCells{axis}') for axis in 'XYZ'))
 

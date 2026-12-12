@@ -295,14 +295,11 @@ class ViewportToolEdges(QObject):
             row.addWidget(widget)
         row.addStretch(1)
 
-        # What the corner held: the Measure answer with Clear (VP-163) and the
-        # resource usage (VP-165). Same widgets, same names; they leave the
-        # overlay slots they stood in.
+        # What the corner held: the Measure answer with Clear (VP-163). Same
+        # widget, same name; it leaves the overlay slot it stood in.
         self._adopted = []
         measure = getattr(view, 'measureReadout', None)
-        resource = getattr(view, 'resourceOverlay', None)
-        for key, getter in (('measure-readout', measure),
-                            ('resource-usage', resource)):
+        for key, getter in (('measure-readout', measure),):
             widget = getter() if callable(getter) else None
             if widget is None:
                 continue
@@ -507,6 +504,11 @@ class ViewportToolEdges(QObject):
 
     def keys(self) -> tuple:
         return EDGE_KEYS
+
+    def setWithheld(self, on: bool) -> None:
+        """Plan 57. No edge, and no handle of one, while no case is open."""
+        for edge in self._edges.values():
+            edge.setWithheld(on)
 
     def allPinned(self) -> bool:
         return all(self._edges[k].isPinned() for k in EDGE_KEYS)

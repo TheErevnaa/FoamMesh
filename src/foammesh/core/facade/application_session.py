@@ -26,6 +26,10 @@ class ApplicationSession:
     values: dict = field(default_factory=dict)
     settings_revision: int = 0
     persistence_path: Path | None = None
+    #: Plan 56. The solver environment last seen: Preferences and the
+    #: start-up search change it too, and each change moves the revision.
+    _solver_environment_seen: dict | None = field(
+        default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.persistence_path is not None:
@@ -35,12 +39,26 @@ class ApplicationSession:
     def snapshot(self) -> dict:
         return {'settings_revision': self.settings_revision, 'values': dict(self.values)}
 
-    def patch(self, values: dict, *, expected_revision: int | None = None) -> dict:
-        if expected_revision is not None and expected_revision != self.settings_revision:
+    def assert_settings_revision(self, expected_revision: int) -> None:
+        if expected_revision != self.settings_revision:
             raise RevisionConflictError('application settings changed', details={
                 'expected_settings_revision': expected_revision,
                 'current_settings_revision': self.settings_revision,
             })
+
+    def solver_environment_revision(self, current: dict) -> int:
+        """Plan 56. The settings revision, moved on when the solver
+        environment is not what it was when last asked."""
+        seen, self._solver_environment_seen = (
+            self._solver_environment_seen, current)
+        if seen is not None and seen != current:
+            self.settings_revision += 1
+            self._save()
+        return self.settings_revision
+
+    def patch(self, values: dict, *, expected_revision: int | None = None) -> dict:
+        if expected_revision is not None:
+            self.assert_settings_revision(expected_revision)
         changed = {key: value for key, value in values.items() if self.values.get(key) != value}
         if changed:
             self.values.update(changed)

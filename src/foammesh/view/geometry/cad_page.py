@@ -159,7 +159,8 @@ class CadPanel(QWidget):
         """
         entries = [entry for entry in entries if entry.get('cad_artifact')]
         self._entries = entries
-        faces = sum(len(entry.get('patches') or ()) for entry in entries)
+        faces = sum(not patch.get('no_faces') for entry in entries
+                    for patch in entry.get('patches') or ())
         if entries:
             formats = sorted({str(entry.get('format') or '').upper()
                               for entry in entries} - {''})
@@ -174,6 +175,8 @@ class CadPanel(QWidget):
         for entry in entries:
             item = QTreeWidgetItem([str(entry.get('name') or ''), ''])
             for patch in entry.get('patches') or ():
+                if patch.get('no_faces'):
+                    continue
                 source = patch.get('source_ref') or {}
                 face = source.get('original_name') or (
                     f"face{source.get('face_index')}"

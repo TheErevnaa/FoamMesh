@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -10,8 +12,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QRect
+if TYPE_CHECKING:
+    from PySide6.QtCore import QRect
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +292,8 @@ def getFit(window: QRect, display: QRect) -> QRect:
     if y + height > display.bottom() + 1:
         y = display.bottom() + 1 - height
 
+    # Not at the top: the mesh readers import this module with no Qt.
+    from PySide6.QtCore import QRect
     return QRect(x, y, width, height)
 
 

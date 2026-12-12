@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import logging
 import os
 from enum import Enum
 from pathlib import Path
@@ -16,8 +17,12 @@ from foammesh.core.case.locking import (
 from app_properties import APP_VERSION
 
 
+logger = logging.getLogger(__name__)
+
 FORMAT_VERSION = 2
 FILE_NAME = 'local.cfg'
+#: DP-6976. Where a damaged file is kept when the defaults take its place.
+UNREADABLE_FILE_NAME = FILE_NAME + '.unreadable'
 
 
 class LocalSettingKey(Enum):
@@ -123,13 +128,41 @@ class LocalSettings:
             self._load()
 
     def _load(self):
-        if self._settingsFile.is_file():
-            with open(self._settingsFile) as file:
-                self._settings = yaml.load(file, Loader=yaml.FullLoader)
-            try:
-                self._stamp = self._settingsFile.stat().st_mtime_ns
-            except OSError:
-                self._stamp = None
+        """Read the file, if there is one.
+
+        DP-6976. A damaged file (not YAML, or not a mapping) kept the case
+        from being opened. It holds only this machine's values, so it is set
+        aside and the defaults are made again. Once settings are loaded, a
+        damaged file is one somebody is halfway through writing: they are
+        kept. A file that cannot be read is not damaged: the error is raised.
+        """
+        try:
+            stamp = self._settingsFile.stat().st_mtime_ns
+            content = self._settingsFile.read_bytes()
+        except FileNotFoundError:
+            return
+        self._stamp = stamp
+        try:
+            settings = yaml.load(content, Loader=yaml.FullLoader)
+            if not isinstance(settings, dict):
+                raise ValueError('it holds no named settings')
+        except Exception as error:  # noqa: BLE001 - PyYAML raises many kinds
+            reason = ' '.join(str(error).split())
+            if self._settings is None:
+                self._setAside(reason)
+            else:
+                logger.warning(
+                    '%s is damaged (%s); the settings already loaded are kept',
+                    self._settingsFile, reason)
+            return
+        self._settings = settings
+
+    def _setAside(self, reason):
+        aside = self._settingsFile.with_name(UNREADABLE_FILE_NAME)
+        os.replace(self._settingsFile, aside)
+        logger.warning(
+            '%s is damaged (%s); it is kept as %s and the default settings '
+            'are used', self._settingsFile, reason, aside.name)
 
     def _create(self):
         # DP-692. A new case was seeded with the application-wide core count

@@ -662,6 +662,20 @@ def session_job_sink(manager, *, case_path):
 
 _idle: dict[str, 'GmshSession'] = {}
 
+#: DP-7023. How long the probe's session waits for a project. A process in the
+#: distribution keeps WSL awake and its memory taken; past this the session
+#: ends, and the project that comes later starts its own.
+IDLE_SESSION_SECONDS = 300.0
+
+
+def _end_unclaimed(profile: GmshLaunchProfile, session: 'GmshSession') -> None:
+    """No project came for *session*: let the distribution go to sleep."""
+    with _hello_lock:
+        if _idle.get(profile.fingerprint) is not session:
+            return                      # a project has it
+        del _idle[profile.fingerprint]
+    session.close()
+
 
 def start_idle_session(profile: GmshLaunchProfile, *,
                        start_timeout: float = 120.0) -> 'GmshSession':
@@ -670,7 +684,7 @@ def start_idle_session(profile: GmshLaunchProfile, *,
     Plan 41 GN1 retires the separate cold probe: the first launch of the
     runtime is the session itself, its first answer is the probe, and the
     process stays resident until :func:`claim_idle_session` hands it to a
-    project (or the application exits).
+    project, ``IDLE_SESSION_SECONDS`` pass or the application exits.
     """
     import atexit
     import tempfile
@@ -684,6 +698,10 @@ def start_idle_session(profile: GmshLaunchProfile, *,
     session.start()
     with _hello_lock:
         _idle[profile.fingerprint] = session
+    wait = threading.Timer(IDLE_SESSION_SECONDS, _end_unclaimed,
+                           (profile, session))
+    wait.daemon = True
+    wait.start()
     # Plan 45 shut-down: the exit does not wait for wsl.exe to end.
     atexit.register(session.close_at_exit)
     return session

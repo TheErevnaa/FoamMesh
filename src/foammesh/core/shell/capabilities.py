@@ -173,11 +173,16 @@ class CapabilityRegistry:
         self._resolved_profiles: dict[str, OpenFoamLaunchProfile] = {}
         self._runtime_health: dict[str, OpenFoamRuntimeHealth] = {}
         self._decomposition_libraries: dict[str, str] | None = None
+        #: Plan 56. Counts the refreshes: a probe that was already on its way
+        #: when the environment changed answers for the old one, and is not
+        #: remembered.
+        self._generation = 0
 
     def utility(self, name: str) -> Capability:
         cached = self._cache.get(name)
         if cached is not None:
             return cached
+        generation = self._generation
         if name in OPENFOAM_UTILITIES:
             capability = self._probe_openfoam_utility(name)
         else:
@@ -191,7 +196,7 @@ class CapabilityRegistry:
         # the rest of the session that OpenFOAM was not installed, and only
         # someone who guessed that `Re-probe runtimes` meant them ever saw
         # otherwise. Left uncached, the next question asks again.
-        if not capability.transient:
+        if not capability.transient and generation == self._generation:
             self._cache[name] = capability
         return capability
 
@@ -207,7 +212,14 @@ class CapabilityRegistry:
         """
         return self._cache.get(name)
 
+    @property
+    def generation(self) -> int:
+        """Counts :meth:`refresh`: an answer asked for under another number
+        is about an environment, or a moment, that is over (Plan 56)."""
+        return self._generation
+
     def refresh(self):
+        self._generation += 1
         self._cache.clear()
         self._help_cache.clear()
         self._resolved_profiles.clear()
@@ -407,11 +419,18 @@ class CapabilityRegistry:
                     f'{name} was not found in {_profile_place(profile)}')
                 continue
             failures.append(f'{_profile_place(profile)}: {health.reason}')
-        return Capability(
-            name, False, None,
-            '; '.join(failures) or
-            f'{name} was not found in any configured OpenFOAM runtime',
-            transient=transient)
+        reason = ('; '.join(failures) or
+                  f'{name} was not found in any configured OpenFOAM runtime')
+        if not transient:
+            # Plan 56. Who to ask, when another program looks after it.
+            from foammesh.core import solver_environment
+            refusal = next(filter(None, (
+                solver_environment.change_refusal(
+                    str(getattr(profile, 'distribution', '') or ''))
+                for profile in profiles)), '')
+            if refusal:
+                reason = f'{reason}. {refusal}'
+        return Capability(name, False, None, reason, transient=transient)
 
     def _probe_profile(
             self, profile: OpenFoamLaunchProfile) -> OpenFoamRuntimeHealth:
@@ -421,6 +440,7 @@ class CapabilityRegistry:
         # Production profiles expose an exact identity probe. The small
         # fallback preserves injectable test profiles without weakening the
         # production boundary.
+        generation = self._generation
         identity_probe = getattr(profile, 'identity_probe_argv', None)
         if identity_probe is None:
             health = self._probe_legacy_test_profile(profile)
@@ -459,6 +479,10 @@ class CapabilityRegistry:
                 key, value = raw.split('=', 1)
                 values[key.removeprefix('__FOAMMESH_').removesuffix('__')] = (
                     value.strip())
+        if 'PROJECT' in values:
+            from foammesh.core import solver_environment
+            solver_environment.note_marker(
+                str(profile.distribution or ''), values.get('MARKER'))
         reason = ''
         if completed.returncode != 0:
             reason = (values.get('ERROR') or completed.stderr.strip()
@@ -492,7 +516,8 @@ class CapabilityRegistry:
             values.get('MPI', ''), fingerprint,
             str(profile.distribution or ''), str(profile.user or ''),
             str(profile.bashrc), values.get('UID', ''))
-        self._runtime_health[profile.profile_id] = health
+        if generation == self._generation:
+            self._runtime_health[profile.profile_id] = health
         return health
 
     def _probe_legacy_test_profile(self, profile) -> OpenFoamRuntimeHealth:

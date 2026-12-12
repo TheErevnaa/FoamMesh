@@ -78,6 +78,10 @@ def unset_phrase(field_id: str) -> str:
     """The words that stand in the brackets of *Auto* before a value is known."""
     if field_id in _UNSET_PHRASES:
         return _UNSET_PHRASES[field_id]
+    if field_id == 'meshing.base_grid.fine_zone.levels':
+        return 'from the block'
+    if field_id.startswith('meshing.base_grid.fine_zone.'):
+        return 'from the geometry'
     if '/{id}/target_size' in field_id:
         return 'the global target size'
     if field_id.startswith('gmsh.'):

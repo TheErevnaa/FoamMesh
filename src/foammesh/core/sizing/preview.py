@@ -59,14 +59,14 @@ def estimate(field, engine: str, available_bytes=None) -> dict:
     cells = field.estimated_tets() if gmsh else field.estimated_hex_cells()
     need = resource_budget.mesher_memory_needed(
         'gmsh' if gmsh else 'snappy', cells)
+    limit_place = ''
     if available_bytes is None:
-        try:
-            available_bytes = int(resource_budget.physical_memory()[1])
-        except Exception:                                    # noqa: BLE001
-            available_bytes = 0
+        # Plan 56: what the mesher may take, WSL's own limit included.
+        available_bytes, limit_place = resource_budget.mesher_memory_now()
     return {'cells': int(cells), 'noun': 'tetrahedra' if gmsh else 'cells',
             'ram_bytes': int(need), 'available_bytes': int(available_bytes),
-            'over_ram': bool(available_bytes and need > available_bytes)}
+            'over_ram': bool(available_bytes and need > available_bytes),
+            'limit_place': limit_place}
 
 
 def describe_estimate(found: dict) -> str:
@@ -76,8 +76,10 @@ def describe_estimate(found: dict) -> str:
         found['cells'], found['noun'],
         resource_budget.format_bytes(found['ram_bytes']))
     if found.get('over_ram'):
-        text += ' (more than the {0} free)'.format(
-            resource_budget.format_bytes(found['available_bytes']))
+        place = found.get('limit_place')
+        text += (' (more than the {0} WSL has free). {1}' if place
+                 else ' (more than the {0} free)').format(
+            resource_budget.format_bytes(found['available_bytes']), place)
     return text
 
 

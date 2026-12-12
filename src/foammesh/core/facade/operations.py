@@ -934,23 +934,26 @@ _AUTHORED_EXPORT_SCHEMA = {
                       'items': {'type': 'string'}}}}}
 
 
-#: FOAMCAD_HANDOFF_2 R16. ``case.export.foammesh`` takes what the authored
-#: export takes; only what is written at the destination differs.
+#: FOAMCAD_HANDOFF_2 R16, DP-7036. ``case.export.foammesh`` takes the
+#: extrusion the authored export takes; it updates the case's project file.
 _FOAMMESH_EXPORT_SCHEMA = {
-    **_AUTHORED_EXPORT_SCHEMA,
+    'type': 'object',
     'properties': {
-        **_AUTHORED_EXPORT_SCHEMA['properties'],
         'destination': {'type': 'string',
-                        'description': 'the FoamMesh file to write '
-                                       '(.foammesh); an existing one is '
-                                       'refused unless overwrite'}}}
+                        'description': 'only for a case folder with no '
+                                       'project file: the project file '
+                                       '(.foammesh) to make. Left out when '
+                                       'the case has one, which is updated'},
+        **{name: _AUTHORED_EXPORT_SCHEMA['properties'][name]
+           for name in ('options', 'boundaries')}}}
 
 FOAMMESH_EXPORT_SUMMARY = (
-    'Writes the mesh as one encrypted FoamMesh file (.foammesh) for '
-    'FoamFlow: the authored OpenFOAM mesh with its manifest of regions, '
-    'patches, surfaces, relations, zones and mesh details. The Export '
-    'page\'s "FoamMesh file" entry. Nothing is written when the final check '
-    'of the exported mesh fails.')
+    'Updates the case\'s project file (.foammesh) with the mesh FoamFlow '
+    'and SU2Flow read: the authored OpenFOAM mesh (or the SU2 mesh) with its '
+    'manifest of regions, patches, surfaces, relations, zones and mesh '
+    'details. No second file is written. The Export page\'s "FoamMesh file" '
+    'entry. The file is left as it was when the final check of the exported '
+    'mesh fails.')
 
 
 def _import_export_operations() -> list[OperationDescriptor]:

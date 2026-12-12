@@ -81,6 +81,10 @@ class FaceData:
     centroid: tuple[float, float, float] | None = None
     #: 1-based index in ``TopExp::MapShapes`` over the whole shape, or 0.
     map_index: int = 0
+    #: DP-6994. Where Gmsh counts the face when that is not ``order``, or -1.
+    gmsh_index: int = -1
+    #: DP-6994. False for a face Gmsh leaves out: one beside the solids.
+    gmsh_reads: bool = True
 
 
 @dataclass
@@ -104,7 +108,8 @@ def build_model_from_parts(parts: list[PartData], source_format: str,
                     source_ref={'body_index': i, 'face_index': j,
                                 'xde_name': f.name or None},
                     planar=f.planar, area=f.area, face_order=f.order,
-                    centroid=f.centroid, map_index=f.map_index)
+                    centroid=f.centroid, map_index=f.map_index,
+                    gmsh_index=f.gmsh_index, gmsh_reads=f.gmsh_reads)
             for j, f in enumerate(part.faces)
         ]
         bodies.append(CadBody(id=f'body{i}',
@@ -303,6 +308,38 @@ def read_with_xde(path, fmt: str):
     return compound, model
 
 
+def gmsh_numbers(shape) -> dict:
+    """``{face number: (Gmsh's number, read)}``, only where the two differ.
+
+    DP-6994. A face's number is its place in one walk over the whole shape.
+    Gmsh counts the faces of the solids and leaves out the ones beside them,
+    MEASURED on Gmsh 4.15.2: of `assembly_mixed.step`'s eighteen faces
+    ``importShapes`` read twelve, the walk's 0 to 5 and 12 to 17. The faces it
+    leaves out are numbered after the last one it reads. Empty for a shape
+    with no face beside its solids, or with no solid: there Gmsh reads every
+    face, in the order of the walk.
+    """
+    from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCC.Core.TopExp import TopExp_Explorer, topexp
+    from OCC.Core.TopTools import TopTools_IndexedMapOfShape
+
+    owned = TopTools_IndexedMapOfShape()
+    explorer = TopExp_Explorer(shape, TopAbs_SOLID)
+    while explorer.More():
+        topexp.MapShapes(explorer.Current(), TopAbs_FACE, owned)
+        explorer.Next()
+    read = []
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        read.append(bool(owned.Contains(explorer.Current())))
+        explorer.Next()
+    if all(read) or not any(read):
+        return {}
+    order = sorted(range(len(read)), key=lambda face: (not read[face], face))
+    return {face: (place, read[face]) for place, face in enumerate(order)
+            if place != face or not read[face]}
+
+
 def _measure_faces(shape, walked) -> None:
     """Fill in what each OCCT face knows about itself. DP-92.
 
@@ -342,6 +379,11 @@ def _measure_faces(shape, walked) -> None:
     # mapped the same shape names it by (a FoamCAD model does).
     every_face = TopTools_IndexedMapOfShape()
     topexp.MapShapes(shape, TopAbs_FACE, every_face)
+
+    for index, (place, read) in gmsh_numbers(shape).items():
+        if index < len(walked):
+            walked[index][1].gmsh_index = place
+            walked[index][1].gmsh_reads = read
 
     solids = []
     explorer = TopExp_Explorer(shape, TopAbs_SOLID)

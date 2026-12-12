@@ -136,6 +136,18 @@ class Configurations(SimpleDB):
         Configurations._geometryNextKey = maxIds[FileGroup.GEOMETRY_POLY_DATA.value]
         self.savedSeq = readSavedSeq(self._path)
 
+    def readError(self):
+        """Why this document could not be opened again, or None.
+
+        DP-6988. The check :meth:`load` makes, asked before a copy of the
+        case is written rather than after it.
+        """
+        try:
+            self.validateData(self._content, fillWithDefault=True)
+        except ValidationError as error:
+            return ConfigurationReadError(self._path or Path(FILE_NAME), error)
+        return None
+
     def save(self):
         self._refuseIfView('save')
         # A change set that left the document as it was still has a seq the

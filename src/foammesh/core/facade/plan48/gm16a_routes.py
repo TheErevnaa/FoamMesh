@@ -80,6 +80,11 @@ def _status(profile, params) -> dict:
     return found
 
 
+def _looked_after(error, profile):
+    from foammesh.core.facade.domain_operations import looked_after_error
+    return looked_after_error(error, profile)
+
+
 def handlers():
     from foammesh.core.gmsh import runtime
 
@@ -93,6 +98,8 @@ def handlers():
         profile = _profile()
         try:
             found = await asyncio.to_thread(runtime.install_build, profile)
+        except runtime.LookedAfterError as error:
+            raise _looked_after(error, profile) from error
         except runtime.GmshBuildSetupError as error:
             return OperationResult(
                 'failed', command.operation, session.revisions,
@@ -107,6 +114,8 @@ def handlers():
         profile = _profile()
         try:
             found = await asyncio.to_thread(runtime.disable_build, profile)
+        except runtime.LookedAfterError as error:
+            raise _looked_after(error, profile) from error
         except runtime.GmshBuildSetupError as error:
             return OperationResult(
                 'failed', command.operation, session.revisions,

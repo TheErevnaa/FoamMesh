@@ -153,12 +153,13 @@ class StartMeshSettingsRows(QWidget):
                  settings=None):
         super().__init__(parent)
         self.hide()
+        from foammesh.core.naming import humanise_option
         from foammesh.core.presets import preset_titles
         self._size = QComboBox(parent)
         self._size.setObjectName('startMeshSize')
         self._size.setAccessibleName(self.tr('Mesh size'))
         for level in SIZE_LEVELS:
-            self._size.addItem(self.tr(level.capitalize()), level)
+            self._size.addItem(self.tr(humanise_option(level)), level)
         self._size.setCurrentIndex(SIZE_LEVELS.index('medium'))
         self._size.setToolTip(self.tr(
             'How fine the mesh is. The numbers come from the geometry and '

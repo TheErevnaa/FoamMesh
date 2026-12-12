@@ -11,9 +11,23 @@ QWidget#titleBar {
 QWidget#titleBar QMenuBar {
     background: transparent;
 }
+/* One text size along the row, the menus' 12.5 px (user, 2026-12-11). The
+   open case's name differs by its colour alone. */
 QWidget#titleBarTitle {
-    color: {{foreground.secondary}};
-    font-size: 12px;
+    color: {{foreground.link}};
+    font-size: 12.5px;
+}
+QToolButton#meshSettingsRoute, QToolButton#meshSettingsCores {
+    font-size: 12.5px;
+}
+/* The CPU and RAM meters draw themselves (resource_meters.py). */
+QWidget#resourceMeters {
+    font-size: 12.5px;
+    qproperty-textColor: {{foreground.secondary}};
+    qproperty-trackColor: {{border.default}};
+    qproperty-fillColor: {{accent.default}};
+    qproperty-amberColor: {{status.warning}};
+    qproperty-redColor: {{status.error}};
 }
 QAbstractButton#titleBarMinimise, QAbstractButton#titleBarMaximise {
     qproperty-glyphColor: {{foreground.strong}};

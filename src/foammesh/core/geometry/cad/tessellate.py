@@ -393,14 +393,17 @@ def tessellate(shape, params: TessellationParams | None = None, *,
     # An explicit scale tied to the requested chord tolerance keeps this
     # deterministic while preserving the per-cell cadFaceId array.
     from vtkmodules.vtkFiltersCore import vtkCleanPolyData
+
+    from ..facets import facets_only
     clean = vtkCleanPolyData()
     clean.SetInputData(polydata)
     clean.PointMergingOn()
     clean.ToleranceIsAbsoluteOn()
     clean.SetAbsoluteTolerance(max(deflection * 1e-6, 1e-12))
     clean.Update()
+    # DP-6992. A facet with merged corners became a line: it has no area.
     output = vtkPolyData()
-    output.DeepCopy(clean.GetOutput())
+    output.DeepCopy(facets_only(clean.GetOutput()))
     # Plan 54 T2. The facet error OCCT measured on each face, in the
     # shape's units, indexed like `cadFaceId`.
     from vtkmodules.vtkCommonCore import vtkDoubleArray

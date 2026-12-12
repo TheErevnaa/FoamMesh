@@ -170,6 +170,8 @@ def project_splits(document, source_case=None, *,
     from foammesh.core.geometry.zone_bodies import zone_interfaces
     from foammesh.db import surface_intent as model
 
+    from foammesh.core.import_export.jump_surfaces import side_patches
+
     interfaces = [item for item in zone_interfaces(document, source_case)
                   if model._text(((document or {}).get('surfaceRelations')
                                   or {}).get(item.relation_key, {})
@@ -179,8 +181,11 @@ def project_splits(document, source_case=None, *,
     by_zone: dict[str, list] = {}
     for item in interfaces:
         by_zone.setdefault(item.zone_volume, []).append(item)
-    for found in by_zone.values():
-        if len(found) > 1:
+    joined: dict[str, list] = {}
+    for zone, found in by_zone.items():
+        if len(found) > 1 and _one_interface(found):
+            joined[zone] = found
+        elif len(found) > 1:
             raise ZoneSplitRefusal(
                 SEVERAL_INTERFACES,
                 f'The cell zone {found[0].zone_name} has {len(found)} '
@@ -205,8 +210,21 @@ def project_splits(document, source_case=None, *,
     names = _surface_names(document, source_case)
     splits = []
     for item in interfaces:
+        together = joined.get(item.zone_volume) or [item]
+        if item is not together[0]:
+            continue                        # made with the first of them
+        label = item.name
         owner = names.get(item.zone_surface, '')
         neighbour = names.get(item.parent_surface, '')
+        face_zone = owner
+        if len(together) > 1:
+            label = ', '.join(other.name for other in together)
+            face_zone = owner = neighbour = word(
+                f'{item.zone_name}_interface')
+        if item.split and item.shared and owner:
+            # DP-6738. One surface is both sides, so it names one patch for
+            # two: the two are called as a jump surface's two sides are.
+            owner, neighbour = side_patches(word(owner))
         if item.split and (not owner or not neighbour or owner == neighbour):
             raise ZoneSplitRefusal(
                 PATCH_NAME_MISSING,
@@ -217,18 +235,35 @@ def project_splits(document, source_case=None, *,
                 + '. Give the interface its two surfaces, or make it '
                 'conformal.')
         splits.append(FaceZoneSplit(
-            name=word(item.name), face_zone=owner or word(item.name),
+            name=word(item.name) if len(together) == 1 else face_zone,
+            face_zone=face_zone or word(item.name),
             owner_patch=owner, neighbour_patch=neighbour,
             couple=COUPLE_NON_CONFORMAL,
             region=item.parent if region_count > 1 else None,
             cell_zone=item.zone_name, split=item.split,
             relation_id=item.relation_id, zone_side=item.zone_side,
             purpose=item.purpose,
-            extra={'relation_name': item.name, 'form': item.form,
+            extra={'relation_name': label, 'form': item.form,
                    'zone_uuid': item.zone_uuid,
+                   # Every relation this one interface was asked for by.
+                   'relations': [(other.relation_id, word(other.name),
+                                  other.zone_side) for other in together],
                    # The two sides by the names a person sees.
                    'zone_body': item.zone_name, 'parent': item.parent}))
     return splits
+
+
+def _one_interface(found) -> bool:
+    """Do the interfaces *found* of one cell zone make one interface?
+
+    DP-6738. A cylinder from a CAD file is three surfaces, and each is set
+    as both sides of the sliding interface around its zone. They ask for the
+    same thing: the faces around the zone, in one form, to one region.
+    Interfaces with a surface on each side name a pair of patches each, so
+    they are not joined.
+    """
+    return (all(item.shared for item in found)
+            and len({(item.form, item.parent) for item in found}) == 1)
 
 
 def nested_zones(splits) -> dict[str, str]:
@@ -499,7 +534,11 @@ def face_zones_dict(splits, region: str | None = None) -> str:
             '    // every face between the zone and the cells around it,\n'
             '    // turned out of the zone\n'
             '    cellFaces   outerInternal;\n'
-            f'    {item.cell_zone};\n}}\n')
+            # DP-7003. The cell zone by its type: the bare name also finds
+            # a face zone of that name, and OpenFOAM 13 then adds faces
+            # that have nothing to do with the zone.
+            f'    {item.cell_zone}\n    {{\n        type        lookup;\n'
+            '        zoneType    cell;\n    }\n}\n')
     return '\n'.join(lines)
 
 
@@ -677,23 +716,25 @@ def verify(splits, meshes: dict) -> list[dict]:
         # The relation's own owner and neighbour: the zone's side is the
         # split's owner patch.
         on_zone, on_region = item.owner_patch, item.neighbour_patch
-        owner, neighbour = ((on_zone, on_region) if item.zone_side == 'owner'
-                            else (on_region, on_zone))
-        records.append({
-            'kind': RECORD_KIND, 'name': item.name,
-            'relationId': item.relation_id,
-            'form': 'nonConformal' if item.split else 'conformal',
-            'couple': item.couple if item.split else COUPLE_NONE,
-            'region': item.region, 'cell_zone': item.cell_zone,
-            'face_zone': item.face_zone, 'zone_side': item.zone_side,
-            'zone_patch': on_zone if item.split else '',
-            'region_patch': on_region if item.split else '',
-            'owner_patch': owner if item.split else '',
-            'neighbour_patch': neighbour if item.split else '',
-            'coupled_patches': coupled, 'purpose': item.purpose,
-            'zone_uuid': str(item.extra.get('zone_uuid') or ''),
-            'zone_body': str(item.extra.get('zone_body') or ''),
-            'parent': str(item.extra.get('parent') or '')})
+        for relation_id, name, zone_side in item.extra.get('relations') or [
+                (item.relation_id, item.name, item.zone_side)]:
+            owner, neighbour = ((on_zone, on_region) if zone_side == 'owner'
+                                else (on_region, on_zone))
+            records.append({
+                'kind': RECORD_KIND, 'name': name,
+                'relationId': relation_id,
+                'form': 'nonConformal' if item.split else 'conformal',
+                'couple': item.couple if item.split else COUPLE_NONE,
+                'region': item.region, 'cell_zone': item.cell_zone,
+                'face_zone': item.face_zone, 'zone_side': zone_side,
+                'zone_patch': on_zone if item.split else '',
+                'region_patch': on_region if item.split else '',
+                'owner_patch': owner if item.split else '',
+                'neighbour_patch': neighbour if item.split else '',
+                'coupled_patches': coupled, 'purpose': item.purpose,
+                'zone_uuid': str(item.extra.get('zone_uuid') or ''),
+                'zone_body': str(item.extra.get('zone_body') or ''),
+                'parent': str(item.extra.get('parent') or '')})
     return records
 
 

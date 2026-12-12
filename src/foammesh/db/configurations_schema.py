@@ -393,6 +393,16 @@ class GmshQualityMeasure(Enum):
 
 
 class GmshSizeFieldType(Enum):
+    #: Plan 58. The standard size patterns: a formula in x, y and z that
+    #: `core/gmsh/size_patterns.py` writes from the numbers of the row. First
+    #: in the list, the formula typed by hand last of the ways to say a size.
+    AROUND_BODY = 'around_body'
+    BODY_WAKE = 'body_wake'
+    AXIS_BAND = 'axis_band'
+    NEAR_PLANE = 'near_plane'
+    AROUND_POINT = 'around_point'
+    AROUND_LINE = 'around_line'
+    AXIS_RAMP = 'axis_ramp'
     DISTANCE_THRESHOLD = 'distance_threshold'
     BOX = 'box'
     BALL = 'ball'
@@ -1477,9 +1487,29 @@ surfaceRelation = {
 }
 
 
+class FineZoneMethod(Enum):
+    """Plan 58: how the base grid grows away from its fine zone."""
+    NONE = 'none'
+    FINE_ZONE = 'fine_zone'
+    BANDS = 'bands'
+
+
+class SizePatternAxis(Enum):
+    """Plan 58: the axis a size band or a steady size change runs along."""
+    X = 'x'
+    Y = 'y'
+    Z = 'z'
+
+
 # --------------------------------------------------------------------------- #
 # Gmsh collection element schemas
 # --------------------------------------------------------------------------- #
+
+
+def _growth():
+    """Plan 58. How many times larger each element is than the one before."""
+    return FloatType().setLowLimit(1, False).setDefault(1.2)
+
 
 gmshSizeField = {
     'name': TextType(),
@@ -1529,6 +1559,24 @@ gmshSizeField = {
     # size, so a new row's defaults could never run. A new row now starts
     # from a size that grows away from the origin; saved rows keep theirs.
     'expression': TextType().setDefault('0.01 + 0.05*sqrt(x*x + y*y + z*z)'),
+    # Plan 58, the size patterns only (`core/gmsh/size_patterns.py`). They
+    # share the corners, the centre, the radius and the two sizes above.
+    # ``direction`` is where something points -- the flow, the normal of a
+    # plane, a line -- so its length means nothing; ``axis`` above is a
+    # length vector and could not carry it.
+    'direction': VectorComposite().setDefault(1.0, 0.0, 0.0).schema(),
+    'growthMin': {'x': _growth(), 'y': _growth(), 'z': _growth()},
+    'growthMax': {'x': _growth(), 'y': _growth(), 'z': _growth()},
+    'growthBefore': _growth(),
+    'growthAfter': _growth(),
+    'growth': _growth(),
+    'wakeWidening': FloatType().setLowLimit(0, True).setDefault(0.1),
+    'bandAxis': EnumType(SizePatternAxis).setDefault(SizePatternAxis.X),
+    'bandFrom': FloatType().setDefault(0.0),
+    'bandTo': FloatType().setDefault(0.1),
+    'planeHeight': FloatType().setLowLimit(0, True).setDefault(0.0),
+    'sizeStart': FloatType().setLowLimit(0, False).setDefault(0.01),
+    'sizeEnd': FloatType().setLowLimit(0, False).setDefault(0.1),
 }
 
 
@@ -1819,7 +1867,8 @@ schema = {
     # FoamCAD hand-off (R10). What a loaded model said about the set-up, in
     # metres: region names and types, rotating parts' centre and axis, fan
     # and porous surfaces, symmetry, datums and the meshing facts. `document`
-    # is JSON; every item in it carries ``source: foamcad`` and ``edited``,
+    # is JSON; every item in it carries ``source`` (``foamcad``, or
+    # ``foammesh`` for one added here) and ``edited``,
     # and ``origin: imported`` unless ``origin`` is the item's own centre
     # (a rotating part). No speed or motion is kept here: the model does
     # not state any.
@@ -2391,6 +2440,21 @@ schema = {
         # clear space (`CaseBuilder.default_clearance`); open surfaces keep
         # the flush block their open ends rely on.
         'standoff': FloatType().setLowLimit(0).setDefault(0),
+        # Plan 58. Where the target cell size holds and how the cells grow
+        # outside it (`core/mesh/fine_zone.py`). A blank From or To follows
+        # the geometry; blank levels are chosen by the writer. With a method
+        # picked, the three ``grading`` ratios below are not used.
+        'fineZone': {
+            'method': EnumType(FineZoneMethod).setDefault(FineZoneMethod.NONE),
+            'from': {axis: FloatType().setOptional().setDefault(None)
+                     for axis in 'xyz'},
+            'to': {axis: FloatType().setOptional().setDefault(None)
+                   for axis in 'xyz'},
+            'levels': IntType().setRange(1, 10).setOptional().setDefault(None),
+            'axes': {axis: BoolType(True) for axis in 'xyz'},
+            'growthBefore': {axis: _growth() for axis in 'xyz'},
+            'growthAfter': {axis: _growth() for axis in 'xyz'},
+        },
         # Per-axis ``simpleGrading``.  One means uniform, which is what the
         # background block was hard-coded to before these existed. Plan 37
         # UF12: the ratio is the largest cell over the smallest, so it is

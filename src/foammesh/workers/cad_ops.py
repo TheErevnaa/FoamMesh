@@ -280,7 +280,8 @@ def _export_dataset(parameters: dict) -> dict:
     if runtime:
         from foammesh.core.gmsh.launch_profiles import use_runtime
 
-        use_runtime(runtime.get('distribution'), runtime.get('user'))
+        use_runtime(runtime.get('distribution'), runtime.get('user'),
+                    runtime.get('python'), runtime.get('kind'))
     fmt = str(parameters['format'])
     method = getattr(ImportExportService(), f'export_{fmt}')
     result = method(Path(parameters['case_path']),
@@ -298,9 +299,26 @@ def _cad_sheets_apart(parameters: dict) -> dict:
     return set_apart(parameters['source'], _output(parameters))
 
 
+def _cad_move_solid(parameters: dict) -> dict:
+    """DP-7006. The stored solid, moved with its triangles
+    (:mod:`foammesh.core.geometry.moves`)."""
+    from foammesh.core.geometry.cad.worker_client import file_digest
+    from foammesh.core.geometry.moves import move_solid
+
+    path = _output(parameters) / 'moved.brep'
+    answer = move_solid(
+        parameters['cad_artifact'], parameters['matrix'], path,
+        unit_factor=float(parameters.get('unit_factor') or 1.0),
+        faces=parameters.get('faces'))
+    if not answer.get('joined'):
+        answer['brep'] = {'path': str(path), 'sha256': file_digest(path)}
+    return answer
+
+
 _OPERATIONS = {
     'cad.import': _cad_import,
     'cad.check': _cad_check,
+    'cad.move_solid': _cad_move_solid,
     'cad.sheets_apart': _cad_sheets_apart,
     'cad.solids': _cad_solids,
     'cad.tessellate_file': _cad_tessellate_file,

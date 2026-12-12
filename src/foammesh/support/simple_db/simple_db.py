@@ -783,6 +783,14 @@ class SimpleDB(SimpleSchema):
         else:
             return Element(content[field], schema[field])
 
+    def checkReadable(self, path):
+        """Raise ``ValidationError`` when the element at *path* holds (or
+        lacks) a value a load would refuse. :meth:`addNewElement` stores the
+        schema's defaults, and those of a required text are empty (DP-6988).
+        """
+        element = self.getElement(path)
+        validateData(element._data, element._schema)
+
     def getElements(self, path: str = None, filter_=None):
         schema, content = _getField(self._get(path))
         if not isinstance(schema, SchemaList):

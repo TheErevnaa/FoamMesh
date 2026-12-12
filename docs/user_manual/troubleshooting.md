@@ -2,9 +2,14 @@
 
 ## "checkMesh / transformPoints / converter was not found"
 
-FoamMesh probes utilities from the environment it was launched in. Launch it
-from a shell with OpenFOAM v13 active, then reopen **Parallel → Environment**
-(or restart) to re-probe. `foammesh formats` shows exactly what was found.
+Open **Settings → Preferences → OpenFOAM runtime** and press **Validate**: it
+names what is missing in the machine shown and why. Choose another machine
+there, or press **Find automatically**; the menus follow without a restart. On
+Linux, give the path of OpenFOAM's `etc/bashrc` there, or start FoamMesh from a
+shell with OpenFOAM 13 active. `foammesh formats` shows exactly what was found.
+
+If the message says another program looks after the environment, repair it in
+that program; FoamMesh does not change that machine.
 
 ## A mesh action is disabled
 

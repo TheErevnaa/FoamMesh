@@ -21,11 +21,14 @@ Found, in this order (``project_of_case``):
    folder's parent when it is named ``FoamCAD`` (user, 2026-12-09, C2a).
 
 A plain STEP/STL import has none; its first save asks for a location only,
-and that location becomes the project folder (C3a).
+and that location becomes the project folder (C3a) -- unless the program that
+started FoamMesh named one (Plan 57, :func:`set_host_project`): then every
+case that has no project of its own belongs to that folder.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
 import re
 from pathlib import Path
@@ -63,8 +66,46 @@ def project_from_foamcad(path: str | Path) -> Path:
     return folder
 
 
+#: Plan 57. The project folder the program that started FoamMesh works in,
+#: for this run only; None when FoamMesh was started on its own.
+_host_project: Path | None = None
+
+
+def set_host_project(path: str | Path | None) -> Path | None:
+    """Take *path* as the project folder of this run (``--project-folder``,
+    or ``application.project_folder``); what was taken. None lets it go."""
+    global _host_project
+    _host_project = None if path in (None, '') else project_root(
+        Path(path).expanduser().resolve())
+    return _host_project
+
+
+def host_project() -> Path | None:
+    return _host_project
+
+
+def project_root(folder: str | Path) -> Path:
+    """The project *folder* stands for (DP-7019).
+
+    A folder that is itself a project's ``FoamMesh`` folder -- it has that
+    name and holds version files -- stands for the project above it, so its
+    next version is not written to ``<project>/FoamMesh/FoamMesh``. A project
+    that only happens to be called FoamMesh holds no version files itself.
+    """
+    folder = Path(folder)
+    if folder.name.lower() != PROJECT_SUBFOLDER.lower() \
+            or folder.parent == folder:
+        return folder
+    try:
+        inside = any(_version_name(child) is not None
+                     for child in folder.iterdir())
+    except OSError:
+        return folder
+    return folder.parent if inside else folder
+
+
 def versions_folder(project: str | Path) -> Path:
-    return Path(project) / PROJECT_SUBFOLDER
+    return project_root(project) / PROJECT_SUBFOLDER
 
 
 def parse_version(name: str) -> tuple[str, int] | None:
@@ -241,7 +282,8 @@ def project_of_case(case: str | Path | None) -> Path | None:
     if not case:
         return None
     path = Path(case)
-    return project_of_version(path) or _recorded(path) or _from_foamcad(path)
+    return (project_of_version(path) or _recorded(path)
+            or _from_foamcad(path) or _host_project)
 
 
 def model_of_case(case: str | Path, fallback: str = '') -> str:
@@ -310,7 +352,7 @@ def record_project(case: str | Path, project: str | Path) -> bool:
     except (CaseMetadataError, OSError, ValueError):
         return False
     provenance = dict(metadata.provenance or {})
-    root = Path(project).resolve()
+    root = project_root(Path(project).resolve())
     provenance[PROVENANCE_KEY] = str(root)
     source = provenance.get(FOAMCAD_KEY) or _foamcad_source(Path(case))
     if source:
@@ -365,3 +407,52 @@ def describe(case: str | Path | None) -> dict:
     return {'project': str(project),
             'version': own.stem if own is not None else None,
             'versions': rows}
+
+
+# --------------------------------------------------------------------------- #
+# Plan 57. The cases the Get started box lists
+# --------------------------------------------------------------------------- #
+
+def _same(path: str | Path) -> str:
+    """*path* as the lists compare it. Never asks the disk: a recent case
+    may lie on a share that is gone."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def cases_in(project: str | Path) -> list[dict]:
+    """The version files of *project* as ``{path, name, when}`` (*when* is
+    the file's time): the model saved last first, its newest version first.
+    Reads the disk, so the box asks on a worker thread."""
+    models: dict[str, list] = {}
+    for path in reversed(versions(project)):        # newest version first
+        try:
+            when = path.stat().st_mtime
+        except OSError:
+            continue
+        models.setdefault(parse_version(path.stem)[0].lower(), []).append(
+            {'path': str(path), 'name': path.stem, 'when': when})
+    groups = sorted(models.values(), reverse=True,
+                    key=lambda rows: max(row['when'] for row in rows))
+    return [row for rows in groups for row in rows]
+
+
+def recent_cases(recents, listed=()) -> list[dict]:
+    """The recent cases (``AppSettings.getRecentCases``) in the same form,
+    the one opened last first, without those already in *listed*."""
+    taken = {_same(row['path']) for row in listed}
+    rows = []
+    for record in recents or ():
+        path = str(record['path'])
+        if _same(path) in taken:
+            continue
+        taken.add(_same(path))
+        try:
+            when = datetime.fromisoformat(str(
+                record.get('last_opened')).replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            when = None
+        name = Path(path)
+        rows.append({'path': path, 'when': when, 'name':
+                     name.stem if name.suffix.lower() == VERSION_SUFFIX
+                     else str(record.get('display_name') or name.name)})
+    return rows

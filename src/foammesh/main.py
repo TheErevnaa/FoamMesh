@@ -513,6 +513,12 @@ def main():
     try:
         import_application(lambda: _serve_events(application))
         initial_case = startup_case_path(arguments)
+        project_folder = local_api.project_folder_of_start(
+            api_request, initial_case is not None or import_path is not None)
+        if project_folder is not None:
+            from foammesh.core.case.project import set_host_project
+            set_host_project(project_folder)
+            logger.info('Project folder of this run: %s', project_folder)
         app.setupApplication(meshAppProperties)
 
         Analytics().configure(
@@ -593,6 +599,15 @@ def main():
         # and the ones later ``--import`` starts send it.
         import_server.append(_take_later_imports(app.window))
         _receive_startup_import(app.window, import_path, import_problem)
+        # Plan 57: the Get started box, at a start that named nothing to open.
+        # A program that attached and gave no project folder drives the window
+        # itself and has no use for a box.
+        if (initial_case is None and import_path is None
+                and not import_problem
+                and (not api_request.attach or project_folder is not None)):
+            offer = loop.create_task(app.window.offerGetStarted())
+            background_tasks.add(offer)
+            offer.add_done_callback(background_tasks.discard)
         # DP-2817: the modules pages import on first use are imported now, on
         # a worker, so a cold .pyc read never holds the GUI thread (measured
         # 11.15 s and 3.7 s holds in importlib's get_data).
@@ -628,9 +643,13 @@ def main():
         # DP-6456: a WSL round trip, so on the WSL executor (DP-6403).
         mpi = await wsl_executor.run_wsl(app.capabilities.utility, 'mpirun')
         if not mpi.available:
+            from foammesh.core import solver_environment
+            native = solver_environment.resolve(
+                settings=app.settings).kind == 'native'
             message = QApplication.translate(
                 'main',
-                'OpenFOAM 13 WSL MPI is unavailable; parallel actions are '
+                f"OpenFOAM 13 {'' if native else 'WSL '}MPI is unavailable; "
+                'parallel actions are '
                 f'disabled. {mpi.reason}')
             app.window.statusBar().showMessage(message, 10000)
         else:

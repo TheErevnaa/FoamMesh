@@ -7,7 +7,8 @@ from widgets.async_dialog import openLater
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QBoxLayout, QDialog, QDialogButtonBox, QFormLayout, QLabel, QMessageBox, QSizePolicy,
+    QBoxLayout, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel, QMessageBox,
+    QSizePolicy, QWidget,
 )
 
 
@@ -133,15 +134,31 @@ class SheetMessageBox(QMessageBox):
             self._sheetTitle = sectionTitle('', self, SHEET_TITLE)
         return self._sheetTitle
 
+    def _messageGrid(self):
+        """The grid Qt builds for the box, or None.
+
+        DP-6988. ``fit_screen`` sees a box shown before the box does. One too
+        large for the screen has its grid moved into a scroll area by then,
+        and ``layout()`` is the column that holds the area.
+        """
+        layout = self.layout()
+        if isinstance(layout, QGridLayout):
+            return layout
+        from foammesh.view.theming.fit_screen import BODY_NAME
+        body = self.findChild(QWidget, BODY_NAME)
+        inner = None if body is None else body.layout()
+        return inner if isinstance(inner, QGridLayout) else None
+
     def placeSheetTitle(self) -> None:
-        grid = self.layout()
+        grid = self._messageGrid()
         title = self.sheetTitle()
         title.setText(self.windowTitle())
         title.setAccessibleName(self.windowTitle())
         title.setVisible(bool(self.windowTitle()))
         if grid is None or grid.indexOf(title) >= 0:
             return
-        grid.setContentsMargins(*SHEET_MARGINS)
+        if grid is self.layout():
+            grid.setContentsMargins(*SHEET_MARGINS)
         # Every cell moves one row down, and the title takes the top row.
         cells = []
         while grid.count():
@@ -277,8 +294,8 @@ class SheetMessageBox(QMessageBox):
         of the box. The spacer is held at the sheet gap and the text column
         takes every extra pixel. Returns whether anything changed.
         """
-        grid = self.layout()
-        if grid is None or not hasattr(grid, 'columnCount'):
+        grid = self._messageGrid()
+        if grid is None:
             return False
         changed = False
         textColumn = None
@@ -310,8 +327,32 @@ class SheetMessageBox(QMessageBox):
             grid.invalidate()
         return changed
 
+    def _holdFittedSize(self, grid) -> None:
+        """DP-6988. The size of a box whose grid scrolls: the message's own,
+        as far as the screen has room. Qt fixes the box to the smallest size
+        the scroll area takes, which shows two lines of the message."""
+        from foammesh.view.theming import fit_screen
+        area = fit_screen.available_geometry(self)
+        extra = fit_screen.frame_extra(self)
+        margins = self.layout().contentsMargins()
+        across = margins.left() + margins.right()
+        bar = self.style().pixelMetric(self.style().PixelMetric.PM_ScrollBarExtent)
+        width = min(max(SHEET_BOX_MINIMUM, grid.totalSizeHint().width() + across + bar),
+                    area.width() - extra.width())
+        inner = max(1, width - across - bar)
+        height = (grid.totalHeightForWidth(inner) if grid.hasHeightForWidth()
+                  else grid.totalSizeHint().height())
+        height = min(height + margins.top() + margins.bottom(),
+                     fit_screen.open_height(area) - extra.height())
+        if (width, height) != (self.width(), self.height()):
+            self.setFixedSize(width, height)
+
     def _holdMinimumWidth(self) -> None:
         gapChanged = self._closeIconGap()
+        fitted = self._messageGrid()
+        if fitted is not None and fitted is not self.layout():
+            self._holdFittedSize(fitted)
+            return
         width = max(self.width(), SHEET_BOX_MINIMUM)
         if width == self.width() and not gapChanged:
             return

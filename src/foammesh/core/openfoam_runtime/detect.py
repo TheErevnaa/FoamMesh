@@ -10,6 +10,10 @@ Every other distribution is then tried as ``foamuser`` first, and as its own
 default user after that. The first one that has both an OpenFOAM 13 bashrc and
 an importable ``gmsh`` wins; failing that, the first one with OpenFOAM 13 alone.
 
+Plan 56: a distribution that carries another program's marker file
+(``/etc/erevnaa-runtime.json``) is prepared for this, so it is tried before all
+of them, as the user the marker names. It must still pass the same probe.
+
 Nothing here is started on the GUI thread: each probe starts a distribution,
 which can take 20 s when WSL is cold.
 """
@@ -19,7 +23,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import subprocess
+import shlex
 from typing import Callable, Iterable, Sequence
+
+from foammesh.core import solver_environment
 
 PREFERRED_USER = 'foamuser'
 
@@ -54,7 +61,10 @@ _PROBE_SCRIPT = (
     + '; do [ -x "$p" ] || continue; '
     'v=$(timeout -k 5 30 "$p" --version 2>/dev/null | head -n 1); '
     '[ -n "$v" ] && { echo "sizefield=$v"; echo "sizefield_path=$p"; break; }; '
-    'done; true'
+    'done; '
+    '[ -r ' + solver_environment.MARKER_PATH + ' ] && '
+    'echo "marker=$(head -c 4096 ' + solver_environment.MARKER_PATH
+    + ' | tr -d "\\r\\n")"; true'
 )
 
 Runner = Callable[[Sequence[str], float], 'tuple[int, bytes]']
@@ -71,6 +81,8 @@ class DetectedRuntime:
     sizefield_version: str = ''
     #: Where that copy is (``sizefield_version`` came from running it).
     sizefield_path: str = ''
+    #: Plan 56. The program whose marker file the distribution carries.
+    owner: str = ''
 
     @property
     def has_openfoam(self) -> bool:
@@ -89,7 +101,10 @@ class DetectedRuntime:
                  f'Gmsh {self.gmsh_version}' if self.has_gmsh else 'no Gmsh',
                  self.sizefield_version if self.has_sizefield
                  else 'no size-field tool']
-        return f'{self.distribution} as {self.user}: ' + ', '.join(parts)
+        text = f'{self.distribution} as {self.user}: ' + ', '.join(parts)
+        if self.owner:
+            text += f' (looked after by {self.owner})'
+        return text
 
 
 def _run(argv: Sequence[str], timeout: float) -> tuple[int, bytes]:
@@ -130,14 +145,33 @@ def list_distributions(*, wsl: str = 'wsl.exe', runner: Runner = _run,
     return names
 
 
+def read_marker(distribution: str, *, wsl: str = 'wsl.exe',
+                runner: Runner = _run, timeout: float = 60.0
+                ) -> 'solver_environment.Marker | None':
+    """Plan 56. The marker file of *distribution*, or None. Reads only."""
+    code, output = runner(
+        (wsl, '--distribution', distribution, '--exec', 'head', '-c', '4096',
+         solver_environment.MARKER_PATH), timeout)
+    marker = solver_environment.parse_marker(_text(output)) if code == 0 \
+        else None
+    solver_environment.note_marker(distribution, marker)
+    return marker
+
+
 def probe(distribution: str, user: str | None, *, wsl: str = 'wsl.exe',
-          runner: Runner = _run, timeout: float = 60.0
+          runner: Runner = _run, timeout: float = 60.0, bashrc: str = ''
           ) -> DetectedRuntime | None:
-    """What *distribution* has when entered as *user* (its default if None)."""
+    """What *distribution* has when entered as *user* (its default if None).
+
+    *bashrc* is looked for before the usual places."""
     argv = [wsl, '--distribution', distribution]
     if user:
         argv += ['--user', user]
-    argv += ['--exec', 'bash', '-c', _PROBE_SCRIPT]
+    script = _PROBE_SCRIPT
+    if bashrc:
+        named = shlex.quote(bashrc)
+        script = f'[ -f {named} ] && echo bashrc={named}; ' + script
+    argv += ['--exec', 'bash', '-c', script]
     code, output = runner(tuple(argv), timeout)
     values = {}
     for line in _text(output).splitlines():
@@ -150,9 +184,10 @@ def probe(distribution: str, user: str | None, *, wsl: str = 'wsl.exe',
     home = values.get('home', '')
     if bashrc.startswith('$HOME') and home:
         bashrc = home + bashrc[len('$HOME'):]
+    owner = solver_environment.note_marker(distribution, values.get('marker'))
     return DetectedRuntime(distribution, values['user'], bashrc,
                            values.get('gmsh', ''), values.get('sizefield', ''),
-                           values.get('sizefield_path', ''))
+                           values.get('sizefield_path', ''), owner)
 
 
 def sizefield_refusal(runtime: DetectedRuntime | None) -> str:
@@ -168,8 +203,10 @@ def sizefield_refusal(runtime: DetectedRuntime | None) -> str:
     return (f'The automatic size field is unavailable: running '
             f'{SIZEFIELD_USER_BINARY} --version (and {SIZEFIELD_BINARY}) in '
             f'{runtime.distribution} as {runtime.user} printed nothing, so '
-            f'the tool is not there or does not start. Use "Set up automatic '
-            f'sizing" on the Automatic sizing card to copy it from FoamMesh.')
+            f'the tool is not there or does not start. '
+            + (solver_environment.change_refusal(runtime.distribution)
+               or 'Use "Set up automatic sizing" on the Automatic sizing card '
+                  'to copy it from FoamMesh.'))
 
 
 def candidates(configured_distribution: str, configured_user: str,
@@ -203,13 +240,32 @@ def detect(configured_distribution: str = 'OpenFOAM13Runtime',
     distributions = list_distributions(wsl=wsl, runner=runner)
     if not distributions:
         return None
+    # Plan 56. With one distribution there is nothing to prefer, and its own
+    # probe reads the marker.
+    marked = set()
+
+    def to_try():
+        # One machine at a time: reading a marker starts a stopped machine,
+        # so the search ends at the first marked one that passes.
+        for distribution in distributions if len(distributions) > 1 else ():
+            marker = read_marker(distribution, wsl=wsl, runner=runner,
+                                 timeout=timeout)
+            if marker is not None:
+                marked.add(distribution)
+                yield (distribution, marker.user or PREFERRED_USER,
+                       marker.bashrc)
+                yield distribution, None, marker.bashrc
+        for distribution, user in candidates(
+                configured_distribution, configured_user, distributions):
+            if distribution not in marked:
+                yield distribution, user, ''
+
     fallback = None
-    for distribution, user in candidates(
-            configured_distribution, configured_user, distributions):
+    for distribution, user, bashrc in to_try():
         if distribution not in distributions:
             continue
         found = probe(distribution, user, wsl=wsl, runner=runner,
-                      timeout=timeout)
+                      timeout=timeout, bashrc=bashrc)
         if found is None or not found.has_openfoam:
             continue
         if found.has_gmsh:

@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 from foammesh.core.import_export import handoff as v1
+from foammesh.core.import_export import setup_data, setup_export
 
 SCHEMA_ID = v1.SCHEMA_ID
 SCHEMA_VERSION = 2
@@ -77,6 +78,21 @@ _NOTES = {'type': 'array', 'items': _STR}
 _SIDE = {'type': 'object'}
 
 
+def _setup_sections() -> dict:
+    """DP-6668 (R14). Every item of the set-up data carries its check."""
+    item = {'type': ['object', 'null'], 'required': ['check'], 'properties': {
+        'check': {
+            'type': 'object', 'required': ['status', 'reason'],
+            'properties': {
+                'status': {'enum': [setup_export.PASSED, setup_export.FAILED,
+                                    setup_export.NOT_CHECKED]},
+                'reason': _STR}},
+        'unresolved': {'type': 'array', 'items': _STR}}}
+    return {section: item if section in setup_data.SINGLE
+            else {'type': ['array', 'null'], 'items': item}
+            for section in setup_data.SECTIONS}
+
+
 def _schema() -> dict:
     schema = copy.deepcopy(v1.JSON_SCHEMA)
     schema['$id'] = f'urn:foammesh:{SCHEMA_ID}:{SCHEMA_VERSION}'
@@ -89,7 +105,8 @@ def _schema() -> dict:
         'enum': [OPENFOAM_ROOT, SU2_ROOT]}
     properties['setup'] = {
         'type': 'object', 'required': ['version'],
-        'properties': {'version': {'const': SETUP_VERSION}}}
+        'properties': {'version': {'const': SETUP_VERSION},
+                       **_setup_sections()}}
     properties['meshDetails'] = {
         'type': 'object',
         'required': ['level', 'counts', 'boundingBox', 'volume'],
@@ -180,7 +197,10 @@ def _schema() -> dict:
     zone = zones['properties']
     zone.update({
         'id': _STR,
-        'purpose': _STR_OR_NULL, 'cells': _INT_OR_NULL, 'faces': _INT_OR_NULL,
+        # DP-6668 (R15). What the zone is for; null when the case does not
+        # say (FoamMesh did not make it).
+        'purpose': {'enum': [*setup_export.PURPOSES, None]},
+        'cells': _INT_OR_NULL, 'faces': _INT_OR_NULL,
         'points': _INT_OR_NULL,
         'volume': _NUM_OR_NULL, 'area': _NUM_OR_NULL,
         'centre': _VECTOR_OR_NULL, 'boundingBox': _BOX_OR_NULL})
@@ -222,27 +242,21 @@ def has_setup(setup) -> bool:
                for key, value in (setup or {}).items())
 
 
-def setup_from_project(db) -> dict | None:
+def setup_from_project(db, matrix=None) -> dict | None:
     """The set-up data the project holds, as the ``setup`` block.
 
     A FoamCAD load stores the block in the project document
     (``setupData/document``, written by ``foamcad_apply``). ``None`` when
-    the project holds none, so the caller writes the empty block.
+    the project holds none, so the caller writes the empty block. *matrix*
+    is what the mesh was moved by after it was made (Mesh > Transform): the
+    block is written in the frame of the exported mesh (DP-6668).
     """
-    import json
-
-    section = (v1.project_document(db) or {}).get('setupData')
-    raw = section.get('document') if isinstance(section, dict) else None
-    if not raw:
-        return None
-    try:
-        stored = json.loads(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        return None
-    block = stored.get('setup') if isinstance(stored, dict) else None
+    document = v1.project_document(db) or {}
+    stored = setup_data.read(document)
+    block = stored.get('setup')
     if not isinstance(block, dict) or not has_setup(block):
         return None
-    block = copy.deepcopy(block)
+    block = setup_export.prepared(stored, document, matrix)
     block['version'] = SETUP_VERSION
     return block
 
@@ -909,13 +923,16 @@ def upgrade(document: dict, *, details: dict | None = None,
             check_mesh: dict | None = None,
             layers: dict | None = None, root: str = OPENFOAM_ROOT,
             regions: dict | None = None,
-            body_regions: dict | None = None) -> dict:
+            body_regions: dict | None = None,
+            body_zones: dict | None = None) -> dict:
     """The version 2 manifest made from a version 1 *document*.
 
     *details* is ``{region name: mesh_details.measure(...)}``; a region not
     in it is written as not measured. *layers* is ``{region: {patch:
     record}}``. *regions* is the project's region records (``{name:
-    {'insidePoint', ...}}``). Nothing of *document* is changed.
+    {'insidePoint', ...}}``). *body_zones* is what each zone of the
+    project's own bodies is for (``setup_export.body_zones``). Nothing of
+    *document* is changed.
     """
     details = details or {}
     result = copy.deepcopy(document)
@@ -1027,6 +1044,9 @@ def upgrade(document: dict, *, details: dict | None = None,
     _resolve_jump_surfaces(result['setup'], result['relations'])
     result['couplings'] = [dict(item) for item in couplings or ()]
     result['export'] = _export_block(result['patches'], volume)
+    # DP-6668 (R14, R15). Last, because it reads all of the above.
+    setup_export.zone_purposes(result, body_zones)
+    setup_export.finish(result, details=details, bodies=body_regions)
     return result
 
 
@@ -1049,20 +1069,50 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     document = v1.build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
         route=route)
+    matrix = _mesh_frame(source_case)
+    if setup is None and db is not None:
+        setup = setup_from_project(db, matrix)
+    # DP-6668 (R14). The interface of each rotating part is held against its
+    # axis while its region's mesh is read.
+    about = setup_export.about(setup, document.get('relations'))
     details = {
         name: mesh_details.measure(poly_mesh, cell_level=cell_level,
-                                   free_bytes=free_bytes)
+                                   free_bytes=free_bytes,
+                                   about=about.get(name, ()))
         for name, poly_mesh, _kind in v1.mesh_regions(case_root)}
-    if setup is None and db is not None:
-        setup = setup_from_project(db)
     known = {(zone['region'], zone['kind'], zone['name'])
              for zone in document.get('zones') or ()}
     document['zones'] = list(document.get('zones') or ()) + [
         zone for zone in point_zones(case_root)
         if (zone['region'], zone['kind'], zone['name']) not in known]
     regions = v1._region_records(db) if db is not None else {}
+    if matrix is not None:
+        # The inside points are the project's, in the geometry's frame.
+        regions = {name: {**record, 'insidePoint': setup_data.moved_value(
+            setup_data.POINT, record.get('insidePoint'), matrix)}
+                   for name, record in regions.items()}
+        for region in document.get('regions') or ():
+            if region.get('insidePoint'):
+                region['insidePoint'] = setup_data.moved_value(
+                    setup_data.POINT, region['insidePoint'], matrix)
     return upgrade(document, details=details, setup=setup,
                    couplings=couplings, check_mesh=check_mesh, layers=layers,
                    regions=regions,
                    body_regions=(body_region_names(db, source_case)
-                                 if db is not None else None))
+                                 if db is not None else None),
+                   body_zones=(setup_export.body_zones(
+                       v1.project_document(db)) if db is not None else None))
+
+
+def _mesh_frame(source_case):
+    """What the case's mesh was moved by after it was made (4x4), or
+    ``None`` when it lies where its geometry does."""
+    if source_case is None:
+        return None
+    from foammesh.core.mesh import transform_record
+
+    try:
+        matrix = transform_record.load(source_case)
+    except Exception:  # noqa: BLE001 - no record: the mesh was not moved
+        return None
+    return None if setup_data.is_identity(matrix) else matrix

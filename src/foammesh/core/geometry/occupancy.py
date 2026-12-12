@@ -17,15 +17,15 @@ from __future__ import annotations
 
 import math
 
+from .facets import distance_to
+
 
 def sampled_distance(polydata, model_bounds, dimensions, *, implicit=None):
     """The signed distance to *polydata* at every grid point, as image data."""
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
     from vtkmodules.vtkImagingHybrid import vtkSampleFunction
 
     if implicit is None:
-        implicit = vtkImplicitPolyDataDistance()
-        implicit.SetInput(polydata)
+        implicit = distance_to(polydata)
     sample = vtkSampleFunction()
     sample.SetImplicitFunction(implicit)
     sample.SetModelBounds(*model_bounds)
@@ -130,11 +130,9 @@ def narrow_band_distance(polydata, model_bounds, dimensions, band, *,
     """
     import numpy as np
     from vtkmodules.util.numpy_support import vtk_to_numpy
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
 
     if implicit is None:
-        implicit = vtkImplicitPolyDataDistance()
-        implicit.SetInput(polydata)
+        implicit = distance_to(polydata)
     axes = _grid_axes(model_bounds, dimensions)
     factor = max(1, int(coarse_factor))
     nx, ny, nz = (count for _lower, _step, count in axes)

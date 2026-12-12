@@ -298,6 +298,12 @@ GROUP_METADATA: dict[str, dict] = {
                   'curvature_min': '1/m', 'curvature_max': '1/m',
                   # DP-606. A vector's components share the vector's unit.
                   'centre': 'm', 'box_min': 'm', 'box_max': 'm',
+                  # Plan 58. The size patterns.
+                  'band_from': 'm', 'band_to': 'm', 'plane_height': 'm',
+                  'size_start': 'm', 'size_end': 'm',
+                  'growth': 'ratio', 'growth_before': 'ratio',
+                  'growth_after': 'ratio', 'growth_min': 'ratio',
+                  'growth_max': 'ratio', 'wake_widening': 'ratio',
                   # DP-607. The axis is a length vector, not a direction.
                   'axis': 'm'},
     },
@@ -680,14 +686,15 @@ FIELD_OVERRIDES: dict[str, dict] = {
     },
     # FoamCAD hand-off part 2 (R10). The set-up data a FoamCAD model carries
     # for the solver set-up. It is written when the model is loaded
-    # (geometry.import_foamcad), never by a control, so the local API reads
-    # it and refuses a write.
+    # (geometry.import_foamcad) and item by item with the setup.items.*
+    # operations (Geometry > Set-up data…, DP-6668), so the local API reads
+    # the field whole and refuses a write of it.
     'setup_data.version': {
         'title': 'Set-up data version',
         'documentation': 'Which version of the set-up data block this case '
                          'holds; not set when no FoamCAD model was loaded. '
-                         'Written when a FoamCAD model is loaded; never '
-                         'edited.',
+                         'Written when a FoamCAD model is loaded or an item '
+                         'is added.',
         'read_only': True,
         'invalidates': (),
         'ui_location': 'workflow.geometry',
@@ -699,8 +706,10 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'surfaces, bodies and pairs by FoamCAD id, rotating '
                          'parts with their centre and axis, and what '
                          'FoamMesh does not build. JSON text; empty when no '
-                         'FoamCAD model was loaded. Written when a FoamCAD '
-                         'model is loaded; never edited.',
+                         'FoamCAD model was loaded and nothing was added. '
+                         'Written when a FoamCAD model is loaded; its items '
+                         'are read and edited with setup.items.list, edit, '
+                         'add, remove and reset.',
         'read_only': True,
         'invalidates': (),
         'ui_location': 'workflow.geometry',
@@ -876,7 +885,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': (
             'Edge length of a background cell, in metres. Each axis gets '
             'span / size cells, rounded up, so the cells are this size or '
-            'just under. Auto (empty) uses the block diagonal divided by the Mesh size choice (40, 80 or 160). Read when '
+            'just under. Auto (empty) uses the block diagonal divided by the Mesh size choice (40, 80 or 160), or '
+            'the diagonal of the fine zone when one is set. Read when '
             'Sizing mode is target_size only.'),
     },
     # Plan 37 #9. The fields below reached the user with no unit and no
@@ -919,6 +929,65 @@ FIELD_OVERRIDES: dict[str, dict] = {
             'are the block. Empty derives the block from the geometry and '
             'the standoff.'),
     },
+    # Plan 58. Where the target cell size holds, and how the cells grow
+    # outside it. Read with a target cell size only.
+    'meshing.base_grid.fine_zone.method': {
+        'title': 'Cells outside',
+        'applies_when': ('meshing.base_grid.sizing_mode == target_size',),
+        'documentation': (
+            'How the cells outside the fine zone get larger; the target cell '
+            'size holds inside it. None (Automatic): the whole block has the '
+            'target size, or with an Outer domain only the bodies do. Cubes in steps: '
+            'the cells outside the zone are larger cubes, refined back to '
+            'the target inside it; the mesh has the fewest cells. Graded '
+            'bands: the cells grow smoothly on each side of the zone by the '
+            'ratio you pick, and are stretched there; every side can grow at '
+            'its own rate. MEASURED on a 4.5 m body in a 27 m domain at '
+            '0.1 m: 422,182 cells with cubes, 824,490 with bands at 1.2.'),
+    },
+    **{f'meshing.base_grid.fine_zone.{end}.{axis}': {
+        'title': f'{word} {axis.upper()}',
+        'unit': 'm',
+        'applies_when': ('meshing.base_grid.sizing_mode == target_size',
+                         'meshing.base_grid.fine_zone.method != none'),
+        'documentation': (
+            f'Where the fine zone {verb} along {axis.upper()}, in metres. '
+            'Empty follows the geometry: its extent and a quarter of its '
+            'largest span past it.'),
+    } for end, word, verb in (('from', 'From', 'starts'), ('to', 'To', 'ends'))
+        for axis in 'xyz'},
+    'meshing.base_grid.fine_zone.levels': {
+        'title': 'Coarser outside',
+        'unit': 'levels',
+        'applies_when': ('meshing.base_grid.sizing_mode == target_size',
+                         'meshing.base_grid.fine_zone.method != none'),
+        'documentation': (
+            'How much larger the largest cells are than the target; each '
+            'level doubles them, so 3 is 8 times. Empty: Cubes in steps goes '
+            'as coarse as keeps 16 cells across the block, Graded bands '
+            'takes 3.'),
+    },
+    **{f'meshing.base_grid.fine_zone.axes.{axis}': {
+        'title': f'Grow along {axis.upper()}',
+        'applies_when': ('meshing.base_grid.sizing_mode == target_size',
+                         'meshing.base_grid.fine_zone.method == bands'),
+        'documentation': (
+            f'Whether the cells grow along {axis.upper()} outside the zone. '
+            'Off keeps the target size from end to end on this axis, as for '
+            'a duct or a thin slice.'),
+    } for axis in 'xyz'},
+    **{f'meshing.base_grid.fine_zone.growth_{side}.{axis}': {
+        'title': f'Growth {side} {axis.upper()}',
+        'unit': 'ratio',
+        'applies_when': ('meshing.base_grid.sizing_mode == target_size',
+                         'meshing.base_grid.fine_zone.method == bands',
+                         f'meshing.base_grid.fine_zone.axes.{axis} == true'),
+        'documentation': (
+            'How many times larger each cell is than the one before it, '
+            f'going from the zone toward {sign}{axis.upper()}. 1.2 is '
+            'usual; 1.05 keeps the cells small for longer, as in a wake. It '
+            'is adjusted a little so whole cells fill the block.'),
+    } for side, sign in (('before', '-'), ('after', '+')) for axis in 'xyz'},
     # Plan 37 UF12. The ratio is always the largest cell over the smallest,
     # and the side the small cells go on is its own control, so nobody types
     # a reciprocal to move them.
@@ -1784,6 +1853,135 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Ball only: width of the blend from the inside size '
                          'to the outside size across the ball surface. 0 is '
                          'a sharp step.',
+    },
+    # Plan 58. The size patterns: what each of their own numbers means.
+    'gmsh.size_fields.controls/{id}/direction.x': {
+        'title': 'Direction X',
+        'documentation': (
+            'Body and wake: where the flow goes. Near a plane: '
+            'the normal of the plane. Around a line: where the '
+            'line points. Only the direction is read, not the '
+            'length.'),
+    },
+    'gmsh.size_fields.controls/{id}/direction.y': {
+        'title': 'Direction Y',
+        'documentation': (
+            'See Direction X.'),
+    },
+    'gmsh.size_fields.controls/{id}/direction.z': {
+        'title': 'Direction Z',
+        'documentation': (
+            'See Direction X.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_min.x': {
+        'title': 'Growth to minus side X',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward -X. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_min.y': {
+        'title': 'Growth to minus side Y',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward -Y. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_min.z': {
+        'title': 'Growth to minus side Z',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward -Z. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_max.x': {
+        'title': 'Growth to plus side X',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward +X. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_max.y': {
+        'title': 'Growth to plus side Y',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward +Y. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_max.z': {
+        'title': 'Growth to plus side Z',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going from the fine box toward +Z. 1.2'
+            ' is usual; nearer to 1 keeps the mesh fine further'
+            ' out.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_before': {
+        'title': 'Growth before',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, ahead of the body (against the flow) '
+            'or before the band.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth_after': {
+        'title': 'Growth after',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, in the wake or past the band. 1.05 '
+            'keeps a wake fine for longer.'),
+    },
+    'gmsh.size_fields.controls/{id}/growth': {
+        'title': 'Growth',
+        'documentation': (
+            'How many times larger each element is than the one'
+            ' before it, going away from the fine zone. For '
+            'Body and wake, to the sides.'),
+    },
+    'gmsh.size_fields.controls/{id}/wake_widening': {
+        'title': 'Wake widening',
+        'documentation': (
+            'How much wider the wake gets on each side for each'
+            ' metre behind the body, in metres. 0 keeps it as '
+            'wide as the body.'),
+    },
+    'gmsh.size_fields.controls/{id}/band_axis': {
+        'title': 'Along',
+        'documentation': (
+            'The axis the band, or the steady change of size, '
+            'runs along.'),
+    },
+    'gmsh.size_fields.controls/{id}/band_from': {
+        'title': 'From',
+        'documentation': (
+            'Where the band, or the change of size, starts on '
+            'that axis.'),
+    },
+    'gmsh.size_fields.controls/{id}/band_to': {
+        'title': 'To',
+        'documentation': (
+            'Where the band, or the change of size, ends on '
+            'that axis.'),
+    },
+    'gmsh.size_fields.controls/{id}/plane_height': {
+        'title': 'Height',
+        'documentation': (
+            'The smallest size holds this far from the plane, '
+            'on both sides of it.'),
+    },
+    'gmsh.size_fields.controls/{id}/size_start': {
+        'title': 'Size at From',
+        'documentation': (
+            'Element size at From, and everywhere before it.'),
+    },
+    'gmsh.size_fields.controls/{id}/size_end': {
+        'title': 'Size at To',
+        'documentation': (
+            'Element size at To, and everywhere past it.'),
     },
     'gmsh.surface_sizes.controls/{id}/target_size': {
         'documentation': 'Element size on this surface.',

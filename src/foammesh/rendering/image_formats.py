@@ -630,13 +630,18 @@ def write_tex(render_window, path, companion='EPS') -> tuple:
 # Movie
 # --------------------------------------------------------------------------- #
 
-def find_ffmpeg(distro: str = 'OpenFOAM13Runtime', runner=None):
+def find_ffmpeg(distro: str = '', runner=None):
     """``(argv prefix, where)`` for ffmpeg on the host or in the distro, or
     ``(None, reason)``. The prefix is a list: ``['ffmpeg']`` or
-    ``['wsl.exe', '-d', distro, '--exec', 'ffmpeg']``."""
+    ``['wsl.exe', '-d', distro, '--exec', 'ffmpeg']``. With no *distro* it is
+    the one OpenFOAM runs in (Plan 56)."""
     found = shutil.which('ffmpeg')
     if found:
         return [found], 'host'
+    if not distro:
+        from foammesh.core import solver_environment
+        distro = (solver_environment.resolve().distribution
+                  or solver_environment.DEFAULT_DISTRO)
     wsl = shutil.which('wsl.exe')
     if wsl:
         run = runner or subprocess.run
@@ -655,7 +660,7 @@ def find_ffmpeg(distro: str = 'OpenFOAM13Runtime', runner=None):
     return None, 'ffmpeg is not installed on this machine'
 
 
-def movie_refusal(distro: str = 'OpenFOAM13Runtime', runner=None) -> str:
+def movie_refusal(distro: str = '', runner=None) -> str:
     """Why MP4 cannot be recorded, or ''."""
     prefix, where = find_ffmpeg(distro, runner)
     if prefix is None:
@@ -688,7 +693,7 @@ def movie_command(prefix: list, frame_pattern: str, output, fps: float = 25.0,
 
 
 def encode_mp4(frame_pattern, output, fps: float = 25.0, quality: int = 18,
-               distro: str = 'OpenFOAM13Runtime', runner=None) -> Path:
+               distro: str = '', runner=None) -> Path:
     """Encode numbered frames to an MP4, or refuse with the reason."""
     prefix, where = find_ffmpeg(distro, runner)
     if prefix is None:

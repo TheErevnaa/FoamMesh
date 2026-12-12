@@ -24,6 +24,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from foammesh.core.jobs import ExpectedArtifact, OperationContext, OperationSpec
@@ -1402,6 +1403,10 @@ class DomainOperations:
 
         def note(session, command, result):
             destination = (command.parameters or {}).get('destination')
+            if operation == 'case.export.foammesh':
+                # DP-7036: it takes none when the case has a project file.
+                destination = (getattr(result, 'payload', None)
+                               or {}).get('destination')
             if (getattr(result, 'status', '') == 'accepted'
                     and isinstance(destination, str) and destination):
                 from foammesh.core.jobs import export_provenance
@@ -2376,6 +2381,9 @@ class DomainOperations:
             # DP-1236. Whether ``workflow.run_pipeline`` with ``resume``
             # would carry on a stopped run, from which stage, and why not.
             'resume': self._pipeline_resume_point(session, command),
+            # Plan 56. Said before the run: the estimate against what the
+            # mesher may take, WSL's own limit included. '' when it fits.
+            'memory_warning': self._mesh_memory_warning(session),
         }
         try:
             allocation = allocate_resources(
@@ -2400,6 +2408,33 @@ class DomainOperations:
                        f'requested, {ranks} allowed'),
         })
         return self._read_result(session, command, document)
+
+    def _mesh_memory_warning(self, session: CaseSession) -> str:
+        """Why the snappy mesh this case asks for may not fit, or ''.
+
+        The estimate the base grid page shows; a warning, never a refusal
+        (user rule 2026-10-01). Gmsh has its own gate, which refuses.
+        """
+        from foammesh.core.engine.registry import configured_engine_id
+        from foammesh.core.mesh import background_estimate
+        from foammesh.support.resource_budget import format_bytes
+        try:
+            if not str(configured_engine_id(
+                    session.state.db)).startswith('snappy'):
+                return ''
+            box = _prepared_bbox(self._current_prepared(session))
+            if box is None:
+                return ''
+            found = background_estimate.estimate(
+                session.state.db, getattr(box, 'to_tuple', lambda: box)())
+            warning = background_estimate.memory_warning(found)
+        except Exception:                                   # noqa: BLE001
+            return ''           # no estimate: nothing is claimed
+        if not warning:
+            return ''
+        return ('Castellation starts from about {0:,} cells and needs at '
+                'least {1} of RAM. {2}'.format(
+                    found.cells, format_bytes(found.ram_bytes), warning))
 
     def _mesh_engine_workflow(self, session: CaseSession,
                               command: Command) -> OperationResult:
@@ -5837,7 +5872,7 @@ class DomainOperations:
     def _gmsh_volume_types(session: CaseSession, prepared) -> dict:
         """Plan 36 RP11: each typed solid's type, by its published name."""
         from foammesh.core.gmsh.execution import (
-            region_display_names, volume_types,
+            cell_zone_region_names, region_display_names, volume_types,
         )
         from foammesh.core.mesh.cad_solids import typing_of
 
@@ -5852,7 +5887,9 @@ class DomainOperations:
             return {}
         chosen = region_display_names(db)
         for source in (prepared, getattr(prepared, 'reference', None)):
-            found = volume_types(source, types, chosen) if source else {}
+            found = volume_types(source, types, {
+                **chosen, **cell_zone_region_names(db, source)},
+            ) if source else {}
             if found:
                 return found
         return {}
@@ -7579,8 +7616,13 @@ runTimeModifiable true;
             if terminal is None:
                 raise CapabilityUnavailableError(
                     'no supported terminal emulator is available')
+            argv = [terminal]
+            if profile.source_native and __import__('os').name != 'nt':
+                # Plan 56. The terminal has the OpenFOAM the runs have.
+                argv.extend(('-e', 'bash', '-c',
+                             f'source {shlex.quote(profile.bashrc)}; exec bash'))
             process = subprocess.Popen(
-                (terminal,), cwd=session.case_path,
+                tuple(argv), cwd=session.case_path,
                 creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0))
         return self._read_result(session, command, {
             'started': True, 'pid': process.pid,
@@ -9474,8 +9516,11 @@ runTimeModifiable true;
     async def _geometry_transform(self, session: CaseSession, command: Command) -> OperationResult:
         session.require_writable()
         geometry_id = command.parameters.get('geometry_id')
-        if not geometry_id:
-            raise ValidationFailedError('geometry_id is required')
+        rows = command.parameters.get('rows')
+        whole_model = command.parameters.get('whole_model')
+        if not geometry_id and rows is None and not whole_model:
+            raise ValidationFailedError(
+                'geometry_id is required, or rows, or whole_model')
         operations = command.parameters.get('operations')
         if operations is None:
             kind = command.parameters.get('kind')
@@ -9499,23 +9544,87 @@ runTimeModifiable true;
                 if str(error) == ROTATION_AXIS_ZERO else {}
             raise ValidationFailedError(str(error), details=details) from error
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.moves import BodyNotApart
+        from . import geometry_moves
+        from .facade import _source as commit_source
+
+        store = GeometryArtifactStore(session.case_path)
+        before = store.entries()
+        document = session.state.checkout().data()
+
+        def run():
+            try:
+                plan = geometry_moves.Move(
+                    document, before, operations,
+                    geometry_id=geometry_id or None, rows=rows,
+                    whole_model=bool(whole_model))
+            except (OSError, TypeError, ValueError) as error:
+                raise ValidationFailedError(str(error)) from error
+            plan.check()
+            places = plan.places()
+            if not plan.what:
+                return plan, places, []
+            try:
+                return plan, places, store.move(
+                    plan.what, operations, places)
+            except BodyNotApart as error:
+                plan.refuse(error.joined)
+
         try:
             # Plan 35 CR7: as combine -- the re-diagnosis runs off the loop.
-            transformed = await asyncio.to_thread(
-                GeometryArtifactStore(session.case_path).transform,
-                geometry_id, operations)
+            plan, places, moved = await asyncio.to_thread(run)
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
         except (OSError, TypeError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        try:
+            # DP-6997. What the case says about the geometry goes with it, in
+            # one step of the history (`_recording_geometry_step`).
+            data = session.state.checkout()
+            told = geometry_moves.follow(
+                data, before, store.entries(), matrix=plan.matrix,
+                rows=plan.rows,
+                places={path for held in places.values() for path in held})
+            self._move_setup_data(data, before, store.entries())
+            session.state.commit(
+                data, action='transform geometry',
+                source=commit_source(command.source),
+                target='geometry', reason='the geometry moved')
+        except BaseException:
+            store.write_back(before)
+            raise
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
-            geometry_id=geometry_id, artifact=transformed['artifact'])
+            geometry_id=(moved[0]['geometry_id'] if moved else None),
+            artifact=moved[0]['artifact'] if moved else None)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=transformed)
+            invalidated_outputs=('mesh', 'quality'),
+            payload={**(moved[0] if moved else {}),
+                     'moved_geometry_ids': [entry['geometry_id']
+                                            for entry in moved],
+                     'moved_rows': sorted(plan.rows),
+                     'moved_places': told['places'],
+                     'moved_pairs': told['pairs']})
+
+    @staticmethod
+    def _move_setup_data(data, before, after) -> bool:
+        """Move the carried set-up data with the geometry it describes.
+
+        DP-6668 (R12). A rotating part's axis, a surface's normal, the domain
+        and the datums are in the frame of the geometry. *before* and *after*
+        are the store's entries around the move or the restored revision;
+        *data* is the caller's working copy, so it is one commit with the rest.
+        """
+        from foammesh.core.import_export import setup_data
+        document = data.data()
+        stored = setup_data.read(document)
+        if not setup_data.geometry_moved(stored, document, before, after):
+            return False
+        setup_data.write(data, stored)
+        return True
 
     def _geometry_repair(self, session: CaseSession, command: Command) -> OperationResult:
         session.require_writable()
@@ -9651,9 +9760,12 @@ runTimeModifiable true;
         if not geometry_id or target is None:
             raise ValidationFailedError('geometry_id and target_revision are required')
         from foammesh.core.geometry import GeometryArtifactStore
+        from . import geometry_moves
+        from .facade import _source as commit_source
+        store = GeometryArtifactStore(session.case_path)
+        before = store.entries()
         try:
-            restored = GeometryArtifactStore(session.case_path).rollback(
-                str(geometry_id), int(target))
+            restored = store.rollback(str(geometry_id), int(target))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
@@ -9662,6 +9774,17 @@ runTimeModifiable true;
                 raise ValidationFailedError(str(error), details={
                     'error': error.code, **getattr(error, 'details', {})}) from error
             raise ValidationFailedError(str(error)) from error
+        # DP-6997. A move the restored revision has not had is undone in what
+        # the case says about the geometry, too.
+        data = session.state.checkout()
+        after = store.entries()
+        went = geometry_moves.follow_back(
+            data, before, after, str(geometry_id))
+        if self._move_setup_data(data, before, after) or went:
+            session.state.commit(
+                data, action='restore geometry revision',
+                source=commit_source(command.source), target='geometry',
+                reason='the geometry moved back')
         self._invalidate_geometry_preparation(session)
         self._record_artifact_transaction(
             session, command, target=str(geometry_id),
@@ -11262,6 +11385,60 @@ runTimeModifiable true;
             payload['stage_snapshot'] = await self._keep_gathered_stage(
                 session, gathered_stage)
         return payload
+
+    async def _take_whole_mesh(self, session: CaseSession,
+                               command: Command, *,
+                               gather: bool = True) -> dict:
+        """The case-root mesh becomes the only mesh, before it is edited.
+
+        DP-7011. A parallel stage leaves its pieces in ``processor*/`` beside
+        the whole mesh. Moving, extruding, repairing or restoring changes the
+        whole mesh only, and the export reads the pieces: the mesh it wrote
+        was the one from before the edit, and nothing said so. So what the
+        pieces hold is gathered first when the whole mesh does not have it
+        yet, and the pieces go, as they do after a finished run. The next
+        parallel stage splits the edited mesh again. *gather* False: the
+        whole mesh is about to be replaced, so nothing is read from them.
+        """
+        case = Path(session.case_path)
+        pieces = [path for path in case.glob('processor[0-9]*')
+                  if path.is_dir()]
+        if not pieces:
+            return {}
+        if tuple(getattr(session.jobs, 'active_job_ids', ()) or ()):
+            raise PreconditionFailedError(
+                'a run of this case is using the mesh; wait for it to finish '
+                'or cancel it, then try again',
+                details={'error': 'case_job_running'})
+        gathered = None
+        if (gather and not self._gather_pending(case)
+                and self._pieces_are_newer(case, len(pieces))):
+            # Pieces no run of FoamMesh left here (a case meshed elsewhere):
+            # the whole mesh is the one they were split from.
+            self._mark_pending_gather(case, 'parallel', len(pieces))
+        if gather:
+            gathered = await self._ensure_reconstructed(session, command)
+        outcome = await self._discard_off_loop(case)
+        if outcome['held']:
+            raise PreconditionFailedError(
+                'the mesh pieces of the parallel run are still in use and '
+                'could not be removed yet: ' + ', '.join(outcome['held'])
+                + '. Nothing has been changed. Wait a moment and try again.',
+                details={'error': 'decomposition_held',
+                         'held': outcome['held'], 'actions': ['retry']})
+        return {'reconstructed': gathered is not None,
+                'discarded_decomposition': list(outcome['removed'])}
+
+    @classmethod
+    def _pieces_are_newer(cls, case: Path, ranks: int) -> bool:
+        """Do pieces FoamMesh did not split hold a later mesh than the root?
+
+        Pieces it split or gathered itself are recorded, and hold the mesh of
+        the case root unless a gather is pending.
+        """
+        from foammesh.core.mesh.mesh_preview import case_layout
+        return (case_layout(case) == 'decomposed'
+                and cls._stale_decomposition(case, ranks) == 'unrecorded')
 
     async def _mesh_reconstruct(self, session: CaseSession,
                                 command: Command) -> OperationResult:
@@ -13102,7 +13279,7 @@ runTimeModifiable true;
         if box is None:
             return None
         return (surfaces, geometry_bounds, box,
-                fluid_regions.base_cell_size(db, box))
+                fluid_regions.base_cell_size(db, box, geometry_bounds))
 
     @staticmethod
     def _fluid_space_options(session: CaseSession, base_cell, resolution=None):
@@ -14301,11 +14478,9 @@ runTimeModifiable true;
         if surface is None:
             return None
         try:
-            from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+            from foammesh.core.geometry.facets import distance_to
 
-            implicit = vtkImplicitPolyDataDistance()
-            implicit.SetInput(surface)
-            return abs(float(implicit.EvaluateFunction(
+            return abs(float(distance_to(surface).EvaluateFunction(
                 tuple(float(value) for value in point))))
         except Exception:  # noqa: BLE001 - no room measured: no move said
             return None
@@ -15286,7 +15461,7 @@ runTimeModifiable true;
         from foammesh.core.sizing import tool_setup
         profiles = configured_profiles()
         if not profiles:
-            raise CapabilityUnavailableError(tool_setup.MISSING_TOOL)
+            raise CapabilityUnavailableError(tool_setup.missing_text())
         found = await asyncio.to_thread(tool_setup.status, profiles[0])
         return self._read_result(session, command, found)
 
@@ -15300,9 +15475,11 @@ runTimeModifiable true;
         from foammesh.core.sizing import tool_setup
         profiles = configured_profiles()
         if not profiles:
-            raise CapabilityUnavailableError(tool_setup.MISSING_TOOL)
+            raise CapabilityUnavailableError(tool_setup.missing_text())
         try:
             found = await asyncio.to_thread(tool_setup.set_up, profiles[0])
+        except tool_setup.LookedAfterError as error:
+            raise looked_after_error(error, profiles[0]) from error
         except tool_setup.ToolSetupError as error:
             return OperationResult(
                 'failed', command.operation, session.revisions,
@@ -15346,7 +15523,8 @@ runTimeModifiable true;
         if not reused:
             profiles = configured_profiles()
             if not profiles:
-                raise CapabilityUnavailableError(field_runner.MISSING_TOOL)
+                raise CapabilityUnavailableError(
+                    field_runner.tool_setup.missing_text())
             folder.mkdir(parents=True, exist_ok=True)
             argv = field_runner.build_argv(profiles[0], staged, folder, inputs)
             execution = await self._context(session).executor.execute(
@@ -16561,6 +16739,7 @@ runTimeModifiable true;
         launcher = getattr(registry, 'command', None)
         from foammesh.core.mesh.repair import MeshRepairService, RepairRequest
         request = RepairRequest(repair, command.parameters.get('cell_set'))
+        pieces = await self._take_whole_mesh(session, command)
         try:
             result = await MeshRepairService(
                 {repair.utility_name: (
@@ -16580,7 +16759,7 @@ runTimeModifiable true;
         return OperationResult(
             'accepted' if result.succeeded else 'failed', command.operation,
             session.revisions, invalidated_outputs=('quality',),
-            payload=result.to_dict())
+            payload={**result.to_dict(), **pieces})
 
     def _mesh_recovery_list(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.mesh.recovery import MeshRecoveryService
@@ -16590,14 +16769,18 @@ runTimeModifiable true;
             'recovery_points': [
                 {**point.to_dict(), **service.manifest_payload(point)} for point in points]})
 
-    def _mesh_restore(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _mesh_restore(self, session: CaseSession, command: Command) -> OperationResult:
         session.require_writable()
         from foammesh.core.mesh.recovery import MeshRecoveryService
         service = MeshRecoveryService()
-        if not service.has_available(session.case_path):
+        # Verified before the pieces go: they may hold the only copy of a
+        # parallel result, and a restore that cannot happen must not cost it.
+        if service.latest_available(session.case_path) is None:
             raise PreconditionFailedError('no recovery point is available')
+        pieces = await self._take_whole_mesh(session, command, gather=False)
         outcome = service.restore_previous(session.case_path)
-        return self._artifact_result(session, command, _to_payload(outcome),
+        return self._artifact_result(session, command,
+                                     {**_to_payload(outcome), **pieces},
                                      event=Event.ARTIFACT_RESTORED)
 
     async def _transform(self, session: CaseSession, command: Command, kind: str) -> OperationResult:
@@ -16636,6 +16819,7 @@ runTimeModifiable true;
         else:
             from foammesh.core.openfoam_runtime import LaunchCommand
             launch = LaunchCommand((utility, *semantic_argv))
+        pieces = await self._take_whole_mesh(session, command)
         before = MeshInfoService().inspect(session.case_path).to_dict()
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
         required = ('points', 'faces', 'owner', 'neighbour', 'boundary')
@@ -16665,6 +16849,7 @@ runTimeModifiable true;
             cleanup_argv=launch.cleanup_argv,
         ), on_line=command.parameters.get('on_line'))
         payload = execution.to_payload()
+        payload.update(pieces)
         payload.update({'transform': kind, 'before': before,
                         'after': (execution.parsed or {}).get('after')})
         return OperationResult(
@@ -16743,6 +16928,7 @@ runTimeModifiable true;
             launch = LaunchCommand((utility, *semantic_argv))
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
         required = ('points', 'faces', 'owner', 'neighbour', 'boundary')
+        pieces = await self._take_whole_mesh(session, command)
         execution = await self._context(session).executor.execute(session, OperationSpec(
             operation=command.operation, argv=launch.argv, cwd=session.case_path,
             mutation=True, timeout=command.parameters.get('timeout_seconds', 300),
@@ -16755,6 +16941,7 @@ runTimeModifiable true;
             cleanup_argv=launch.cleanup_argv,
         ), on_line=command.parameters.get('on_line'))
         payload = execution.to_payload()
+        payload.update(pieces)
         payload.update({'model': model, 'source_patch': source_patch,
                         'exposed_patch': exposed_patch, 'region': region})
         return OperationResult(
@@ -17050,6 +17237,16 @@ runTimeModifiable true;
                 None, 'unavailable',
                 'this case has not chosen a mesher, so nothing asked '
                 'for a cell size')
+        from foammesh.core.mesh import fine_zone
+        try:
+            zoned = str(session.state.db.getValue(
+                'baseGrid/fineZone/method')) != fine_zone.NONE
+        except Exception:                                   # noqa: BLE001
+            zoned = False
+        if zoned:
+            # Plan 58. An Auto cell comes from the fine zone, which follows
+            # the geometry, not from the block the mesh fills.
+            bounds = self._generation_bounds(session) or bounds
         size, source, reason = engine.requested_cell_size(
             session.state.db, bounds=bounds,
             hex_bounds=self._bounding_hex_bounds(session) or bounds)
@@ -18177,14 +18374,13 @@ runTimeModifiable true;
         format it is refused rather than ignored.
         """
         from foammesh.core.import_export.overwrite import (
-            FOAMMESH, FOLDER, SU2, replacing)
+            FOLDER, SU2, replacing)
         overwrite = bool(command.parameters.get('overwrite', False))
-        kind = {'openfoam': FOLDER, 'su2': SU2,
-                'foammesh': FOAMMESH}.get(entry_id)
+        kind = {'openfoam': FOLDER, 'su2': SU2}.get(entry_id)
         if overwrite and kind is None:
             raise ValidationFailedError(
-                f'overwrite is offered for FoamMesh files, OpenFOAM case '
-                f'folders and SU2 files only, not {entry_id}')
+                f'overwrite is offered for OpenFOAM case folders and SU2 '
+                f'files only, not {entry_id}')
         return replacing(destination, kind or FOLDER, overwrite=overwrite,
                          protected=(session.case_path,))
 
@@ -18247,9 +18443,10 @@ runTimeModifiable true;
         return await self._export_authored_as(session, command, 'openfoam')
 
     async def _export_foammesh(self, session: CaseSession, command: Command) -> OperationResult:
-        """FOAMCAD_HANDOFF_2 R16. The authored export, written as one
-        encrypted ``.foammesh`` instead of a case folder: the same gates,
-        the same inputs, the same refusals."""
+        """FOAMCAD_HANDOFF_2 R16. The authored export, kept in the case's
+        project file instead of a case folder: the same gates, the same
+        inputs, the same refusals. DP-7036 (user, 2026-12-11): the project
+        file is the only ``.foammesh`` there is."""
         if self._target_solver(session) == 'su2':
             return await self._export_foammesh_su2(session, command)
         return await self._export_authored_as(session, command, 'foammesh')
@@ -18270,8 +18467,7 @@ runTimeModifiable true;
         self._require_exportable_mesh(session, 'su2')
         self._export_intent_gate(session, 'su2')        # Plan 49 SR7
         qualification = self._require_export_authorization(session, command)
-        destination = self._destination(session, command,
-                                        required_suffix='.foammesh')
+        target, deliver = self._foammesh_target(session, command)
         from foammesh.core.import_export import foammesh_export
         from foammesh.core.import_export import foammesh_records as records
         from foammesh.core.import_export.handoff import snapshot_project
@@ -18283,44 +18479,105 @@ runTimeModifiable true;
         sizing = records.sizing_summary(session.state.db, session.case_path,
                                         'gmsh')
         try:
-            with self._replacing(session, command, destination, 'foammesh'):
+            with self._foammesh_staging(session, target) as packed:
                 payload = await asyncio.to_thread(
                     ImportExportService().export_foammesh_su2,
-                    session.case_path, destination, db=project,
+                    session.case_path, packed, db=project,
                     foamcad=foammesh_export.foamcad_origin(project),
-                    provenance={'sizing': sizing})
-        except (OSError, ValueError) as error:
+                    provenance={'sizing': sizing}, deliver=deliver)
+        except (OSError, ValueError, RuntimeError) as error:
             raise ValidationFailedError(str(error)) from error
-        self._record_export_intent(session, 'su2', destination)
+        self._record_export_intent(session, 'su2', target)
         payload = dict(payload or {})
         payload['qualification'] = qualification
-        payload['project_file'] = await self._store_handoff_part(
-            session, destination)
         return self._read_result(session, command, payload)
 
-    @staticmethod
-    async def _store_handoff_part(session: CaseSession, destination):
-        """DP-6913. A FoamMesh hand-off exported from a case that is a
-        version file is also kept as that file's ``handoff`` part, which
-        FoamFlow reads. None for an untitled case. A part that could not be
-        stored does not undo the export: the answer says why."""
+    def _foammesh_target(self, session: CaseSession, command: Command):
+        """DP-7036. The project file the hand-off goes into, and what keeps
+        it there (called with the packed hand-off, off the GUI thread).
+
+        The open case's own file; a case folder that has none (the command
+        line) names the project file to make as ``destination``."""
         from foammesh.core.case import project_file as pf
         from foammesh.core.case import project_files
         from foammesh.core.import_export.foammesh_file import (
             FoamMeshFileError)
-        if project_files.session_for(session.case_path) is None:
-            return None
+        if command.parameters.get('overwrite'):
+            raise ValidationFailedError(
+                'overwrite is offered for OpenFOAM case folders and SU2 files '
+                'only; the FoamMesh export updates the case\'s own project '
+                'file.', details={'error': 'foammesh_overwrite',
+                                  'field': 'overwrite'})
+        held = project_files.session_for(session.case_path)
+        given = command.parameters.get('destination')
+        if held is not None:
+            target = held.path
+            if given and Path(str(given)).resolve() != target.resolve():
+                raise ValidationFailedError(
+                    f'The FoamMesh export updates the open project file, '
+                    f'{target}; it writes no other file, so leave the '
+                    f'destination out. Nothing has been exported.', details={
+                        'error': 'foammesh_destination',
+                        'field': 'destination', 'project_file': str(target)})
+
+            def keep(packed):
+                return project_files.store_handoff(session.case_path, packed)
+        else:
+            if not given:
+                raise PreconditionFailedError(
+                    'This case has no project file yet. Save the case first; '
+                    'the FoamMesh export then updates its project file.',
+                    details={'error': 'no_project_file'})
+            target = self._destination(session, command,
+                                       required_suffix='.foammesh')
+            if target.exists():
+                raise ValidationFailedError(
+                    f'{target} is already there, so it was not written over. '
+                    f'Nothing has been exported.', details={
+                        'error': 'already_exists', 'field': 'destination'})
+            if not target.parent.is_dir():
+                raise ValidationFailedError(
+                    f'the folder {target.parent} does not exist, so '
+                    f'{target.name} cannot be written there. Nothing has '
+                    f'been exported.', details={'field': 'destination'})
+            session.state.db.save()
+
+            def keep(packed):
+                return project_files.create_with_handoff(
+                    target, session.case_path, packed)
+
+        def deliver(packed):
+            try:
+                stored = keep(packed)
+            except (pf.ProjectFileError, FoamMeshFileError, OSError,
+                    ValueError) as error:
+                reason = getattr(error, 'message', None) or str(error)
+                raise RuntimeError(
+                    f'The mesh was not exported: {target.name} could not be '
+                    f'updated. {reason}') from error
+            return {'handoff_stored': True, 'path': stored['path'],
+                    'entries': stored['entries']}
+        return target, deliver
+
+    @staticmethod
+    @contextmanager
+    def _foammesh_staging(session: CaseSession, target):
+        """Where the hand-off is written before it goes into the project
+        file *target*: in the case's ``exports`` folder, which is not packed,
+        and gone afterwards."""
+        exports = Path(session.case_path) / 'exports'
+        had = exports.is_dir()
+        folder = exports / f'.handoff-{uuid.uuid4().hex[:8]}'
+        folder.mkdir(parents=True)
         try:
-            stored = await asyncio.to_thread(
-                project_files.store_handoff, session.case_path, destination)
-        except (pf.ProjectFileError, FoamMeshFileError, OSError,
-                ValueError) as error:
-            reason = getattr(error, 'message', None) or str(error)
-            return {'handoff_stored': False,
-                    'reason': f'The hand-off was exported but not kept in '
-                              f'the project file: {reason}'}
-        return {'handoff_stored': True, 'path': stored['path'],
-                'entries': stored['entries']}
+            yield folder / Path(target).name
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+            if not had:
+                try:
+                    exports.rmdir()
+                except OSError:
+                    pass
 
     @staticmethod
     def _target_solver(session: CaseSession) -> str:
@@ -18348,9 +18605,14 @@ runTimeModifiable true;
         self._export_intent_gate(session, 'openfoam')   # Plan 49 SR7
         qualification = self._require_export_authorization(session, command)
         foammesh = entry_id == 'foammesh'
-        destination = (self._destination(session, command,
-                                         required_suffix='.foammesh')
-                       if foammesh else self._destination(session, command))
+        from foammesh.core.wsl_paths import behind_drive_alias
+        extra = {}
+        if foammesh:
+            destination, extra['deliver'] = self._foammesh_target(
+                session, command)
+        else:
+            destination = behind_drive_alias(        # DP-7002
+                self._destination(session, command))
         raw_options = command.parameters.get('options')
         options = None
         if raw_options is not None:
@@ -18373,10 +18635,12 @@ runTimeModifiable true;
         service = AuthoredExportService(
             capabilities=self._capabilities_registry())
         try:
-            with self._replacing(session, command, destination, entry_id):
+            with (self._foammesh_staging(session, destination) if foammesh
+                  else self._replacing(session, command, destination,
+                                       entry_id)) as written:
                 payload = await (service.run_foammesh if foammesh
                                  else service.run)(
-                    session, destination,
+                    session, behind_drive_alias(written), **extra,
                     boundaries=command.parameters.get('boundaries', ()),
                     options=options,
                     on_line=command.parameters.get('on_line'),
@@ -18422,9 +18686,6 @@ runTimeModifiable true;
         payload = dict(payload or {})
         self._record_export_intent(session, 'openfoam', destination)
         payload['qualification'] = qualification
-        if foammesh:
-            payload['project_file'] = await self._store_handoff_part(
-                session, destination)
         return self._read_result(session, command, payload)
 
     @staticmethod
@@ -18604,6 +18865,18 @@ def _assert_worker_isolation(table: dict) -> None:
 _assert_worker_isolation(DomainOperations().handlers())
 
 
+def looked_after_error(error, profile) -> PreconditionFailedError:
+    """Plan 56. The set-up refused because another program looks after the
+    machine: ``precondition_failed`` with who, for a client to act on."""
+    from foammesh.core import solver_environment
+
+    distribution = str(getattr(profile, 'distribution', '') or '')
+    return PreconditionFailedError(str(error), details={
+        'error': 'environment_looked_after',
+        'looked_after_by': solver_environment.keeper(distribution),
+        'distribution': distribution})
+
+
 def _gmsh_runtime() -> dict:
     """The WSL distribution and user Gmsh runs as, for a worker to inherit.
 
@@ -18612,7 +18885,7 @@ def _gmsh_runtime() -> dict:
     """
     from foammesh.core.gmsh import launch_profiles
 
-    return dict(launch_profiles._shared_runtime)
+    return launch_profiles.shared_runtime()
 
 
 # DP-2815. Which pipeline run has had its check gates settled.

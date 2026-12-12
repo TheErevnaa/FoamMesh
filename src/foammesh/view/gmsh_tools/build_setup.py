@@ -42,6 +42,9 @@ def status(chosen=None, runner=None) -> dict:
 
 
 def can_set_up(found: dict) -> bool:
+    # Plan 56. A machine another program looks after is never changed here.
+    if found.get('looked_after_by'):
+        return False
     return found.get('state') in ('missing', 'stale', 'not_in_use')
 
 
@@ -171,7 +174,8 @@ def run_dialog(window):
         text.setText(describe(found))
         text.setAccessibleDescription(box.state)
         setup.setEnabled(can_set_up(found))
-        stop.setEnabled(bool(found.get('in_use')))
+        stop.setEnabled(bool(found.get('in_use'))
+                        and not found.get('looked_after_by'))
 
     bridge.said.connect(show)
 

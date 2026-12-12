@@ -52,7 +52,7 @@ class NewProjectDialog(QDialog):
             row = 2 if self._widget.routeRows() is not None else 0
             self._meshSettings = StartMeshSettingsRows(form, row, self._widget)
 
-        layout = QVBoxLayout(self)
+        layout = self._contentLayout()
         if note:
             # D7. Saving a case took four dialogs in a row, the first of them
             # a message box whose whole content was the reason for the other
@@ -77,6 +77,11 @@ class NewProjectDialog(QDialog):
         self.resize(560, self.sizeHint().height())
 
         self._connectSignalsSlots()
+
+    def _contentLayout(self):
+        """Where the sheet's rows go; ``GetStartedDialog`` puts its list of
+        cases beside them."""
+        return QVBoxLayout(self)
 
     def projectPath(self):
         path = self._widget.projectPath()

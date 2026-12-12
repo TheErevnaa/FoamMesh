@@ -125,7 +125,7 @@ def refusal_for(output: str, returncode) -> str | None:
     text = (output or '').lower()
     if returncode in (126, 127) or 'no such file' in text \
             or 'not found' in text and 'foammesh-sizefield' in text:
-        return MISSING_TOOL
+        return tool_setup.missing_text()
     return None
 
 

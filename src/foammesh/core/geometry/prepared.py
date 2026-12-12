@@ -794,6 +794,9 @@ class PreparedGeometryStore:
                 'source_ref': entry.get('source_ref', {}),
             },)
             for patch in patches:
+                if patch.get('no_faces'):
+                    # DP-6993. A CAD repair took this patch's faces away.
+                    continue
                 patch_uuid = str(patch.get('patch_uuid') or '').strip()
                 if not patch_uuid:
                     raise PreparedGeometryError(
@@ -856,13 +859,18 @@ class PreparedGeometryStore:
                     for patch in entry.get('patches', ())
                     if patch.get('patch_uuid')],
             },)
+            # DP-6993. A patch a CAD repair left with no face bounds nothing.
+            gone = {str(patch.get('patch_uuid'))
+                    for patch in entry.get('patches') or ()
+                    if patch.get('no_faces')}
             for index, item in enumerate(source_regions):
                 region_uuid = str(item.get('region_uuid') or '').strip()
                 if not region_uuid:
                     raise PreparedGeometryError(
                         f"geometry {entry['geometry_id']} has a region without stable UUID")
                 bounds = [str(value) for value in
-                          item.get('boundary_patch_uuids') or ()]
+                          item.get('boundary_patch_uuids') or ()
+                          if str(value) not in gone]
                 if (item.get('solid') is False and bounds
                         and all(value in sheets for value in bounds)):
                     # DP-6711. A body that is no solid and whose every face is
@@ -883,9 +891,7 @@ class PreparedGeometryStore:
                     geometry_id=str(entry['geometry_id']),
                     source_refs=(dict(item.get('source_ref') or {
                         'body_index': index, 'solid_index': index}),),
-                    boundary_patch_uuids=tuple(
-                        str(value) for value in
-                        item.get('boundary_patch_uuids', ())),
+                    boundary_patch_uuids=tuple(bounds),
                     included=bool(item.get('included', True)),
                 ))
         return _with_region_solver_names(regions, reserved or set())

@@ -8,8 +8,11 @@ right the row holds:
   closes the window, as on Windows);
 * the window's existing menu bar (File, Edit, Mesh, View, Settings, Help) at
   its full width, so Qt never folds it into its "..." extension button;
-* the window title, elided, in whatever width is left -- it is the first thing
-  to go when the row is narrow and it never sets a minimum window width;
+* the window title (the open case's name), at its full width;
+* free space to drag the window by, then the mesher and cores controls
+  (:meth:`TitleBar.setControls`) and, right beside them, the CPU and RAM meters
+  (:meth:`TitleBar.setMeters`). In a narrow window the meters lose their bars,
+  then the controls shorten, and the name is elided last (Plan 57; :func:`fit`);
 * minimise, maximise/restore and close, 46 x 32 px each as on Windows 11.
 
 The bar does not decide how the platform frame works; the window frame code
@@ -44,6 +47,8 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenuBar, QSizePolicy,
     QWidget)
 
+from foammesh.view.theming.metrics import GAP_SECTION
+
 #: The order of the window buttons, left to right.
 BUTTONS = ('minimize', 'maximize', 'close')
 #: The states a button is drawn in.
@@ -56,16 +61,81 @@ GLYPH_SIZE = 10
 #: The icon cell: 16 px icon with 8 px either side, so it sits square in the row.
 ICON_SIZE = 16
 ICON_CELL_WIDTH = 32
-#: Space between the end of the menus and the title text.
-TITLE_GAP = 12
 #: The gap between a trailing control row and the window buttons.
 TRAILING_GAP = 8
 
 
+
+#: While the name is cut shorter than this, the meters give way to it.
+NAME_MINIMUM = 56
+
+
+def fit(room: int, name: int, controls, meters) -> None:
+    """Shorten *controls* and *meters* until the *name* has its whole width in
+    *room*: the meters' bars go first, then the controls shorten. What is
+    still missing after that the name gives, down to :data:`NAME_MINIMUM`;
+    below that there is no room for the meters. Either may be None."""
+    def taken(meter, control):
+        return ((controls.widthAt(control) if controls is not None else 0)
+                + (meters.widthAt(meter) if meters is not None else 0))
+    last = controls.LEVELS[-1] if controls is not None else 0
+    steps = [(0, 0)] + [(1, control) for control in range(last + 1)]
+    chosen = next((step for step in steps if name + taken(*step) <= room), None)
+    if chosen is None:
+        least = min(name, NAME_MINIMUM)
+        chosen = (1, last) if least + taken(1, last) <= room else (2, last)
+    if controls is not None:
+        controls.setLevel(chosen[1])
+    if meters is not None:
+        meters.setLevel(chosen[0])
+
+
+class MenuRowCorner(QWidget):
+    """The controls and the meters at the right end of the menu row, under the
+    window system's own title bar, which shows the case's name itself."""
+
+    def __init__(self, window: QMainWindow, controls: QWidget | None,
+                 meters: QWidget | None):
+        super().__init__(window)
+        self.setObjectName('menuRowCorner')
+        self._window = window
+        self._controls = controls
+        self._meters = meters
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(GAP_SECTION)
+        for widget in (controls, meters):
+            if widget is not None:
+                hidden = widget.isHidden()
+                layout.addWidget(widget)
+                widget.setHidden(hidden)
+        window.installEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._window and event.type() == QEvent.Type.Resize:
+            self.arrange()
+        return False
+
+    def event(self, event) -> bool:
+        done = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.arrange()
+        return done
+
+    def arrange(self) -> None:
+        menubar = self._window.menuBar()
+        titles = [menubar.actionGeometry(action).right()
+                  for action in menubar.actions() if action.isVisible()]
+        fit(self._window.width() - max(titles, default=0)
+            - 2 * GAP_SECTION, 0,
+            *(widget if widget is not None and not widget.isHidden() else None
+              for widget in (self._controls, self._meters)))
+
+
 class _ElidedTitle(QWidget):
     """The window title, elided to fit, drawn in the widget's own font and
-    foreground colour. Its size hint asks for no width at all, so it gives way
-    before anything else in the row and never widens the window."""
+    foreground colour. It is never wider than its text, and as it asks for no
+    width of its own it never widens the window."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -80,7 +150,19 @@ class _ElidedTitle(QWidget):
         if text != self._text:
             self._text = text
             self.setAccessibleName(text)
+            self.setMaximumWidth(self.fullWidth())
             self.update()
+
+    def fullWidth(self) -> int:
+        """What the whole text needs."""
+        if not self._text:
+            return 0
+        return QFontMetrics(self.font()).horizontalAdvance(self._text) + 2
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.setMaximumWidth(self.fullWidth())
 
     def elidedText(self) -> str:
         """The text as it is drawn at the current width."""
@@ -330,8 +412,15 @@ class TitleBar(QWidget):
         layout.setSpacing(0)
         layout.addWidget(self._icon)
         layout.addWidget(menubar, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addSpacing(TITLE_GAP)
-        layout.addWidget(self._title, 1)
+        layout.addSpacing(GAP_SECTION)
+        # The name has first claim on the width up to its own; the stretch
+        # after it is the free space.
+        layout.addWidget(self._title, 1000)
+        layout.addStretch(1)
+        layout.addSpacing(GAP_SECTION)
+        layout.addSpacing(TRAILING_GAP)
+        self._controls: QWidget | None = None
+        self._meters: QWidget | None = None
         for kind in BUTTONS:
             layout.addWidget(self._buttons[kind])
 
@@ -425,6 +514,7 @@ class TitleBar(QWidget):
             text = text[len(name):].lstrip(' —–-').strip()
         self._title.setText(text)
         self.setToolTip(text)
+        self._arrange()
 
     # -- helpers the window frame code and the tests read ------------------- #
 
@@ -459,32 +549,47 @@ class TitleBar(QWidget):
         handle = self._window.windowHandle()
         return bool(handle is not None and handle.startSystemMove())
 
-    def setTrailing(self, widget: QWidget) -> None:
-        """Plan 54 W1 (user, 2026-12-10). A control row at the right-hand
-        end of the title bar row, just left of the window buttons: the Mesh
-        settings header (route text and cores). It is a child of the bar,
-        so :meth:`region_at` reads it as 'client' and a press on it never
-        moves the window. Its shown or hidden state is kept."""
-        hidden = widget.isHidden()
+    def setControls(self, widget: QWidget) -> None:
+        """The mesher and cores controls, just left of the meters (user,
+        2026-12-11). *widget* has ``LEVELS``, ``widthAt`` and ``setLevel``."""
+        self._place(widget, self.layout().indexOf(self._title) + 2)
+        self._controls = widget
+        self._arrange()
+
+    def setMeters(self, widget: QWidget) -> None:
+        """The CPU and RAM meters, just left of the window buttons. *widget*
+        has ``widthAt`` and ``setLevel``."""
+        self._place(widget, self.layout().count() - len(BUTTONS) - 1)
+        self._meters = widget
+        self._arrange()
+
+    def _place(self, widget: QWidget, index: int) -> None:
+        """Put *widget* in the row, shown or hidden as it was. It is a child
+        of the bar, so :meth:`region_at` reads it as 'client' and a press on
+        it never moves the window."""
         layout = self.layout()
         if layout.indexOf(widget) >= 0:
             return
+        hidden = widget.isHidden()
         widget.setParent(self)
-        index = layout.count() - len(BUTTONS)
         layout.insertWidget(index, widget, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.insertSpacing(index + 1, TRAILING_GAP)
         widget.setHidden(hidden)
 
     def trailing(self) -> list[QWidget]:
-        """The controls :meth:`setTrailing` placed, left to right."""
-        known = {self._icon, self._title, self.menubar, *self._buttons.values()}
-        layout = self.layout()
-        found = []
-        for index in range(layout.count()):
-            widget = layout.itemAt(index).widget()
-            if widget is not None and widget not in known:
-                found.append(widget)
-        return found
+        """The controls and the meters placed, left to right."""
+        return [widget for widget in (self._controls, self._meters)
+                if widget is not None and widget.parent() is self]
+
+    def _arrange(self) -> None:
+        """Share the width out between the name, the controls and the meters
+        (:func:`fit`)."""
+        shown = [widget if widget is not None and not widget.isHidden()
+                 and widget.parent() is self else None
+                 for widget in (getattr(self, '_controls', None),
+                                getattr(self, '_meters', None))]
+        room = (self.width() - ICON_CELL_WIDTH - self.menubar.width()
+                - 2 * GAP_SECTION - TRAILING_GAP - len(BUTTONS) * BUTTON_WIDTH)
+        fit(room, self._title.fullWidth(), *shown)
 
     def _fit_menubar(self) -> None:
         """The menu bar is exactly as wide as its titles, so Qt never puts
@@ -492,6 +597,7 @@ class TitleBar(QWidget):
         menubar = self.menubar
         menubar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         menubar.setFixedWidth(menubar.sizeHint().width())
+        self._arrange()
 
     def _follow_window_state(self, force: bool = False) -> None:
         button = self._buttons['maximize']
@@ -533,6 +639,17 @@ class TitleBar(QWidget):
         if event.type() == QEvent.Type.LanguageChange:
             self._retranslate()
         super().changeEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._arrange()
+
+    def event(self, event) -> bool:
+        done = super().event(event)
+        # A control was shown, hidden or asks for another width.
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._arrange()
+        return done
 
     def showEvent(self, event) -> None:
         self._retranslate()

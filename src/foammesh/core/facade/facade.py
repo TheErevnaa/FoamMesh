@@ -165,7 +165,8 @@ _SUPPLEMENTARY_PATH_TASKS = {
     'gmsh': {'gmsh/farfield': 'gmsh.describe_geometry'},
     'snappy': {'gmsh/farfield': 'snappy.domain_regions',
                'baseGrid/standoff': 'snappy.base_grid',
-               'baseGrid/gradingFine': 'snappy.base_grid'},
+               'baseGrid/gradingFine': 'snappy.base_grid',
+               'baseGrid/fineZone': 'snappy.base_grid'},
 }
 
 #: Plan 37 UF5 DP-1063. The geometry and region lists are no one page's
@@ -793,6 +794,8 @@ class FoamMeshFacade:
         self.route_mounts: list[Callable] = []
         self.slice_operations = VerticalSliceOperations()
         self.domain = DomainOperations(capabilities=capabilities)
+        self.application.solver_environment_host = (
+            self._solver_environment_changed)
         self.presentation_ops = PresentationOperations()
         self.fields = FIELD_REGISTRY
         self.entities = build_entity_adapters(FIELD_REGISTRY.collections)
@@ -1084,6 +1087,23 @@ class FoamMeshFacade:
         from foammesh.core.case import project_files
         if project_files.is_project_file_path(path):
             from foammesh.core.case.project_file import ProjectFileError
+            target = project_files.classify_open_target(path)
+            if target.kind == 'handoff':
+                from foammesh.core.import_export import foammesh_import
+                try:
+                    folder = foammesh_import.case_from_handoff(path)
+                except (foammesh_import.FoamMeshExportError, OSError,
+                        ValueError) as error:
+                    raise PreconditionFailedError(
+                        getattr(error, 'message', None) or str(error),
+                        details={'path': str(path),
+                                 'code': getattr(error, 'code', None)}
+                    ) from error
+                return self.open_case(
+                    folder, attach_presentation=attach_presentation)
+            if target.kind == 'other':
+                raise PreconditionFailedError(target.refusal, details={
+                    'path': str(path), 'code': 'not_a_project_file'})
             try:
                 held = project_files.open_file(path)
             except ProjectFileError as error:
@@ -1207,7 +1227,8 @@ class FoamMeshFacade:
 
     async def execute(self, command: Command) -> OperationResult:
         if command.scope == 'application' or command.operation.startswith('application.'):
-            return self._execute_application(command)
+            value = self._application_answer(command)
+            return await value if inspect.isawaitable(value) else value
         if command.scope == 'presentation' or command.operation.startswith('presentation.'):
             # DP-2850. A fault in the window's own code while it applies the
             # op (an SVG snapshot met a 2-D overlay) left the facade as an
@@ -1538,6 +1559,8 @@ class FoamMeshFacade:
             _relate_periodic_edit(session, collection_id, data,
                                   f'{adapter.storage_path}/{key}')
             refuse_locked_edit(session, data)
+            self._refuse_unreadable_row(
+                collection_id, data, f'{adapter.storage_path}/{key}')
             transaction = session.state.commit(
                 data, action=row_action('create', collection_id), source=_source(command.source),
                 target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
@@ -1548,6 +1571,31 @@ class FoamMeshFacade:
             result = self._collection_result(session, command, collection_id, key, transaction)
             return _with_surface_issues(session, result, surface_issues)
         return handler
+
+    def _refuse_unreadable_row(self, collection_id: str, data,
+                               row_path: str) -> None:
+        """Refuse a new row the case could not be opened with again.
+
+        DP-6988. A row starts from the schema's defaults, and the default of a
+        required text (a name, the scope of a pair) is empty, which opening a
+        case refuses. A create that left one out stored it all the same, and
+        the case could not be opened once it was saved. The row is read here
+        as the open reads it.
+        """
+        from foammesh.support.simple_db.simple_schema import ValidationError
+        try:
+            data.checkReadable(row_path)
+        except ValidationError as error:
+            path = (error.path or error.name or '').strip('/')
+            field, title = next((
+                (relative_id, element.descriptor.title)
+                for relative_id, element in
+                self.entities[collection_id].fields.items()
+                if element.relative_path == path), (path, path))
+            raise ValidationFailedError(
+                f'{title} {error.message}.', details={
+                    'collection': collection_id, 'field': field,
+                    'error': error.message}) from error
 
     def _make_collection_patch(self, collection_id: str) -> Callable:
         def handler(session: CaseSession, command: Command) -> OperationResult:
@@ -2118,27 +2166,52 @@ class FoamMeshFacade:
                                payload={'entity_id': key, 'transaction_id': transaction.tx_id,
                                         'change_set_id': latest['change_set_id'] if latest else None})
 
+    def _solver_environment_changed(self, search: bool):
+        """Plan 56. A process with no window follows a new solver
+        environment: what was probed is forgotten, so the next question asks
+        the new one. The window replaces this with its own (``App``).
+
+        Forgotten before this returns; a search is returned as the work left.
+        """
+        def forget():
+            self.domain._capabilities_registry().refresh()
+            self.domain.forget_runtime_probes()
+
+        async def find():
+            from foammesh.core.solver_environment_check import find_and_store
+            from foammesh.settings.app_settings import appSettings
+            await find_and_store(appSettings)
+            forget()
+
+        forget()
+        return find() if search else None
+
     def _execute_application(self, command: Command) -> OperationResult:
+        """The synchronous path: an operation that must wait is refused."""
+        value = self._application_answer(command)
+        if inspect.isawaitable(value):
+            if inspect.iscoroutine(value):
+                value.close()
+            raise RuntimeError(f'{command.operation} requires the async execute() path')
+        return value
+
+    def _application_answer(self, command: Command):
         """Application settings live outside any case revision domain (§6.7)."""
         from .results import RevisionSnapshot
         if command.operation != 'application.settings.patch':
             # Dialog review 2026-12-04. A window control that stands with no
             # case open (the project-open error question) is an application
             # operation a Plan 48 route declares with scope 'application'.
-            # Its handler is synchronous and is given the application
-            # session, where the window registers what it lets the API do.
+            # Its handler is given the application session, where the window
+            # registers what it lets the API do; one that asks WSL (Plan 56)
+            # is awaited by ``execute``.
             descriptor = self.operations.get(command.operation)
             handler = self._operations.get(command.operation)
             if (descriptor is None or descriptor.scope != 'application'
                     or handler is None):
                 raise OperationNotFoundError('application operation is not registered', details={
                     'operation': command.operation})
-            value = handler(self.application, command)
-            if inspect.isawaitable(value):
-                if inspect.iscoroutine(value):
-                    value.close()
-                raise RuntimeError(f'{command.operation} must answer synchronously')
-            return value
+            return handler(self.application, command)
         values = command.parameters.get('values')
         if not isinstance(values, dict) or not values:
             raise ValidationFailedError('values must be a non-empty settings object')

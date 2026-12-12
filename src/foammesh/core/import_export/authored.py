@@ -1361,8 +1361,12 @@ class AuthoredExportService:
 
     async def run_foammesh(self, session, destination: str | Path, *,
                            boundaries=(), options=None, on_line=None,
-                           on_progress=None) -> dict:
+                           on_progress=None, deliver=None) -> dict:
         """Write the mesh as one encrypted ``.foammesh`` at *destination*.
+
+        *deliver* (DP-7036) is called with the written file, off the GUI
+        thread, and keeps it in the project file; it answers ``{path, ...}``,
+        and that path is what the history and the answer name.
 
         ``plans/FOAMCAD_HANDOFF_2_FOAMMESH_SIDE.md`` R16. The same authored
         export as :meth:`run`, written into a folder beside the destination
@@ -1423,6 +1427,11 @@ class AuthoredExportService:
                 provenance={'sizing': sizing})
         finally:
             _removeExportedCase(staging, keep_folder=False)
+        kept = None
+        if deliver is not None:
+            progress('Updating the project file')
+            kept = await asyncio.to_thread(deliver, destination)
+            destination = Path(kept['path'])
         handoff = packed.summary()
         notes = _coverageNotes(written.coverage)
         entry = record_export_event(
@@ -1445,7 +1454,8 @@ class AuthoredExportService:
                 'coupling_coverage': list(written.coverage),
                 'notes': notes,
                 # The manifest inside the file, and its verdict.
-                'handoff': handoff}
+                'handoff': handoff,
+                **({'project_file': kept} if kept is not None else {})}
 
     @staticmethod
     def _packFoamMesh(staging, destination, *, source_case, db, couplings,

@@ -331,6 +331,18 @@ class RunningStage(QObject):
 
     def _begun(self, command_id: str) -> None:
         self._runs.add(command_id)
+        self.tell_meters(True)
+
+    def tell_meters(self, running: bool) -> None:
+        """While a mesher runs the title bar's meters read WSL from inside
+        (Plan 57)."""
+        try:
+            window = self._window_getter()
+        except RuntimeError:
+            return
+        meters = getattr(window, '_resourceMeters', None)
+        if meters is not None:
+            meters.setRunning(running)
 
     def _stage(self, operation: str) -> None:
         if not self._runs:
@@ -343,6 +355,7 @@ class RunningStage(QObject):
         self._runs.discard(command_id)
         if self._runs:
             return
+        self.tell_meters(False)
         branch = self._branch()
         if branch is not None:
             branch.setRunningOperation('')
@@ -372,6 +385,10 @@ def install_run_follower(session, window_getter):
             except Exception:                               # noqa: BLE001
                 logger.debug('run follower release', exc_info=True)
         undo.clear()
+        try:
+            running.tell_meters(False)
+        except RuntimeError:            # the window is being torn down
+            pass
         follower.deleteLater()
         running.deleteLater()
 

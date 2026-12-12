@@ -35,6 +35,7 @@ from typing import Iterable
 
 from ..store import ordered_entries
 
+from .cad_faces import references
 from .ops import PatchError, Patch, PatchSet
 
 #: Prefix for the uuid of a patch that covers more than one sub-surface.
@@ -75,9 +76,18 @@ def members_of(record: dict) -> list[dict]:
     members = record.get('members')
     if members:
         return [dict(item) for item in members]
-    return [{'patch_uuid': record.get('patch_uuid'),
-             'name': record.get('name'),
-             'source_ref': dict(record.get('source_ref') or {})}]
+    return [_sub_surface(record)]
+
+
+def _sub_surface(record: dict) -> dict:
+    """What a merge keeps of one sub-surface, and a split gives back."""
+    return {'patch_uuid': record.get('patch_uuid'),
+            'name': record.get('name'),
+            'source_ref': dict(record.get('source_ref') or {}),
+            # DP-6854. The CAD face it is, which a repair maps it by; and the
+            # faces of one a repair cut up, or took away (`cad_faces`).
+            **{key: record[key] for key in
+               ('face_order', 'source_refs', 'no_faces') if key in record}}
 
 
 def rows(entries: Iterable[dict]) -> list[dict]:
@@ -88,6 +98,8 @@ def rows(entries: Iterable[dict]) -> list[dict]:
     # with the order the mesher merges in.
     for entry in ordered_entries(entries):
         for record in records(entry):
+            if record.get('no_faces'):
+                continue
             member_list = members_of(record)
             out.append({
                 'geometry_id': entry.get('geometry_id'),
@@ -97,8 +109,8 @@ def rows(entries: Iterable[dict]) -> list[dict]:
                 'merged': bool(record.get('members')),
                 'member_count': len(member_list),
                 'members': [item.get('patch_uuid') for item in member_list],
-                'source_refs': [item.get('source_ref') or {}
-                                for item in member_list],
+                'source_refs': [ref for item in member_list
+                                for ref in references(item)],
             })
     return out
 
@@ -165,8 +177,8 @@ class PatchGroupEditor:
             'name': name,
             'members': members,
             'source_ref': dict(members[0].get('source_ref') or {}),
-            'source_refs': [dict(item.get('source_ref') or {})
-                            for item in members],
+            'source_refs': [ref for item in members
+                            for ref in references(item)],
         }
         self._write(entries, entry,
                     self._replace(current, set(wanted), [merged]),
@@ -191,10 +203,7 @@ class PatchGroupEditor:
                 f'{record.get("name")!r} covers one imported sub-surface, so '
                 'there is nothing to split it into. Use geometry.split to '
                 'divide the surface itself.')
-        restored = [{'patch_uuid': item.get('patch_uuid'),
-                     'name': item.get('name'),
-                     'source_ref': dict(item.get('source_ref') or {})}
-                    for item in members]
+        restored = [_sub_surface(item) for item in members]
 
         patch_set = self._patch_set(current)
         action = patch_set.split(record['name'], {

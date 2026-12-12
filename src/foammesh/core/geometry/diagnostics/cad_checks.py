@@ -142,7 +142,7 @@ def check_cad(shape, *, tolerance: float | None = None, pair_limit: int = 200,
         engine_impact={'snappy': 'Sub-cell CAD details can produce noisy surface refinement.'},
         details={'census': census}))
 
-    bodies = backend.split_bodies(shape)
+    bodies = backend.split_bodies(shape, loose_faces=False)
     overlaps, contacts, evaluated, complete = [], [], 0, True
     if len(bodies) > 1:
         overlaps, contacts, evaluated, complete = _body_pairs(

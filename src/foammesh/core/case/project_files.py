@@ -12,6 +12,7 @@ imports Qt; the window learns that a background pack ended from the
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
 import os
@@ -31,6 +32,10 @@ JOURNAL = Path('foammesh') / 'event_journal.sqlite3'
 #: DP-6913. The last FoamMesh hand-off exported from the case, as its
 #: entries: the ``handoff`` part of the project file, which FoamFlow reads.
 HANDOFF_FOLDER = Path('foammesh') / 'handoff'
+#: DP-7037. The one earlier hand-off kept after the mesh changed: in the
+#: same part, but outside ``foammesh/handoff/``, so FoamFlow never takes it
+#: for the case's mesh (it reads that folder only).
+PREVIOUS_HANDOFF_FOLDER = Path('foammesh') / 'handoff_previous'
 
 #: A5 (user, 2026-12-09): cases saved as folders by earlier builds are not
 #: opened. One line, as the window and the local API say it.
@@ -78,6 +83,68 @@ def _checkpoint_journal(working: Path) -> None:
         logger.debug('the event journal was not checkpointed', exc_info=True)
 
 
+@contextmanager
+def _handoff_in(working, source):
+    """The entries of the hand-off *source* as ``foammesh/handoff/`` of the
+    case *working*, in place of what was there; their number. The old ones
+    come back when the body fails."""
+    from foammesh.core.import_export.foammesh_file import FoamMeshFile
+    folder = Path(working) / HANDOFF_FOLDER
+    old = Path(working) / 'foammesh' / 'cache' / 'handoff.old'  # not packed
+    shutil.rmtree(old, ignore_errors=True)
+    had = folder.is_dir()
+    if had:
+        old.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(folder, old)
+    try:
+        with FoamMeshFile(source) as handoff:
+            entries = len(handoff.extract_tree('', folder))
+        yield entries
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        if had:
+            os.replace(old, folder)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _mesh_files(signature) -> tuple:
+    """DP-7037. The mesh part's signature without ``polyMesh/sets``: the
+    sets a quality check writes (checkMesh -writeSets) leave the mesh the
+    export was made of as it was."""
+    return tuple(row for row in signature or ()
+                 if '/polyMesh/sets/' not in '/' + str(row[0]))
+
+
+#: The mesh files a Gmsh run leaves in ``foammesh/runs/<run>/``. An SU2
+#: case has its mesh there only, never in ``constant/polyMesh``.
+_RUN_MESHES = ('mesh.su2', 'mesh.msh')
+
+
+def _newest_run_mesh(working) -> tuple:
+    """DP-7037. ``(name, size, mtime)`` of the newest Gmsh run's mesh file,
+    or ``()``: a new run is a new mesh, for the SU2 target too."""
+    found = []
+    for name in _RUN_MESHES:
+        for path in (Path(working) / 'foammesh' / 'runs').glob(f'*/{name}'):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            found.append((stat.st_mtime_ns, path.parent.name + '/' + name,
+                          stat.st_size))
+    if not found:
+        return ()
+    mtime, name, size = max(found)
+    return ((name, size, mtime),)
+
+
+def _mesh_identity(working, signature) -> tuple:
+    """DP-7037. What the case's mesh is, to tell whether it changed: the
+    mesh part's files and the newest Gmsh run's mesh."""
+    return _mesh_files(signature) + _newest_run_mesh(working)
+
+
 class FileSession:
     """One open project file: its :class:`project_file.OpenProject`, what
     each part held when it was last packed, and the background mesh pack."""
@@ -85,6 +152,10 @@ class FileSession:
     def __init__(self, project: pf.OpenProject):
         self.project = project
         self._packed = pf.signatures(project.working, project.layout)
+        #: DP-7037. The mesh the hand-off in the folder was exported from:
+        #: the opened file's mesh, then the mesh of each FoamMesh export.
+        self._handoff_mesh = _mesh_identity(
+            project.working, self._packed.get(pf.PART_MESH))
         self._state = threading.Lock()
         self._packer: threading.Thread | None = None
         self._pack_error: BaseException | None = None
@@ -192,22 +263,40 @@ class FileSession:
         """DP-6913. Keep the hand-off file *source* (Export → FoamMesh
         file) as this file's ``handoff`` part: its entries replace
         ``foammesh/handoff/`` of the working folder, then that part alone is
-        packed. Answers ``{part, entries, path}``."""
-        from foammesh.core.import_export.foammesh_file import FoamMeshFile
+        packed. Answers ``{part, entries, path}``. When the part cannot be
+        packed the folder goes back to what the file still holds."""
         self.wait_for_pack()
-        folder = self.working / HANDOFF_FOLDER
-        fresh = folder.with_name(folder.name + '.new')
-        shutil.rmtree(fresh, ignore_errors=True)
-        try:
-            with FoamMeshFile(source) as handoff:
-                written = handoff.extract_tree('', fresh)
-            shutil.rmtree(folder, ignore_errors=True)
-            os.replace(fresh, folder)
-        finally:
-            shutil.rmtree(fresh, ignore_errors=True)
-        self._pack((pf.PART_HANDOFF,))
-        return {'part': pf.PART_HANDOFF, 'entries': len(written),
+        mesh = self._mesh_now()
+        with _handoff_in(self.working, source) as entries:
+            self._pack((pf.PART_HANDOFF,))
+        self._handoff_mesh = mesh
+        return {'part': pf.PART_HANDOFF, 'entries': entries,
                 'path': str(self.path)}
+
+    def _mesh_now(self):
+        return _mesh_identity(self.working, pf.signatures(
+            self.working, self.project.layout).get(pf.PART_MESH))
+
+    @property
+    def has_handoff(self) -> bool:
+        """Whether the folder holds a FoamMesh hand-off."""
+        return (self.working / HANDOFF_FOLDER).is_dir()
+
+    def drop_stale_handoff(self) -> bool:
+        """DP-7037 (user, 2026-12-12: drop it, keeping one old copy).
+        When the mesh changed since the hand-off was exported, the hand-off
+        moves to ``foammesh/handoff_previous/`` in place of the copy kept
+        there before (the older ones go), so the next save leaves FoamFlow
+        no hand-off of a mesh the case no longer has, and the last one is
+        still in the file. Whether it moved."""
+        if not self.has_handoff or self._mesh_now() == self._handoff_mesh:
+            return False
+        previous = self.working / PREVIOUS_HANDOFF_FOLDER
+        shutil.rmtree(previous, ignore_errors=True)
+        os.replace(self.working / HANDOFF_FOLDER, previous)
+        logger.info('the FoamMesh export in %s was set aside: the mesh '
+                    'changed since it was exported', self.path.name)
+        return True
 
     # -- the doors ------------------------------------------------------- #
     def save(self, *, include_mesh: bool = False) -> dict:
@@ -216,6 +305,7 @@ class FileSession:
         (or here, with *include_mesh*: Close, Save as). Waits for a pack in
         progress first. Answers :meth:`answer` and ``parts``."""
         self.wait_for_pack()
+        dropped = self.drop_stale_handoff()
         changed = set(self.changed_parts())
         parts = {pf.PART_STATE} | (changed & {pf.PART_GEOMETRY,
                                               pf.PART_HANDOFF})
@@ -226,6 +316,7 @@ class FileSession:
             self.pack_mesh_in_background()
         answer = self.answer()
         answer['parts'] = written
+        answer['handoff_set_aside'] = dropped
         return answer
 
     def save_as(self, destination) -> Path:
@@ -413,6 +504,18 @@ def store_handoff(working, source) -> dict | None:
     return None if session is None else session.store_handoff(source)
 
 
+def create_with_handoff(destination, working, source) -> dict:
+    """DP-7036. A case folder that has no project file (the command line)
+    is packed as the new project file *destination* with the hand-off
+    *source* in it. The case stays the folder it is."""
+    _checkpoint_journal(Path(working))
+    with _handoff_in(working, source) as entries:
+        pf.create(destination, working)
+    shutil.rmtree(Path(working) / HANDOFF_FOLDER, ignore_errors=True)
+    return {'part': pf.PART_HANDOFF, 'entries': entries,
+            'path': str(destination)}
+
+
 def wait_for_pack(path, timeout: float | None = None) -> bool:
     """Wait for the background mesh pack of the case at *path*, if it has
     one (Export waits here); whether none runs now."""
@@ -428,10 +531,11 @@ def wait_for_pack(path, timeout: float | None = None) -> bool:
 class OpenTarget:
     """What *path* is, for the Open, Recent and ``--open`` doors.
 
-    ``kind`` is ``project_file``, ``handoff`` (a FoamFlow/SU2Flow hand-off,
-    imported with the mesh-import door), ``working_folder`` (of a file open
-    here), ``scratch`` (an untitled case), ``folder_case`` (refused, A5),
-    ``missing`` or ``other``. ``refusal`` is the one-line reason a door
+    ``kind`` is ``project_file``, ``handoff`` (a mesh-only file of an earlier
+    build: opened as a new untitled case with its mesh), ``working_folder``
+    (of a file open here), ``scratch`` (an untitled case), ``folder_case``
+    (refused, A5), ``missing`` or ``other`` (a ``.foammesh`` that cannot be
+    read, or a file of another kind). ``refusal`` is the one-line reason a door
     gives when it does not open it.
     """
 
@@ -440,12 +544,32 @@ class OpenTarget:
     refusal: str = ''
 
 
-#: DP-6970. Why a hand-off is not opened as a project, and where it goes.
-HANDOFF_REFUSED = (
-    '{name} is a mesh hand-off for FoamFlow or SU2Flow, not a FoamMesh '
-    'project. To bring its mesh into a case, open or create the case, then '
-    'choose File → Import → Mesh… and the row "FoamMesh hand-off '
-    '(.foammesh)" in Load mesh.')
+def _classify_foammesh(path: Path) -> OpenTarget:
+    """DP-7036. What the ``.foammesh`` at *path* is, read from its contents:
+    a project file, a mesh-only file, or why it can be neither."""
+    if pf.is_project_file(path):
+        return OpenTarget('project_file', path)
+    from foammesh.core.import_export import foammesh_import
+    try:
+        described = foammesh_import.describe_handoff(path)
+    except foammesh_import.FoamMeshExportError as error:
+        return OpenTarget('other', path, {
+            'not_a_foammesh_file': (
+                f'{path.name} is empty, so it was not opened.'
+                if not path.stat().st_size else
+                f'{path.name} is not a FoamMesh project. It has the '
+                f'.foammesh ending, but another program wrote it or it was '
+                f'cut short.'),
+            'damaged': (
+                f'{path.name} is damaged or was changed outside FoamMesh, so '
+                f'it was not opened.'),
+        }.get(error.code, error.message))
+    if described['target'] != 'openfoam':
+        return OpenTarget('other', path, (
+            f'{path.name} holds only an SU2 mesh, with no geometry or '
+            f'settings. FoamMesh cannot turn an SU2 mesh into a case; open '
+            f'it in SU2Flow.'))
+    return OpenTarget('handoff', path)
 
 
 def classify_open_target(path) -> OpenTarget:
@@ -455,14 +579,7 @@ def classify_open_target(path) -> OpenTarget:
             return OpenTarget('missing', path, (
                 f'{path} is no longer there. It has been moved, renamed or '
                 f'deleted since it was last opened.'))
-        if pf.is_project_file(path):
-            return OpenTarget('project_file', path)
-        # DP-6970. The sentence names the control that exists: File →
-        # Import → Mesh… (the Load mesh list), row "FoamMesh hand-off
-        # (.foammesh)". It said "Import FoamMesh hand-off", which is no
-        # control's name.
-        return OpenTarget('handoff', path, HANDOFF_REFUSED.format(
-            name=path.name))
+        return _classify_foammesh(path)
     if session_for(path) is not None:
         return OpenTarget('working_folder', path)
     try:
@@ -505,8 +622,9 @@ def discard_leftover(info: pf.WorkInfo) -> bool:
 
 
 __all__ = [
-    'FOLDER_CASE_REFUSED', 'HANDOFF_REFUSED', 'FileSession', 'OpenTarget', 'SUFFIX',
-    'classify_open_target', 'close_file', 'create_file', 'discard_leftover',
+    'FOLDER_CASE_REFUSED', 'FileSession', 'OpenTarget', 'SUFFIX',
+    'classify_open_target', 'close_file', 'create_file',
+    'create_with_handoff', 'discard_leftover',
     'discard_staging', 'file_of', 'is_project_file_path', 'leftovers',
     'open_file', 'open_sessions', 'recover', 'session_for', 'staging_folder',
     'wait_for_pack', 'work_root',

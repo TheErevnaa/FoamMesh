@@ -618,7 +618,8 @@ class ImportExportService:
         return ExportEntry(
             entry_id='foammesh', label=spec.display_name,
             maturity=spec.maturity.value, available=not reason, reason=reason,
-            destination='file', suffix=spec.extensions[0], notes=spec.notes)
+            destination='in_case', suffix=spec.extensions[0],
+            notes=spec.notes)
 
     def _utility_entry(self, entry_id, label, utility_name, *, destination, maturity,
                        notes) -> ExportEntry:
@@ -1064,7 +1065,8 @@ class ImportExportService:
     def export_foammesh_su2(self, case_path: str | Path,
                             destination: str | Path, *, db=None,
                             foamcad: dict | None = None,
-                            provenance: dict | None = None) -> dict:
+                            provenance: dict | None = None,
+                            deliver=None) -> dict:
         """Write the SU2 mesh as one encrypted ``.foammesh`` (R16).
 
         ``plans/FOAMCAD_HANDOFF_2_FOAMMESH_SIDE.md``: a case whose target
@@ -1077,7 +1079,10 @@ class ImportExportService:
 
         *db* is a :func:`handoff.snapshot_project` reading of the project
         (taken on the thread that owns it); *foamcad* and *provenance* go to
-        :func:`foammesh_export.pack_su2`.
+        :func:`foammesh_export.pack_su2`. *deliver* (DP-7036) is called with
+        the written file and keeps it in the project file; it answers
+        ``{path, ...}``, and that path is what the history and the answer
+        name.
         """
         import uuid
 
@@ -1112,6 +1117,10 @@ class ImportExportService:
                 raise ValueError(error.message) from error
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+        kept = None
+        if deliver is not None:
+            kept = deliver(destination)
+            destination = Path(kept['path'])
         handoff = packed.summary()
         entry = record_export_event(
             case, entry_id=foammesh_export.ENTRY_ID, destination=destination,
@@ -1124,7 +1133,8 @@ class ImportExportService:
                 'total_bytes': packed.total_bytes,
                 'two_dimensional': False,
                 'notes': list(outcome.notes),
-                'handoff': handoff}
+                'handoff': handoff,
+                **({'project_file': kept} if kept is not None else {})}
 
     def export_gmsh(self, case_path: str | Path, destination: str | Path) -> ExportOutcome:
         """Write the published polyMesh as ``.msh``, patch names included.

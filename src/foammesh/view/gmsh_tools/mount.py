@@ -82,9 +82,13 @@ def register_builtin_entries() -> tuple:
             _unbound(build_setup.ACTION_ID), engine=registry.ENGINE_ANY,
             tooltip="Copy FoamMesh's own Gmsh 4.15.2 build into the OpenFOAM "
                     '13 runtime and use it (Revoropt, CVTRemesh)'))
-        made.append(registry.register_menu_item(
-            build_setup.MENU_ID, 'Settings', build_setup.ACTION_ID,
-            engine=registry.ENGINE_ANY, order=900))
+        # Plan 56: not offered while another program looks after the
+        # environment; FoamMesh copies nothing into it.
+        from foammesh.core import solver_environment
+        if not solver_environment.managed_by():
+            made.append(registry.register_menu_item(
+                build_setup.MENU_ID, 'Settings', build_setup.ACTION_ID,
+                engine=registry.ENGINE_ANY, order=900))
     return tuple(made)
 
 

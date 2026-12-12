@@ -395,7 +395,22 @@ class ToolEdge(QObject):
         if available == self._available:
             return
         self._available = available
-        if not available:
+        self._switched()
+
+    #: True while no case is open (Plan 57). Apart from ``_available``, which is
+    #: the View menu's own choice.
+    _withheld = False
+
+    def setWithheld(self, on: bool) -> None:
+        if bool(on) != self._withheld:
+            self._withheld = bool(on)
+            self._switched()
+
+    def _on(self) -> bool:
+        return self._available and not self._withheld
+
+    def _switched(self) -> None:
+        if not self._on():
             self._timer.stop()
             self._revealed = False
         self.apply()
@@ -425,7 +440,7 @@ class ToolEdge(QObject):
     # -- reveal and fold ---------------------------------------------------- #
 
     def reveal(self, *, byFocus: bool = False) -> None:
-        if not self._available:
+        if not self._on():
             return
         self._byFocus = bool(byFocus) and not self._pinned
         if self._revealed:
@@ -485,7 +500,7 @@ class ToolEdge(QObject):
             self.conceal()
 
     def _focusMoved(self, _old, new) -> None:
-        if (not self._available or not isinstance(new, QWidget)
+        if (not self._on() or not isinstance(new, QWidget)
                 or not self._alive()):
             return
         inside = new is self._frame or self._frame.isAncestorOf(new)
@@ -514,7 +529,7 @@ class ToolEdge(QObject):
         """The nub is centred on the edge's own axis (U3): the middle of the
         tool bar it brings back, which sits on the clear area's axis."""
         width, height = self._view.width(), self._view.height()
-        rect = self.revealedRect() if self._available else QRect()
+        rect = self.revealedRect() if self._on() else QRect()
         if self._side == TOP:
             x = centred_span(NUB_LENGTH, rect.center().x() + 0.5
                              if not rect.isNull() else width / 2.0, 0, width)
@@ -555,7 +570,7 @@ class ToolEdge(QObject):
             return
         self._applying = True
         try:
-            out = self._available and self.isRevealed()
+            out = self._on() and self.isRevealed()
             if out:
                 self._settleKey = None
                 self._cancelFold()
@@ -570,7 +585,7 @@ class ToolEdge(QObject):
                 self._fold()
                 self._parkHidden()
             self._nub.setGeometry(self._nubRect())
-            self._nub.setVisible(self._available and not self._pinned)
+            self._nub.setVisible(self._on() and not self._pinned)
             if out:
                 self._frame.raise_()
             else:
@@ -603,7 +618,7 @@ class ToolEdge(QObject):
     def _fold(self) -> None:
         """Hide the frame: slide it out first when motion is on."""
         frame = self._frame
-        if frame.isVisible() and motion.motion_enabled() and self._available:
+        if frame.isVisible() and motion.motion_enabled() and self._on():
             if self._folding:
                 return
             self._folding = True
@@ -621,7 +636,7 @@ class ToolEdge(QObject):
         # the footer or along the viewport border.
         self._anim = None
         self._folding = False
-        if not self._alive() or (self._available and self.isRevealed()):
+        if not self._alive() or (self._on() and self.isRevealed()):
             return                    # it came back out while it was folding
         self._frame.setVisible(False)
         self._parkHidden()
@@ -629,7 +644,7 @@ class ToolEdge(QObject):
     def _parkHidden(self) -> None:
         """A hidden frame waits at its revealed rect, laid out for the next
         reveal."""
-        if self._available and not self._frame.isVisible():
+        if self._on() and not self._frame.isVisible():
             rect = self.revealedRect()
             if rect != self._frame.geometry():
                 self._frame.setGeometry(rect)
@@ -662,7 +677,7 @@ class ToolEdge(QObject):
 
     def nubExtent(self) -> int:
         """What a folded edge covers of the viewport, across its edge."""
-        if not self._available:
+        if not self._on():
             return 0
         return NUB_THICKNESS + EDGE_MARGIN
 

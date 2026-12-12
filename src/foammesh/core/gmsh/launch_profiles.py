@@ -1,4 +1,4 @@
-"""WSL-only launch profile for the Gmsh meshing runtime.
+"""Launch profile for the Gmsh meshing runtime: WSL, or native on Linux.
 
 Gmsh runs inside the same qualified distribution as OpenFOAM 13, so a published
 mesh is checked by ``checkMesh`` from the same runtime that produced it, with
@@ -7,7 +7,9 @@ one path-translation seam rather than two.
 **There is deliberately no host-PATH discovery.** The SALOME pipeline offered a
 native profile ahead of the working WSL one, and a stray host install silently
 pre-empted the distribution that actually worked. A profile here names its
-distribution or it does not exist.
+distribution or it does not exist. Plan 56: on Linux, where there is no WSL, a
+native profile exists only when the person (or the host) said so in the solver
+environment; it runs the named interpreter and looks for nothing else.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import shlex
 from typing import Mapping
 from uuid import uuid4
+
+from foammesh.core.solver_environment import MARKER_PATH
 
 
 class GmshProfileError(ValueError):
@@ -65,6 +69,8 @@ BUILD_SETUP_ACTION = "Set up FoamMesh's Gmsh"
 _BUILD_STATUS_SCRIPT = (
     'D="$HOME/' + BUILD_USER_DIRECTORY + '/' + BUILD_ID + '"; '
     'echo "user.name=$(id -un)"; echo "home=$HOME"; '
+    '[ -r ' + MARKER_PATH + ' ] && '
+    'echo "marker=$(head -c 4096 ' + MARKER_PATH + ' | tr -d "\\r\\n")"; '
     'if [ -f "$D/lib/libgmsh.so.4.15" ]; then '
     'echo "build.dir=$D"; '
     'echo "build.sha=$(sha256sum "$D/lib/libgmsh.so.4.15" | cut -d" " -f1)"; '
@@ -119,7 +125,8 @@ class GmshLaunchCommand:
 
 @dataclass(frozen=True)
 class GmshLaunchProfile:
-    """One qualified Gmsh runtime, always inside a named WSL distribution."""
+    """One qualified Gmsh runtime: a named WSL distribution, or (``kind``
+    ``native``, Plan 56) this Linux machine itself."""
 
     profile_id: str
     distribution: str
@@ -128,11 +135,15 @@ class GmshLaunchProfile:
     wsl_executable: str = 'wsl.exe'
     minimum_version: str = '4.11'
     environment: Mapping[str, str] = field(default_factory=dict)
+    kind: str = 'wsl'
 
     def __post_init__(self) -> None:
+        if self.kind not in ('wsl', 'native'):
+            raise GmshProfileError('Gmsh profile kind must be wsl or native')
         if not self.profile_id or self.profile_id.strip() != self.profile_id:
             raise GmshProfileError('profile_id must be a non-empty trimmed token')
-        if not self.distribution or not str(self.distribution).strip():
+        if self.kind == 'wsl' and (
+                not self.distribution or not str(self.distribution).strip()):
             raise GmshProfileError(
                 'a Gmsh profile must name a WSL distribution; host-PATH '
                 'discovery is not supported')
@@ -154,6 +165,8 @@ class GmshLaunchProfile:
             'minimum_version': self.minimum_version,
             'environment_keys': sorted(self.environment),
         }
+        if self.kind != 'wsl':
+            document['kind'] = self.kind
         encoded = json.dumps(
             document, sort_keys=True, separators=(',', ':')).encode()
         return hashlib.sha256(encoded).hexdigest()
@@ -161,7 +174,7 @@ class GmshLaunchProfile:
     def to_dict(self) -> dict:
         return {
             'profile_id': self.profile_id,
-            'kind': 'wsl',
+            'kind': self.kind,
             'distribution': self.distribution,
             'user': self.user,
             'python': self.python,
@@ -171,7 +184,15 @@ class GmshLaunchProfile:
 
     # -- paths ------------------------------------------------------------- #
 
+    @property
+    def place(self) -> str:
+        """The machine in words: the distribution's name, or this one."""
+        return (str(self.distribution) if self.kind == 'wsl'
+                else 'this machine')
+
     def translate_host_path(self, path: str | Path) -> str:
+        if self.kind == 'native':
+            return str(Path(path).resolve())
         windows = PureWindowsPath(str(path))
         if not windows.is_absolute() or not windows.drive:
             raise GmshProfileError(
@@ -189,6 +210,8 @@ class GmshLaunchProfile:
             raise GmshProfileError(str(error)) from error
 
     def _wsl_prefix(self) -> tuple[str, ...]:
+        if self.kind == 'native':
+            return ()
         result = [self.wsl_executable, '--distribution', str(self.distribution)]
         if self.user:
             result.extend(('--user', str(self.user)))
@@ -230,6 +253,11 @@ class GmshLaunchProfile:
         script = (
             'import json, sys\n'
             'out = {"python": sys.version.split()[0]}\n'
+            # Plan 56. Who looks after this machine, if anybody.
+            'try:\n'
+            '    out["marker"] = open("' + MARKER_PATH + '").read(4096)\n'
+            'except Exception:\n'
+            '    pass\n'
             'try:\n'
             '    import gmsh\n'
             'except Exception as error:\n'
@@ -287,14 +315,44 @@ class GmshLaunchProfile:
 #: The distribution and user the application's OpenFOAM runtime names. Gmsh
 #: runs in the same distribution, so it follows that setting; the
 #: ``FOAMMESH_GMSH_WSL_*`` variables still win for a deliberate override.
-_shared_runtime: dict[str, str | None] = {'distribution': None, 'user': None}
+_shared_runtime: dict[str, str | None] = {
+    'distribution': None, 'user': None, 'python': None, 'kind': None}
 
 
-def use_runtime(distribution: str | None, user: str | None) -> None:
-    """Make Gmsh run in *distribution* as *user* (None restores the default)."""
-    _shared_runtime['distribution'] = (str(distribution).strip() or None
-                                       if distribution else None)
-    _shared_runtime['user'] = str(user).strip() or None if user else None
+def use_runtime(distribution: str | None, user: str | None,
+                python: str | None = None, kind: str | None = None) -> None:
+    """Make Gmsh run in *distribution* as *user* (None restores the default).
+
+    Plan 56: *python* is the interpreter that imports Gmsh, and *kind*
+    ``native`` runs it on this Linux machine, without WSL."""
+    def text(value):
+        return str(value).strip() or None if value else None
+    _shared_runtime.update(
+        distribution=text(distribution), user=text(user),
+        python=text(python), kind=text(kind))
+
+
+def shared_runtime() -> dict:
+    """What :func:`use_runtime` was last told, for a worker process."""
+    return dict(_shared_runtime)
+
+
+def profile_for(distribution: str | None, user: str | None,
+                python: str | None = None, *, kind: str = 'wsl',
+                environment: Mapping[str, str] | None = None
+                ) -> GmshLaunchProfile:
+    """The qualified profile for one machine."""
+    env = dict(os.environ if environment is None else environment)
+    native = kind == 'native'
+    return GmshLaunchProfile(
+        profile_id=env.get('FOAMMESH_GMSH_PROFILE_ID',
+                           'native-gmsh' if native else 'wsl-openfoam13-gmsh'),
+        distribution='' if native else str(distribution),
+        user=None if native else user,
+        python=env.get('FOAMMESH_GMSH_PYTHON', python or 'python3'),
+        wsl_executable=env.get('FOAMMESH_WSL_EXECUTABLE', 'wsl.exe'),
+        minimum_version=env.get('FOAMMESH_GMSH_MINIMUM_VERSION', '4.11'),
+        kind='native' if native else 'wsl')
 
 
 def configured_profiles(environment: Mapping[str, str] | None = None
@@ -306,19 +364,25 @@ def configured_profiles(environment: Mapping[str, str] | None = None
     qualified runtime without changing callers.
     """
     env = dict(os.environ if environment is None else environment)
+    shared = dict(_shared_runtime)
+    if not any(shared.values()):
+        # Plan 56. No window told Gmsh where to run (the command line, a
+        # worker): the solver environment answers, once somebody set it.
+        from foammesh.core import solver_environment
+        if solver_environment.explicit():
+            found = solver_environment.resolve()
+            shared = {'distribution': found.distribution, 'user': found.user,
+                      'python': found.gmsh_python, 'kind': found.kind}
+    if shared['kind'] == 'native' and not env.get('FOAMMESH_GMSH_WSL_DISTRO'):
+        return (profile_for(None, None, shared['python'], kind='native',
+                            environment=env),)
     distribution = (env.get('FOAMMESH_GMSH_WSL_DISTRO')
-                    or _shared_runtime['distribution'] or 'OpenFOAM13Runtime')
+                    or shared['distribution'] or 'OpenFOAM13Runtime')
     user = (env.get('FOAMMESH_GMSH_WSL_USER')
-            or _shared_runtime['user'] or 'foamuser')
+            or shared['user'] or 'foamuser')
     if os.name != 'nt' and not env.get('FOAMMESH_GMSH_WSL_DISTRO'):
         # No WSL to launch: report no profile rather than inventing a native
         # one that would re-create the host-PATH precedence defect.
         return ()
-    return (GmshLaunchProfile(
-        profile_id=env.get('FOAMMESH_GMSH_PROFILE_ID', 'wsl-openfoam13-gmsh'),
-        distribution=distribution,
-        user=user,
-        python=env.get('FOAMMESH_GMSH_PYTHON', 'python3'),
-        wsl_executable=env.get('FOAMMESH_WSL_EXECUTABLE', 'wsl.exe'),
-        minimum_version=env.get('FOAMMESH_GMSH_MINIMUM_VERSION', '4.11'),
-    ),)
+    return (profile_for(distribution, user, shared['python'],
+                        environment=env),)

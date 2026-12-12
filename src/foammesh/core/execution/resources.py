@@ -466,10 +466,11 @@ def _runtime_target() -> tuple[str, str] | None:
     if os.name != 'nt':
         return None
     try:
-        from foammesh.settings.app_settings import AppSettings
-        runtime = AppSettings().getOpenFoamRuntime()
-        return (str(runtime.get('wsl_distro') or 'OpenFOAM13Runtime'),
-                str(runtime.get('wsl_user') or ''))
+        from foammesh.core import solver_environment        # Plan 56
+        in_use = solver_environment.resolve()
+        if in_use.kind != 'wsl':
+            return None
+        return in_use.distribution, in_use.user
     except Exception:                                       # noqa: BLE001
         return ('OpenFOAM13Runtime', 'foamuser')
 
@@ -592,6 +593,11 @@ def auto_cpu_count(engine: str, *, cells: int | None = None,
     unit = 'threads' if engine == 'gmsh' else 'ranks'
     by_cores = max(1, host.cores - AUTO_HEADROOM_CORES)
     count, limited_by, memory_limit = by_cores, 'cores', None
+    # Plan 56. The most cores Auto may take (max_cores, or the host's).
+    from foammesh.core import solver_environment
+    most, _who = solver_environment.core_limit()
+    if most and most < count:
+        count, limited_by = most, 'max_cores'
     available = host.memory_available_bytes
     if engine == 'snappy' and available:
         spare = float(available) - MESHER_BYTES_PER_CELL['snappy'] * float(
@@ -602,6 +608,8 @@ def auto_cpu_count(engine: str, *, cells: int | None = None,
             count, limited_by = memory_limit, 'memory'
     reason = (f'Auto: {host.cores} {host.core_kind} cores less '
               f'{AUTO_HEADROOM_CORES} = {by_cores}')
+    if most and most < by_cores:
+        reason += f'; {solver_environment.core_limit_text()}'
     if limited_by == 'memory':
         reason += (f'; free memory holds {memory_limit} {unit}'
                    + (f' for {int(cells):,} cells' if cells else ''))
@@ -632,6 +640,11 @@ def meshing_cpu_count(policy, *, engine: str, requested: int = 0,
         return CpuCount(int(asked), unit, 'requested', False,
                         reason=f'{asked} {unit} requested')
     if recorded and int(recorded) > 0:
+        # Plan 56. A limit set since then still holds: the mesh is re-split.
+        from foammesh.core import solver_environment
+        most, _who = solver_environment.core_limit()
+        if most and most < int(recorded):
+            return auto_cpu_count(engine, cells=cells, host=host)
         return CpuCount(int(recorded), unit, 'recorded', True,
                         reason=f'Auto: {recorded} {unit}, as the first stage '
                                'of this mesh ran')

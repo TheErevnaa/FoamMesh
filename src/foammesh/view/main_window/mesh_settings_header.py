@@ -1,4 +1,4 @@
-"""Plan 54 W1: the header at the right-hand end of the step bar.
+"""Plan 54 W1: the mesher and cores controls in the title bar.
 
 Two controls (plan section 4.4, glossary "Header"):
 
@@ -49,6 +49,9 @@ class MeshSettingsHeader(QWidget):
         self._running = False
         self._changedWhileRunning = False
         self._syncing = False
+        #: 0 whole, 1 and 2 shorter (a narrow window; :meth:`setLevel`).
+        self._level = 0
+        self._coresWhole = ''
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -58,9 +61,6 @@ class MeshSettingsHeader(QWidget):
         self._route.setObjectName('meshSettingsRoute')
         self._route.setAutoRaise(True)
         self._route.setAccessibleName(self.tr('Mesh settings'))
-        self._route.setToolTip(self.tr(
-            'Target, mesher, mesh size and physics preset. Press to open '
-            'Mesh settings; Change mesher… is there.'))
         self._route.clicked.connect(
             lambda _checked=False: self.settingsRequested.emit())
         layout.addWidget(self._route)
@@ -103,29 +103,80 @@ class MeshSettingsHeader(QWidget):
         self._target = str(target or '')
         self._engine = str(engine_id or '')
         self._size = str(size or '')
-        self._showRoute()
         self._showCores()
 
     def routeText(self) -> str:
-        return self._route.text()
+        """The whole route text, also while a narrow window shortens it."""
+        return self._routeAt(0)
 
-    def _showRoute(self) -> None:
+    #: The levels a narrow window steps through.
+    LEVELS = (0, 1, 2)
+
+    def setLevel(self, level: int) -> None:
+        """How short both texts are. 0: whole. 1: without the target, the
+        cores as a number. 2: the mesher alone and the number."""
+        if level not in self.LEVELS:
+            raise ValueError(f'unknown level: {level!r}')
+        if level != self._level:
+            self._level = level
+            self._showTexts()
+
+    def level(self) -> int:
+        return self._level
+
+    def widthAt(self, level: int) -> int:
+        """The width the header asks for at *level*."""
+        total, shown = 0, 0
+        for button, text in ((self._route, self._routeAt(level)),
+                             (self._cores, self._coresAt(level))):
+            if button.isHidden():
+                continue
+            metrics = button.fontMetrics()
+            pad = (button.sizeHint().width()
+                   - metrics.horizontalAdvance(button.text()))
+            total += metrics.horizontalAdvance(text) + pad
+            shown += 1
+        return total + self.layout().spacing() * max(0, shown - 1)
+
+    def _coresAt(self, level: int) -> str:
+        if not level:
+            return self._coresWhole
+        number = self._coresWhole.split(' ', 1)[0]
+        return f'{number} {ARROW}'
+
+    def _showTexts(self) -> None:
+        whole = self._routeAt(0)
+        self._route.setText(self._routeAt(self._level)
+                            or self.tr('Mesh settings'))
+        self._route.setVisible(bool(whole))
+        hint = self.tr('Target, mesher, mesh size and physics preset. Press '
+                       'to open Mesh settings; Change mesher… is there.')
+        self._route.setToolTip(
+            f'{whole}\n{hint}' if self._level and whole else hint)
+        self._cores.setText(self._coresAt(self._level))
+
+    def _routeAt(self, level: int) -> str:
         from foammesh.core.case import route as case_route
+        from foammesh.core.naming import humanise_option
+        if level and self._engine:
+            parts = [case_route.display_name(self._engine)]
+            if level == 1 and self._size:
+                parts.append(humanise_option(self._size))
+            return DOT.join(parts)
         parts = []
         if self._target:
             parts.append(case_route.target_name(self._target))
         if self._engine:
             parts.append(case_route.display_name(self._engine))
         if self._size:
-            parts.append(self._size.capitalize())
-        self._route.setText(DOT.join(parts) or self.tr('Mesh settings'))
-        self._route.setVisible(bool(parts))
+            parts.append(humanise_option(self._size))
+        return DOT.join(parts)
 
     def resources(self) -> machine.Resources:
         return machine.current(self._settings)
 
     def coresText(self) -> str:
-        return self._cores.text()
+        return self._coresWhole
 
     def coresTooltip(self) -> str:
         return self._cores.toolTip()
@@ -144,7 +195,8 @@ class MeshSettingsHeader(QWidget):
         text = machine.header_text(
             held, self._engine or 'snappy',
             next_run=self._running and self._changedWhileRunning)
-        self._cores.setText(f'{text} {ARROW}')
+        self._coresWhole = f'{text} {ARROW}'
+        self._showTexts()
         self._cores.setToolTip(machine.tooltip(held, self._engine or 'snappy'))
 
     # -- a change ---------------------------------------------------------- #

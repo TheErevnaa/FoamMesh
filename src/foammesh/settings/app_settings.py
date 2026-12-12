@@ -42,7 +42,6 @@ class SettingKey(Enum):
     # Plan 54 Addendum A (A3). Where a project file is unpacked while it is
     # open; '' is %LOCALAPPDATA%\FoamMesh\work.
     WORK_FOLDER = 'work_folder'
-    LAST_START_WINDOW_GEOMETRY = 'LAST_START_WINDOW_GEOMETRY'
     LAST_MAIN_WINDOW_GEOMETRY = 'LAST_MAIN_WINDOW_GEOMETRY'
     THEME = 'theme'
     OPENFOAM_PROFILE_ID = 'openfoam_profile_id'
@@ -50,6 +49,12 @@ class SettingKey(Enum):
     OPENFOAM_WSL_USER = 'openfoam_wsl_user'
     OPENFOAM_BASHRC = 'openfoam_bashrc'
     OPENFOAM_STAGE_TIMEOUT = 'openfoam_stage_timeout'
+    # Plan 56. The solver environment's keys older versions do not have; the
+    # WSL machine, its user and the bashrc are the four keys above.
+    SOLVER_EXEC_MODE = 'solver_exec_mode'
+    SOLVER_WSL_MODE = 'solver_wsl_mode'
+    SOLVER_GMSH = 'solver_gmsh'
+    SOLVER_MAX_CORES = 'solver_max_cores'
     THREE_REGION_LAYOUT = 'three_region_layout'
     DOCK_LAYOUT = 'dock_layout'
     # Plan 43 LY3. The settings sheet (floating or pinned, side, widths), the
@@ -60,8 +65,11 @@ class SettingKey(Enum):
     DESKTOP_NOTIFICATIONS = 'desktop_notifications'
     # Plan 40 UXE2. Customise on the viewport rail: labels, rail shown.
     VIEWPORT_RAIL = 'viewport_rail'
-    # Plan 39 VI13. View > Show resource usage (the CPU / RAM panel).
-    RESOURCE_USAGE = 'resource_usage'
+    # Plan 57 TB3. View > Show resource usage: the CPU and RAM meters in the
+    # title bar. A key of its own: the panel's was stored off by default.
+    RESOURCE_METERS = 'resource_meters'
+    # Plan 58 GL. The base grid's lines in the viewport: {slices, axis}.
+    GRID_LINES = 'grid_lines'
     # Plan 40 UXE1. Keys the user rebound: {command id: [keys]}.
     SHORTCUTS = 'shortcuts'
     # How surface diagnostics behave when a check overruns. See
@@ -166,7 +174,15 @@ class AppSettings:
         return self._settingsPath
 
     def getRecentLocation(self):
-        return self._get(SettingKey.RECENT_DIRECTORY, str(Path.home()))
+        """The folder the next case is proposed in: the project folder of
+        the program that started FoamMesh (Plan 57), else the last project
+        folder -- never its ``FoamMesh`` subfolder (DP-7019)."""
+        from foammesh.core.case import project
+        host = project.host_project()
+        if host is not None:
+            return str(host)
+        return str(project.project_root(
+            self._get(SettingKey.RECENT_DIRECTORY, str(Path.home()))))
 
     def getRecentProjects(self):
         return [item['path'] for item in self.getRecentCases()]
@@ -191,7 +207,9 @@ class AppSettings:
     def updateRecents(self, path, new=False):
         path = Path(path).expanduser().resolve()
         if new:
-            self._settings[SettingKey.RECENT_DIRECTORY.value] = str(path.parent)
+            from foammesh.core.case.project import project_of_version
+            self._settings[SettingKey.RECENT_DIRECTORY.value] = str(
+                project_of_version(path) or path.parent)
 
         p = str(path)
         recentCases = [item for item in self.getRecentCases()
@@ -288,13 +306,6 @@ class AppSettings:
 
     def setShowMeshSettingsOnOpen(self, shown) -> bool:
         return self._set(SettingKey.SHOW_MESH_SETTINGS_ON_OPEN, bool(shown))
-
-    def getLastStartWindowGeometry(self) -> QRect:
-        x, y, width, height = self._get(SettingKey.LAST_START_WINDOW_GEOMETRY, [200, 100, 400, 300])
-        return QRect(x, y, width, height)
-
-    def updateLastStartWindowGeometry(self, geometry: QRect):
-        self._set(SettingKey.LAST_START_WINDOW_GEOMETRY, [geometry.x(), geometry.y(), geometry.width(), geometry.height()])
 
     def getLastMainWindowGeometry(self) -> QRect:
         x, y, width, height = self._get(SettingKey.LAST_MAIN_WINDOW_GEOMETRY, [200, 100, 1280, 770])
@@ -475,13 +486,12 @@ class AppSettings:
         """Plan 43 LY3. How the settings sheet is shown.
 
         ``{'mode': 'floating'|'pinned', 'side': 'left'|'right', 'width': int
-        or None, 'memory': {page: width}, 'minimised': bool}``. Anything
-        unreadable falls back to the standard (floating, left, no chosen
-        width), field by field.
+        or None, 'minimised': bool}``. Anything unreadable falls back to
+        the standard (floating, left, no chosen width), field by field.
         """
         value = self._get(SettingKey.SETTINGS_SHEET, None)
         record = {'mode': 'floating', 'side': 'left', 'width': None,
-                  'memory': {}, 'minimised': False}
+                  'minimised': False}
         if not isinstance(value, dict):
             return record
         if value.get('mode') in ('floating', 'pinned'):
@@ -491,12 +501,13 @@ class AppSettings:
         width = value.get('width')
         if isinstance(width, int) and not isinstance(width, bool):
             record['width'] = min(max(width, SHEET_MINIMUM), SHEET_MAXIMUM)
+        # Each page had a width of its own; the widest is now every page's
+        # (the next write leaves the old record out).
         memory = value.get('memory')
-        if isinstance(memory, dict):
-            record['memory'] = {
-                str(k): min(max(v, SHEET_MINIMUM), SHEET_MAXIMUM)
-                for k, v in memory.items()
-                if isinstance(v, int) and not isinstance(v, bool)}
+        widths = [v for v in (memory.values() if isinstance(memory, dict) else ())
+                  if isinstance(v, int) and not isinstance(v, bool)]
+        if widths:
+            record['width'] = min(max(max(widths), SHEET_MINIMUM), SHEET_MAXIMUM)
         if isinstance(value.get('minimised'), bool):
             record['minimised'] = value['minimised']
         return record
@@ -509,8 +520,6 @@ class AppSettings:
             'mode': str(record.get('mode', 'floating')),
             'side': str(record.get('side', 'left')),
             'width': record.get('width'),
-            'memory': {str(k): int(v)
-                       for k, v in dict(record.get('memory') or {}).items()},
             'minimised': bool(record.get('minimised', False)),
         })
 
@@ -534,12 +543,25 @@ class AppSettings:
             'rail': bool(record.get('rail', True)),
             'labels': bool(record.get('labels', False))})
 
-    def getResourceUsage(self) -> bool:
-        """Plan 39 VI13. Whether the CPU / RAM panel is shown (default off)."""
-        return self._get(SettingKey.RESOURCE_USAGE, False) is True
+    def getResourceMeters(self) -> bool:
+        """Whether the title bar shows the CPU and RAM meters (default on)."""
+        return self._get(SettingKey.RESOURCE_METERS, True) is not False
 
-    def updateResourceUsage(self, shown):
-        return self._set(SettingKey.RESOURCE_USAGE, bool(shown))
+    def updateResourceMeters(self, shown):
+        return self._set(SettingKey.RESOURCE_METERS, bool(shown))
+
+    def getGridLines(self) -> dict:
+        """How many slices the base grid is drawn on (0, 1 or 3), and the
+        axis of the one slice."""
+        value = self._get(SettingKey.GRID_LINES, None)
+        value = value if isinstance(value, dict) else {}
+        slices, axis = value.get('slices'), value.get('axis')
+        return {'slices': slices if slices in (0, 1, 3) else 3,
+                'axis': axis if axis in ('x', 'y', 'z') else 'y'}
+
+    def updateGridLines(self, slices: int, axis: str):
+        return self._set(SettingKey.GRID_LINES,
+                         {'slices': int(slices), 'axis': str(axis)})
 
     def getShortcuts(self) -> dict:
         """Plan 40 UXE1. The keys the user rebound, ``{command id: [keys]}``.
@@ -658,11 +680,11 @@ class AppSettings:
                 'wsl-ubuntu22-openfoam-13' if os.name == 'nt'
                 else 'native-path-openfoam'),
             'wsl_distro': self._get(
-                SettingKey.OPENFOAM_WSL_DISTRO, 'OpenFOAM13Runtime'),
+                SettingKey.OPENFOAM_WSL_DISTRO) or 'OpenFOAM13Runtime',
             'wsl_user': self._get(
-                SettingKey.OPENFOAM_WSL_USER, 'foamuser'),
+                SettingKey.OPENFOAM_WSL_USER) or 'foamuser',
             'bashrc': self._get(
-                SettingKey.OPENFOAM_BASHRC, '/opt/openfoam13/etc/bashrc'),
+                SettingKey.OPENFOAM_BASHRC) or '/opt/openfoam13/etc/bashrc',
             # Plan 50 IP2 (DP-6230): no limit unless the user sets one. An
             # hour was a hidden cell cap on a large far field.
             'stage_timeout': int(self._get(
@@ -671,7 +693,43 @@ class AppSettings:
 
     def hasOpenFoamRuntime(self) -> bool:
         """Whether a runtime has been stored, by Preferences or by detection."""
-        return self._get(SettingKey.OPENFOAM_WSL_DISTRO) is not None
+        return bool(self._get(SettingKey.OPENFOAM_WSL_DISTRO))
+
+    #: Plan 56. The solver environment (``core/solver_environment.py``): its
+    #: key names, and where each is stored.
+    SOLVER_ENVIRONMENT_KEYS = {
+        'exec_mode': SettingKey.SOLVER_EXEC_MODE,
+        'wsl_mode': SettingKey.SOLVER_WSL_MODE,
+        'wsl_distro': SettingKey.OPENFOAM_WSL_DISTRO,
+        'wsl_user': SettingKey.OPENFOAM_WSL_USER,
+        'bashrc': SettingKey.OPENFOAM_BASHRC,
+        'gmsh': SettingKey.SOLVER_GMSH,
+        'max_cores': SettingKey.SOLVER_MAX_CORES,
+    }
+
+    def getSolverEnvironment(self) -> dict:
+        """The stored keys as they are; a key nobody set is left out."""
+        found = {name: self._get(key)
+                 for name, key in self.SOLVER_ENVIRONMENT_KEYS.items()}
+        return {name: value for name, value in found.items()
+                if value not in (None, '')}
+
+    def updateSolverEnvironment(self, values: dict) -> bool:
+        """Store the given keys; an empty value forgets the key. Keys not
+        given keep their value. Checking them is the caller's
+        (``solver_environment.check_change``)."""
+        self._ensureLoaded()
+        before = dict(self._settings)
+        for name, value in dict(values).items():
+            key = self.SOLVER_ENVIRONMENT_KEYS[name].value
+            if value in (None, ''):
+                self._settings.pop(key, None)
+            else:
+                self._settings[key] = value
+        if self._settings == before:
+            return False
+        self._save()
+        return True
 
     def updateOpenFoamRuntime(self, *, profile_id: str, wsl_distro: str,
                               wsl_user: str, bashrc: str,
@@ -690,6 +748,14 @@ class AppSettings:
             SettingKey.OPENFOAM_STAGE_TIMEOUT.value: int(stage_timeout),
         })
         self._save()
+
+    def setOpenFoamStageTimeout(self, seconds: int) -> None:
+        """Plan 56. The time limit alone, leaving the runtime's keys as they
+        are (they may be fixed for this session and must not be stored)."""
+        if int(seconds) < 0:
+            raise ValueError(
+                'OpenFOAM stage timeout must be positive, or 0 for no limit')
+        self._set(SettingKey.OPENFOAM_STAGE_TIMEOUT, int(seconds))
 
     def getDiagnosticBudget(self):
         """How long surface checks may run, and what happens when they overrun.

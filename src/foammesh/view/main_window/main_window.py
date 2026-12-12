@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import functools
 import logging
 import platform
 import threading
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMainWindow, QMenu
                                QMessageBox, QInputDialog, QVBoxLayout,
                                QTabWidget, QPlainTextEdit, QSizePolicy,
                                QWidget, QPushButton)
+import shiboken6
 from PySide6.QtCore import QObject, QPoint, QRect, Signal, QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction, QDesktopServices, QGuiApplication, QKeySequence, QShortcut)
@@ -236,6 +238,24 @@ class _ChipClick(QObject):
 #: polyMesh files are those of the mesh on screen -- so a committed field no
 #: longer re-reads a mesh it did not touch.
 MESH_REPLACING_EVENTS = (Event.ARTIFACT_MESH_CHANGED, Event.ARTIFACT_RESTORED)
+
+
+def _brings_a_case(method):
+    """Plan 57. Held while a case is opened or made. Going from one case to
+    the next closes the first: the window keeps its parts meanwhile, and the
+    Get started button does not come up between the box and the case."""
+    @functools.wraps(method)
+    async def held(window, *args, **kwargs):
+        window._casesComing = getattr(window, '_casesComing', 0) + 1
+        window._caseNotOpened = False
+        try:
+            return await method(window, *args, **kwargs)
+        finally:
+            window._casesComing -= 1
+            arrange = getattr(window, '_arrangeForCase', None)
+            if callable(arrange):
+                arrange()
+    return held
 
 
 class MainWindow(QMainWindow):
@@ -551,6 +571,7 @@ class MainWindow(QMainWindow):
         self._installClearAreaFloats()
         self._adoptPreviewNotice()
         self._installResourceUsageAction()
+        self._stepManager.caseOpenChanged.connect(self._caseOpenChanged)
         self._connectViewportControls()
         self._constructionTurn()
 
@@ -847,11 +868,12 @@ class MainWindow(QMainWindow):
         menubar.setMinimumWidth(minimum)
         menubar.setMaximumWidth(maximum)
         # The header leaves the row before setMenuBar deletes the row.
-        header = getattr(self, '_meshSettingsHeader', None)
-        if header is not None and header.parent() is bar:
-            hidden = header.isHidden()
-            header.setParent(self)
-            header.setHidden(hidden)
+        for widget in (getattr(self, '_meshSettingsHeader', None),
+                       getattr(self, '_resourceMeters', None)):
+            if widget is not None and widget.parent() is bar:
+                hidden = widget.isHidden()
+                widget.setParent(self)
+                widget.setHidden(hidden)
         # setMenuBar deletes the row it replaces.
         self.setMenuBar(menubar)
         menubar.show()
@@ -1376,16 +1398,16 @@ class MainWindow(QMainWindow):
     # -- Plan 54 W1: the Mesh settings header and sheet ------------------ #
 
     def _installMeshSettingsHeader(self, ribbon) -> None:
-        """The route text and the cores control at the right-hand end of
-        the title bar row, left of the window buttons (user, 2026-12-10: the
-        step bar keeps its whole width for the steps); the route text opens
-        Mesh settings…."""
+        """The route text and the cores control in the title bar row, just
+        after the case's name (Plan 57), and the CPU and RAM meters at its
+        right end; the route text opens Mesh settings…."""
         from foammesh.view.main_window.mesh_settings_header import (
             MeshSettingsHeader)
         header = MeshSettingsHeader(self, settings=app.settings)
         self._meshSettingsHeader = header
         self._meshSettingsSheet = None
         header.setVisible(False)
+        self._installResourceMeters()
         self._placeMeshSettingsHeader()
         header.settingsRequested.connect(self.showMeshSettings)
         header.statusMessage.connect(
@@ -1393,21 +1415,46 @@ class MainWindow(QMainWindow):
         header.resourcesChanged.connect(self._meshResourcesChanged)
 
     def _placeMeshSettingsHeader(self) -> None:
-        """Into the title bar row, or, under the native caption, the menu
-        row's right-hand corner. Called again when the row changes."""
+        """The controls and the meters into the title bar row, or, under the
+        native caption, the menu row's right-hand corner. Called again when
+        the row changes."""
         header = getattr(self, '_meshSettingsHeader', None)
         if header is None:
             return
+        meters = getattr(self, '_resourceMeters', None)
         menubar = self.menuBar()
         bar = self.titleBar()
+        corner = self.__dict__.pop('_menuRowCorner', None)
         if bar is not None:
-            if menubar.cornerWidget(Qt.Corner.TopRightCorner) is header:
+            bar.setControls(header)
+            if meters is not None:
+                bar.setMeters(meters)
+            if corner is not None:
                 menubar.setCornerWidget(None, Qt.Corner.TopRightCorner)
-            bar.setTrailing(header)
+                corner.deleteLater()
             return
-        hidden = header.isHidden()
-        menubar.setCornerWidget(header, Qt.Corner.TopRightCorner)
-        header.setHidden(hidden)
+        from foammesh.view.main_window.title_bar import MenuRowCorner
+        if corner is None:
+            corner = MenuRowCorner(self, header, meters)
+            menubar.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+            corner.show()
+        self._menuRowCorner = corner
+
+    def _installResourceMeters(self) -> None:
+        """The CPU and RAM meters (Plan 57 TB3), shown unless View > Show
+        resource usage is off."""
+        from foammesh.view.main_window.resource_meters import ResourceMeters
+        view = weakref.ref(self._ui.renderingView)
+
+        def videoMemory():
+            read = getattr(view(), 'videoMemory', None)
+            return read() if callable(read) else None
+        self._resourceMeters = ResourceMeters(self, gpu=videoMemory)
+        read = getattr(app.settings, 'getResourceMeters', None)
+        self._resourceMeters.setVisible(read() if callable(read) else True)
+
+    def resourceMeters(self):
+        return getattr(self, '_resourceMeters', None)
 
     def meshSettingsHeader(self):
         return getattr(self, '_meshSettingsHeader', None)
@@ -1589,6 +1636,8 @@ class MainWindow(QMainWindow):
     def _currentStepQuestion(self) -> str:
         """Plan 54 W5 (rule 1). The question of the step on screen, for the
         line under the settings sheet's title; '' on a page that is no step."""
+        if self._noCase:
+            return ''
         try:
             row = self._navigationView.currentRowId()
         except (AttributeError, RuntimeError):
@@ -1605,6 +1654,8 @@ class MainWindow(QMainWindow):
 
     def _currentStepName(self) -> str:
         """The step on screen, for the minimised settings sheet's tab."""
+        if self._noCase:
+            return ''           # Plan 57: the page's own title, "Get started"
         try:
             tree = self._navigationView._tree
             return str(tree.currentIndex().data(Qt.ItemDataRole.DisplayRole)
@@ -1725,7 +1776,7 @@ class MainWindow(QMainWindow):
         self._focusEscape.setEnabled(in_focus)
         ribbon = getattr(self, '_stepRibbon', None)
         if ribbon is not None:
-            ribbon.setVisible(not in_focus)
+            ribbon.setVisible(not in_focus and not self._noCase)
         sheet = getattr(self, '_settingsSheet', None)
         if sheet is not None:
             sheet.set_focus_mode(in_focus)
@@ -1742,6 +1793,46 @@ class MainWindow(QMainWindow):
                 del self._marginsBeforeFocus
         if not in_focus:
             self._applyRegionSizes()
+
+    #: True from a close until the next open (Plan 57).
+    _noCase = False
+
+    def _caseOpenChanged(self, is_open: bool) -> None:
+        """With no case open the window has no steps, no Proceed and no mesh
+        to speak of, and no settings column, console or viewport tools: the
+        menus and the empty viewport are left (user, 2026-12-11)."""
+        self._noCase = not is_open
+        self._stepRibbon.setVisible(is_open and not self.inFocusMode())
+        self._ui.wizardProceedButton.setVisible(is_open)
+        self._verdictStrip.setVisible(is_open)
+        self._settingsSheet.refresh_step_name()
+        if is_open:
+            self._caseNotOpened = False
+        self._arrangeForCase()
+
+    #: Whether ``start`` has run. A window built by a test keeps its parts.
+    _startedOnce = False
+    #: How many opens are under way, and whether the last one failed with its
+    #: reason in the console.
+    _casesComing = 0
+    _caseNotOpened = False
+
+    def _arrangeForCase(self) -> None:
+        """The column, the console and the viewport's tools are on screen
+        while a case is open, and the Get started button while neither a case
+        nor the box is."""
+        if not self._startedOnce:
+            return
+        empty = self._noCase or getattr(app, 'project', None) is None
+        page = self._stepManager.welcomePage
+        if not empty or not self._casesComing or self._caseNotOpened:
+            self._settingsSheet.set_withheld(empty)
+            self._ui.regionCBandController.set_withheld(
+                empty and not self._caseNotOpened)
+            self._viewportToolEdges.setWithheld(empty)
+            self._viewportOverlay.setWithheld(empty)
+        page.offer(empty and not self._casesComing
+                   and self._getStartedBox() is None)
 
     # -- WP7/WP8: the viewport's own controls ------------------------------ #
 
@@ -1910,24 +2001,21 @@ class MainWindow(QMainWindow):
         return info.dataSet() if isinstance(info, MeshActor) else None
 
     def _installResourceUsageAction(self) -> None:
-        """Plan 39 VI13. View > Show resource usage, remembered."""
+        """View > Show resource usage: the meters in the title bar (Plan 57;
+        a panel over the viewport before), remembered."""
         settings = app.settings
-        view = self._ui.renderingView
+        meters = self._resourceMeters
         action = self._ui.menuView.addAction(self.tr('Show resource &usage'))
         action.setObjectName('actionShowResourceUsage')
         action.setCheckable(True)
         action.setToolTip(self.tr(
-            'Show CPU load and memory over the viewport, updated each '
-            'second'))
-        on = bool(settings.getResourceUsage()) if hasattr(
-            settings, 'getResourceUsage') else False
-        action.setChecked(on)
-        view.setResourceOverlayVisible(on)
+            'Show the processor and memory load in the title bar'))
+        action.setChecked(not meters.isHidden())
 
         def toggled(checked):
-            view.setResourceOverlayVisible(checked)
-            if hasattr(settings, 'updateResourceUsage'):
-                settings.updateResourceUsage(checked)
+            meters.setVisible(checked)
+            if hasattr(settings, 'updateResourceMeters'):
+                settings.updateResourceMeters(checked)
         action.toggled.connect(toggled)
         self._resourceAction = action
 
@@ -5157,6 +5245,7 @@ class MainWindow(QMainWindow):
         the loop can await: True when the model was applied.
         """
         self._bringToFront()
+        MainWindow._closeGetStarted(self)
         opening = self.__dict__.pop('_startupOpening', None)
         if asyncio.isfuture(opening) and not opening.done():
             # Started with a case and a model: the case is open first.
@@ -5181,25 +5270,24 @@ class MainWindow(QMainWindow):
 
         A double-click on a ``.foammesh`` while this window runs: the later
         start hands the path over and exits. What the file is decides
-        (``classify_open_target``): a project file is opened as File → Open
-        opens it; a hand-off goes where Load mesh → "FoamMesh hand-off
-        (.foammesh)" sends it, which asks before it replaces the case's
-        mesh. A hand-off with no case open is refused with the sentence that
-        says how to bring it in.
+        (``classify_open_target``), as File → Open decides: a project file
+        is opened, and a mesh-only file of an earlier build becomes a new
+        untitled case with its mesh (DP-7036).
 
         Calling it starts the work and returns its task: True when the file
-        was opened or its mesh loaded.
+        was opened.
         """
         self._bringToFront()
+        MainWindow._closeGetStarted(self)
         opening = self.__dict__.pop('_startupOpening', None)
         if asyncio.isfuture(opening) and not opening.done():
             await asyncio.wait([opening])
         from foammesh.core.case import project_files
         path = Path(path)
         target = project_files.classify_open_target(path)
-        if target.kind == 'handoff' and app.project is not None:
-            return bool(await MainWindow._loadFoamMeshHandoff(self, str(path)))
-        await MainWindow._openChosen(self, path)
+        opened = await MainWindow._openChosen(self, path)
+        if target.kind == 'handoff':
+            return bool(opened)
         if target.kind != 'project_file' or app.project is None:
             return False
         session = project_files.session_for(path)
@@ -5353,16 +5441,16 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
 
     async def start(self, initial_case=None):
+        # Before the window shows: the empty column never flashes up.
+        self._startedOnce = True
+        MainWindow._arrangeForCase(self)
         self.show()
         self._clear()
         self._updateMenuStates()
         self._pruneStaleScratchCases()
         self.statusBar().showMessage(self.tr('Open a case or create a new case to begin.'))
-        if initial_case is None:
-            # Plan 54 Addendum A (AA2). Work left in a working folder by a
-            # crash is offered for recovery (an open of that file offers it
-            # too).
-            self._offerLeftoverWork()
+        # Work left in a working folder by a crash is offered when that file
+        # is opened, never at the start (user, 2026-12-11).
         if initial_case is not None:
             # The window is intentionally visible before an optional case is
             # inspected.  A bad path therefore leaves a usable empty shell.
@@ -6034,12 +6122,18 @@ class MainWindow(QMainWindow):
                 # first answer warms the runtime the rest of them share.
                 while self._capabilityWanted:
                     wanted = self._capabilityWanted.pop()
+                    asked = getattr(app.capabilities, 'generation', 0)
                     try:
                         probed = await asyncio.to_thread(
                             app.capabilities.utility, wanted)
                     except Exception as error:               # noqa: BLE001
                         probed = Capability(
                             wanted, False, None, str(error), transient=True)
+                    if asked != getattr(app.capabilities, 'generation', 0):
+                        # Plan 56. Another environment was chosen while this
+                        # probe was out: its answer, or its failure, is the
+                        # old one's. The refresh below asks the new one.
+                        continue
                     if probed.transient:
                         # Nothing reached the runtime, so the names still
                         # waiting would each fail the same way, slowly.
@@ -6072,6 +6166,8 @@ class MainWindow(QMainWindow):
 
     def _flushMenuRefresh(self):
         self._menuRefreshPending = False
+        if isinstance(self, QObject) and not shiboken6.isValid(self):
+            return                  # the window went while this was queued
         self._updateMenuStates()
 
     def _geometryFromApi(self, **_payload):
@@ -6971,9 +7067,27 @@ class MainWindow(QMainWindow):
         session = project_files.session_for(app.project.path)
         if session is not None:
             name = session.version
+            name = self._withProject(name, session.path)
         self.setWindowTitle(f'{meshAppProperties.fullName} — {name}{dirty}')
-        self.setToolTip(str(session.path if session is not None
-                            else app.project.path))
+        path = str(session.path if session is not None else app.project.path)
+        self.setToolTip(path)
+        bar = self.titleBar()
+        if bar is not None:
+            bar.setToolTip(self.tr('Temporary case, not saved yet')
+                           if app.isScratchCase() else path)
+
+    @staticmethod
+    def _withProject(name: str, path) -> str:
+        """``Site A · pump-v3`` when the project folder has another name than
+        the case (Plan 57), else the case's name alone."""
+        from foammesh.core.case import project
+        folder = project.project_of_version(path)
+        model = project.parse_version(name)
+        if folder is None or model is None:
+            return name
+        named = project.model_name(folder.name)
+        return name if named.casefold() == model[0].casefold() \
+            else f'{folder.name} · {name}'
 
     def _undo(self):
         # C31-12. Undo used to call `undo_sync`, which reached
@@ -7378,6 +7492,7 @@ class MainWindow(QMainWindow):
             last = None
         return case_route.resolve(engine_id, target_solver, last=last)
 
+    @_brings_a_case
     async def _startScratchCase(self, name='untitled', route=None) -> bool:
         """Open a case in the temporary directory. The one backend for it.
 
@@ -8068,10 +8183,12 @@ class MainWindow(QMainWindow):
             destination = projects.next_version(
                 project, projects.model_of_case(current, app.project.name()))
         destination = Path(destination)
+        back = MainWindow._reopenPath(self)
         # Plan 54 Addendum A (AA2). The version is a .foammesh file: the case
         # is copied into the file's working folder, its project recorded
         # there, and the folder packed into the file, which is then opened.
         try:
+            MainWindow._refuseUnreadableCopy(self)
             session = await MainWindow._caseIntoNewFile(
                 self, destination, project, carry_history=False)
         except (FacadeError, OSError, ValueError, FileExistsError) as error:
@@ -8080,13 +8197,67 @@ class MainWindow(QMainWindow):
             text, details = messages.reasonOf(error, self.tr('The case could not be copied.'))
             await AsyncMessageBox().warning(self, self.tr('Copy error'), text, detailedText=details)
             return answer
-        await self._openProject(str(destination))
+        if not await MainWindow._openNewVersion(
+                self, destination, back, ask=ask):
+            self.statusBar().showMessage(self.tr(
+                'Saved to {0}, but it could not be opened; this is still the '
+                'case it was saved from.').format(destination), 15000)
+            return answer
         answer.update(session.answer())
         answer.update(saved=True, path=str(destination),
                       version=destination.stem)
         self.statusBar().showMessage(self.tr('Saved as {0} in {1}.').format(
             destination.name, destination.parent), 8000)
         return answer
+
+    def _refuseUnreadableCopy(self):
+        """DP-6988. Raise ``ValueError`` when the open case holds a value a
+        case is not opened with, before a copy of it is written: the copy
+        could not be opened."""
+        read = getattr(getattr(app, 'db', None), 'readError', None)
+        error = read() if read is not None else None
+        if error is not None:
+            raise ValueError(
+                f'The case was not saved as a new version, because that '
+                f'version could not be opened: the value at '
+                f'"{error.fieldPath}" {error.message}. Set it, or remove that '
+                f'entry, and save again. This case is still open.')
+
+    async def _openNewVersion(self, destination, back, *, ask=True) -> bool:
+        """Open the version file *destination* just written; whether it is
+        the open case now.
+
+        DP-6988. Opening closes the case it was copied from first, so a
+        version that did not open left the window with no case. *back* (what
+        opened that case) is opened again then. With ``ask`` False nothing is
+        shown and the reason is raised.
+        """
+        reason = None
+        if ask:
+            await self._openProject(str(destination))
+        else:
+            try:
+                await self._openCaseFile(str(destination), ask=False)
+            except (OSError, ValueError) as error:
+                reason = error
+        if reason is None and MainWindow._isOpenAt(self, destination):
+            return True
+        if app.project is None:
+            if ask:
+                await self._openProject(str(back))
+            else:
+                try:
+                    await self._openCaseFile(str(back), ask=False)
+                except (OSError, ValueError) as error:
+                    raise ValueError(
+                        f'{reason} The case it was saved from could not be '
+                        f'opened again either: {error}') from error
+        if not ask:
+            raise ValueError(
+                f'Saved to {destination}, but it could not be opened, so the '
+                f'case it was saved from is still the open one. '
+                f'{reason or ""}'.strip())
+        return False
 
     # -- Plan 54 Addendum A: the project file ----------------------------- #
 
@@ -8155,61 +8326,20 @@ class MainWindow(QMainWindow):
             return False
         answer.pop('parts', None)
         self._lastFileSave = answer
-        self.statusBar().showMessage(
-            self.tr('Saved to {0}.').format(session.path.name) if
-            answer['mesh_packed'] else
-            self.tr('Saved to {0}; the mesh is being packed.').format(
-                session.path.name), 4000)
+        saved = (self.tr('Saved to {0}.').format(session.path.name) if
+                 answer['mesh_packed'] else
+                 self.tr('Saved to {0}; the mesh is being packed.').format(
+                     session.path.name))
+        if answer.get('handoff_set_aside'):
+            # DP-7037: the export for FoamFlow was of the earlier mesh.
+            saved += ' ' + self.tr('The mesh changed, so the FoamMesh '
+                                   'export of the earlier mesh was set '
+                                   'aside; export again for FoamFlow.')
+        self.statusBar().showMessage(saved, 8000 if answer.get(
+            'handoff_set_aside') else 4000)
         if not answer['mesh_packed']:
             MainWindow._startMeshPack(self)
         return True
-
-    def leftoverWork(self) -> list:
-        """The working folders left by a crash whose file is still there,
-        newest first (what the start offers to recover)."""
-        from foammesh.core.case import project_files
-        try:
-            found = project_files.leftovers(MainWindow._workRoot(self))
-        except OSError:
-            return []
-        return sorted((info for info in found if info.project_file_exists),
-                      key=lambda info: info.opened_at, reverse=True)
-
-    @qasync.asyncSlot()
-    async def _offerLeftoverWork(self):
-        from foammesh.core.case import project_files
-        from foammesh.core.case.project_file import ProjectFileError
-        try:
-            found = await asyncio.to_thread(MainWindow.leftoverWork, self)
-        except Exception:  # noqa: BLE001 - never block a start
-            logger.debug('leftover working folders not read', exc_info=True)
-            return
-        for info in found:
-            if app.project is not None:
-                return
-            choice = await AsyncMessageBox().question(
-                self, self.tr('Recover unsaved work?'),
-                self.tr('FoamMesh did not close {0} cleanly, and its unsaved '
-                        'work is still in {1}.\n\nYes: Recover it into the '
-                        'file and open it\nNo: Discard it (the file keeps '
-                        'what was last saved)\nCancel: Decide later').format(
-                            info.project_file, info.working),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                | QMessageBox.StandardButton.Cancel)
-            if choice == QMessageBox.StandardButton.No:
-                await asyncio.to_thread(project_files.discard_leftover, info)
-            elif choice == QMessageBox.StandardButton.Yes:
-                try:
-                    await asyncio.to_thread(
-                        project_files.recover, info,
-                        work_root=MainWindow._workRoot(self))
-                except (ProjectFileError, OSError) as error:
-                    await AsyncMessageBox().warning(
-                        self, self.tr('Recovery error'),
-                        getattr(error, 'message', None) or str(error))
-                    continue
-                await self._openProject(str(info.project_file))
-                return
 
     def _reopenPath(self) -> str:
         """What opens the open case again: its project file when it has one
@@ -8249,11 +8379,12 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - a recent list only
             logger.debug('the recent list was not updated', exc_info=True)
 
-    async def _openProjectFile(self, path):
+    async def _openProjectFile(self, path, *, ask=True):
         """Open the project file *path* into its working folder; the folder,
         or None when it was not opened (the reason was shown). A working
         folder left from before is offered for recovery (Plan 35's offer,
-        pointed at the working folder)."""
+        pointed at the working folder). With ``ask`` False the reason is
+        raised as ``ValueError`` and nothing is shown or asked."""
         from foammesh.core.case import project_files
         from foammesh.core.case import project_file as pf
         target = project_files.classify_open_target(path)
@@ -8262,6 +8393,8 @@ class MainWindow(QMainWindow):
             self._recentFilesMenu.setRecents(app.settings.getRecentCases())
         if target.kind != 'project_file':
             MainWindow._sayCaseNotOpened(self, target.refusal)
+            if not ask:
+                raise ValueError(target.refusal)
             await AsyncMessageBox().warning(
                 self, self.tr('Project open error'), target.refusal)
             return None
@@ -8273,7 +8406,7 @@ class MainWindow(QMainWindow):
                     project_files.open_file, path, work_root=root,
                     leftover=leftover)
             except pf.ProjectFileError as error:
-                if (error.code == 'leftover_working_folder'
+                if (ask and error.code == 'leftover_working_folder'
                         and leftover == pf.LEFTOVER_REFUSE):
                     choice = await AsyncMessageBox().question(
                         self, self.tr('Recover unsaved work?'),
@@ -8292,6 +8425,8 @@ class MainWindow(QMainWindow):
                         continue
                     return None
                 MainWindow._sayCaseNotOpened(self, error.message)
+                if not ask:
+                    raise ValueError(error.message) from error
                 await AsyncMessageBox().warning(
                     self, self.tr('Project open error'), error.message)
                 return None
@@ -8490,6 +8625,10 @@ class MainWindow(QMainWindow):
         """
         if app.project is None:
             raise ValueError('no case is open')
+        if not ask and app.jobManager.active_job_ids:
+            # DP-6988. The close before the open would ask about it.
+            raise LookupError('a case operation is running; wait for it or '
+                              'cancel it, then save the case')
         if not app.isScratchCase():
             # Save case as, from the local API: a saved case is copied to
             # the next version of *project*, of its own project folder, or
@@ -8505,6 +8644,14 @@ class MainWindow(QMainWindow):
             reason = projects.unusable_reason(folder)
             if reason is not None:
                 raise ValueError(reason)
+            # DP-6988. The copy reads the case's folder, so what was edited
+            # since the last save is written there first, as File > Save case
+            # as does.
+            if not await self._stepManager.saveCurrentPage():
+                raise ValueError('the page shown has an entry that cannot '
+                                 'be saved; correct it, then save the case')
+            MainWindow._refuseUnreadableCopy(self)
+            await app.facadeClient.run('case.save')
             return await self.saveNextVersion(folder, ask=ask)
         saved = await self._relocateScratchCase(
             note, project=project, location=location, ask=ask)
@@ -8579,6 +8726,14 @@ class MainWindow(QMainWindow):
             destination = Path(dialog.projectPath())
             folder = dialog.projectFolder()
 
+        try:
+            MainWindow._refuseUnreadableCopy(self)
+        except ValueError as error:
+            if not ask:
+                raise
+            await AsyncMessageBox().warning(
+                self, self.tr('Save error'), str(error))
+            return False
         await app.facadeClient.run('case.save')
         # Plan 54 Addendum A (AA2). The version is a .foammesh file: the
         # case moves (with its history) into the file's working folder,
@@ -8609,10 +8764,11 @@ class MainWindow(QMainWindow):
         route = self._stepManager.routeMemo()
         self._relocatingScratch = True
         try:
-            await self._openProject(str(destination))
+            opened = await MainWindow._openNewVersion(
+                self, destination, scratch, ask=ask)
         finally:
             self._relocatingScratch = False
-        if not MainWindow._isOpenAt(self, destination):
+        if not opened:
             # The copy is on disk but did not open. Say so and keep the
             # temporary original, which is now the only openable copy.
             self.statusBar().showMessage(self.tr(
@@ -8673,10 +8829,21 @@ class MainWindow(QMainWindow):
     def _openPreferences(self):
         # DP-759. The theme is one page of it; the runtime, diagnostics and
         # qualification pages write through the setters their readers use.
+        from foammesh.core import solver_environment_check        # Plan 56
+
+        def applyRuntime():
+            # Used at once, then asked again, as a change through the API is.
+            app.applyOpenFoamRuntime()
+            spawn(app.reprobeRuntime(), what='Probing the runtime')
+
         self._dialog = PreferencesDialog(
             self, settings=app.settings, themeManager=app.themeManager,
-            applyRuntime=app.applyOpenFoamRuntime,
+            applyRuntime=applyRuntime,
             findRuntime=app.findOpenFoamRuntime,
+            searchRuntime=lambda: spawn(
+                app.solverEnvironmentChanged(search=True)),
+            validateRuntime=lambda given: solver_environment_check.validate(
+                given, app.settings),
             privacy=self._openPrivacySettings if self._privacyConfigured else None)
         self._dialog.open()
 
@@ -8684,20 +8851,12 @@ class MainWindow(QMainWindow):
         self._openChosenSlot(path)
 
     def _installWelcomePanel(self):
-        """Wire the welcome panel and File > Open example (Plan 40 UXA8, #27).
-
-        The panel's buttons and the menu run the same handlers as File > New,
-        Open and Open recent: this only gives them a second place to be asked
-        from, so there is still one backend for each.
-        """
+        """Wire the empty window's button (Plan 57) and File > Open example."""
         from foammesh.core.examples import list_examples
 
-        welcome = self._stepManager.welcomePage
-        welcome.setRecentsProvider(app.settings.getRecentCases)
-        welcome.newRequested.connect(self._actionNew)
-        welcome.openRequested.connect(self._actionOpen)
-        welcome.recentSelected.connect(self._openRecent)
-        welcome.exampleSelected.connect(self._openExample)
+        self._stepManager.welcomePage.getStartedRequested.connect(
+            self._openStartWindow)
+        self._stepManager.welcomePage.standIn(self._ui.renderingView)
 
         menu = QMenu(self.tr('Open &example'), self._ui.menuFile)
         menu.setObjectName('menuOpenExample')
@@ -8720,6 +8879,7 @@ class MainWindow(QMainWindow):
         self._exampleMenu = menu
 
     @qasync.asyncSlot()
+    @_brings_a_case
     async def _openExample(self, name):
         """Make a new case from an example and stand on its first mesh step.
 
@@ -8762,28 +8922,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(self.tr('Recent cases cleared.'), 3000)
 
     def _actionNew(self):
-        # Plan 50 IP19: no nested event loop (the sheet is opened, not run).
-        # Plan 53 (DP-6726): New asks for the project folder only, on the
-        # one project sheet (create mode; Plan 54 adds its rows there), and
-        # the case is made as the folder's first free version.
-        # Plan 54 R1: the sheet also asks for the target and the mesher,
-        # starting from the pair last used; the case is written with them.
-        # DP-6987: projectVersion='' (no model: the folder's own name). None
-        # left the sheet out of project mode, so projectFolder() gave None
-        # and OK raised Path(None) in createProjectCase with nothing shown.
-        self._dialog = NewProjectDialog(
-            self, self.tr('New case'),
-            Path(app.settings.getRecentLocation()).resolve(),
-            projectVersion='', mode='create',
-            route=app.settings.getLastRoute())
-        dialog = self._dialog
-        dialog.pathSelected.connect(
-            lambda path: self._newProjectCase(
-                dialog.projectFolder(), path, dialog.route(),
-                getattr(dialog, 'meshSettings', lambda: None)()))
-        dialog.open()
+        # Plan 57. File > New case, File > Get started, the empty window's
+        # button and the start itself all open the one box.
+        self._openStartWindow()
 
     @qasync.asyncSlot()
+    @_brings_a_case
     async def _newProjectCase(self, project, destination=None, route=None,
                               meshSettings=None):
         route = route or self._creationRoute()
@@ -9057,17 +9201,62 @@ class MainWindow(QMainWindow):
             self._inspectorRefresh()
 
     def _openStartWindow(self):
-        """Plan 43 LY13 (D7). File > Start window: the launcher, reachable
-        again once a project is open (it was shown only at start-up)."""
-        from foammesh.view.widgets.project_dialog import ProjectDialog
-        dialog = ProjectDialog(self)
-        dialog.setRecents(app.settings.getRecentProjects())
-        dialog.actionNewSelected.connect(lambda: (dialog.accept(), self._actionNew()))
-        dialog.actionOpenSelected.connect(lambda: (dialog.accept(), self._actionOpen()))
-        dialog.actionProjectSelected.connect(
-            lambda path: (dialog.accept(), self._openRecent(path)))
+        """Plan 57. The Get started box: the cases to open, and a new case.
+
+        Plan 53 and 54 R1: a new case asks for the project folder and the
+        target and mesher (the pair last used first) and is made as the
+        folder's next version. The box is opened, not run (Plan 50 IP19), so
+        a case that opens any other way closes it.
+        """
+        from foammesh.core.examples import list_examples
+        from widgets.get_started_dialog import GetStartedDialog
+        if self._getStartedBox() is not None:
+            self._startDialog.raise_()
+            return
+        dialog = GetStartedDialog(
+            self, Path(app.settings.getRecentLocation()).resolve(),
+            recents=app.settings.getRecentCases(),
+            route=app.settings.getLastRoute(), examples=list_examples())
+        dialog.pathSelected.connect(
+            lambda path: self._newProjectCase(
+                dialog.projectFolder(), path, dialog.route(),
+                dialog.meshSettings()))
+        dialog.openRequested.connect(
+            lambda path: (dialog.accept_choice(), self._openRecent(path)))
+        dialog.exampleRequested.connect(
+            lambda name: (dialog.accept_choice(), self._openExample(name)))
+        dialog.fileRequested.connect(self._actionOpen)
+        dialog.finished.connect(self._getStartedClosed)
+        dialog.finished.connect(lambda _result: dialog.deleteLater())
         self._startDialog = dialog
         dialog.open()
+        self._arrangeForCase()
+
+    def _getStartedClosed(self, result) -> None:
+        """Closed without a choice, the button comes up. A choice brings a
+        case, and the window is arranged when that has ended."""
+        if result != QDialog.DialogCode.Accepted:
+            self._arrangeForCase()
+
+    def _getStartedBox(self):
+        """The Get started box while it shows, else None."""
+        from shiboken6 import isValid
+        box = self.__dict__.get('_startDialog')
+        if box is None or not isValid(box) or box.isHidden():
+            return None
+        return box
+
+    def _closeGetStarted(self):
+        """A case opens another way: the box gives way."""
+        box = MainWindow._getStartedBox(self)
+        if box is not None:
+            box.reject()
+
+    async def offerGetStarted(self):
+        """Plan 57. The box at a start with no file. ``main`` asks for it,
+        so a window built by a test or a harness never shows it."""
+        if app.project is None and not self._readyToQuit:
+            self._openStartWindow()
 
     #: Object names for the two Plan 33 FORM-03/FORM-02 Help entries, so a
     #: gate can find them without matching on the words.
@@ -9391,6 +9580,7 @@ class MainWindow(QMainWindow):
         await Analytics().editConsent(parent=self)
 
     @qasync.asyncSlot()
+    @_brings_a_case
     async def _createInPlaceCase(self, path, route=None):
         # Plan 54 R1: *route* is the target and mesher the case is written
         # with (``core.case.route.Route``); left out, the pair last used.
@@ -9484,16 +9674,39 @@ class MainWindow(QMainWindow):
 
     @qasync.asyncSlot()
     async def _openProject(self, file):
+        await MainWindow._openCaseFile(self, file)
+
+    @_brings_a_case
+    async def _openCaseFile(self, file, *, ask=True):
+        """Close the open case and open *file*.
+
+        With ``ask`` False (the local API, DP-6988) a case that does not open
+        raises ``ValueError`` with the sentence the box would show, and no
+        box is shown. Not a slot: ``asyncSlot`` also hands a raised error to
+        ``sys.excepthook``. A mesh-only ``.foammesh`` opens as a new untitled
+        case (DP-7036).
+        """
+        from foammesh.core.case import project_files
+        if project_files.classify_open_target(file).kind == 'handoff':
+            await MainWindow._openMeshOnlyFile(self, file, ask=ask)
+            return
         if not await self._closeProject():
+            if not ask:
+                raise ValueError('the open case was not closed')
             return
         self._clear()
+
+        async def refuse(sentence):
+            if not ask:
+                raise ValueError(sentence)
+            await AsyncMessageBox().warning(
+                self, self.tr('Project open error'), sentence)
 
         path = Path(file)
         # Plan 54 Addendum A (AA2). A version file opens into its working
         # folder, which is the case the window works on.
-        from foammesh.core.case import project_files
         if project_files.is_project_file_path(path):
-            working = await MainWindow._openProjectFile(self, path)
+            working = await MainWindow._openProjectFile(self, path, ask=ask)
             if working is None:
                 if self.__dict__.get('_startupCasePath') == str(path):
                     self._startupCasePath = None
@@ -9511,13 +9724,11 @@ class MainWindow(QMainWindow):
             # simply been moved, renamed or deleted -- a diagnosis of the
             # wrong thing entirely, and one that sent people looking for a
             # case format problem that was not there.
-            await AsyncMessageBox().warning(
-                self, self.tr('Project open error'),
+            await refuse(
                 self.tr('{0} is no longer there. It has been moved, renamed '
                         'or deleted since it was last opened.').format(path))
         except Timeout:
-            await AsyncMessageBox().warning(self, self.tr('Project open error'),
-                                                self.tr('{0} is already open in another program.').format(path.name))
+            await refuse(self.tr('{0} is already open in another program.').format(path.name))
         except ValidationError as e:
             # DP-6475. This said "Configuration error: <path> — <name>." in a
             # box only, and nothing at all reached the status line, the
@@ -9530,14 +9741,15 @@ class MainWindow(QMainWindow):
                 sentence = self.tr('The case in {0} cannot be opened: {1}').format(
                     path, toMessage() if callable(toMessage) else e)
             MainWindow._sayCaseNotOpened(self, sentence)
-            await AsyncMessageBox().warning(
-                self, self.tr('Project open error'), sentence)
+            await refuse(sentence)
         except ValueError as error:
             # DP-6590. This read "cannot open case: directory is neither an
             # empty, OpenFOAM, nor FoamMesh case" -- a raw exception string
             # that did not name the folder -- with OK as the only way on.
             sentence = MainWindow.caseNotOpenedSentence(self, path, error)
             MainWindow._sayCaseNotOpened(self, sentence)
+            if not ask:
+                raise ValueError(sentence) from error
             MainWindow.offerAnotherCase(self, sentence)
         finally:
             if self.__dict__.get('_startupCasePath') == str(path):
@@ -9551,13 +9763,20 @@ class MainWindow(QMainWindow):
                     await asyncio.to_thread(session.close, save=False,
                                             remove=False)
 
+    @_brings_a_case
     async def _openChosen(self, file):
         """Open, Recent cases and ``--open``: a ``.foammesh`` version file,
         or an untitled case. A case folder saved by an earlier build is
-        refused in one line (Plan 54 A5)."""
+        refused in one line (Plan 54 A5). A mesh-only ``.foammesh`` becomes a
+        new untitled case with its mesh (DP-7036)."""
         from foammesh.core.case import project_files
+        MainWindow._closeGetStarted(self)
         target = project_files.classify_open_target(file)
-        if target.kind in ('folder_case', 'handoff', 'other'):
+        if target.kind == 'handoff':
+            if self.__dict__.get('_startupCasePath') == str(file):
+                self._startupCasePath = None
+            return await MainWindow._openMeshOnlyFile(self, target.path)
+        if target.kind in ('folder_case', 'other'):
             if self.__dict__.get('_startupCasePath') == str(file):
                 self._startupCasePath = None
             if target.kind == 'folder_case':
@@ -9568,6 +9787,47 @@ class MainWindow(QMainWindow):
                 self, self.tr('Project open error'), target.refusal)
             return
         await self._openProject(str(file))
+
+    async def _openMeshOnlyFile(self, path, *, ask=True) -> bool:
+        """DP-7036. A ``.foammesh`` that holds one mesh and no project
+        (Export → FoamMesh file, up to 1.1.13): a new untitled case with that
+        mesh in it. The case is made first, so a mesh that cannot be read
+        leaves the open case open. The file itself is left as it is. Whether
+        the new case is open; with ``ask`` False a reason is raised, not
+        shown."""
+        from foammesh.core.case import discard_scratch_case
+        from foammesh.core.import_export import foammesh_import
+        path = Path(path)
+        self.statusBar().showMessage(
+            self.tr('Reading the mesh of {0}…').format(path.name))
+        try:
+            folder = await asyncio.to_thread(
+                foammesh_import.case_from_handoff, path)
+        except (FacadeError, foammesh_import.FoamMeshExportError, OSError,
+                ValueError) as error:
+            text, details = messages.reasonOf(
+                error, self.tr('The mesh could not be read.'))
+            MainWindow._sayCaseNotOpened(self, text)
+            if not ask:
+                raise ValueError(text) from error
+            await AsyncMessageBox().warning(
+                self, self.tr('Project open error'), text,
+                detailedText=details)
+            return False
+        opened = False
+        try:
+            await self._openCaseFile(folder, ask=ask)
+            opened = (app.project is not None and
+                      Path(app.project.path).resolve() == folder.resolve())
+        finally:
+            if not opened:
+                await asyncio.to_thread(discard_scratch_case, folder)
+        if opened:
+            self.statusBar().showMessage(self.tr(
+                '{0} holds a mesh and no project, so its mesh is in a new '
+                'untitled case. Save the case to keep it.').format(path.name),
+                12000)
+        return opened
 
     @qasync.asyncSlot()
     async def _openChosenSlot(self, file):
@@ -9598,8 +9858,8 @@ class MainWindow(QMainWindow):
             which, path, reason).strip()
 
     def offerAnotherCase(self, sentence: str):
-        """DP-6590. The open error, with the ways on: Open another…, Start
-        window, OK. Not awaited: the box waits for the person, the window
+        """DP-6590. The open error, with the ways on: Open another…, Get
+        started…, OK. Not awaited: the box waits for the person, the window
         does not."""
         tr = getattr(self, 'tr', None) or (lambda text: text)
         if QApplication.instance() is None:
@@ -9613,7 +9873,7 @@ class MainWindow(QMainWindow):
         another = mbox.addButton(tr('Open another…'),
                                  QMessageBox.ButtonRole.ActionRole)
         another.setObjectName('openAnotherCase')
-        start = mbox.addButton(tr('Start window'), QMessageBox.ButtonRole.ActionRole)
+        start = mbox.addButton(tr('Get started…'), QMessageBox.ButtonRole.ActionRole)
         start.setObjectName('openStartWindow')
         ok = mbox.addButton(QMessageBox.StandardButton.Ok)
         mbox.setDefaultButton(ok)
@@ -9634,6 +9894,11 @@ class MainWindow(QMainWindow):
         logger.warning('Case not opened: %s', sentence)
         self.statusBar().showMessage(sentence)
         MainWindow._appendConsole(self, sentence)
+        # With no case open the console is off the screen; the reason is in it.
+        self._caseNotOpened = True
+        arrange = getattr(self, '_arrangeForCase', None)
+        if callable(arrange):
+            arrange()
 
     @qasync.asyncSlot()
     async def _saveAs(self, path):
@@ -9961,6 +10226,7 @@ class MainWindow(QMainWindow):
             MainWindow._appendConsole(self, str(note))
 
     def _projectOpened(self):
+        MainWindow._closeGetStarted(self)
         from foammesh.view.gmsh_tools import mount
         mount.project_opened(self)
         from foammesh.view.main_window import window_api

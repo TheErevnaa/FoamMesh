@@ -69,6 +69,11 @@ class CadFace:
     #: shape, which is how a FoamCAD model names a BREP face. 0 where OCCT
     #: was not asked.
     map_index: int = 0
+    #: DP-6994. Where Gmsh counts the face when that is not ``face_order``
+    #: (``cad_importer.gmsh_numbers``), or -1.
+    gmsh_index: int = -1
+    #: DP-6994. False for a face beside the solids, which Gmsh leaves out.
+    gmsh_reads: bool = True
 
     def __post_init__(self):
         if not self.patch:
@@ -140,6 +145,9 @@ class CadModel:
                        if face.centroid is not None else {}),
                     **({'map_index': face.map_index}
                        if face.map_index else {}),
+                    **({'gmsh_index': face.gmsh_index}
+                       if face.gmsh_index >= 0 else {}),
+                    **({} if face.gmsh_reads else {'gmsh_reads': False}),
                 } for face in body.faces],
             } for body in self.bodies],
         }
@@ -170,6 +178,8 @@ class CadModel:
                 centroid=(tuple(float(value) for value in face['centroid'])
                           if face.get('centroid') else None),
                 map_index=int(face.get('map_index') or 0),
+                gmsh_index=int(face.get('gmsh_index', -1)),
+                gmsh_reads=bool(face.get('gmsh_reads', True)),
             ) for face in body.get('faces') or ()]
             bodies.append(CadBody(
                 id=str(body['id']), name=str(body.get('name') or ''),

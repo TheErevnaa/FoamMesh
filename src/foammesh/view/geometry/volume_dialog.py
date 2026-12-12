@@ -23,6 +23,7 @@ from foammesh.rendering.vtk_loader import (hexPolyData, cylinderPolyData, sphere
 from foammesh.view.theming.metrics import size_stack_to_current_page, unit_cell
 from foammesh.view.theming.vtk_theme import rgb
 from .geometry import RESERVED_NAMES
+from .move_rows import move_rows
 from .open_surface_page import LENGTH_DECIMALS, LengthMemory, OpenSurfacePage
 from foammesh.view.widgets.limited_inputs import LimitedNumber, VectorRow
 from .transform_widget import TransformWidget
@@ -86,6 +87,8 @@ class VolumeDialog(QDialog):
 
         self._editable = True
         self._transformed = False
+        #: OK moved the body: every row and drawn surface is read again.
+        self.geometryMoved = False
 
         self._ui.dialogContent.layout().addWidget(self._transformWidget)
 
@@ -492,51 +495,30 @@ class VolumeDialog(QDialog):
             return self._updateCylinderData()
         elif self._shape in OPEN_SURFACE_SHAPES:
             return self._updateOpenSurfaceData()
-        elif self._transformed:     # triSurfaceMesh transformed
-            for gId, polyData in self._sources.items():
-                surface = app.facadeClient.checkout().getElement('geometry', gId)
-                self._dbElement.updateGeometryPolyData(surface.value('path'), polyData)
 
         return True
 
-    def _artifactIds(self):
-        """The artifact-store ids of this body and its surfaces.
+    async def _moveGeometry(self):
+        """Move the body everywhere it is stored (DP-6097, DP-6998).
 
-        By the ``geometryId`` each row carries, not by the name prefix the
-        surface dialog falls back on: a renamed body still finds its file.
-        """
-        db = app.facadeClient.checkout()
-        ids = []
-        for gId, element in db.getElements('geometry').items():
-            if str(gId) != str(self._gId) and (
-                    str(element.value('volume') or '') != str(self._gId)):
-                continue
-            geometryId = str(element.value('geometryId') or '')
-            if geometryId and geometryId not in ids:
-                ids.append(geometryId)
-        return ids
-
-    async def _transformArtifacts(self):
-        """DP-6097. Move the mesher's copy of the body too.
-
-        OK rewrote the polydata the window draws and nothing else: the
-        artifact store, which both meshers read, kept the body where it was,
-        so the mesh came out in the old place. ``geometry.transform`` moves
-        the artifact, as Edit surface does.
+        ``geometry.transform`` moves the body's surfaces, and no other body of
+        the same file, in what is drawn, in the triangles snappyHexMesh reads
+        and in the CAD solid Gmsh reads, with the points kept inside the body.
+        A body that is joined to one that would stay moves with the whole
+        model or not at all: ``False`` when the user wants neither.
         """
         operations = self._transformWidget.operations()
-        if not operations:
-            return
-        for geometryId in self._artifactIds():
-            try:
-                await app.facadeClient.run('geometry.transform', {
-                    'geometry_id': geometryId, 'operations': operations})
-            except FacadeError as error:
-                await AsyncMessageBox().warning(
-                    self, self.tr('Transform'),
-                    self.tr("The mesher's copy of {0} was not transformed: "
-                            '{1}').format(self._ui.name.text(), error))
-                return
+        if not self._transformed or not operations:
+            return True
+        if not await move_rows(self, [str(self._gId)], operations):
+            return False
+        self.geometryMoved = True
+        self._transformed = False
+        # A second OK, after a refused commit, must not move it again.
+        self._transformWidget.setMeshes(self._sources)
+        self._dbElement = app.facadeClient.checkout(f'geometry/{self._gId}')
+        await self._updateElement()
+        return True
 
     def _refuse(self):
         """``False`` with the rule said under the field, when one is broken."""
@@ -714,9 +696,9 @@ class VolumeDialog(QDialog):
                     # has to follow, or it names a different volume.
                     self._gId = db.remappedKey('geometry', self._gId)
                 else:
+                    if not await self._moveGeometry():
+                        return
                     await app.facadeClient.commit_working_copy(self._dbElement, action='edit volume')
-                    if self._transformed:
-                        await self._transformArtifacts()
 
                 super().accept()
             except CONFLICT_ERRORS as error:

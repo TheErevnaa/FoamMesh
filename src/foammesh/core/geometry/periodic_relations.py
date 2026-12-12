@@ -24,6 +24,7 @@ from typing import Mapping
 
 from foammesh.db import surface_intent as model
 
+from .interface_contact import prepared_in_full
 from .periodic_match import periodic_match
 
 __all__ = ('PeriodicSideConflict', 'relate_periodic_edit',
@@ -39,6 +40,7 @@ class PeriodicSideConflict(ValueError):
 
 
 def _measure(prepared, relation) -> tuple[str, str, dict]:
+    prepared = prepared_in_full(prepared)
     if not prepared:
         return ('unverified', 'the geometry is not prepared, so the pair '
                               'could not be measured', {})

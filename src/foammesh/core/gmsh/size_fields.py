@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from .expressions import ExpressionError, cost, validate_syntax
+from .size_patterns import PATTERN_KINDS, SizePatternError, compile_pattern
 
 CALCULATION_VERSION = 'gmsh.size_fields.v1'
 
@@ -37,7 +38,8 @@ FIELD_KINDS = {
 }
 
 #: Types positioned by their own coordinates rather than by a geometry scope.
-ANALYTIC_KINDS = frozenset({'box', 'ball', 'cylinder', 'frustum', 'math_eval'})
+ANALYTIC_KINDS = frozenset({'box', 'ball', 'cylinder', 'frustum',
+                            'math_eval'}) | PATTERN_KINDS
 
 #: Types whose size comes from an expression rather than from size numbers.
 EXPRESSION_KINDS = frozenset({'math_eval'})
@@ -223,10 +225,23 @@ def derive_size_fields(rows, bbox=None) -> SizeFieldPlan:
         control_id = str(row.get('control_id') or row.get('controlId') or index)
         name = str(row.get('name') or f'field-{control_id}')
         kind = _enum(row.get('fieldType'), 'distance_threshold')
-        if kind not in FIELD_KINDS:
+        if kind not in FIELD_KINDS and kind not in PATTERN_KINDS:
             raise SizeFieldError(
                 f'size field {name!r} has unknown type {kind!r}; expected one '
-                f'of {", ".join(sorted(FIELD_KINDS))}')
+                f'of {", ".join(sorted((*FIELD_KINDS, *PATTERN_KINDS)))}')
+
+        if kind in PATTERN_KINDS:
+            # Plan 58. A pattern is a formula written for the user, so it is
+            # checked, costed and run as the formula it stands for.
+            try:
+                pattern = compile_pattern(kind, row)
+            except SizePatternError as error:
+                raise SizeFieldError(
+                    f'size field {name!r}: {error}') from error
+            derived.append(_expression_field(
+                {**row, 'expression': pattern.expression}, name, control_id,
+                bbox, warnings, zone=pattern.zone))
+            continue
 
         if kind in EXPRESSION_KINDS:
             derived.append(_expression_field(row, name, control_id, bbox,
@@ -555,7 +570,8 @@ def unresolved_scopes(native, prepared_geometry) -> tuple[str, ...]:
     return tuple(complaints)
 
 
-def _expression_field(row, name, control_id, bbox, warnings) -> SizeField:
+def _expression_field(row, name, control_id, bbox, warnings,
+                      zone=None) -> SizeField:
     """Validate and cost one math_eval row.
 
     The expression is checked for names Gmsh knows, then sampled across the
@@ -565,7 +581,7 @@ def _expression_field(row, name, control_id, bbox, warnings) -> SizeField:
     raw = str(row.get('expression') or '').strip()
     try:
         expression = validate_syntax(raw)
-        estimate = cost(expression, bbox)
+        estimate = cost(expression, bbox, zone)
     except ExpressionError as error:
         raise SizeFieldError(f'size field {name!r}: {error}') from error
     # a warning, not a refusal: said when the mesh would take more than

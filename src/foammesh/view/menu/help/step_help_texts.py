@@ -79,8 +79,8 @@ SETUP_STEP_HELP = {
          'sheet; a change applies to the next run.',
          'Mesh size and physics preset are on the sizing step too (Base '
          'grid on snappyHexMesh, Sizing on Gmsh).',
-         'Help → Diagnostics re-probes the runtimes and shows the runtime '
-         'diagnostics and the effective mesher plan.'),
+         'Diagnostics in the Help menu re-probes the runtimes and shows the '
+         'runtime diagnostics and the effective mesher plan.'),
         ''),
 }
 
@@ -125,11 +125,15 @@ TASK_HELP = {
         'curvature, and the meshing algorithms. Size fields, surface sizing '
         'and edge controls make the mesh finer in chosen places; where two '
         'cover the same place, the finest size wins.',
-        ('Distance field: choose the surfaces it measures from.',
+        ('Size patterns (Around a body, Body and wake, Band along an axis, '
+         'Near a plane, Around a point, Around a line, Steady change along an '
+         'axis): set the sizes, press Fit or pull the handles in the '
+         'viewport, and choose the growth from element to element.',
+         'Distance field: choose the surfaces it measures from.',
          'Box, ball, cylinder and frustum fields use their own coordinates: '
          'a box is two opposite corners, a frustum a start point, an axis '
          'and a radius at each end.',
-         'Math expression: write the size in x, y and z; the size numbers '
+         'Own formula: write the size in x, y and z; the size numbers '
          'are not used. The expression is checked against the geometry '
          'before a run is accepted.',
          'Restrict holds one size inside the chosen entities and nowhere '

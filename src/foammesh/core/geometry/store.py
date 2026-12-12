@@ -19,7 +19,9 @@ from .diagnostics import assess
 from .diagnostics import is_watertight
 from .diagnostics.readiness import RULES_VERSION, explain_conjugate
 from .diagnostics.report import score_for
+from . import moves
 from .importers import SUPPORTED_SUFFIXES, import_surface
+from .patches import cad_faces
 from .transform import TransformOp, TransformStack
 
 #: What a solid may be called inside a snappy `regions` dictionary or a
@@ -84,6 +86,10 @@ def is_cad_entry(entry) -> bool:
 #: The operation (and the ``cad_superseded_by`` mark) of the explicit
 #: 'Convert CAD to surface' button on the Geometry step (Plan 42 SG22 Q1).
 CONVERT_OPERATION = 'geometry.cad.convert_to_surface'
+
+#: DP-7010. The mark of a repair of a solid's triangles. The solid does not
+#: have the repair, so the repaired surface is what both meshers read.
+REPAIR_OPERATION = 'geometry.repair.apply'
 
 
 def gmsh_mixed_sources_refusal(entries=(), new_sources=()) -> str | None:
@@ -213,6 +219,88 @@ def facet_error_record(model, deviations_m, polydata=None, *,
             'source': 'occt_measured' if deviations else 'unmeasured'}
 
 
+def _mapped_faces(patch_map: dict):
+    """``(patch uuid, healed face, counted)`` for every pair of a patch map.
+
+    Patches merged onto one healed face all lie on it; *counted* is true only
+    for the one that was kept, so a face's triangles are summed once.
+    """
+    for key in ('preserved', 'split'):
+        for item in patch_map.get(key) or ():
+            for face in item.get('new_face_ids') or ():
+                yield str(item['patch_uuid']), int(face), True
+    for item in patch_map.get('merged') or ():
+        for uuid in item.get('patch_uuids') or ():
+            yield (str(uuid), int(item['new_face_id']),
+                   uuid == item.get('kept'))
+
+
+def repaired_facet_error(report: dict, revision: int) -> dict:
+    """DP-6854. :func:`facet_error_record` for a healed, re-faceted solid.
+
+    The per-face numbers are in the healed solid's face order and the patch
+    map names each patch's faces in that same order. A patch on several faces
+    has the largest of their errors and the sum of their triangles; a patch
+    the repair lost has no row, and reads the whole solid's error.
+    """
+    facets = report.get('retessellation') or {}
+    errors = facets.get('per_face_error_m') or []
+    triangles = facets.get('per_face_triangles') or {}
+    by_patch, triangles_by_patch = {}, {}
+    for uuid, face, counted in _mapped_faces(report.get('patch_map') or {}):
+        if face < len(errors):
+            by_patch[uuid] = max(by_patch.get(uuid, 0.0), float(errors[face]))
+        if counted and str(face) in triangles:
+            triangles_by_patch[uuid] = (triangles_by_patch.get(uuid, 0)
+                                        + int(triangles[str(face)]))
+    largest = facets.get('max_facet_error_m')
+    return {'revision': int(revision), 'max_m': largest,
+            'by_patch': by_patch, 'triangles_by_patch': triangles_by_patch,
+            'source': 'unmeasured' if largest is None else 'occt_measured'}
+
+
+def patches_by_face(entry: dict) -> list[dict]:
+    """The patch on each face of the entry's stored solid, by face number.
+
+    The patch records stand in body order, which is not the face order when a
+    file holds loose faces beside its solids. Patches merged by hand answer
+    with their members.
+    """
+    table = cad_faces.patch_faces(entry)
+    if table is None:
+        return [member for patch in entry.get('patches') or ()
+                for member in patch.get('members') or [patch]]
+    owner = {face: uuid for uuid, faces in table.items() for face in faces}
+    return [{'patch_uuid': owner.get(face)}
+            for face in range(max(owner, default=-1) + 1)]
+
+
+def bound_to_repair(entry: dict, patch_map: dict) -> dict:
+    """DP-6993. The entry's patches and regions once a CAD repair renumbered
+    its faces.
+
+    Each patch names the healed face the patch map gives it. One the repair
+    took away names none, and a face the repair added gets a patch of its
+    own, so every face of the healed solid belongs to a patch.
+    """
+    table: dict[str, list] = {}
+    for uuid, face, counted in _mapped_faces(patch_map):
+        faces = table.setdefault(uuid, [])
+        if counted and face not in faces:
+            faces.append(face)
+    for item in patch_map.get('lost') or ():
+        table.setdefault(str(item['patch_uuid']), [])
+    numbers = patch_map.get('gmsh_faces') or {}
+    patches = cad_faces.bind(entry.get('patches'), table, numbers)
+    added = cad_faces.created(patch_map.get('created'), patches, uuid4, numbers)
+    regions = [dict(item) for item in entry.get('regions') or ()]
+    if added and len(regions) == 1:
+        regions[0]['boundary_patch_uuids'] = [
+            *(regions[0].get('boundary_patch_uuids') or ()),
+            *(record['patch_uuid'] for record in added)]
+    return {'patches': [*patches, *added], 'regions': regions}
+
+
 def stored_tessellation(entry) -> dict:
     """The deflection *entry* was faceted at, with the linear one in metres.
 
@@ -259,6 +347,19 @@ def tessellation_override(entry) -> dict | None:
     except (TypeError, ValueError):
         angular = None
     return {'linear_deflection_m': linear, 'angular_deflection_deg': angular}
+
+
+#: DP-6930. What a CAD entry says about the solid and the facets it holds now.
+#: Every revision records its own, and :meth:`GeometryArtifactStore.rollback`
+#: puts them back beside the files they describe.
+CAD_REVISION_KEYS = (
+    'unit', 'reader_unit', 'cad_unit_factor', 'tessellation',
+    'tessellation_unit', 'tessellation_source', 'tessellation_override',
+    'facet_error',
+    # DP-6991. Whether the solid or the surface made from it is meshed.
+    'cad_superseded_by', 'converted_from_cad', 'cad_face_map',
+    # DP-6994. Where Gmsh counts the solid's faces, as `cad_faces` reads it.
+    'gmsh_faces')
 
 
 def _same_source(left, right) -> bool:
@@ -318,6 +419,10 @@ def _scaled_shape(shape, factor: float):
     return BRepBuilderAPI_Transform(shape, transform, True).Shape()
 
 
+
+
+NO_EFFECT = ('repair_no_effect: no selected repair changed the surface, '
+             'so no revision was written')
 
 
 def _surface_changed(before, after) -> bool:
@@ -1431,6 +1536,9 @@ class GeometryArtifactStore:
         index, entry = self._entry(entries, geometry_id)
         entry = {**entry, 'tessellation_override': dict(override),
                  'tessellation_source': DEFLECTION_OVERRIDE}
+        for record in entry.get('revisions') or ():
+            if record.get('revision') == entry.get('revision'):
+                self._snapshot_cad(record, entry)
         entries[index] = entry
         self._save(entries)
         return entry
@@ -1570,6 +1678,12 @@ class GeometryArtifactStore:
         fingerprint = self._combined_fingerprint((cad_artifact, artifact))
         health = assess(polydata, budget=budget)
         solid_names = self._cad_solid_names(polydata, model)
+        gmsh_faces = {
+            str(face.face_order): [
+                face.gmsh_index if face.gmsh_index >= 0 else face.face_order,
+                face.gmsh_reads]
+            for body in model.bodies for face in body.faces
+            if face.gmsh_index >= 0 or not face.gmsh_reads}
         patches = []
         regions = []
         solid_position = 0
@@ -1586,7 +1700,10 @@ class GeometryArtifactStore:
                     **face.source_ref, 'file': str(source),
                     'body_index': body_index, 'face_index': face_index}
                 if solid_names is not None:
-                    source_ref['original_name'] = solid_names[solid_position]
+                    number = (face.face_order if face.face_order >= 0
+                              else solid_position)
+                    source_ref = cad_faces.numbered(source_ref, number,
+                                                    gmsh_faces)
                 solid_position += 1
                 patches.append({
                     'patch_uuid': face.patch_uuid, 'name': face.patch,
@@ -1684,7 +1801,9 @@ class GeometryArtifactStore:
             'revision': 1, 'kind': 'imported', 'fingerprint': fingerprint,
             'revisions': [revision_record], 'patches': patches,
             'regions': regions,
+            **({'gmsh_faces': gmsh_faces} if gmsh_faces else {}),
         }
+        self._snapshot_cad(revision_record, entry)
         entries = self.entries()
         entries.append(entry)
         self._save(entries)
@@ -1692,7 +1811,7 @@ class GeometryArtifactStore:
 
     @staticmethod
     def _cad_solid_names(polydata, model) -> list[str] | None:
-        """The solid name each CAD face is written under, in face order.
+        """The solid names of a CAD artifact, in face order.
 
         The tessellation numbers faces by one walk over the whole shape, so
         the ``cadFaceId`` a face's triangles carry -- and the ``face<id>``
@@ -1700,7 +1819,10 @@ class GeometryArtifactStore:
         across all bodies, not its ``face_index`` within its body. Recording
         that name on the patch record is what lets the snappy ``regions``
         dictionary key the staged solid instead of the display name; for a
-        CAD import the key never matched before. ``None`` when the walk
+        CAD import the key never matched before. The faces stand in body
+        order in *model*, which is another order where loose faces lie
+        between its solids (DP-6994), so a face is looked up by its
+        ``face_order`` and not by its place there. ``None`` when the walk
         and the model disagree about how many faces there are (a face with
         no triangulation), so nothing is claimed that cannot be checked.
         """
@@ -2018,8 +2140,9 @@ class GeometryArtifactStore:
             })
         return classifications
 
-    def transform(self, geometry_id: str, operations: list[dict]) -> dict:
-        """Bake a validated transform into a recoverable artifact revision."""
+    @staticmethod
+    def transform_stack(operations) -> TransformStack:
+        """The validated steps of a transform; ``ValueError`` in words."""
         if not isinstance(operations, list) or not operations:
             raise ValueError('at least one geometry transform operation is required')
         stack = TransformStack()
@@ -2032,22 +2155,111 @@ class GeometryArtifactStore:
             if op.kind == 'scale' and any(value == 0 for value in op.values):
                 raise ValueError('geometry scale components must be non-zero')
             stack.push(op)
+        return stack
+
+    def transform(self, geometry_id: str, operations: list[dict]) -> dict:
+        """Bake a validated transform into a recoverable artifact revision."""
+        return self.move({geometry_id: None}, operations)[0]
+
+    def move(self, what: dict, operations: list[dict],
+             places: dict | None = None) -> list[dict]:
+        """Move files of the store, or single bodies of them, as one.
+
+        *what* is ``{geometry id: patch uuids, or None for the whole file}``.
+        The solid of a CAD file goes with its triangles (DP-7006), and only
+        the bodies whose patches are named go (DP-6998); a body joined to
+        surfaces that are not named raises :class:`moves.BodyNotApart`.
+        *places* is ``{geometry id: names}`` of what the case keeps in the
+        geometry and moves with it, recorded on the revision. All of *what*
+        moves, or nothing does.
+        """
+        stack = self.transform_stack(operations)
+        matrix = stack.matrix()
         entries = self.entries()
-        index, entry = self._entry(entries, geometry_id)
-        polydata = self._polydata(entry)
-        from vtkmodules.vtkCommonTransforms import vtkTransform
-        from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
-        transform = vtkTransform()
-        transform.SetMatrix(tuple(float(value) for value in stack.matrix().ravel()))
-        transform_filter = vtkTransformPolyDataFilter()
-        transform_filter.SetTransform(transform)
-        transform_filter.SetInputData(polydata)
-        transform_filter.Update()
-        output = transform_filter.GetOutput()
-        updated = self._replace_artifact_revision(
-            entries, index, entry, output,
-            {'last_transform': stack.to_list()})
-        return updated
+        before = list(entries)
+        read = []
+        for geometry_id, uuids in what.items():
+            index, entry = self._entry(entries, geometry_id)
+            polydata = moves.with_stored_points(
+                self._polydata(entry), entry['artifact'])
+            if uuids is not None and set(moves.patch_ids(entry)) <= set(uuids):
+                uuids = None
+            cells = None if uuids is None else moves.patch_cells(
+                entry, polydata, uuids)
+            if cells is not None and not cells.any():
+                raise ValueError('the file does not hold the surfaces to move')
+            read.append((index, entry, polydata, uuids, cells))
+        move = {'id': str(uuid4()), 'matrix': matrix.ravel().tolist()}
+        done = []
+        try:
+            for index, entry, polydata, uuids, cells in read:
+                done.append(self._replace_artifact_revision(
+                    entries, index, entry,
+                    moves.moved_triangles(polydata, matrix, cells),
+                    {'last_transform': stack.to_list()},
+                    solid=self._moving_solid(entry, polydata, matrix, uuids),
+                    move={**move,
+                          'patches': None if uuids is None else sorted(uuids),
+                          'places': list((places or {}).get(
+                              entry['geometry_id']) or ())}))
+        except BaseException:
+            if done:
+                self._save(before)
+            raise
+        return done
+
+    def write_back(self, entries: list[dict]) -> None:
+        """Make *entries*, as :meth:`entries` answered them, current again."""
+        self._save(list(entries))
+
+    @staticmethod
+    def _moving_solid(entry: dict, polydata, matrix, uuids):
+        """What writes the moved solid of *entry*, or ``None`` without one.
+
+        DP-7006. A surface made from a solid (``cad_superseded_by``) is what
+        is meshed, and the solid beside it is only where it came from.
+        """
+        if not is_cad_entry(entry):
+            return None
+        faces = None if uuids is None else moves.patch_numbers(
+            entry, polydata, uuids)
+
+        def write(revision: int, folder: Path) -> dict:
+            destination = folder / f'rev{revision}.brep'
+            factor = GeometryArtifactStore._unit_factor(read_back_unit(entry))
+            answer = moves.solid_moved(
+                entry['cad_artifact'], matrix, destination,
+                unit_factor=factor, faces=faces)
+            if answer.get('joined'):
+                table = cad_faces.patch_faces(entry) or {}
+                joined = set(answer['joined'])
+                raise moves.BodyNotApart(
+                    patch.get('name') for patch in entry.get('patches') or ()
+                    if joined & {face for member in patch.get('members') or [patch]
+                                 for face in table.get(
+                                     str(member.get('patch_uuid'))) or ()})
+            grown = moves.ratio(matrix)
+            facets = stored_tessellation(entry)
+            if not facets.get('relative') and facets.get('linear_deflection'):
+                facets['linear_deflection'] = \
+                    float(facets['linear_deflection']) * grown
+            own = tessellation_override(entry)
+            if own and own.get('linear_deflection_m'):
+                own = {**own, 'linear_deflection_m':
+                       float(own['linear_deflection_m']) * grown}
+            return {
+                # The moved solid is a BREP written in metres.
+                'cad_artifact': str(destination), 'unit': 'm',
+                'reader_unit': 'm',
+                'cad_unit_factor':
+                    float(entry.get('cad_unit_factor', 1.0)) * factor,
+                **({'tessellation': facets, 'tessellation_unit': 'm'}
+                   if facets else {}),
+                **({'tessellation_override': own} if own else {}),
+                **moves.moved_records(entry, answer['faces'], revision, matrix,
+                                      uuids),
+            }
+        return write
 
     def split(self, geometry_id: str, *, replace_source: bool = False) -> list[dict]:
         """Split an imported artifact into connected-component artifacts."""
@@ -2490,13 +2702,27 @@ class GeometryArtifactStore:
         names = {}
         for record in entry.get('patches') or ():
             ref = record.get('source_ref') or {}
-            face_index = ref.get('face_index')
-            if not isinstance(face_index, int) or 'feature_angle_deg' in ref:
+            if 'feature_angle_deg' in ref:
                 continue
+            face = GeometryArtifactStore._face_number(record)
             name = ref.get('original_name') or record.get('name')
-            if name:
-                names[int(face_index)] = str(name)
+            if face is not None and name:
+                names[face] = str(name)
         return names
+
+    @staticmethod
+    def _face_number(record: dict) -> int | None:
+        """The ``cadFaceId`` the triangles of *record* carry.
+
+        DP-6994. A CAD face says so itself (``face_order``): its
+        ``face_index`` counts within its body, so two bodies repeat it. A
+        solid of a tessellated file has only the ``face_index``.
+        """
+        for number in (record.get('face_order'),
+                       (record.get('source_ref') or {}).get('face_index')):
+            if isinstance(number, int) and not isinstance(number, bool):
+                return int(number)
+        return None
 
     @staticmethod
     def _face_id_array(polydata):
@@ -2673,11 +2899,11 @@ class GeometryArtifactStore:
         names: dict[int, str] = {}
         for record in entry.get('patches') or ():
             for member in (record.get('members') or [record]):
-                ref = member.get('source_ref') or {}
-                face_index = ref.get('face_index')
-                original = ref.get('original_name')
-                if isinstance(face_index, int) and original:
-                    names.setdefault(int(face_index), str(original))
+                original = (member.get('source_ref')
+                            or {}).get('original_name')
+                face = GeometryArtifactStore._face_number(member)
+                if face is not None and original:
+                    names.setdefault(face, str(original))
         return names
 
     def combine(self, geometry_ids: list[str], *, name: str | None = None,
@@ -2699,10 +2925,12 @@ class GeometryArtifactStore:
         clean = vtkCleanPolyData()
         clean.SetInputData(append.GetOutput())
         clean.Update()
+        from .facets import facets_only
         suffixes = {Path(item['artifact']).suffix.lower() for item in selected}
         suffix = suffixes.pop() if len(suffixes) == 1 else '.stl'
         combined = self._new_derived_entry(
-            clean.GetOutput(), name=name or 'combined_geometry', suffix=suffix,
+            facets_only(clean.GetOutput()),
+            name=name or 'combined_geometry', suffix=suffix,
             derived_from=ids, operation='combine')
         if replace_sources:
             entries = [item for item in entries if item['geometry_id'] not in set(ids)]
@@ -2729,6 +2957,18 @@ class GeometryArtifactStore:
         result = apply_action(
             imported.surfaces[0].polydata, operation,
             hole_size=hole_size, flip_normals=flip_normals)
+        if is_cad_entry(entry):
+            if not (_surface_changed(self._polydata(entry), result.polydata)
+                    or result.changes.get('cells_flipped')):
+                raise ValueError(NO_EFFECT)
+            report = result.to_dict()
+            return self._replace_artifact_revision(
+                entries, index, entry, result.polydata, {
+                    'kind': 'repaired', 'last_repair': report,
+                    'repair_report': report,
+                    'params': {'repair': operation, 'hole_size': hole_size,
+                               'flip_normals': flip_normals},
+                    'cad_superseded_by': REPAIR_OPERATION})
         artifact = Path(entry['artifact'])
         revision = self._allocate_revision(entry)
         destination = self.root / geometry_id / f'rev{revision}{artifact.suffix}'
@@ -2780,6 +3020,7 @@ class GeometryArtifactStore:
             updated.pop('patches', None)
             updated.pop('regions', None)
             revision_record['patches_dropped'] = True
+        self._snapshot_cad(revision_record, updated)
         self._snapshot_patches(revision_record, updated)
         entries[index] = updated
         self._save(entries)
@@ -2920,6 +3161,8 @@ class GeometryArtifactStore:
             '_polydata': polydata,
         }
         result['effect'] = self._repair_effect(entry, reports)
+        # DP-7010. Said before it happens: the part stops being a solid.
+        result['becomes_surface'] = is_cad_entry(entry)
         result['preview_digest'] = self._preview_digest(result, polydata)
         return result
 
@@ -2967,13 +3210,13 @@ class GeometryArtifactStore:
             raise ValueError('preview_stale')
         entries = self.entries()
         index, entry = self._entry(entries, preview['geometry_id'])
-        if (preview.get('effect') or {}).get('outcome') == 'none':
+        solid = is_cad_entry(entry)
+        if (preview.get('effect') or {}).get('outcome') in (
+                ('none', 'normalized') if solid else ('none',)):
             # DP-487. Every selected action left the surface as it was and
             # the file needs no re-write, so a new revision would be a copy
             # of its parent presented as a repair.
-            raise ValueError(
-                'repair_no_effect: no selected repair changed the surface, '
-                'so no revision was written')
+            raise ValueError(NO_EFFECT)
         public_report = {key: value for key, value in preview.items()
                          if key != '_polydata'}
         output = preview['_polydata']
@@ -3005,6 +3248,7 @@ class GeometryArtifactStore:
                 'kind': 'repaired', 'last_repair': public_report,
                 'repair_report': public_report,
                 'plan_digest': plan.get('digest'),
+                **({'cad_superseded_by': REPAIR_OPERATION} if solid else {}),
             })
 
     def _preview_cad_repair_plan(self, plan: dict, *, progress=None,
@@ -3176,6 +3420,7 @@ class GeometryArtifactStore:
                 'unit_factor': float(unit_factor),
                 'triangle_count': int(after_surface.GetNumberOfCells()),
                 'per_face_triangles': histogram,
+                'per_face_error_m': face_errors,
                 'max_facet_error_m': (max(face_errors)
                                       if face_errors else None)},
             '_base_shape': shape, '_shape': healed_metres,
@@ -3183,7 +3428,7 @@ class GeometryArtifactStore:
             '_unit_factor': float(unit_factor),
         }
         result['_patch_map'] = backend.patch_map(
-            shape, healed, list(entry.get('patches', ())),
+            shape, healed, patches_by_face(entry),
             result['tolerances']['working'])
         result['preview_digest'] = self._preview_digest(result, after_surface)
         return result
@@ -3251,18 +3496,10 @@ class GeometryArtifactStore:
                                     or stored_tessellation(entry))),
             'tessellation_unit': 'm',
             # Plan 54 T1/T2. A re-facet at a stated deflection is typed; the
-            # facet error is the healed solid's, whole (its faces are mapped
-            # to the patches by the patch map, not by face order). T4: a
-            # body with its own deflection says so (`override_after_repair`).
+            # facet error is the healed solid's. T4: a body with its own
+            # deflection says so (`override_after_repair`).
             'tessellation_source': source_after,
-            'facet_error': {
-                'revision': int(revision),
-                'max_m': (report.get('retessellation') or {}).get(
-                    'max_facet_error_m'),
-                'by_patch': {}, 'triangles_by_patch': {},
-                'source': ('occt_measured' if (report.get('retessellation')
-                                               or {}).get('max_facet_error_m')
-                           is not None else 'unmeasured')},
+            'facet_error': repaired_facet_error(report, revision),
             'artifact': str(surface_artifact), 'cad_artifact': str(cad_artifact),
             'fingerprint': fingerprint, 'cells': int(polydata.GetNumberOfCells()),
             'points': int(polydata.GetNumberOfPoints()),
@@ -3272,10 +3509,18 @@ class GeometryArtifactStore:
             'revisions': [*entry.get('revisions', self._legacy_revision(entry)),
                           revision_record],
         }
+        patch_map = report['patch_map']
+        if entry.get('patches'):
+            updated.update(bound_to_repair(entry, patch_map))
+        if patch_map.get('gmsh_faces'):
+            updated['gmsh_faces'] = patch_map['gmsh_faces']
+        else:
+            updated.pop('gmsh_faces', None)
         if override_after is not None:
             updated['tessellation_override'] = override_after
         else:
             updated.pop('tessellation_override', None)
+        self._snapshot_cad(revision_record, updated)
         entries[index] = updated
         self._save(entries)
         return updated
@@ -3338,17 +3583,39 @@ class GeometryArtifactStore:
             updated['cad_artifact'] = target['cad_artifact']
         else:
             updated.pop('cad_artifact', None)
-            # Plan 28 WP7. A tessellated entry's patches belong to a
-            # revision: a split made them and the revision before it had
-            # none (or a different set). Returning to that revision returns
-            # to its patches, or the records would name six solids in a
-            # file that holds one.
-            if target.get('patches'):
-                updated['patches'] = [dict(item) for item in target['patches']]
-                updated['regions'] = [dict(item) for item in target.get('regions') or ()]
-            else:
-                updated.pop('patches', None)
-                updated.pop('regions', None)
+        if target.get('cad_settings'):
+            # DP-6930. The unit, the deflection and the facet error describe
+            # the files of one revision, so they go back with them.
+            for key in CAD_REVISION_KEYS:
+                updated.pop(key, None)
+            updated.update(target['cad_settings'])
+        was_cad = is_cad_entry(entry)
+        if was_cad and not is_cad_entry(updated):
+            self._snapshot_solid_patches(revisions, entry)
+        # Plan 28 WP7. A tessellated entry's patches belong to a
+        # revision: a split made them and the revision before it had
+        # none (or a different set). Returning to that revision returns
+        # to its patches, or the records would name six solids in a
+        # file that holds one.
+        if target.get('patches') and not (was_cad and is_cad_entry(updated)):
+            updated['patches'] = [dict(item) for item in target['patches']]
+            updated['regions'] = [dict(item) for item in target.get('regions') or ()]
+        elif not target.get('cad_artifact'):
+            updated.pop('patches', None)
+            updated.pop('regions', None)
+        if is_cad_entry(updated) and target.get('patch_faces'):
+            # DP-6993. The patches are the solid's, whichever revision of it
+            # is shown; the numbers of their faces are the revision's. A
+            # patch that revision did not have covers none of its faces.
+            faces = {str(member.get('patch_uuid')): []
+                     for patch in updated.get('patches') or ()
+                     for member in patch.get('members') or [patch]}
+            updated['patches'] = cad_faces.bind(
+                updated.get('patches'), {**faces, **target['patch_faces']},
+                updated.get('gmsh_faces'))
+        if is_cad_entry(updated) and target.get('patch_places'):
+            updated['patches'] = moves.put_back(
+                updated.get('patches'), target['patch_places'])
         entries[index] = updated
         self._save(entries)
         return updated
@@ -3428,12 +3695,14 @@ class GeometryArtifactStore:
 
     @staticmethod
     def _legacy_revision(entry: dict) -> list[dict]:
-        return [{
+        record = {
             'revision': int(entry.get('revision', 1)),
             'kind': entry.get('kind', 'imported'), 'parent_revision': None,
             'artifact': entry['artifact'], 'fingerprint': entry.get('fingerprint'),
             'provenance': {'operation': 'legacy.import'},
-        }]
+        }
+        GeometryArtifactStore._snapshot_cad(record, entry)
+        return [record]
 
     @classmethod
     def _allocate_revision(cls, entry: dict) -> int:
@@ -3601,7 +3870,14 @@ class GeometryArtifactStore:
         os.replace(temporary, destination)
 
     def _replace_artifact_revision(self, entries: list[dict], index: int, entry: dict,
-                                   polydata, metadata: dict) -> dict:
+                                   polydata, metadata: dict, *, solid=None,
+                                   move: dict | None = None) -> dict:
+        """Write *polydata* as the next revision of *entry*.
+
+        *solid* writes the revision's own CAD solid and answers what the
+        entry then says about it; without it the entry keeps the solid it
+        has. *move* is recorded on the revision (``moves.chain``).
+        """
         artifact = Path(entry['artifact'])
         revision = self._allocate_revision(entry)
         destination = self.root / entry['geometry_id'] / f'rev{revision}{artifact.suffix}'
@@ -3637,6 +3913,7 @@ class GeometryArtifactStore:
             # solid they do not name -- a hole an earlier repair filled --
             # keeps the name the file gave it rather than becoming face<N>.
             names = {**self._artifact_solid_names(entry, polydata), **names}
+        about_solid = solid(revision, destination.parent) if solid else {}
         try:
             self._write_polydata(polydata, temporary, names=names)
             os.replace(temporary, destination)
@@ -3644,7 +3921,10 @@ class GeometryArtifactStore:
             if temporary.exists():
                 temporary.unlink()
         health = assess(polydata)
-        fingerprint = self.entry_fingerprint({'artifact': str(destination)})
+        fingerprint = self.entry_fingerprint({
+            'artifact': str(destination),
+            **({'cad_artifact': about_solid['cad_artifact']}
+               if about_solid else {})})
         revision_kind = metadata.get('kind', 'tessellated')
         revision_record = {
             'revision': revision, 'kind': revision_kind,
@@ -3664,6 +3944,7 @@ class GeometryArtifactStore:
                 **{key: value for key, value in metadata.items()
                    if key not in {'last_repair', 'repair_report', 'patches',
                                   'regions', 'split_report', 'solid_names'}},
+                **({'last_move': move} if move else {}),
             },
             **({'report': metadata['repair_report']}
                if 'repair_report' in metadata else {}),
@@ -3678,7 +3959,7 @@ class GeometryArtifactStore:
             'cells': int(polydata.GetNumberOfCells()),
             'points': int(polydata.GetNumberOfPoints()),
             'bbox': list(polydata.GetBounds()) if polydata.GetNumberOfPoints() else None,
-            'diagnostics': health.to_dict(), **metadata,
+            'diagnostics': health.to_dict(), **metadata, **about_solid,
             'revisions': [*entry.get('revisions', self._legacy_revision(entry)),
                           revision_record],
         }
@@ -3689,10 +3970,47 @@ class GeometryArtifactStore:
             # to be deleted from the record, so a wrapped CAD import could no
             # longer say what it had been.
             updated['cad_superseded_by'] = 'geometry.wrap.apply'
+        self._snapshot_cad(revision_record, updated)
         self._snapshot_patches(revision_record, updated)
+        if is_cad_entry(entry) and not is_cad_entry(updated):
+            self._snapshot_solid_patches(updated['revisions'], entry)
         entries[index] = updated
         self._save(entries)
         return updated
+
+    @staticmethod
+    def _snapshot_solid_patches(revisions: list[dict], entry: dict) -> None:
+        """Keep the solid's patches while a surface made from it is shown.
+
+        DP-6991. All the solid's revisions share one patch set, so each of
+        them gets the one the entry has as it stops being a solid.
+        """
+        for record in revisions:
+            if record.get('cad_artifact') and not (
+                    record.get('cad_settings') or {}).get('cad_superseded_by'):
+                record['patches'] = [dict(item) for item
+                                     in entry.get('patches') or ()]
+                record['regions'] = [dict(item) for item
+                                     in entry.get('regions') or ()]
+
+    @staticmethod
+    def _snapshot_cad(revision_record: dict, entry: dict) -> None:
+        """Record a CAD entry's solid, units and facet settings on its revision.
+
+        DP-6930. Rollback reads them back. DP-6993: the face each patch is on
+        goes with them, because a repair can number the faces anew.
+        """
+        if not entry.get('cad_artifact'):
+            return
+        revision_record['cad_artifact'] = entry['cad_artifact']
+        if is_cad_entry(entry) and entry.get('patches'):
+            faces = cad_faces.patch_faces(entry)
+            if faces is not None:
+                revision_record['patch_faces'] = faces
+            # DP-7006. Where each face is, which a move of the solid changes.
+            revision_record['patch_places'] = moves.placed(entry['patches'])
+        revision_record['cad_settings'] = {
+            key: entry[key] for key in CAD_REVISION_KEYS if key in entry}
 
     @staticmethod
     def _snapshot_patches(revision_record: dict, entry: dict) -> None:

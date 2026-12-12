@@ -732,13 +732,15 @@ def validate(document, route, target, *, stage: str = 'edit',
             kind='case')
         return issues
 
-    def judge(subject, label, kind):
+    def judge(subject, label, kind, *, fused=False):
         entry = capability(subject, route, target)
         if not entry.supported:
             add(label, entry.reason, entry.remedy, UNSUPPORTED, kind)
-        elif entry.condition and not _condition_met(
-                entry.condition, dimensionality=dimensionality,
-                geometry=geometry):
+        elif entry.condition and not (
+                fused and entry.condition == SOLID_IMPORT) \
+                and not _condition_met(
+                    entry.condition, dimensionality=dimensionality,
+                    geometry=geometry):
             add(label, entry.reason, entry.remedy, CONDITION, kind)
 
     relations = document.get('surfaceRelations') or {}
@@ -780,6 +782,34 @@ def validate(document, route, target, *, stage: str = 'edit',
         add(subject, reason, remedy, UNSUPPORTED)
         return True
 
+    def merged_zone_body(subject, mine) -> bool:
+        # DP-6738. Gmsh reads one surface-mesh file as one region, so a body
+        # that shares its file with another cannot be a cell zone there.
+        if route != ROUTE_GMSH or _condition_met(
+                SOLID_IMPORT, dimensionality=dimensionality,
+                geometry=geometry):
+            return False
+        files: dict[str, int] = {}
+        for item in geometry_rows.values():
+            if isinstance(item, dict) and model._text(
+                    item.get('gType')) == 'volume':
+                source = model._text(item.get('geometryId'))
+                files[source] = files.get(source, 0) + 1
+        for relation_key, _relation in mine:
+            if not of_a_cell_zone(relation_key):
+                continue
+            zone = zone_relations[0][str(relation_key)]
+            source = model._text((geometry_rows.get(zone.zone_volume) or {})
+                                 .get('geometryId'))
+            if source and files.get(source, 0) > 1:
+                add(subject, f'the body {zone.zone_name} is a cell zone and '
+                    'its surface-mesh file holds another body too, and the '
+                    'Gmsh route reads one such file as one region',
+                    f'Import {zone.zone_name} as a file of its own, or '
+                    'import the solid model.', UNSUPPORTED)
+                return True
+        return False
+
     for key, row in model._sorted_items(geometry_rows):
         key = str(key)
         if not model._is_surface(row) or not _in_scope(row, scope):
@@ -812,8 +842,16 @@ def validate(document, route, target, *, stage: str = 'edit',
                 judge(TYPE_PREFIX + patch_type, name, 'surface')
         elif role in model.INTERFACE_ROLES and su2_cell_zones(name, mine):
             pass
+        elif role in model.INTERFACE_ROLES and merged_zone_body(name, mine):
+            pass
         elif role in (model.INTERNAL, model.BAFFLE, model.NON_CONFORMAL):
-            judge(role, name, 'surface')
+            # DP-6738. A cell zone and the region around it are one mesh in
+            # both forms (the export splits the faces between them), so no
+            # solids have to be kept apart.
+            judge(role, name, 'surface', fused=(
+                role == model.NON_CONFORMAL and bool(mine)
+                and all(of_a_cell_zone(relation_key)
+                        for relation_key, _relation in mine)))
         elif role == model.JUMP:
             judge(role, name, 'surface')
             # DP-6678 (R19). The form its pair is exported in, on this

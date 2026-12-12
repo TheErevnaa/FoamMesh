@@ -15,6 +15,9 @@ answers what the widgets show afterwards.
 """
 from __future__ import annotations
 
+from foammesh.view.main_window.get_started_api import GetStartedMixin
+from foammesh.view.main_window.resource_meters import ResourceMetersMixin
+
 #: The attribute of the facade's application session the window sets.
 APPLICATION_ATTRIBUTE = 'desktop_window'
 
@@ -56,7 +59,7 @@ class WindowReviewMixin:
         return state
 
 
-class ApplicationWindowApi:
+class ApplicationWindowApi(GetStartedMixin, ResourceMetersMixin):
     """The window's controls that stand with no case open."""
 
     def __init__(self, window):
@@ -86,7 +89,7 @@ class ApplicationWindowApi:
 
     def _opened(self, answer):
         """What the answer opened that is still showing: the folder picker
-        (Open another...) or the start window (Start window)."""
+        (Open another...) or the Get started box."""
         name = {'another': '_dialog', 'start': '_startDialog'}.get(answer)
         widget = self.window.__dict__.get(name) if name else None
         try:

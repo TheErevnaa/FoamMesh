@@ -22,6 +22,11 @@ Command line::
 ``~/.FoamMesh/local-api.json``. A file left behind by a process that died
 names that process's pid and a token nobody serves any more, and the next
 start overwrites it.
+
+Plan 57. ``--project-folder DIR`` names the project folder of the program that
+starts FoamMesh: cases are proposed and saved there, in ``DIR/FoamMesh``. A
+program that starts FoamMesh with ``--api-attach`` inside its project folder
+(its current directory) and names no file gets the same.
 """
 from __future__ import annotations
 
@@ -35,6 +40,7 @@ logger = logging.getLogger(__name__)
 ATTACH_FLAG = '--api-attach'
 DISCOVERY_FLAG = '--api-discovery'
 ALLOW_ROOT_FLAG = '--api-allow-root'
+PROJECT_FLAG = '--project-folder'
 DISCOVERY_NAME = 'local-api.json'
 
 
@@ -45,6 +51,7 @@ class Request:
     attach: bool = False
     discovery_path: Path | None = None
     allowed_roots: tuple[Path, ...] = ()
+    project_folder: Path | None = None
 
 
 def parse_arguments(arguments: Sequence[str]) -> tuple[Request, list[str]]:
@@ -58,6 +65,7 @@ def parse_arguments(arguments: Sequence[str]) -> tuple[Request, list[str]]:
     attach = False
     discovery: Path | None = None
     roots: list[Path] = []
+    project: Path | None = None
     items = list(arguments)
     index = 0
     while index < len(items):
@@ -65,7 +73,7 @@ def parse_arguments(arguments: Sequence[str]) -> tuple[Request, list[str]]:
         name, equals, inline = item.partition('=')
         if item == ATTACH_FLAG:
             attach = True
-        elif name in (DISCOVERY_FLAG, ALLOW_ROOT_FLAG):
+        elif name in (DISCOVERY_FLAG, ALLOW_ROOT_FLAG, PROJECT_FLAG):
             if equals:
                 value = inline
             elif index + 1 < len(items):
@@ -78,12 +86,45 @@ def parse_arguments(arguments: Sequence[str]) -> tuple[Request, list[str]]:
             path = Path(value).expanduser()
             if name == DISCOVERY_FLAG:
                 discovery = path
+            elif name == PROJECT_FLAG:
+                project = path
             else:
                 roots.append(path)
         else:
             rest.append(item)
         index += 1
-    return Request(attach, discovery, tuple(roots)), rest
+    return Request(attach, discovery, tuple(roots), project), rest
+
+
+def project_folder_of_start(request: Request, named_a_file: bool,
+                            current: Path | None = None,
+                            program: Path | None = None) -> Path | None:
+    """Plan 57. The project folder this start works in, or None.
+
+    ``--project-folder``; else, for a program that attached and named no
+    file, the directory it started FoamMesh in -- unless that is where
+    FoamMesh itself or Windows lives, or the home folder, which say nothing.
+    A folder that is not there is no project folder.
+    """
+    import os
+    import sys
+    chosen = request.project_folder
+    if chosen is None:
+        if not request.attach or named_a_file:
+            return None
+        chosen = Path.cwd() if current is None else Path(current)
+        program = (Path(sys.executable).parent if program is None
+                   else Path(program))
+        apart = [program, Path(os.environ.get('SystemRoot') or program)]
+        here = chosen.resolve()
+        if here == Path.home().resolve() or here.parent == here or any(
+                here == place.resolve() or place.resolve() in here.parents
+                for place in apart):
+            return None
+    try:
+        return chosen.resolve() if chosen.is_dir() else None
+    except OSError:
+        return None
 
 
 def default_discovery_path(settings) -> Path:

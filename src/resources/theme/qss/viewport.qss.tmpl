@@ -93,18 +93,18 @@ QGroupBox#baseGridFacesBox {
 /* One place decides how a page heading is set, so that every heading
  * on every page is set the same way and no page has to pin a size of
  * its own.  A label named as a page heading belongs in this list. */
-QLabel#emptyCaseTitle,
 QLabel#engineBranchHeading,
 QLabel#engineTaskTitle,
 QLabel#externalMeshTitle,
 QLabel#fieldGroupHeading,
+QLabel#getStartedNewTitle,
+QLabel#getStartedOpenTitle,
 QLabel#gmshEntityControlsTitle,
 QLabel#gmshQualityLimitsTitle,
 QLabel#gmshScriptConsoleHeading,
 QLabel#gmshStructureGridTitle,
 QLabel#gmshUnitPinsTitle,
 QLabel#gmshWriterHeading,
-QLabel#meshSettingsResourcesTitle,
 QLabel#nativeFieldsTitle,
 QLabel#overlayGmshEntitiesHeading,
 QLabel#pointSizesTitle,
@@ -140,3 +140,11 @@ QLabel#captureStale { color: {{status.warning}}; }
 QLabel[foammeshColourHeading="true"] { font-weight: 600; padding: 6px 8px 2px 8px; }
 QLabel[foammeshColourNote="true"] { padding: 4px 8px; }
 QToolButton[foammeshColourRow="true"] { text-align: left; padding: 3px 8px; }
+
+/* The button in the empty viewport (Plan 57): its corners are cut and drawn
+ * by smooth_corners, so the sheet draws it square. */
+QPushButton#getStartedButton {
+    border: none;
+    border-radius: 0;
+    padding: 5px 14px;
+}

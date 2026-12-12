@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from foammesh.db import surface_intent as model
 
+from . import setup_data
 from .foamcad_file import FoamCadRefusal, open_foamcad
 
 logger = logging.getLogger(__name__)
@@ -929,6 +930,10 @@ class FoamCadApply:
         self._pieces: dict = {}
         self._unnamed: list = []
         self._previous: dict = {}
+        #: The set-up data the case held before this load, and the rows its
+        #: items name: what a person set or added there is kept (DP-6668).
+        self._held: dict = {}
+        self._held_rows: dict = {}
 
     # -- open ---------------------------------------------------------------- #
 
@@ -967,8 +972,13 @@ class FoamCadApply:
                 'another_model',
                 f'This case was made from the FoamCAD model {held}. Load '
                 f'{self.path.name} into a case of its own.')
+        self._held = stored_setup(document)
+        self._held_rows = {
+            key: {name: dict(row) for name, row in
+                  (document.get(key) or {}).items() if isinstance(row, dict)}
+            for key in ('geometry', 'surfaceRelations')}
         if self.reimport:
-            self._previous = stored_setup(document)
+            self._previous = self._held
             self.conflicts = self._find_conflicts(document)
             self.choices = self._read_choices()
             open_ids = [item['id'] for item in self.conflicts
@@ -1082,6 +1092,10 @@ class FoamCadApply:
                     'name': model._text(record.get('name')) or relation.name,
                     'field': 'pair', 'key': key, 'mine': mine,
                     'theirs': theirs})
+        # DP-6668 (R11). A value of the set-up data a person set, which the
+        # file now gives differently.
+        conflicts += setup_data.reimport_conflicts(
+            self._previous, document, self.plan.setup)
         return conflicts
 
     # -- stage: files and the store ------------------------------------------ #
@@ -1905,6 +1919,10 @@ class FoamCadApply:
 
         stored = self._setup_document(stored_surfaces, stored_bodies,
                                       stored_pairs, geometry_ids)
+        setup_data.carry_over(
+            self._held, self._held_rows, stored,
+            taken=[key for key, choice in self.choices.items()
+                   if choice == TAKE_THEIRS])
         version = plan.setup.get('version')
         data.setValue('setupData/version',
                       version if isinstance(version, int) else None)

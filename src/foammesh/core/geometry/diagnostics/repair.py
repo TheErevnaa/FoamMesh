@@ -12,6 +12,8 @@ from vtkmodules.vtkFiltersCore import (
     vtkCleanPolyData, vtkFeatureEdges, vtkPolyDataNormals, vtkStripper, vtkTriangleFilter)
 from vtkmodules.vtkFiltersModeling import vtkFillHolesFilter
 
+from foammesh.core.geometry.facets import facets_only
+
 
 @dataclass(frozen=True)
 class TessellatedAction:
@@ -138,7 +140,7 @@ def clean(polydata, tolerance: float | None = None):
     f.ToleranceIsAbsoluteOn()
     f.SetAbsoluteTolerance(tolerance)
     f.Update()
-    out = _copy(f.GetOutput())
+    out = _copy(facets_only(f.GetOutput()))
     merged = max(0, polydata.GetNumberOfPoints() - out.GetNumberOfPoints())
     collapsed = max(0, polydata.GetNumberOfCells() - out.GetNumberOfCells())
     return out, {'tolerance': tolerance, 'points_merged': merged,

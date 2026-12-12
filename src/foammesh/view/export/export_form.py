@@ -51,18 +51,19 @@ from .export_2D_region_widgets import (
 MESH_FORMATS = ('foammesh', 'openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
                 'unv', 'fluent', 'openfoam_format')
 
-#: Plan 43 LY13 (D10). The two entries that rewrite the case where it is and
+#: Plan 43 LY13 (D10). The entries that rewrite the case where it is and
 #: so ask for no destination: ``fluent`` writes ``fluentInterface/`` inside
 #: the case, ``openfoam_format`` converts the case files between ASCII and
 #: binary in place. They sat on the menu route only; the Export page lists
 #: them with the other formats now.
-IN_CASE = ('fluent', 'openfoam_format')
+#: DP-7036: ``foammesh`` updates the case's own project file.
+IN_CASE = ('foammesh', 'fluent', 'openfoam_format')
 
 #: The values ``case.export.format_convert`` accepts for ``write_format``.
 WRITE_FORMATS = (('ascii', 'ASCII'), ('binary', 'Binary'))
 
 #: DP-680. The formats whose export can replace an existing destination.
-OVERWRITABLE = ('foammesh', 'openfoam', 'su2')
+OVERWRITABLE = ('openfoam', 'su2')
 
 EXPORT_OPERATIONS = {
     'foammesh': 'case.export.foammesh',
@@ -745,9 +746,9 @@ class ExportForm(QWidget):
     def _offerOverwrite(self, entry) -> None:
         """Offer overwriting where the export can replace what is there.
 
-        DP-680. A FoamMesh file, an OpenFOAM case folder and an SU2 file are
-        replaced; any other format is written under a free name only, so the
-        box is disabled there with the reason on it rather than taken away.
+        DP-680. An OpenFOAM case folder and an SU2 file are replaced; any
+        other format is written under a free name only, so the box is
+        disabled there with the reason on it rather than taken away.
         """
         offered = entry.get('entry_id') in OVERWRITABLE
         if not offered and self._overwrite.isChecked():
@@ -757,20 +758,17 @@ class ExportForm(QWidget):
             self.tr('Write into the named destination even if it exists. '
                     'You are asked first, and only that folder or file is '
                     'replaced.') if offered else
-            self.tr('Only a FoamMesh file, an OpenFOAM case folder or an '
-                    'SU2 file can be overwritten; this format is written '
-                    'under a new name.'))
+            self.tr('Only an OpenFOAM case folder or an SU2 file can be '
+                    'overwritten; this format is written under a new '
+                    'name.'))
 
     def overwrite(self) -> bool:
         """Whether the reader asked to replace an existing destination."""
         return self._overwrite.isEnabled() and self._overwrite.isChecked()
 
     def overwriteKind(self) -> str:
-        """``'foammesh'`` for a FoamMesh file, ``'su2'`` for any other file
-        destination, ``'folder'`` for a case."""
+        """``'su2'`` for a file destination, ``'folder'`` for a case."""
         entry = self.selectedEntry() or {}
-        if entry.get('entry_id') == 'foammesh':
-            return 'foammesh'
         return 'su2' if entry.get('destination') == 'file' else 'folder'
 
     def dimensionality(self) -> str:
@@ -956,9 +954,7 @@ class ExportForm(QWidget):
             return str(entry.get('reason')
                        or self.tr('This format cannot be written from this '
                                   'case.'))
-        if self.inCase(entry):
-            return ''
-        if self._pathWidget.projectPath() is None:
+        if not self.inCase(entry) and self._pathWidget.projectPath() is None:
             return (self.validationMessage()
                     or self.tr('Give the export a name and a folder that '
                                'exists.'))

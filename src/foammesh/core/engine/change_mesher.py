@@ -32,8 +32,10 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-#: The words the window uses for each mesher (Plan 54 Q11: "mesher").
-MESHER_NAMES = {'snappy': 'snappyHexMesh', 'gmsh': 'Gmsh'}
+from foammesh.core.naming import humanise_option
+
+#: The meshers a case can have. Their names are the one rule's (DP-226).
+MESHERS = ('snappy', 'gmsh')
 
 #: Refusal codes of ``mesh.engine.select`` that this module names.
 NO_VERSION = 'no_version'
@@ -45,7 +47,7 @@ _FOAMCAD_SUBFOLDER = 'FoamCAD'
 
 def mesher_name(engine_id) -> str:
     token = str(engine_id or '').strip().lower()
-    return MESHER_NAMES.get(token, token or 'no mesher')
+    return humanise_option(token) if token in MESHERS else token or 'no mesher'
 
 
 class ChangeRefused(ValueError):
@@ -133,7 +135,7 @@ def resolve(case_path, requested=None, *, changed: bool = True,
                   'mesher is changed here.')
     else:
         reason = ''
-    first_choice = str(current_engine or '') not in MESHER_NAMES
+    first_choice = str(current_engine or '') not in MESHERS
     if not changed or first_choice or requested is False:
         return Landing(False, project, current, None, reason)
     if project is None:

@@ -1638,6 +1638,8 @@ class GeometryRepairPage(StepPage):
                 geometry['geometry_id'])
             bodies = {}
             for patch in geometry.get('patches', ()):
+                if patch.get('no_faces'):
+                    continue
                 body_index = int(patch.get('source_ref', {}).get('body_index', 0))
                 body = bodies.get(body_index)
                 if body is None:

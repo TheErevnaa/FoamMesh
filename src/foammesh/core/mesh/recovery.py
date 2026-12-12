@@ -14,6 +14,7 @@ from foammesh.core.case import (
     CaseMetadataError, fingerprint_poly_mesh, load_case_metadata,
     record_artifact_event, save_case_metadata,
 )
+from foammesh.core.mesh.transform_record import RECORD_KEY as FRAME_KEY
 
 
 def _utc_now() -> str:
@@ -80,6 +81,14 @@ class MeshRestoreOutcome:
                 'after_fingerprint': self.after_fingerprint}
 
 
+def _frame_record(case: Path) -> str:
+    """The case's mesh-frame record as stored; '' when there is none."""
+    try:
+        return str(load_case_metadata(case).provenance.get(FRAME_KEY) or '')
+    except (CaseMetadataError, OSError, ValueError):
+        return ''
+
+
 class MeshRecoveryService:
     """Snapshot and restore only FoamMesh's explicitly selected mesh artifact."""
 
@@ -100,6 +109,8 @@ class MeshRecoveryService:
                 'created_at': _utc_now(),
                 'mesh_path': 'constant/polyMesh',
                 'backup_fingerprint': fingerprint_poly_mesh(backup).digest,
+                # DP-7024: the frame this mesh is in (scaled, moved, turned).
+                FRAME_KEY: _frame_record(case),
             }
             temporary = manifest.with_suffix('.json.tmp')
             with temporary.open('w', encoding='utf-8', newline='\n') as output:
@@ -137,6 +148,7 @@ class MeshRecoveryService:
             _write_json_durably(manifest, {
                 'schema_version': 1, 'operation': operation, 'state': 'prepared',
                 'created_at': _utc_now(), 'mesh_path': 'constant/polyMesh',
+                FRAME_KEY: '',          # a stage's mesh is where it was made
                 'source': {'kind': 'stage_snapshot', 'revision': str(revision),
                            'stage': str(stage), 'digest': kept['digest']}})
         except Exception:
@@ -427,6 +439,12 @@ class MeshRecoveryService:
         if metadata is not None:
             provenance = dict(metadata.provenance)
             provenance['last_mesh_mutation'] = f'restore:{payload.get("operation", "unknown")}'
+            # DP-7024. The record of Scale, Translate and Rotate goes back
+            # with the mesh: the export placed the axes and points by it.
+            if payload.get(FRAME_KEY):
+                provenance[FRAME_KEY] = payload[FRAME_KEY]
+            elif FRAME_KEY in payload:
+                provenance.pop(FRAME_KEY, None)
             save_case_metadata(case, metadata.evolve(
                 mesh_fingerprint=after, provenance=provenance))
         record_artifact_event(

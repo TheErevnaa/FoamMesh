@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QHBoxLayout, QPushButton, QSizePolicy,
-                               QWidget)
+                               QVBoxLayout, QWidget)
 
 from foammesh.view.theming.metrics import GAP_SECTION
 
@@ -53,7 +53,28 @@ def as_tool_action(button: QPushButton, icon_path: str) -> QPushButton:
     button.setFixedHeight(TOOL_ACTION_HEIGHT)
     button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
     apply_tinted_icon(button, icon_path, QSize(16, 16))
+    # DP-7025. A button the form made was already drawn as a plain one; its
+    # new role counts from now, not from the next time the page is resized.
+    button.style().unpolish(button)
+    button.style().polish(button)
     return button
+
+
+def tool_column(parent: QWidget, name: str) -> QWidget:
+    """DP-7025. An empty column for tool actions, one under another.
+
+    In one row they asked for more width than the step panel has, so the
+    last one was cut off at the edge and took the whole page with it. The
+    24 px rows touch, as a menu's do: the page has no height to spare.
+    """
+    column = QWidget(parent)
+    column.setObjectName(name)
+    column.setSizePolicy(QSizePolicy.Policy.Preferred,
+                         QSizePolicy.Policy.Fixed)
+    box = QVBoxLayout(column)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(0)
+    return column
 
 
 def link_row(parent: QWidget, name: str, *buttons: QPushButton) -> QWidget:

@@ -17,6 +17,8 @@ import shutil
 from typing import Mapping
 from uuid import uuid4
 
+from foammesh.core.solver_environment import MARKER_PATH
+
 
 class LaunchProfileError(ValueError):
     pass
@@ -55,6 +57,9 @@ class OpenFoamLaunchProfile:
     environment: Mapping[str, str] = field(default_factory=dict)
     expected_project: str = 'OpenFOAM'
     expected_version: str = '13'
+    #: Plan 56. Native only: source ``bashrc`` before every call, so OpenFOAM
+    #: need not be on ``PATH``. Off: the utility is taken from ``PATH``.
+    source_native: bool = False
 
     def __post_init__(self):
         if self.kind not in {'native', 'wsl'}:
@@ -140,6 +145,8 @@ class OpenFoamLaunchProfile:
             'environment': {name: str(value) for name, value in sorted(self.environment.items())},
             'source_settings': list(SOURCE_SETTINGS),
         }
+        if self.kind == 'native' and self.source_native:
+            document['source_native'] = True
         encoded = json.dumps(
             document, sort_keys=True, separators=(',', ':')).encode()
         return hashlib.sha256(encoded).hexdigest()
@@ -151,6 +158,8 @@ class OpenFoamLaunchProfile:
         suffix = tuple(str(item) for item in arguments)
         if any('\x00' in item for item in suffix):
             raise LaunchProfileError('OpenFOAM arguments cannot contain NUL')
+        if self.kind == 'native' and self.source_native:
+            return self._sourced_native(utility, suffix, cwd)
         if self.kind == 'native':
             executable = shutil.which(utility) or utility
             return LaunchCommand(
@@ -181,7 +190,29 @@ class OpenFoamLaunchProfile:
             runtime_cwd,
         )
 
+    def _sourced_native(self, utility, suffix, cwd) -> LaunchCommand:
+        """Plan 56. One native call with the bashrc sourced first.
+
+        ``exec`` leaves the utility as the process itself, so stopping the
+        job stops the utility, as a call without the shell does. The bashrc's
+        own output is dropped: it is not the utility's.
+        """
+        script = (f'{self.source_clause(quiet=True)} || '
+                  f'{{ echo {self._told("could not source")} >&2; exit 41; }}; '
+                  'exec "$@"')
+        return LaunchCommand(
+            ('bash', '-c', script, 'foammesh', utility, *suffix),
+            profile_id=self.profile_id, runtime_cwd=str(Path(cwd).resolve()))
+
+    def _told(self, words: str) -> str:
+        """*words* and the bashrc as one quoted word (DP-7005): between
+        double quotes the shell ran a ``$(...)`` in the path."""
+        return shlex.quote(f'{words} {self.bashrc}')
+
     def probe_argv(self, utility: str) -> tuple[str, ...]:
+        if self.kind == 'native' and self.source_native:
+            return ('bash', '-c', f'{self.source_clause(quiet=True)} && '
+                    f'command -v {shlex.quote(utility)}')
         if self.kind == 'native':
             executable = shutil.which(utility)
             return (executable or utility, '-help')
@@ -198,9 +229,9 @@ class OpenFoamLaunchProfile:
             raise LaunchProfileError('probe utilities must be plain names')
         lines = [
             f'test -r {shlex.quote(self.bashrc)} || '
-            f'{{ echo "__FOAMMESH_ERROR__=missing bashrc {self.bashrc}"; exit 40; }}',
+            f'{{ echo {self._told("__FOAMMESH_ERROR__=missing bashrc")}; exit 40; }}',
             f'{self.source_clause(quiet=True)} || '
-            f'{{ echo "__FOAMMESH_ERROR__=could not source {self.bashrc}"; exit 41; }}',
+            f'{{ echo {self._told("__FOAMMESH_ERROR__=could not source")}; exit 41; }}',
             'echo "__FOAMMESH_PROJECT__=$WM_PROJECT"',
             'echo "__FOAMMESH_VERSION__=$WM_PROJECT_VERSION"',
             'echo "__FOAMMESH_OPTIONS__=$WM_OPTIONS"',
@@ -217,6 +248,10 @@ class OpenFoamLaunchProfile:
         lines.append(
             'mpi=$(mpirun --version 2>&1 | head -n 1 || true); '
             'echo "__FOAMMESH_MPI__=$mpi"')
+        # Plan 56. Who looks after this machine, if anybody.
+        lines.append(
+            f'[ -r {MARKER_PATH} ] && echo "__FOAMMESH_MARKER__='
+            f'$(head -c 4096 {MARKER_PATH} | tr -d "\\r\\n")"; true')
         script = '; '.join(lines)
         if self.kind == 'wsl':
             return (*self._wsl_prefix(), 'bash', '-c', script)
@@ -267,9 +302,23 @@ class OpenFoamLaunchProfile:
         return tuple(result)
 
 
+_PROFILE_VARIABLES = ('FOAMMESH_OPENFOAM_KIND', 'FOAMMESH_OPENFOAM_PROFILE_ID',
+                      'FOAMMESH_OPENFOAM_WSL_DISTRO',
+                      'FOAMMESH_OPENFOAM_WSL_USER')
+
+
 def configured_profiles(environment: Mapping[str, str] | None = None
                         ) -> tuple[OpenFoamLaunchProfile, ...]:
     env = dict(os.environ if environment is None else environment)
+    if environment is None and not any(
+            env.get(name) for name in _PROFILE_VARIABLES):
+        # Plan 56. The command line and ``foammesh serve`` follow the solver
+        # environment once somebody has set it; the older variables, which
+        # name one profile exactly, still come first.
+        from foammesh.core import solver_environment
+        if solver_environment.explicit():
+            return (solver_environment.openfoam_profile(
+                solver_environment.resolve()),)
     profiles = []
     requested_kind = env.get('FOAMMESH_OPENFOAM_KIND', '').strip().lower()
     if not requested_kind:

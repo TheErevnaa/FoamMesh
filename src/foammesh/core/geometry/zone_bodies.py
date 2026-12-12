@@ -67,6 +67,12 @@ class ZoneInterface:
     def split(self) -> bool:
         return self.form == model.FORM_NON_CONFORMAL
 
+    @property
+    def shared(self) -> bool:
+        """One surface is both sides of the contact (DP-6738)."""
+        return bool(self.zone_surface
+                    and self.zone_surface == self.parent_surface)
+
 
 def _enum(value) -> str:
     return str(getattr(value, 'value', value) or '')
@@ -91,6 +97,31 @@ def _purposes(document) -> dict[str, str]:
         token = str(body.get('regionUuid') or '')
         if token and role in (ROTATING, POROUS):
             found[token] = role
+    return found
+
+
+def body_purposes(document) -> dict[str, str]:
+    """``{volume key: rotating | porous}`` of the bodies the case says are
+    one: by the role the model gave the body, or because a rotating part of
+    the set-up data (one added by hand too) names it."""
+    from foammesh.core.import_export import setup_data
+
+    document = document if isinstance(document, dict) else {}
+    roles = _purposes(document)
+    parts = [item for _key, section, item in setup_data.items(
+        setup_data.read(document)) if section == setup_data.PARTS]
+    turned = {str(part.get('regionUuid') or '') for part in parts} - {''}
+    drawn = {str(part.get('bodyRow') or '') for part in parts
+             if not part.get('regionUuid')} - {''}
+    found = {}
+    for key, row in (document.get('geometry') or {}).items():
+        if not isinstance(row, dict) or _enum(row.get('gType')) != 'volume':
+            continue
+        body = _enum(row.get('regionUuid'))
+        if body in turned or str(key) in drawn:
+            found[str(key)] = ROTATING
+        elif roles.get(body):
+            found[str(key)] = roles[body]
     return found
 
 
@@ -137,7 +168,7 @@ def zone_interfaces(document, case_path=None, *,
         return []
     from foammesh.core.geometry.body_regions import side_region
 
-    purposes = _purposes(document)
+    purposes = body_purposes(document)
     found = []
     for key, relation in sorted(relations.items(),
                                 key=lambda item: str(item[0])):
@@ -176,7 +207,7 @@ def zone_interfaces(document, case_path=None, *,
             zone_volume=volume, zone_name=model._text(row.get('name')),
             zone_side=zone_side, zone_surface=zone_surface,
             parent_surface=parent_surface, parent=parent,
-            purpose=purposes.get(model._text(row.get('regionUuid')), ''),
+            purpose=purposes.get(volume, ''),
             zone_uuid=model._text(row.get('regionUuid'))))
     return found
 
@@ -208,6 +239,7 @@ def warm() -> None:
         import foammesh.core.gmsh.manifest                 # noqa: F401
         import foammesh.core.import_export.export_regions  # noqa: F401
         import foammesh.core.import_export.handoff         # noqa: F401
+        import foammesh.core.import_export.jump_surfaces   # noqa: F401
         import foammesh.core.import_export.zone_split      # noqa: F401
         from vtkmodules.vtkCommonCore import vtkIdList     # noqa: F401
         from vtkmodules.vtkIOGeometry import vtkSTLReader  # noqa: F401

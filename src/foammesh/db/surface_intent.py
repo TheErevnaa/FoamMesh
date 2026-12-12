@@ -984,7 +984,7 @@ def refresh_surface_intent(document) -> bool:
         # for; once either side is another surface it is let go, so the
         # pair is not later read as coincident by chance.
         marker = _text(relation.get(COINCIDENT_SIDES))
-        if marker and marker != sides_token(relation):
+        if marker and marker.removesuffix(APART) != sides_token(relation):
             put(relation, COINCIDENT_SIDES, '')
         problems.extend(_relation_problems(
             geometry, surfaces, relation, owner, neighbour, count,
@@ -1319,6 +1319,9 @@ def coincident_sides(relation) -> bool:
 #: DP-6810. The relation field holding the sides a conformal pair is known
 #: to coincide on (see :func:`sides_token`).
 COINCIDENT_SIDES = 'coincidentSides'
+#: DP-6998. After the sides in that field: a move of one body took them
+#: apart, so the pair is not one surface until a move puts them back.
+APART = '|apart'
 
 
 def sides_token(relation) -> str:
@@ -1355,6 +1358,12 @@ def mark_coincident(relation) -> bool:
         return False
     relation[COINCIDENT_SIDES] = token
     return True
+
+
+def set_apart(relation, apart: bool) -> None:
+    """Say whether the two sides of a marked pair lie apart (DP-6998)."""
+    token = sides_token(relation)
+    relation[COINCIDENT_SIDES] = token + (APART if apart else '')
 
 
 def jump_form(row) -> str:

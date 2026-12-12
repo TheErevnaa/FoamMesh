@@ -371,6 +371,12 @@ def conflict_lines(conflicts) -> list[str]:
     lines = []
     for item in conflicts:
         mine, theirs = item.get('mine'), item.get('theirs')
+        if item.get('field') == 'setup':
+            # DP-6668. A value of Geometry > Set-up data.
+            lines.append(tr('{0} ({1}): mine {2}; FoamCAD {3}').format(
+                item.get('name'), tr(item.get('label') or ''),
+                _worded(mine), _worded(theirs)))
+            continue
         if item.get('field') == 'type':
             mine, theirs = _type_words(mine, theirs)
         else:
@@ -409,6 +415,8 @@ def _type_words(mine, theirs) -> tuple[str, str]:
 
 
 def _worded(value) -> str:
+    if value is None:
+        return tr('not set')
     if isinstance(value, dict):
         return ', '.join(f'{key} {_worded(item)}' for key, item
                          in value.items() if item not in (None, ''))

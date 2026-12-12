@@ -1171,11 +1171,12 @@ class ExecutionPreferencesPage(FieldGroupPage):
             return self.tr(
                 'Auto: {0} {1}, the count Castellation of this mesh ran on. '
                 'It stays fixed for Snap and Layers, so the mesh is not '
-                're-split midway.').format(count, unit)
+                're-split midway.').format(count, unit) + self._coreLimitText()
         if not measured:
             return self.tr(
                 'Auto: measuring the WSL host\u2026 Until it answers this is '
-                'this PC\'s count, {0} {1}.').format(count, unit)
+                'this PC\'s count, {0} {1}.').format(
+                    count, unit) + self._coreLimitText()
         where = (self.tr('the WSL host') if str(host.source).startswith('wsl')
                  else self.tr('this machine'))
         text = self.tr('Auto: {0} {1} cores on {2}, less {3}').format(
@@ -1186,7 +1187,14 @@ class ExecutionPreferencesPage(FieldGroupPage):
         if cpu.limited_by == 'memory':
             text += self.tr(', which holds {0} {1}').format(
                 cpu.memory_limit, unit)
-        return text + '.'
+        return text + '.' + self._coreLimitText()
+
+    @staticmethod
+    def _coreLimitText() -> str:
+        """Plan 56. ``Set by Erevnaa.AI: 8.`` when Auto has a limit."""
+        from foammesh.core import solver_environment
+        text = solver_environment.core_limit_text()
+        return f' {text}.' if text else ''
 
     def _mountAutoBasis(self) -> None:
         """A wrapped line under the group: how Auto reached its count."""

@@ -37,7 +37,8 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 from .interface_contact import (
-    _deflection, _distances, _groups, face_triangles, group_manifest_of)
+    _deflection, _distances, _groups, face_triangles, group_manifest_of,
+    prepared_in_full)
 
 __all__ = ('AREA_TOLERANCE', 'MAX_SAMPLES', 'PeriodicMatch',
            'RELATIVE_TOLERANCE', 'periodic_match', 'transform_points')
@@ -210,6 +211,7 @@ def periodic_match(prepared: Mapping, source: str, target: str,
     degenerate = _degenerate(values)
     if degenerate:
         return PeriodicMatch(False, degenerate)
+    prepared = prepared_in_full(prepared) or {}
     groups = _groups(group_manifest_of(prepared))
     if source not in groups or target not in groups:
         return PeriodicMatch(None, 'a face is not in the prepared geometry')

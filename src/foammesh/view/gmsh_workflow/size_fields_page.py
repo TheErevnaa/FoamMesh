@@ -7,6 +7,7 @@ from foammesh.view.facade_client import query
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 
 from .base import GmshTaskPage
+from .size_pattern_panel import SizeFieldPanel
 
 
 class GmshSizeFieldsPage(GmshTaskPage):
@@ -87,6 +88,14 @@ class GmshSizeFieldsPage(GmshTaskPage):
     #: is where section 4.5 puts longer reasoning, examples and native
     #: option names.
     HELP_DETAIL = (
+        'The first seven types are standard size patterns: fine in one '
+        'place, growing away from it by the growth you set, up to the size '
+        'outside. Around a body has a growth for each of its six sides; Body '
+        'and wake follows the flow; Band, Near a plane, Around a point and '
+        'Around a line are fine along an axis, a plane, a point or a line; '
+        'Steady change goes from one size to another along an axis. Fit '
+        'places the pattern on the geometry, a solid or a boundary, and '
+        'Formula shows what it writes. '
         'A distance field needs a surface scope; box, ball, '
         'cylinder and frustum use their own coordinates — a box is its '
         'two opposite corners, a frustum its start point, axis and a '
@@ -155,7 +164,7 @@ class GmshSizeFieldsPage(GmshTaskPage):
             headings=self.SURFACE_HEADINGS, inline=True)
         layout.addWidget(self.surface_panel)
 
-        self.panel = ChildControlPanel(
+        self.panel = SizeFieldPanel(
             self._client, 'gmsh.size_fields.controls',
             self.tr('Spatial size fields'), columns=self.COLUMNS,
             parent=self, stretch='name', inline=True)

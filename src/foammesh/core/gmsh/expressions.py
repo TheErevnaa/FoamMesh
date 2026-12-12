@@ -55,6 +55,9 @@ _ALLOWED_CHARACTERS = re.compile(r'^[A-Za-z_0-9 .,+\-*/^()%<>=!&|?:]*$')
 #: keystroke.
 SAMPLES = 9
 
+#: The longest formula taken.
+MAX_LENGTH = 512
+
 #: No fixed element cap (2026-10-01: a mesh may go beyond 150 M cells when
 #: the RAM holds it): an expression is refused only when the mesh it asks
 #: for needs more RAM than is free (``resource_budget.mesher_memory_refusal``,
@@ -92,9 +95,9 @@ def validate_syntax(expression: str) -> str:
     text = str(expression or '').strip()
     if not text:
         raise ExpressionError('a math_eval size field needs an expression')
-    if len(text) > 512:
+    if len(text) > MAX_LENGTH:
         raise ExpressionError(
-            f'the expression is {len(text)} characters; 512 is the limit')
+            f'the expression is {len(text)} characters; {MAX_LENGTH} is the limit')
     if not _ALLOWED_CHARACTERS.match(text):
         bad = sorted({item for item in text if not _ALLOWED_CHARACTERS.match(item)})
         raise ExpressionError(
@@ -136,10 +139,37 @@ def _to_python(expression: str) -> str:
     return expression.replace('^', '**')
 
 
-def cost(expression: str, bbox) -> ExpressionCost:
+def _stations(low: float, high: float, zone=None) -> list:
+    """``(coordinate, share of the span)`` samples along one axis.
+
+    Nine even samples, as always. Plan 58: a *zone* ``(from, to, reach)``,
+    where a size pattern is finest and the distance over which its size
+    doubles, adds samples across it and outward from it at twice the distance
+    each time; a sample then stands for the stretch half way to its
+    neighbours. A zone narrower than one even step is counted that way, and
+    the growth around it is not taken for a step.
+    """
+    points = [low + (high - low) * i / (SAMPLES - 1) for i in range(SAMPLES)]
+    if zone is not None and high > low:
+        start, end, reach = zone
+        points += [start + (end - start) * i / 4 for i in range(5)]
+        away = max(reach / 2, (high - low) * 1e-5)
+        while start - away > low or end + away < high:
+            points += [start - away, end + away]
+            away *= 2
+        points = sorted({p for p in points if low <= p <= high})
+        return [(p, ((points[i + 1] if i + 1 < len(points) else p)
+                     - (points[i - 1] if i else p)) / 2 / (high - low))
+                for i, p in enumerate(points)]
+    return [(p, 1 / SAMPLES) for p in points]
+
+
+def cost(expression: str, bbox, zone=None) -> ExpressionCost:
     """Sample the expression across the bounding box and size the result.
 
-    ``bbox`` is any object exposing ``xmin``/``xmax`` and so on.
+    ``bbox`` is any object exposing ``xmin``/``xmax`` and so on. *zone* is
+    where a size pattern is finest: ``(from, to, distance in which the size
+    doubles)`` or ``None`` for each axis.
     """
     text = validate_syntax(expression)
     if bbox is None:
@@ -160,7 +190,11 @@ def cost(expression: str, bbox) -> ExpressionCost:
         'max': max, 'min': min, 'abs': abs, 'pow': pow,
         'step': lambda value: 1.0 if value > 0 else 0.0,
     })
-    compiled = _to_python(text)
+    try:
+        compiled = compile(_to_python(text), '<size>', 'eval')
+    except (SyntaxError, ValueError) as error:
+        raise ExpressionError(
+            f'the expression could not be evaluated: {error}') from error
 
     smallest, largest, non_positive = math.inf, 0.0, 0
     # Element count is integrated over the domain rather than taken from the
@@ -170,14 +204,13 @@ def cost(expression: str, bbox) -> ExpressionCost:
     # that produces 302,379.
     density_sum = 0.0
     xmin, xmax, ymin, ymax, zmin, zmax = bounds
-    for i in range(SAMPLES):
-        for j in range(SAMPLES):
-            for k in range(SAMPLES):
-                point = {
-                    'x': xmin + (xmax - xmin) * i / (SAMPLES - 1),
-                    'y': ymin + (ymax - ymin) * j / (SAMPLES - 1),
-                    'z': zmin + (zmax - zmin) * k / (SAMPLES - 1),
-                }
+    zone = tuple(zone or (None, None, None))
+    along = [_stations(*span, part) for span, part in zip(
+        ((xmin, xmax), (ymin, ymax), (zmin, zmax)), zone)]
+    for px, wx in along[0]:
+        for py, wy in along[1]:
+            for pz, wz in along[2]:
+                point = {'x': px, 'y': py, 'z': pz}
                 try:
                     value = float(eval(  # noqa: S307 - allowlisted names only
                         compiled, {'__builtins__': {}}, {**environment, **point}))
@@ -194,9 +227,9 @@ def cost(expression: str, bbox) -> ExpressionCost:
                     continue
                 smallest = min(smallest, value)
                 largest = max(largest, value)
-                density_sum += 1.0 / (value ** 3)
+                density_sum += wx * wy * wz / (value ** 3)
 
-    total = SAMPLES ** 3
+    total = len(along[0]) * len(along[1]) * len(along[2])
     if non_positive == total:
         raise ExpressionError(
             'the expression produced no positive size anywhere in the domain; '
@@ -209,10 +242,9 @@ def cost(expression: str, bbox) -> ExpressionCost:
             'everywhere in the domain')
 
     box_volume = abs((xmax - xmin) * (ymax - ymin) * (zmax - zmin))
-    evaluated = total - non_positive
     # Roughly six tetrahedra fill a cube of edge h, so each sample contributes
     # its share of the box divided by h cubed.
-    estimate = int(min(6.0 * box_volume * density_sum / max(evaluated, 1),
+    estimate = int(min(6.0 * box_volume * density_sum,
                        float(ESTIMATE_CEILING)))
     from foammesh.support.resource_budget import mesher_memory_refusal
 

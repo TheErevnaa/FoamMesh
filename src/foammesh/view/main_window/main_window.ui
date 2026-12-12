@@ -1532,10 +1532,10 @@
   </action>
   <action name="actionStartWindow">
    <property name="text">
-    <string>Start &amp;window…</string>
+    <string>&amp;Get started…</string>
    </property>
    <property name="toolTip">
-    <string>Show the start window: new project, open project and the recent projects list</string>
+    <string>Open a case from the project folder or the recent cases, or make a new one</string>
    </property>
   </action>
   <action name="actionSettingsMeshQuality">

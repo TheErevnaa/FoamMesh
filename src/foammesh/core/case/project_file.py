@@ -202,7 +202,8 @@ DEFAULT_LAYOUT = ProjectLayout(
     ),
     geometry=(r'^foammesh/geometry/', r'^constant/triSurface/'),
     mesh=(r'^constant/polyMesh/', r'^constant/[^/]+/polyMesh/'),
-    handoff=(r'^foammesh/handoff/',),
+    # DP-7037: the one earlier hand-off kept after the mesh changed.
+    handoff=(r'^foammesh/handoff/', r'^foammesh/handoff_previous/'),
 )
 
 

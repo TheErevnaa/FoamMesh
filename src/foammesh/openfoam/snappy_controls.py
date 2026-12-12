@@ -107,6 +107,17 @@ CONTROLS = _register(
                   note='held at 1 (Plan 37 #9): the vertices are already in '
                        'metres, so any other stored value is reported and '
                        'not applied'),
+    SnappyControl(
+        'baseGrid/fineZone/method', DERIVATION,
+        note='Plan 58: none writes the block as it always was; fine_zone '
+             'writes it 2^levels coarser with a refinement region round the '
+             'zone; bands writes a graded profile on each axis'),
+    *(SnappyControl(f'baseGrid/fineZone/{path}', DERIVATION)
+      for path in (*(f'{end}/{axis}' for end in ('from', 'to')
+                     for axis in 'xyz'), 'levels',
+                   *(f'{part}/{axis}' for part in (
+                       'axes', 'growthBefore', 'growthAfter')
+                     for axis in 'xyz'))),
     SnappyControl('baseGrid/grading/x', WRITER, BLOCK_BLOCKS, 'simpleGrading'),
     SnappyControl('baseGrid/grading/y', WRITER, BLOCK_BLOCKS, 'simpleGrading'),
     SnappyControl('baseGrid/grading/z', WRITER, BLOCK_BLOCKS, 'simpleGrading'),

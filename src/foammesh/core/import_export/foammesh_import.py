@@ -11,6 +11,10 @@ with its restore point. The staging folder is removed afterwards.
 An SU2 hand-off is refused with the reason: FoamMesh has no SU2 to polyMesh
 converter, so its mesh cannot become the case's mesh.
 
+Builds up to 1.1.13 wrote the hand-off as a file of its own. Since DP-7036 it
+lives in the project file only, so this reads those older files: opened, one
+becomes a new case; Load mesh brings its mesh into the open case.
+
 A ``.foammesh`` *project file* is not a hand-off; it is opened (File → Open),
 not imported, and is refused here with that said.
 """
@@ -72,4 +76,34 @@ def import_handoff(path, case_path, *, service=None) -> tuple[dict, object]:
     return manifest, result
 
 
-__all__ = ['STAGING_PREFIX', 'describe_handoff', 'import_handoff']
+def case_from_handoff(path) -> Path:
+    """DP-7036. The folder of a new untitled case, written and closed, that
+    holds the mesh of the mesh-only file *path*, on the mesher that made it.
+    The file is left as it is. When its mesh cannot be read nothing is left
+    behind."""
+    from foammesh.core.case import (
+        create_scratch_dir, discard_scratch_case, route as routes)
+    from foammesh.core.facade import FoamMeshFacade
+    route = describe_handoff(path)['route']
+    made = routes.resolve(route if route in routes.MESHERS else None,
+                          'openfoam')
+    folder = create_scratch_dir(Path(path).stem)
+    facade = FoamMeshFacade()
+    session = None
+    try:
+        # The layout the window makes and opens: its state in ``foammesh/``.
+        (folder / 'foammesh').mkdir()
+        session = facade.create_case(folder, engine_id=made.engine_id,
+                                     target_solver=made.target_solver)
+        import_handoff(path, session.case_path)
+        facade.close_case(session.case_id)
+        session = None
+    except BaseException:
+        if session is not None:
+            facade.close_case(session.case_id, save=False)
+        discard_scratch_case(folder)
+        raise
+    return folder
+
+
+__all__ = ['STAGING_PREFIX', 'case_from_handoff', 'describe_handoff', 'import_handoff']

@@ -286,6 +286,26 @@ class GeometryStage:
                     float('%.8e' % float(mass)))
         return signatures
 
+    @staticmethod
+    def _same_signature(first, second) -> bool:
+        """Whether two signatures are one entity's, before and after.
+
+        DP-7021. The rounded signatures are compared as they are first; this
+        is for the entity the kernel rebuilt, whose centre or size sits on a
+        rounding edge and so reads one digit apart. A different entity is
+        apart by a part of its own size, never by a millionth of it.
+        """
+        if first == second:
+            return True
+        if first[0] != second[0]:
+            return False
+        size = max(abs(first[2]), abs(second[2]))
+        if abs(first[2] - second[2]) > 1e-6 * size:
+            return False
+        reach = 1e-6 * size ** (1.0 / max(int(first[0]), 1))
+        return all(abs(one - other) <= reach
+                   for one, other in zip(first[1], second[1]))
+
     def _follow_duplicate_fusion(self, before: dict, owners=None,
                                  mapped=None, operation='duplicate-fusion'
                                  ) -> dict:
@@ -346,10 +366,36 @@ class GeometryStage:
             by_map += 1
             if (2, int(tag)) not in after and len(children) == 1:
                 self.duplicate_face_successors[int(tag)] = children[0]
-        for dimension, tag in sorted(set(before) - set(after)):
+        # DP-7021. A tag that is still there is the same face only if it is
+        # still in the same place. MEASURED in Gmsh 4.15.2 on one BREP of two
+        # boxes that share a face (surfaces 1-6 and 7-12, tag 8 a copy of
+        # tag 1): the fusion leaves 11 surfaces numbered 1-11, so tag 8 is
+        # now the face that was 9, 9 the one that was 10, and so on. Read as
+        # "8 survived", the name of the shared face went onto the next side
+        # wall, and every name after it moved one face along. (DP-399 and
+        # DP-410 measured models whose dropped copy was the last surface,
+        # where nothing is renumbered.) A face the Boolean's own map placed
+        # is not asked again.
+        displaced = {key for key in before if key in after
+                     and not (key[0] == 2 and int(key[1]) in followed)
+                     and not self._same_signature(before[key], after[key])}
+        for dimension, tag in displaced:
+            successors[dimension].pop(tag, None)
+        for dimension, tag in sorted((set(before) - set(after)) | displaced):
             if dimension == 2 and int(tag) in followed:
                 continue
-            candidates = by_signature.get(before[(dimension, tag)]) or []
+            candidates = by_signature.get(before[(dimension, tag)]) or [
+                key for key, signature in sorted(after.items())
+                if self._same_signature(before[(dimension, tag)], signature)]
+            if not candidates and (dimension, tag) in displaced and not any(
+                    self._same_signature(signature, after[(dimension, tag)])
+                    for key, signature in before.items()
+                    if key != (dimension, tag)):
+                # Changed where it stands (a face cut by a fragment keeps
+                # its tag on one piece): nothing else took its number, so
+                # it is still this entity, as it was before DP-7021.
+                successors[dimension][tag] = [tag]
+                continue
             if len(candidates) > 1 and dimension == 2 and owners:
                 # DP-5880 (Plan 49 SR5). A face kept apart from its twin has
                 # the twin's signature: two coincident faces, one centre, one

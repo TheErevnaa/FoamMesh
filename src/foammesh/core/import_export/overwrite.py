@@ -7,9 +7,8 @@ one went. ``replacing`` is the one way this product overwrites an export.
 It touches exactly one path, the target:
 
 * the target must be what an export of that kind writes and must hold a mesh
-  -- an OpenFOAM case folder with a ``polyMesh`` in it, an ``.su2`` file
-  with an SU2 header, or a ``.foammesh`` file that begins as one does. Any
-  other folder or file is refused, not emptied;
+  -- an OpenFOAM case folder with a ``polyMesh`` in it, or an ``.su2`` file
+  with an SU2 header. Any other folder or file is refused, not emptied;
 * the target may not be the meshing case, a folder holding it, or one of
   that case's own OpenFOAM directories;
 * the old target is renamed aside, beside itself, before the export runs. If
@@ -29,11 +28,6 @@ from foammesh.support.openfoam.polymesh import isPolyMesh
 
 FOLDER = 'folder'
 SU2 = 'su2'
-FOAMMESH = 'foammesh'
-
-#: The first bytes of a ``.foammesh`` (``foammesh_file.MAGIC``), repeated so
-#: this module needs no cipher library to recognise one.
-_FOAMMESH_MAGIC = b'FOAMMESH'
 
 #: The directories an OpenFOAM case keeps at its own root. A target with one
 #: of these names inside the meshing case is that case's own data.
@@ -58,15 +52,6 @@ def holds_mesh(target, kind: str) -> bool:
         except OSError:
             return False
         return b'NDIME' in head
-    if kind == FOAMMESH:
-        if not target.is_file() or target.suffix.lower() != '.foammesh':
-            return False
-        try:
-            with target.open('rb') as handle:
-                head = handle.read(len(_FOAMMESH_MAGIC))
-        except OSError:
-            return False
-        return head == _FOAMMESH_MAGIC
     if kind == FOLDER:
         if not target.is_dir():
             return False
@@ -96,9 +81,8 @@ def _require_replaceable(target: Path, kind: str, protected) -> None:
                 f'{target} is part of the case being meshed; it is not '
                 f'replaced.')
     if not holds_mesh(target, kind):
-        what = {SU2: 'an SU2 mesh file',
-                FOAMMESH: 'a FoamMesh file'}.get(
-                    kind, 'an OpenFOAM case with a mesh')
+        what = {SU2: 'an SU2 mesh file'}.get(
+            kind, 'an OpenFOAM case with a mesh')
         raise OverwriteRefused(
             f'{target} exists and is not {what}; it is not replaced. '
             f'Choose a new name; nothing has been exported.')

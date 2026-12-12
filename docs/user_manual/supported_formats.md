@@ -8,21 +8,21 @@ same matrix as JSON.
 
 ## FoamMesh file (`.foammesh`)
 
-A `.foammesh` is FoamMesh's own file. It is either a **FoamMesh project**
-(a saved version, `<model>-vN.foammesh`) or a **mesh hand-off** for FoamFlow
-and SU2Flow (Export → FoamMesh file).
+A `.foammesh` is FoamMesh's own file: one saved version of the project,
+`<model>-vN.foammesh`. **Export → FoamMesh file** updates that same file with
+the mesh FoamFlow and SU2Flow read; no second file is written.
 
 - **Double-click** a `.foammesh` and FoamMesh opens it; the installer makes
   FoamMesh the program for the file type. FoamFlow, once installed, is
   offered under **Open with**. When FoamMesh is already running, the open
   window takes the file; a second window is not opened.
 - A **project** opens as **File → Open** opens it.
-- A **hand-off** is not a project. Its OpenFOAM mesh is brought into the
-  open case by **File → Import → Mesh…** and the row **FoamMesh hand-off
-  (.foammesh)**, which asks before it replaces the case's mesh (the old mesh
-  is kept as a recovery copy). A double-clicked hand-off goes the same way
-  when a case is open; with no case open, FoamMesh says so and how to bring
-  it in.
+- A **mesh-only file**, which FoamMesh 1.1.13 and older exported, holds a
+  mesh and no project. Opening one makes a new untitled case with its
+  OpenFOAM mesh; the file itself is not changed. To bring the mesh into the
+  open case instead, use **File → Import → Mesh…** and the row **FoamMesh
+  hand-off (.foammesh)**, which asks before it replaces the case's mesh (the
+  old mesh is kept as a recovery copy).
 
 ## Geometry import (File → Import → Geometry)
 
@@ -47,6 +47,15 @@ and SU2Flow (Export → FoamMesh file).
   from Windows' **Open with → FoamMesh**, or from the command line:
   `FoamMesh.exe --import "<file>.foamcad"`. When FoamMesh is already running,
   the open window loads the file; a second window is not opened.
+  What the model says about the solver set-up is kept with the case: the
+  centre and axis of rotating parts, the domain, planes, points and sizes.
+  Read, correct or add to it at **Geometry → Set-up data…**, on either
+  meshing method and also after meshing. *Measure axis from selected
+  surfaces* fills a part's centre and axis from its round surfaces. An edited
+  value has a reset arrow that gives FoamCAD's back. The values turn, move
+  and scale with the geometry and the mesh, and the `.foammesh` export holds
+  them with the result of a check against the exported mesh. No speed or
+  direction of rotation is kept: the solver application asks for it.
 - **ASCII STL** carries its `solid` names, and each named block becomes a
   surface. **Binary STL carries no names at all**: its pieces are worked out
   from triangle connectivity and named `solid_<index>`, so two disconnected
@@ -88,7 +97,7 @@ refusals — see [legacy case migration](legacy_case_migration.md).
 
 | Format | Maturity | Provider | Validation |
 |---|---|---|---|
-| FoamMesh file `.foammesh` | stable | FoamMesh core | one encrypted file holding the mesh and what is recorded about it, for FoamFlow and SU2Flow |
+| FoamMesh file `.foammesh` | stable | FoamMesh core | updates the case's own project file with the mesh and what is recorded about it, for FoamFlow and SU2Flow |
 | OpenFOAM case (native) | stable | staged case copy | case validation + atomic copy |
 | VTK `.vtu` | stable | built-in VTK writer | written file re-read with an independent reader; point/cell counts must match |
 | SU2 `.su2` | stable | the `mesh.su2` a Gmsh run wrote, or the built-in writer for a mesh from elsewhere | elements re-counted from the written file; first order only; four cell families only, so a mesh with polyhedral cells is refused |
@@ -107,5 +116,7 @@ writing. Every completed export shows the exact output path, size, and
 warnings, offers **Open folder**, and is recorded in the case's transaction
 history.
 
-Headless equivalents: `foammesh export <case> <format> [dest]` and the
+Headless equivalents: `foammesh export <case> <format> [dest]` (for
+`foammesh` the destination is given only for a case folder that has no project
+file yet) and the
 matching semantic `case.export.*` operation through `/api/v1`.

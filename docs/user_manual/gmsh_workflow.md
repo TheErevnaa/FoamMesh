@@ -31,7 +31,9 @@ runs inside the same distribution. FoamMesh ships its own Gmsh 4.15.2 build
 (with Revoropt, which **Remesh surface (CVT)** needs): choose
 **Settings > Set up FoamMesh's Gmsh...** and it is copied into that
 distribution and used from then on. The same dialog shows which Gmsh is in
-use and can switch the build off again.
+use and can switch the build off again. In a machine another program looks
+after, FoamMesh does not copy it in; the dialog says where that program repairs
+the machine.
 
 The official Gmsh wheel also works, without CVT remeshing:
 
@@ -42,7 +44,9 @@ wsl -d OpenFOAM13Runtime -u root -- pip3 install gmsh
 The Mesh setup step probes the runtime and reports what it found — the
 Gmsh version and the distribution — or why it could not use it. The reasons are
 specific: a missing distribution, a missing package, or a version below the
-qualified minimum are each reported differently, because the fix differs.
+qualified minimum are each reported differently, because the fix differs. Which
+machine and which Python are asked is set in
+[The solver environment](openfoam_environment.md#the-solver-environment).
 
 ## Preparation is a shared row
 

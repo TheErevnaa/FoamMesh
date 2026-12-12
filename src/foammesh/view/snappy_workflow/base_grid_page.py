@@ -70,6 +70,17 @@ GRADING_FIELDS = tuple(
         f'meshing.base_grid.grading.{axis}',
         f'meshing.base_grid.grading_fine.{axis}'))
 
+#: Plan 58. Where the target size holds and how the cells grow outside it, in
+#: the order the Fine zone card draws them.
+ZONE = 'meshing.base_grid.fine_zone.'
+ZONE_METHOD = ZONE + 'method'
+ZONE_BOUNDS = tuple(f'{ZONE}{end}.{axis}'
+                    for axis in 'xyz' for end in ('from', 'to'))
+ZONE_GROWTHS = tuple(f'{ZONE}growth_{side}.{axis}'
+                     for axis in 'xyz' for side in ('before', 'after'))
+ZONE_FIELDS = (ZONE_METHOD, *ZONE_BOUNDS, ZONE + 'levels',
+               *(f'{ZONE}axes.{axis}' for axis in 'xyz'), *ZONE_GROWTHS)
+
 #: The words the derived block's side is offered under. The block is axis
 #: aligned, so its start is the minus side of the world axis and the plan
 #: names both, rather than the stored word alone.
@@ -138,7 +149,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
     extra_field_ids = ('meshing.base_grid.standoff',
                        'meshing.base_grid.grading_fine.x',
                        'meshing.base_grid.grading_fine.y',
-                       'meshing.base_grid.grading_fine.z')
+                       'meshing.base_grid.grading_fine.z', *ZONE_FIELDS)
 
     VERTEX_COLUMNS = ('x', 'y', 'z')
     #: Plan 33 OF-03. MEASURED at a 560 px settings column: nine columns
@@ -193,8 +204,15 @@ class SnappyBaseGridPage(SnappyTaskPage):
         # Plan 54 W1: Mesh size and the physics preset, first on the step.
         from foammesh.view.sizing.automatic_sizing_card import mount_mesh_size
         self.mesh_size = mount_mesh_size(self, layout, 0)
+        self._zone_box = self._build_zone()
+        layout.addWidget(self._zone_box)
         self._grading_box = self._build_grading()
         layout.addWidget(self._grading_box)
+        # Plan 58 GL. The cells of all the above, seen in the viewport.
+        from .grid_lines_box import GridLinesBox
+        self.grid_lines = GridLinesBox(self)
+        self.grid_lines.chosen.connect(self.draw_grid)
+        layout.addWidget(self.grid_lines)
         self._faces_box = self._build_faces()
         # Plan 40 UXD9 (#41). Eighteen fields for six faces nobody has named
         # are folded away; the fold's title says how many faces are set and
@@ -220,7 +238,202 @@ class SnappyBaseGridPage(SnappyTaskPage):
         panel = getattr(self, 'mesh_size', None)
         if panel is not None:
             forms.append(panel.form_layout())
+        tools = getattr(self, '_zone_tools', None)
+        if tools is not None:
+            forms.append(tools.layout())
+        lines = getattr(self, 'grid_lines', None)
+        if lines is not None:
+            forms.append(lines.form())
         return tuple(forms)
+
+    # -- the fine zone (Plan 58) --------------------------------------------- #
+
+    def _build_zone(self) -> QGroupBox:
+        """The method, then what it reads, with Fit and Growth by name.
+
+        The boxes are ordinary rows of the page. *Fit to* types the extent of
+        the part chosen into them; *Growth* sets every side at once, and the
+        six sides show only when it says Custom.
+        """
+        from PySide6.QtWidgets import QComboBox
+        from foammesh.view.gmsh_workflow.size_pattern_panel import (
+            GROWTHS, FitRow)
+
+        box = QGroupBox(self.tr('Fine zone'), self)
+        box.setObjectName('baseGridZoneBox')
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(0, outer.contentsMargins().top(),
+                                 0, outer.contentsMargins().bottom())
+
+        def form(parent):
+            made = SheetForm(parent)
+            made.setContentsMargins(0, 0, 0, 0)
+            outer.addWidget(parent)
+            return made
+
+        self._zone_method_form = form(QFrame(box))
+        self._zone_tools = QFrame(box)
+        tools = form(self._zone_tools)
+        self._zone_fit = FitRow(self._client, self._zone_tools)
+        self._zone_fit.fitted.connect(self.fit_zone)
+        tools.addRow(QLabel(self.tr('Fit to'), self._zone_tools),
+                     self._zone_fit)
+        self._zone_growth = QComboBox(self._zone_tools)
+        self._zone_growth.setObjectName('baseGridZoneGrowth')
+        self._zone_growth.setAccessibleName(self.tr('Growth'))
+        for name, ratio in GROWTHS:
+            self._zone_growth.addItem(f'{self.tr(name)} ({ratio:g})', ratio)
+        self._zone_growth.addItem(self.tr('Custom'), None)
+        self._zone_growth.setToolTip(self.tr(
+            'How many times larger each cell is than the one before it, on '
+            'every side of the zone. Custom: the sides are set one by one '
+            'below.'))
+        self._zone_growth.activated.connect(self._zone_growth_picked)
+        self._zone_custom = False
+        tools.addRow(QLabel(self.tr('Growth'), self._zone_tools),
+                     self._zone_growth)
+        self._zone_form = form(QFrame(box))
+        from foammesh.rendering.zone_handles import ZoneOfForm
+        self.zone = ZoneOfForm(
+            lambda values: self._type_all(values.items()),
+            self.draw_grid)
+        return box
+
+    def draw_zone(self) -> None:
+        """The fine zone in the viewport, with its six sides to pull."""
+        from foammesh.core.mesh import fine_zone, zone_guides
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        zone = getattr(self, 'zone', None)
+        if zone is None:
+            return
+        values = {}
+        if self.isVisible() and self._zone_in_force():
+            bounds = model_bounds()
+            fitted = ((None,) * 6 if bounds is None
+                      else fine_zone.fitted_bounds(bounds))
+            for field_id, automatic in zip(ZONE_BOUNDS, fitted):
+                typed = self._grading_value(field_id, None)
+                value = automatic if typed in (None, '') else typed
+                if value is not None:
+                    values[field_id] = float(value)
+        if len(values) != len(ZONE_BOUNDS):
+            zone.follow(False)
+            return
+        zone.follow(
+            True, lambda held: zone_guides.box(
+                held, ZONE_BOUNDS[0::2], ZONE_BOUNDS[1::2]), values)
+
+    def draw_grid(self, pulled=None) -> None:
+        """The base grid's lines, with the edits; *pulled* holds the numbers
+        of a side being pulled, which are typed when it is let go."""
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        lines = getattr(self, 'grid_lines', None)
+        if lines is None:
+            return
+        case = getattr(self._client, 'case_id', None)
+        if case != getattr(self, '_grid_lines_case', None):
+            self._grid_lines_case = case
+            lines.restart()
+        if not (self.isVisible() and lines.slices()):
+            lines.follow(None, None, False)
+            return
+        if pulled is None:
+            self._grid_lines_copy = None
+        elif getattr(self, '_grid_lines_copy', None) is None:
+            self._grid_lines_copy = self._client.checkout()
+        shape, reason = background_estimate_label.grid_shape(
+            self._client, {**(getattr(self, '_pending', None) or {}),
+                           **(pulled or {})}, self._grid_lines_copy)
+        lines.follow(shape, model_bounds(), True, self.tr(reason))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.draw_zone()
+        self.draw_grid()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if not event.spontaneous() and getattr(self, 'zone', None):
+            self.zone.follow(False)
+            self.grid_lines.follow(None, None, False)
+
+    def zone_method(self) -> str:
+        value = self._grading_value(ZONE_METHOD, 'none')
+        return str(getattr(value, 'value', value) or 'none')
+
+    def _zone_in_force(self) -> bool:
+        editor = self._editors.get(ZONE_METHOD)
+        return (editor is not None and editor.applies()
+                and self.zone_method() != 'none')
+
+    def _type(self, field_id: str, value) -> None:
+        """Put *value* in a box the way typing it does."""
+        editor = self._editors.get(field_id)
+        if editor is not None:
+            editor.set_value(value)
+            self._on_field_changed(field_id, value)
+
+    def fit_zone(self, bounds) -> None:
+        """Type the extent of a part, and the margin round it, as the zone."""
+        from foammesh.core.mesh import fine_zone
+        self._type_all(
+            (field_id, float(f'{value:.6g}')) for field_id, value in
+            zip(ZONE_BOUNDS, fine_zone.fitted_bounds(bounds)))
+
+    def set_zone_growth(self, ratio: float) -> None:
+        self._type_all((field_id, float(ratio)) for field_id in ZONE_GROWTHS)
+
+    def _type_all(self, items) -> None:
+        """Type several boxes and count the cells once, at the end."""
+        self._estimate_held = True
+        try:
+            for field_id, value in items:
+                self._type(field_id, value)
+        finally:
+            self._estimate_held = False
+        self.refresh_estimate()
+
+    def _zone_growth_picked(self, _index) -> None:
+        ratio = self._zone_growth.currentData()
+        self._zone_custom = ratio is None
+        if ratio is not None:
+            self.set_zone_growth(ratio)
+        self.sync_zone()
+
+    def sync_zone(self) -> None:
+        """Show what the method reads, and the growth the sides hold."""
+        box = getattr(self, '_zone_box', None)
+        if box is None:
+            return
+        method = self._editors.get(ZONE_METHOD)
+        box.setVisible(method is not None and method.applies()
+                       and not self.authoring_is_chosen())
+        shown = self._zone_in_force()
+        bands = shown and self.zone_method() == 'bands'
+        if shown and self._zone_tools.isHidden() or (
+                shown and not self._zone_fit.combo.count()):
+            self._zone_fit.reload()
+        self._zone_tools.setVisible(shown)
+        self._zone_tools.layout().setRowVisible(1, bands)
+        held = {round(float(self._grading_value(item) or 0), 9)
+                for item in ZONE_GROWTHS
+                if item in self._editors and self._editors[item].applies()}
+        index = self._zone_growth.count() - 1
+        if len(held) == 1 and not self._zone_custom:
+            value = next(iter(held))
+            index = next((position for position in range(index)
+                          if abs(self._zone_growth.itemData(position)
+                                 - value) < 1e-9), index)
+        self._zone_growth.setCurrentIndex(index)
+        custom = self._zone_growth.currentData() is None
+        for field_id in ZONE_GROWTHS:
+            editor = self._editors.get(field_id)
+            if editor is not None:
+                editor.setTierHidden(not custom)
 
     def _build_mode_choice(self) -> QGroupBox:
         """Name the choice a checkable group box used to hide.
@@ -416,9 +629,10 @@ class SnappyBaseGridPage(SnappyTaskPage):
         """
         fields = list(fields)
         ordered = [field for field in fields
-                   if field.get('field_id') not in GRADING_FIELDS]
+                   if field.get('field_id') not in GRADING_FIELDS
+                   and field.get('field_id') not in ZONE_FIELDS]
         by_id = {field.get('field_id'): field for field in fields}
-        ordered += [by_id[field_id] for field_id in GRADING_FIELDS
+        ordered += [by_id[field_id] for field_id in ZONE_FIELDS + GRADING_FIELDS
                     if field_id in by_id]
         super()._populate_fields(ordered)
         for axis in 'xyz':
@@ -430,6 +644,12 @@ class SnappyBaseGridPage(SnappyTaskPage):
                 value = str(combo.itemData(index))
                 if value in FINE_LABELS:
                     combo.setItemText(index, self.tr(FINE_LABELS[value]))
+        method = getattr(self._editors.get(ZONE_METHOD), 'editor', None)
+        if method is not None and hasattr(method, 'findData'):
+            for index in range(method.count()):
+                if str(getattr(method.itemData(index), 'value',
+                               method.itemData(index))) == 'none':
+                    method.setItemText(index, self.tr('No fine zone'))
         self._refresh_grading_report()
 
     def _grading_value(self, field_id, default=None):
@@ -444,6 +664,8 @@ class SnappyBaseGridPage(SnappyTaskPage):
         """What the three axes will write, one sentence per graded axis."""
         mode = self._grading_value(self.SIZING_MODE, 'counts')
         counted = str(getattr(mode, 'value', mode) or 'counts') == 'counts'
+        if not counted and self.zone_method() != 'none':
+            return ''                   # the ratios are not used (Plan 58)
         lines = []
         for axis in 'xyz':
             ratio = self._grading_value(f'meshing.base_grid.grading.{axis}', 1)
@@ -520,6 +742,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         """The grading rows are Expert rows, so showing or hiding Expert
         settings changes whether the Grading card has anything in it."""
         super()._apply_tiers()
+        self.sync_zone()
         self.sync_grading_box()
 
     def sync_grading_box(self) -> None:
@@ -540,6 +763,10 @@ class SnappyBaseGridPage(SnappyTaskPage):
     def field_form(self, field_id: str, classification):
         if field_id in GRADING_FIELDS:
             return getattr(self, '_grading_form', None)
+        if field_id == ZONE_METHOD:
+            return getattr(self, '_zone_method_form', None)
+        if field_id in ZONE_FIELDS:
+            return getattr(self, '_zone_form', None)
         forms = getattr(self, '_face_forms', {})
         for prefix in _FACE_PREFIXES:
             if field_id.startswith(prefix):
@@ -549,7 +776,10 @@ class SnappyBaseGridPage(SnappyTaskPage):
     def field_forms(self):
         forms = tuple(getattr(self, '_face_forms', {}).values())
         grading = getattr(self, '_grading_form', None)
-        return forms + ((grading,) if grading is not None else ())
+        zone = tuple(form for form in (
+            getattr(self, '_zone_method_form', None),
+            getattr(self, '_zone_form', None)) if form is not None)
+        return forms + zone + ((grading,) if grading is not None else ())
 
     # -- which sizing the run reads ------------------------------------------ #
 
@@ -567,7 +797,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         'meshing.base_grid.grading.y', 'meshing.base_grid.grading.z',
         'meshing.base_grid.grading_fine.x', 'meshing.base_grid.grading_fine.y',
         'meshing.base_grid.grading_fine.z',
-        'meshing.base_grid.standoff')
+        'meshing.base_grid.standoff', *ZONE_FIELDS)
 
     #: Plan 37 #9. blockMeshDict's ``scale``. The one block around the
     #: geometry is held at 1 by the writer (`CaseBuilder._block_scale`): its
@@ -805,6 +1035,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
             self._select_stored_hex6(editor)
         self.sync_hex6_choices()
         self.sync_faces_fold()
+        self._zone_custom = False
         # DP-580. The shared rule judged the clauses from the saved values
         # only; the hand-written-blocks choice is this page's, so it is
         # applied again over it.
@@ -815,8 +1046,13 @@ class SnappyBaseGridPage(SnappyTaskPage):
         super()._on_field_changed(field_id, value)
         if field_id.startswith(_FACE_PREFIXES):
             self.sync_faces_fold(reposition=False)
-        if field_id == self.SIZING_MODE:
+        if field_id in (self.SIZING_MODE, ZONE_METHOD) \
+                or field_id.startswith(ZONE + 'axes.'):
             self._refresh_sizing_rows()
+        if field_id == ZONE_METHOD:
+            self._refresh_grading_report()
+        elif field_id in ZONE_GROWTHS:
+            self.sync_zone()
         if field_id in GRADING_FIELDS or field_id == self.SIZING_MODE \
                 or field_id.startswith('meshing.base_grid.cells.'):
             self._refresh_grading_report()
@@ -851,9 +1087,44 @@ class SnappyBaseGridPage(SnappyTaskPage):
 
     def refresh_estimate(self):
         """Plan 37 #7: say what the background will hold, edits included."""
-        return background_estimate_label.show(
+        if getattr(self, '_estimate_held', False):
+            return None
+        found = background_estimate_label.show(
             getattr(self, '_estimate_label', None), self._client,
             getattr(self, '_pending', None))
+        self._say_zone_auto(found)
+        self.draw_zone()
+        self.draw_grid()
+        return found
+
+    def _say_zone_auto(self, found) -> None:
+        """Put the number in the brackets of *Auto* (Plan 58)."""
+        from foammesh.core.mesh import fine_zone
+        from foammesh.view.workflow_controls.effective_values import (
+            length_words, model_bounds)
+
+        if not self._zone_in_force():
+            if getattr(self, '_zone_said', False):
+                self._zone_said = False
+                self._apply_effective_values()
+            return
+        self._zone_said = True
+        bounds = model_bounds()
+        fitted = None if bounds is None else fine_zone.fitted_bounds(bounds)
+        for index, field_id in enumerate(ZONE_BOUNDS):
+            editor = self._editors.get(field_id)
+            if editor is not None:
+                editor.set_effective(
+                    None if fitted is None else f'{fitted[index]:.4g}')
+        level = (None if found is None else found.level
+                 or (fine_zone.AUTO_BAND_LEVELS if found.largest_cell else 0))
+        editor = self._editors.get(ZONE + 'levels')
+        if editor is not None:
+            editor.set_effective(None if level is None else str(level))
+        editor = self._editors.get('meshing.base_grid.target_cell_size')
+        cell = None if found is None else found.near_cell or found.cell
+        if editor is not None and cell:
+            editor.set_effective(length_words(cell))
 
     def _refresh_sizing_rows(self) -> None:
         """Judge the page's clauses against the mode as it is being edited.
@@ -872,6 +1143,12 @@ class SnappyBaseGridPage(SnappyTaskPage):
         values, titles = condition_context(self._client, editors)
         values.update(self._pending)
         custom = self.authoring_is_chosen()
+        # Plan 58. The method places the target cell size, so with counts it
+        # is not read and the ratios still are.
+        mode = values.get(self.SIZING_MODE)
+        zone = values.get(ZONE_METHOD)
+        zoned = (str(getattr(mode, 'value', mode)) == 'target_size'
+                 and str(getattr(zone, 'value', zone) or 'none') != 'none')
         inactive: dict[str, str] = {}
         for field_id, editor in editors.items():
             verdict = applicability.evaluate(
@@ -883,6 +1160,10 @@ class SnappyBaseGridPage(SnappyTaskPage):
                     'This sizes the one block around the geometry. The '
                     'blocks written by hand carry their own cell counts and '
                     'grading, so the run will not read it.')
+            if zoned and field_id in GRADING_FIELDS and applies:
+                applies, reason = False, self.tr(
+                    'The fine zone says how the cells grow, so this ratio '
+                    'is not used. Set Cells outside to Automatic to use it.')
             if field_id == self.SCALE and not custom:
                 applies, reason = False, self.scale_reason(
                     self._stored_scale(editor))
@@ -900,6 +1181,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         # The rows just judged decide whether the Grading card has anything
         # to show (MF14 B12), so the card is judged after them, not before:
         # back on the one block its rows apply again and the card returns.
+        self.sync_zone()
         self.sync_grading_box()
 
     def _stored_scale(self, editor):

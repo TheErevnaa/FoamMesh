@@ -253,7 +253,7 @@ def _gmsh_section(db) -> dict:
 _FACE_NAME = re.compile(r'^face(\d+)$')
 
 
-def group_surface_indices(group) -> list[int]:
+def group_surface_indices(group, *, read_only: bool = False) -> list[int]:
     """The imported surface indices one prepared group covers.
 
     WP-01 F-01. There is one producer of this ordering -- the geometry store,
@@ -268,6 +268,11 @@ def group_surface_indices(group) -> list[int]:
     faces across the whole shape, which is the order Gmsh numbers surfaces in.
     ``face_index`` counts within one body and therefore repeats on a
     multi-body import, so the name wins where the store recorded one.
+
+    DP-6994. Gmsh counts the faces of the solids first, so where a file holds
+    faces beside them the store records Gmsh's own number (``gmsh_index``) and
+    that wins over the name. *read_only* leaves out the faces Gmsh does not
+    read (``gmsh_reads: false``), which have a number and no surface.
     """
     if not isinstance(group, dict):
         return []
@@ -279,6 +284,12 @@ def group_surface_indices(group) -> list[int]:
     derived: list[int] = []
     for reference in group.get('source_refs') or ():
         if not isinstance(reference, dict):
+            continue
+        if read_only and reference.get('gmsh_reads') is False:
+            continue
+        place = reference.get('gmsh_index')
+        if isinstance(place, int) and not isinstance(place, bool):
+            derived.append(place)
             continue
         match = _FACE_NAME.match(str(reference.get('original_name') or ''))
         if match is not None:
@@ -665,7 +676,55 @@ def typed_solid_regions(db) -> set:
             and str(item.get('type') or '').lower() == 'solid'}
 
 
-def shell_roles(prepared_geometry, solid_regions=()) -> dict:
+def cell_zone_region_names(db, prepared_geometry) -> dict:
+    """Prepared region UUID -> tree name, for each body that is a cell zone
+    inside a region and has a file of its own.
+
+    DP-6738. Only a multi-body CAD import stamps its bodies with the region
+    each stands for (``regionUuid``). A cylinder imported as its own file
+    has none, so nothing tied the body typed *Cell zone* to the volume Gmsh
+    makes of it. MEASURED: the cylinder of a CAD file published as
+    ``Part_1_87930a5c`` and the one of an STL file was cut out as a hole,
+    and the export then found no cells in a cell zone ``rotor``. The file is
+    the link: where it holds one region, that region is the body.
+    """
+    from foammesh.core.gmsh.surface_roles import _document
+    from foammesh.core.geometry.zone_bodies import zone_interfaces
+
+    document = _document(db)
+    if not document:
+        return {}
+    bodies = {item.zone_volume: item.zone_name
+              for item in zone_interfaces(document)}
+    if not bodies:
+        return {}
+    by_source: dict[str, list[str]] = {}
+    for region in _group_manifest(prepared_geometry).get('regions') or ():
+        if isinstance(region, dict) and region.get('region_uuid'):
+            by_source.setdefault(str(region.get('geometry_id') or ''),
+                                 []).append(str(region['region_uuid']))
+    rows = [(str(key), row) for key, row in
+            (document.get('geometry') or {}).items()
+            if isinstance(row, dict)
+            and str(getattr(row.get('gType'), 'value', row.get('gType')))
+            == 'volume']
+    files = [str(row.get('geometryId') or '') for _key, row in rows]
+    names: dict[str, str] = {}
+    for key, row in rows:
+        if key not in bodies:
+            continue
+        own = str(row.get('regionUuid') or '').strip()
+        source = str(row.get('geometryId') or '')
+        found = by_source.get(source) or []
+        if own:
+            names[own] = bodies[key]
+        elif len(found) == 1 and files.count(source) == 1:
+            names[found[0]] = bodies[key]
+    return names
+
+
+def shell_roles(prepared_geometry, solid_regions=(),
+                zone_regions=()) -> dict:
     """Staged file stem -> the role its shell was declared to have.
 
     Only geometries that say something appear here: the runner infers a role
@@ -675,6 +734,9 @@ def shell_roles(prepared_geometry, solid_regions=()) -> dict:
     the shells of a file that holds several are numbered ``stem#1``, ``#2``
     -- which a whole-file declaration does not name, so the runner reports it
     as unmatched rather than silently applying it to one of them.
+
+    DP-6738. A source whose every region is a cell zone inside a region
+    (``zone_regions``) is meshed too: left to nesting, it is a hole.
     """
     manifest = prepared_manifest(prepared_geometry)
     roles: dict[str, str] = {}
@@ -697,6 +759,9 @@ def shell_roles(prepared_geometry, solid_regions=()) -> dict:
         if (source and source not in roles and tokens
                 and all(token in set(solid_regions) for token in tokens)):
             roles[source] = 'solid'
+        elif (source and source not in roles and tokens
+                and all(token in set(zone_regions) for token in tokens)):
+            roles[source] = 'fluid'
     return roles
 
 
@@ -722,7 +787,7 @@ def scope_surface_map(prepared_geometry) -> dict:
         token = str(group.get('patch_uuid') or '').strip()
         if not token:
             continue
-        indices = group_surface_indices(group)
+        indices = group_surface_indices(group, read_only=True)
         if not indices:
             continue
         aliases = shared.get(_source_of(group)) or {}
@@ -1058,7 +1123,7 @@ def source_identity_records(prepared_geometry) -> list[dict]:
             continue
         value = float((group or {}).get('mapping_confidence', 1.0) or 0.0)
         confidence[source_id] = min(confidence.get(source_id, 1.0), value)
-        indices = group_surface_indices(group)
+        indices = group_surface_indices(group, read_only=True)
         counted[source_id] = counted.get(source_id, 0) + len(indices)
         numbered.setdefault(source_id, set()).update(indices)
     records = []
@@ -1188,7 +1253,7 @@ def _global_surface_rows(prepared_geometry) -> list:
         base = offsets.get(source, 0) if offsets else 0
         aliases = shared.get(source) or {}
         tags = [import_surface_position(aliases, index) + 1 + base
-                for index in group_surface_indices(group)]
+                for index in group_surface_indices(group, read_only=True)]
         rows.append((str(group.get('patch_uuid') or '').strip(),
                      str(group.get('solver_name') or group.get('name')
                          or '').strip(),
@@ -1288,7 +1353,7 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
               prepared_geometry=None, run_id: str = '',
               profile=None, surface_output=None,
               region_names: dict | None = None, solid_regions=(),
-              interface_pairs=(), execution: dict | None = None,
+              zone_regions=(), interface_pairs=(), execution: dict | None = None,
               seed=PREPARED_SEED) -> dict:
     """Assemble the immutable job the runner consumes.
 
@@ -1354,7 +1419,8 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
         'seedPoint': (seed_point(prepared_geometry)
                       if seed is PREPARED_SEED
                       else (list(seed) if seed is not None else None)),
-        'shellRoles': shell_roles(prepared_geometry, solid_regions),
+        'shellRoles': shell_roles(prepared_geometry, solid_regions,
+                                  zone_regions),
         # DP-6739. The regions that are solid, by published name: under
         # every eligible wall, a wall only a solid bounds grows no layer.
         'solidVolumes': solid_volume_names(prepared_geometry, solid_regions,
@@ -1647,13 +1713,15 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
     run_id = run_id or f'gmsh-{uuid.uuid4().hex[:16]}'
     builder = RunBuilder(case_path)
     layout = RunLayout(builder.root(run_id))
+    zones = cell_zone_region_names(db, prepared_geometry)
     job = build_job(
         intent, geometry=geometry, outputs=layout.outputs(formats),
         prepared_geometry=prepared_geometry, run_id=run_id, profile=profile,
         surface_output=layout.surface,
         # DP-419. What the user called each body, where the tree knows.
-        region_names=region_display_names(db),
+        region_names={**region_display_names(db), **zones},
         solid_regions=typed_solid_regions(db),
+        zone_regions=tuple(zones),
         interface_pairs=job_interface_pairs(db, intent),
         execution=_execution_record(db, intent.parallel.threads),
         # DP-6540. The region point as it is now, not as it was prepared.
@@ -1747,11 +1815,13 @@ def session_job(db, bbox, case_path, *, prepared_geometry=None,
             db, bbox, case_path, prepared_geometry=prepared_geometry,
             profile=profile)
     check_job(db, intent, prepared_geometry, geometry, case_path)
+    zones = cell_zone_region_names(db, prepared_geometry)
     job = build_job(
         intent, geometry=geometry, outputs={},
         prepared_geometry=prepared_geometry, profile=profile,
-        region_names=region_display_names(db),
+        region_names={**region_display_names(db), **zones},
         solid_regions=typed_solid_regions(db),
+        zone_regions=tuple(zones),
         interface_pairs=job_interface_pairs(db, intent),
         execution=_execution_record(db, intent.parallel.threads),
         # DP-6540. The region point as it is now, not as it was prepared.

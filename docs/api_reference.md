@@ -43,6 +43,36 @@ A stock build trusts only the public keys it ships with.
 - `POST /api/v1/cases:create`, `POST /api/v1/cases:open`
 - `POST /api/v1/cases/{case_id}:save`, `POST /api/v1/cases/{case_id}:close` (on the window's API, a trusted client closes its case with `{"save": true|false}`)
 
+### Application operations
+
+`POST /api/v1/application/operations/{operation_id}:execute` runs an operation
+that belongs to FoamMesh and not to a case. The body is
+`{"parameters": {...}}`.
+
+**Solver environment** (the setting of Preferences > OpenFOAM runtime):
+
+- `application.solver_environment.get`: `values`, `stored`, `fixed` (key: who
+  fixed it for this session), `managed_by`, `in_use` (`kind`, `distribution`,
+  `user`, `bashrc`, `gmsh_python`), `looked_after_by`, `core_limit` (`cores`,
+  `set_by`), `problems`, and `settings_revision`.
+- `application.solver_environment.set` with `values` and, optionally,
+  `expected_revision` (the `settings_revision` of `get`). Keys not given keep
+  their value; `null` or `""` clears one. It answers like `get`, with `changed`,
+  `saved`, `session_only`, `searching` and `probing`. OpenFOAM and Gmsh are
+  looked for again after the answer.
+- `application.solver_environment.validate` with optional `values`, put over
+  the current ones for this question only: `ok`, `openfoam`, `gmsh` and
+  `problems` (`tool`, `text`). It stores nothing. It starts the WSL machine, so
+  allow it two minutes.
+
+The keys of `values`: `exec_mode` (`wsl`, `native`), `wsl_mode` (`auto`,
+`existing`), `wsl_distro`, `wsl_user`, `bashrc`, `gmsh`, `max_cores`.
+
+Refusals: 400 `validation_failed` with `details.refusals` (`key`, `code`,
+`text`; the codes are `unknown_field`, `wrong_type`, `not_a_choice`,
+`not_usable`, `conflict`); 409 `revision_conflict` with
+`details.current_settings_revision`.
+
 ### State, operations, and artifacts
 
 - `GET /api/v1/cases/{case_id}/snapshot`

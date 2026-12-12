@@ -81,6 +81,10 @@ Snappy runs its stages there, and Gmsh runs there too and publishes through the
 same `checkMesh`. FoamMesh generates the dictionaries and jobs and drives those
 external runtimes; neither is bundled.
 
+FoamMesh finds the WSL machine itself. To use another one, or OpenFOAM in a
+place of its own on Linux, see
+[The solver environment](openfoam_environment.md#the-solver-environment).
+
 Gmsh additionally needs its own package inside that distribution:
 
 ```bash

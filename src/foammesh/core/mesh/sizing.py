@@ -124,7 +124,7 @@ def validate_fluid_seed(polydata, point, *, tolerance: float | None = None) -> d
     """Validate a Snappy locationInMesh point against a closed surface."""
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkPolyData
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+    from foammesh.core.geometry.facets import distance_to
     from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
     if len(point) != 3 or any(not math.isfinite(float(value)) for value in point):
         raise ValueError('fluid seed must contain three finite coordinates')
@@ -132,8 +132,7 @@ def validate_fluid_seed(polydata, point, *, tolerance: float | None = None) -> d
     diagonal = math.sqrt(sum((bounds[i * 2 + 1] - bounds[i * 2]) ** 2
                              for i in range(3)))
     tolerance = float(tolerance if tolerance is not None else max(1e-12, diagonal * 1e-8))
-    distance = vtkImplicitPolyDataDistance()
-    distance.SetInput(polydata)
+    distance = distance_to(polydata)
     surface_distance = abs(float(distance.EvaluateFunction(tuple(map(float, point)))))
     if surface_distance <= tolerance:
         return {'valid': False, 'inside': False, 'on_surface': True,

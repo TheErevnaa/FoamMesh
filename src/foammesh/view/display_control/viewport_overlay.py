@@ -903,8 +903,16 @@ class ViewportOverlay(QFrame):
         says = (bool(self._chip.fullText()) or not self._toggle.isHidden()
                 or not self._result.isHidden() or inside(self._mesh)
                 or inside(self._notice) or not self._body.isHidden())
+        says = says and not self._withheld
         if says == self.isHidden():
             self.setVisible(says)
+
+    #: True while no case is open (Plan 57): "Nothing loaded" says nothing.
+    _withheld = False
+
+    def setWithheld(self, on: bool) -> None:
+        self._withheld = bool(on)
+        self._showWhenItSaysSomething()
 
     def _takeInset(self):
         """The shell bar inset, counting the frame the card draws now."""

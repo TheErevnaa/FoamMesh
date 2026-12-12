@@ -252,6 +252,26 @@ class ConsoleBandController(OutputBandController):
         sheet.changed.connect(self._apply_width)
         self._apply_width()
 
+    # -- no case open (Plan 57) --------------------------------------------- #
+
+    #: True while the whole console, its folded row included, is off screen.
+    _withheld = False
+
+    def set_withheld(self, on: bool) -> None:
+        """Off the screen with no case open. Anything that opens the console
+        (a message to read, Ctrl+J) brings it back; whether it is open or
+        folded is kept."""
+        if bool(on) == self._withheld:
+            return
+        self._withheld = bool(on)
+        self._band.setVisible(not self._withheld)
+        self._apply_width()
+        self._geometry_changed()
+
+    @property
+    def is_withheld(self) -> bool:
+        return self._withheld
+
     # -- state -------------------------------------------------------------- #
 
     @property
@@ -446,6 +466,7 @@ class ConsoleBandController(OutputBandController):
     # -- open, close, minimise --------------------------------------------- #
 
     def open(self, *, automatic: bool = False) -> bool:
+        self.set_withheld(False)
         was_minimised = self._minimised
         if was_minimised and not self._focus:
             self._leave_minimised()
@@ -507,7 +528,16 @@ class ConsoleBandController(OutputBandController):
             self.minimise()
         return self._minimised
 
+    def leave_focus(self) -> bool:
+        left = super().leave_focus()
+        if left and self._withheld:
+            self._band.hide()
+        return left
+
     def toggle(self) -> bool:
+        if self._withheld:
+            self.open()
+            return self._open
         # Ctrl+J from the minimised header shows the console.
         if self._minimised and not self._focus:
             self.open()

@@ -247,6 +247,8 @@ class StepManager(QObject):
     batchStopped = Signal()
     #: DP-5711. The panel moved to another row (a step or a branch task).
     routeEntered = Signal()
+    #: A case was opened or closed (Plan 57).
+    caseOpenChanged = Signal(bool)
 
     def __init__(self, navigation, ui):
         super().__init__()
@@ -268,10 +270,7 @@ class StepManager(QObject):
         # window title it fell back to the object name.
         self._emptyCasePage.setWindowTitle(self.tr('Get started'))
         self._emptyCasePage.setAccessibleName(
-            self.tr('Guidance shown when no case is open'))
-        self._emptyCasePage.setGuidance(
-            getattr(ui, 'actionNew', None), getattr(ui, 'actionOpen', None),
-            getattr(ui, 'actionLoadGeometry', None))
+            self.tr('Shown when no case is open'))
         self._contentStack.addWidget(self._emptyCasePage)
 
         self._batchRunning = False
@@ -852,10 +851,11 @@ class StepManager(QObject):
             button = getattr(entry, name, None)
             if button is not None:
                 button.setEnabled(isOpen)
+        self.caseOpenChanged.emit(isOpen)
 
     @property
     def welcomePage(self):
-        """The panel shown while no case is open (UXA8)."""
+        """The page shown while no case is open (Plan 57)."""
         return self._emptyCasePage
 
     async def importGeometryFiles(self, files):
@@ -1068,7 +1068,21 @@ class StepManager(QObject):
         if not self._restoreBranchRoute():
             if Step.REGION <= step <= Step.BOUNDARY_LAYER:
                 step = Step.GEOMETRY_REPAIR
-            self._open(Step(step))
+            # DP-6668. The same for Geometry: an edit made there on a case
+            # that has gone further leaves the reader on Geometry. MEASURED
+            # live: *Apply* on the Set-up data sheet of a meshed case opened
+            # 2. Preparation, and that closed the sheet.
+            stays = (preserveCurrentPage and not resume
+                     and step > Step.GEOMETRY
+                     and self._navigation.currentStep() == Step.GEOMETRY
+                     and getattr(self, '_displayedStep', None)
+                     == Step.GEOMETRY)
+            if stays:
+                self._pages[step].open()
+                self._navigation.enableStep(step)
+                self._setWorkingStep(step)
+            else:
+                self._open(Step(step))
             if resume and step != Step.EXPORT:
                 self._resumeWhereWorkStopped()
         self._paintSetupRows()
@@ -3317,6 +3331,13 @@ class StepManager(QObject):
         reason = str(document.get('reason') or '')
         if reason:
             message = f'{message} {reason[0].upper()}{reason[1:]}.'
+        # Plan 56: more memory than the mesher has, with the limit named.
+        warning = str(document.get('memory_warning') or '')
+        if warning:
+            message = f'{message} {warning}'
+            console = app.consoleView
+            if console is not None:
+                console.append(warning)
         try:
             announce(message, allocation=allocation)
         except TypeError:

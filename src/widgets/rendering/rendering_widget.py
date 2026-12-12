@@ -3900,26 +3900,10 @@ class RenderingWidget(QWidget):
         self._presetBar.copyViewRequested.connect(self._copyView)
         self._presetBar.saveViewRequested.connect(self._saveViewAs)
         self.hoverReadout.connect(self._hoverTip.show_at)
-        self._installResourceOverlay()
 
-    def _installResourceOverlay(self) -> None:
-        """The CPU / RAM panel (VI13): a Qt widget, off until asked for."""
-        from foammesh.view.display_control.resource_overlay import (
-            ResourceOverlay)
-
-        def gpuMemory():
-            return (self._glInfo or {}).get('gpu_memory_bytes')
-
-        self._resource = ResourceOverlay(self, gpu=gpuMemory)
-        self._resource.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
-        self.registerOverlay(
-            'resource-usage', Slot.TOP_RIGHT, self._resource,
-            size=lambda: (0, 0) if self._resource.isHidden() else (
-                self._resource.sizeHint().width(),
-                self._resource.sizeHint().height()))
-
-    def resourceOverlay(self):
-        return self._resource
+    def videoMemory(self) -> int | None:
+        """Bytes of the adapter in use, when the driver reports it."""
+        return (self._glInfo or {}).get('gpu_memory_bytes')
 
     def noticeStrip(self):
         """Plan 43 LY7. The Viewport notice strip (top centre)."""
@@ -3932,14 +3916,6 @@ class RenderingWidget(QWidget):
     def measureReadout(self):
         """The Measure tool's answer and Clear (the bottom bar takes it, LY6)."""
         return self._measureReadout
-
-    def setResourceOverlayVisible(self, on: bool) -> None:
-        """View > Show resource usage."""
-        self._resource.setShown(on)
-        self.arrangeOverlays()
-
-    def resourceOverlayVisible(self) -> bool:
-        return self._resource.isShown()
 
     # -- the Measure tool (VI17, I8) ---------------------------------------- #
 

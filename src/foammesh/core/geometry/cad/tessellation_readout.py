@@ -128,8 +128,17 @@ def entry_readout(entry: dict, *, base_cell=None, levels=None,
     triangles_by_patch = record.get('triangles_by_patch') or {}
     surfaces = []
     for patch in entry.get('patches') or ():
+        if patch.get('no_faces'):
+            continue
         uuid = str(patch.get('patch_uuid') or '')
-        error, source = by_patch_error.get(uuid), ERROR_MEASURED
+        # DP-6854. A patch merged by hand has its members' numbers.
+        members = [str(item.get('patch_uuid') or '')
+                   for item in patch.get('members') or [patch]]
+        errors = [by_patch_error.get(item) for item in members]
+        counts = [triangles_by_patch[item] for item in members
+                  if item in triangles_by_patch]
+        error, source = (None if None in errors else max(errors),
+                         ERROR_MEASURED)
         if error is None and measured_max is not None:
             error = measured_max
         if error is None and requested is not None:
@@ -145,7 +154,7 @@ def entry_readout(entry: dict, *, base_cell=None, levels=None,
                       and float(error) > target * (1 + 1e-9))
         surfaces.append({
             'patch_uuid': uuid, 'name': str(patch.get('name') or ''),
-            'triangles': triangles_by_patch.get(uuid),
+            'triangles': sum(counts) if counts else None,
             'largest_facet_error_m': (None if error is None
                                       else float(error)),
             'facet_error_source': source,

@@ -7,6 +7,7 @@ import shutil
 
 from foammesh.db.project import Project
 from foammesh.db.configurations import FILE_NAME as CONFIGURATIONS_FILE
+from foammesh.settings.local_settings import UNREADABLE_FILE_NAME
 from foammesh.core.case import (
     CaseKind,
     CaseMetadata,
@@ -91,10 +92,11 @@ class ProjectManager(QObject):
 
     #: DP-6974. What a FoamMesh sidecar holds before its configuration and
     #: ``project.json`` are written: the lock, its note and the local
-    #: settings, plus temporaries. A ``foammesh`` folder holding only these
-    #: is the leftover of a create that never finished, and is made again.
+    #: settings (and the damaged ones set aside, DP-6976), plus temporaries.
+    #: A ``foammesh`` folder holding only these is the leftover of a create
+    #: that never finished, and is made again.
     RECREATABLE_SIDECAR_FILES = frozenset({
-        'local.cfg', 'case.lock', 'case.lock.info.json'})
+        'local.cfg', UNREADABLE_FILE_NAME, 'case.lock', 'case.lock.info.json'})
 
     @classmethod
     def _leftoverSidecar(cls, sidecar):
@@ -161,9 +163,10 @@ class ProjectManager(QObject):
                 shutil.rmtree(sidecar, ignore_errors=True)
             else:
                 # DP-6974. A leftover sidecar this call reused: only what
-                # this call wrote goes again.
+                # this call wrote goes again. DP-6976. A damaged local.cfg it
+                # set aside was there before, under its own name.
                 for entry in sidecar.iterdir():
-                    if entry.name not in existing:
+                    if entry.name not in existing | {UNREADABLE_FILE_NAME}:
                         if entry.is_dir():
                             shutil.rmtree(entry, ignore_errors=True)
                         else:

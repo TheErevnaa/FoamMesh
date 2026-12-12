@@ -19,6 +19,8 @@ import hashlib
 import json
 import subprocess
 
+from foammesh.core import solver_environment
+
 from .launch_profiles import (
     BUILD_BUNDLE_RELATIVE, BUILD_ID, BUILD_REQUIRED_OPTION,
     BUILD_SETUP_ACTION, GmshLaunchProfile, configured_profiles)
@@ -53,12 +55,31 @@ BUILD_FOAMMESH = 'foammesh'
 BUILD_WHEEL = 'wheel'
 
 #: Said whenever the wheel answers, so the fallback is never silent.
-WHEEL_NOTICE = (
+_WHEEL_IN_USE = (
     "FoamMesh's own Gmsh build is not installed in this runtime, so the "
     'official Gmsh wheel is in use and CVT surface remeshing is not '
-    'available. Use "' + BUILD_SETUP_ACTION + '" to install it (about one '
+    'available. ')
+WHEEL_NOTICE = (
+    _WHEEL_IN_USE + 'Use "' + BUILD_SETUP_ACTION + '" to install it (about one '
     'file copied into your home folder in the runtime; nothing is '
     'downloaded and nothing needs administrator rights).')
+
+
+def wheel_notice(distribution: str = '') -> str:
+    """:data:`WHEEL_NOTICE`, or (Plan 56) who to ask when another program
+    looks after *distribution* and FoamMesh may not copy anything into it."""
+    refusal = solver_environment.change_refusal(distribution)
+    return _WHEEL_IN_USE + refusal if refusal else WHEEL_NOTICE
+
+
+def _copy_again(distribution: str) -> str:
+    return (solver_environment.change_refusal(distribution)
+            or 'Use "' + BUILD_SETUP_ACTION + '" to copy it again.')
+
+
+def _place(profile) -> str:
+    return str(getattr(profile, 'place', '')
+               or getattr(profile, 'distribution', '') or '')
 
 
 def build_options_from(text: str) -> str:
@@ -195,6 +216,12 @@ class GmshRuntimeProbe:
         self._cache[key] = report
         return report
 
+    def look_once(self, profile: GmshLaunchProfile) -> GmshRuntimeReport:
+        """Plan 56. Ask *profile* in a process of its own: no resident
+        session is asked or left behind, and nothing is remembered. For
+        Validate, which looks at a machine FoamMesh may not be using."""
+        return self._probe_uncached(profile)
+
     def _probe_by_session(self, profile):
         """Probe by starting the resident session (one launch, GN1)."""
         from foammesh.core.gmsh.session import (
@@ -221,13 +248,17 @@ class GmshRuntimeProbe:
             return self._failure(
                 profile, GmshFailureCategory.PROBE_FAILED,
                 f'the Gmsh probe did not answer within '
-                f'{self.timeout_seconds:g}s; the {profile.distribution} '
-                'distribution may be starting for the first time')
+                f'{self.timeout_seconds:g}s'
+                + (f'; the {profile.distribution} distribution may be '
+                   'starting for the first time' if profile.distribution
+                   else ''))
         except (OSError, subprocess.SubprocessError) as error:
             return self._failure(
                 profile, GmshFailureCategory.DISTRO_MISSING,
-                f'could not launch the {profile.distribution} distribution: '
-                f'{error}')
+                (f'could not launch the {profile.distribution} distribution: '
+                 if profile.distribution
+                 else f'could not start {profile.python} on this machine: ')
+                + f'{error}')
 
         stdout = decode_process_output(getattr(completed, 'stdout', b'') or b'')
         stderr = decode_process_output(getattr(completed, 'stderr', b'') or b'')
@@ -247,6 +278,13 @@ class GmshRuntimeProbe:
             if not detail:
                 detail = f'the probe exited {getattr(completed, "returncode", "?")}'
             lowered = detail.lower()
+            if 'execvpe(' in lowered:
+                # Plan 56. The machine answered; the interpreter named for
+                # Gmsh is not in it.
+                return self._failure(
+                    profile, GmshFailureCategory.PROBE_FAILED,
+                    f'There is no Python named {profile.python} in '
+                    f'{_place(profile)}.', raw)
             category = (
                 GmshFailureCategory.DISTRO_MISSING
                 if ('no distribution' in lowered or 'not installed' in lowered
@@ -254,12 +292,15 @@ class GmshRuntimeProbe:
                 else GmshFailureCategory.PROBE_FAILED)
             return self._failure(
                 profile, category,
-                f'{profile.distribution}: {detail.splitlines()[0][:200]}', raw)
+                f'{_place(profile)}: {detail.splitlines()[0][:200]}', raw)
 
         return self._report_from_payload(profile, payload, raw)
 
     def _report_from_payload(self, profile, payload, raw=''):
         """The report for one identity payload (probe process or session)."""
+        # Plan 56. The same answer says who looks after the machine.
+        solver_environment.note_marker(
+            profile.distribution, payload.get('marker'))
         if payload.get('error'):
             category = GmshFailureCategory(
                 payload.get('category') or GmshFailureCategory.PROBE_FAILED.value)
@@ -267,8 +308,9 @@ class GmshRuntimeProbe:
             if category is GmshFailureCategory.NOT_INSTALLED:
                 reason = (
                     f'Gmsh is not importable by {profile.python} in '
-                    f'{profile.distribution} ({reason}). Install it with: '
-                    f'pip install gmsh')
+                    f'{_place(profile)} ({reason}). '
+                    + (solver_environment.change_refusal(profile.distribution)
+                       or 'Install it with: pip install gmsh'))
             return self._failure(profile, category, reason, raw)
 
         version = str(payload.get('version') or '').strip()
@@ -313,7 +355,8 @@ class GmshRuntimeProbe:
                 capabilities=capabilities, runtime_fingerprint=fingerprint,
                 distribution=profile.distribution, build=kind,
                 build_options=options,
-                notice=WHEEL_NOTICE if kind == BUILD_WHEEL else '',
+                notice=(wheel_notice(profile.distribution)
+                    if kind == BUILD_WHEEL else ''),
                 raw_output=raw)
 
         return GmshRuntimeReport(
@@ -324,7 +367,8 @@ class GmshRuntimeProbe:
             capabilities=capabilities, runtime_fingerprint=fingerprint,
             distribution=profile.distribution, build=kind,
             build_options=options,
-            notice=WHEEL_NOTICE if kind == BUILD_WHEEL else '',
+            notice=(wheel_notice(profile.distribution)
+                    if kind == BUILD_WHEEL else ''),
             raw_output=raw)
 
 
@@ -368,6 +412,17 @@ def unavailable_reason(reports) -> str:
 
 class GmshBuildSetupError(RuntimeError):
     pass
+
+
+class LookedAfterError(GmshBuildSetupError):
+    """Plan 56. Another program looks after the machine."""
+
+
+def _refuse_looked_after(profile) -> None:
+    refusal = solver_environment.change_refusal(
+        str(getattr(profile, 'distribution', '') or ''))
+    if refusal:
+        raise LookedAfterError(refusal)
 
 
 def bundle_path():
@@ -417,12 +472,18 @@ def build_status(profile: GmshLaunchProfile, *, runner=None,
     runner = runner or _build_runner
     code, output = runner(profile.build_status_argv(), timeout)
     values = _key_values(output)
+    distribution = str(getattr(profile, 'distribution', '') or '')
+    if code == 0 and values.get('user.name'):
+        solver_environment.note_marker(distribution, values.get('marker'))
     result = {
         'distribution': str(getattr(profile, 'distribution', '') or ''),
         'user': values.get('user.name', ''), 'build_id': BUILD_ID,
         'path': values.get('build.dir', ''), 'sha256': values.get('build.sha', ''),
-        'in_use': False, 'state': 'missing', 'message': WHEEL_NOTICE,
+        'in_use': False, 'state': 'missing',
+        'message': wheel_notice(distribution),
         'expected_bundle_sha256': expected_bundle_sha or '',
+        # Plan 56. Who looks after this machine; FoamMesh then copies nothing.
+        'looked_after_by': solver_environment.keeper(distribution),
     }
     if code != 0 or not values.get('user.name'):
         result.update(state='unreachable', message=(
@@ -443,9 +504,9 @@ def build_status(profile: GmshLaunchProfile, *, runner=None,
     if expected_bundle_sha and record.get('bundle_sha256') != expected_bundle_sha:
         result.update(state='stale', message=(
             "The Gmsh build in the runtime is not the one this FoamMesh "
-            'ships. Use "' + BUILD_SETUP_ACTION + '" to copy it again.'))
+            'ships. ' + _copy_again(distribution)))
     elif not in_use:
-        result.update(state='not_in_use', message=WHEEL_NOTICE)
+        result.update(state='not_in_use', message=wheel_notice(distribution))
     else:
         result.update(state='ok', message='')
     return result
@@ -460,6 +521,7 @@ def install_build(profile: GmshLaunchProfile, *, runner=None,
     """
     from pathlib import Path
     runner = runner or _build_runner
+    _refuse_looked_after(profile)
     source = Path(bundle) if bundle is not None else Path(bundle_path())
     if not source.is_file():
         raise GmshBuildSetupError(
@@ -471,6 +533,7 @@ def install_build(profile: GmshLaunchProfile, *, runner=None,
         raise GmshBuildSetupError(before['message'])
     if before['state'] == 'ok':
         return before
+    _refuse_looked_after(profile)       # the status read its marker
     code, output = runner(profile.build_install_argv(
         profile.translate_host_path(source), expected), timeout)
     if code != 0 or 'done=' not in _build_text(output):
@@ -491,6 +554,9 @@ def disable_build(profile: GmshLaunchProfile, *, runner=None,
                   timeout: float = 60.0) -> dict:
     """Stop using the build (the wheel answers again, with the notice)."""
     runner = runner or _build_runner
+    if not solver_environment.marker_read(profile.distribution):
+        build_status(profile, runner=runner, timeout=timeout)
+    _refuse_looked_after(profile)
     code, output = runner(profile.build_disable_argv(), timeout)
     if code != 0:
         raise GmshBuildSetupError(

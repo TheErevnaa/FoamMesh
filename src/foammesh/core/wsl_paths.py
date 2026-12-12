@@ -114,6 +114,22 @@ def runtime_path(path, *, distribution=None, wsl_executable='wsl.exe') -> str:
     return str(posix)
 
 
+def behind_drive_alias(path) -> Path:
+    """*path* on the disk that holds it, when its drive is only an alias.
+
+    DP-7002. ``subst N: C:\\N`` gives Windows a drive that WSL never mounts,
+    so OpenFOAM could not enter an export folder named on it, while the case
+    folder is read through the alias and works. A network drive stands for a
+    share and not for a disk with a letter: its path is left as it was given.
+    """
+    given = Path(path)
+    try:
+        real = given.resolve()
+    except (OSError, RuntimeError):
+        return given
+    return real if PureWindowsPath(str(real)).drive.endswith(':') else given
+
+
 def host_from_runtime(path: str) -> str:
     """The user's own path for a ``/mnt/...`` name, with mounts looked through."""
     if path.startswith(MOUNT_ROOT + '/'):

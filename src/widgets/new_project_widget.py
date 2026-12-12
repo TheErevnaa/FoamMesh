@@ -6,7 +6,7 @@ from pathlib import Path
 
 import weakref
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QGuiApplication, QPainter, QValidator
 from PySide6.QtWidgets import (QFileDialog, QLabel, QLineEdit, QSizePolicy,
                                QStyle, QStyleOptionFrame, QWidget)
@@ -629,6 +629,10 @@ class NewProjectWidget(QWidget):
         they typed anchored to a root, not a symlink chased to its target.
         """
         location = self._ui.projectLocation.text()
+        if location and self._projectMode:
+            # DP-7019. A project's own FoamMesh folder stands for the project.
+            from foammesh.core.case.project import project_root
+            return str(project_root(os.path.abspath(location)))
         return os.path.abspath(location) if location else ''
 
     def _updateProjectPath(self):
@@ -761,6 +765,11 @@ class NewProjectWidget(QWidget):
                 fileName += self._destinationSuffix
             self._destinationText = self.tr('Will write the file {0}') \
                 .format(f'{location}{os.sep}{fileName}')
+        elif self._projectMode:
+            # Plan 57. A version is a file: what Create makes, then where.
+            target = Path(location, folderName)
+            self._destinationText = self.tr('Creates {0} in {1}').format(
+                target.stem, target.parent)
         else:
             self._destinationText = self.tr('Will create the folder {0}') \
                 .format(f'{location}{os.sep}{folderName}')
@@ -797,6 +806,14 @@ class NewProjectWidget(QWidget):
         """
         self._ui.projectLocation.setCursorPosition(
             len(self._ui.projectLocation.text()))
+
+    def projectLocation(self) -> str:
+        """The folder typed or chosen, as an absolute path; '' for none."""
+        return self._typedLocation()
+
+    def setProjectLocation(self, path: str) -> None:
+        """Choose *path* as the Browse button does."""
+        self._locationSelected(path)
 
     def _locationSelected(self, dir):
         self._ui.projectLocation.setText(str(Path(dir).resolve()))

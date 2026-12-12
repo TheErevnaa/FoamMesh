@@ -25,10 +25,17 @@
 ; FoamMesh is also offered under "Open with" for a .foamcad. It does not take
 ; the file type: the default value of .foamcad is left alone, so a double
 ; click stays with FoamCAD, which owns the format.
+; DP-6990: that also needs FoamMesh to keep out of .foamcad\OpenWithProgids. With
+; a second ProgID there and no choice made by the user yet, Windows drops
+; FoamCAD's default: no icon, no type name, a double click asks for a program,
+; and FoamMesh becomes the default once it was used. FoamMesh is offered by its
+; program name instead (.foamcad\OpenWithList and Classes\Applications).
+; FoamCadProgId is the 1.1.13 ProgID; it is only named to be taken away.
 #define InstallKey "SOFTWARE\FoamMesh"
 #define AppPathsKey "SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + AppExeName
 #define FoamCadExtension ".foamcad"
 #define FoamCadProgId "FoamMesh.foamcad"
+#define ApplicationKey "SOFTWARE\Classes\Applications\" + AppExeName
 
 ; DP-6970 (user, 2026-12-09). FoamMesh owns the double-click on a .foammesh:
 ; the default of .foammesh is FoamMesh's ProgID, whose open verb is
@@ -87,14 +94,20 @@ Root: HKLM64; Subkey: "{#LocalDumpsKey}"; ValueType: dword; ValueName: "DumpCoun
 Root: HKLM64; Subkey: "{#InstallKey}"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKLM64; Subkey: "{#AppPathsKey}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "{#AppPathsKey}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
-; "Open with" for a FoamCAD model. Only FoamMesh's own value is written under
-; .foamcad, and only that value is removed on uninstall; the keys go with it
-; only when nothing else (FoamCAD's own registration) is left in them.
+; "Open with" for a FoamCAD model (DP-6990, see the note above). Only FoamMesh's
+; own key is written under .foamcad and only it is removed on uninstall; the
+; keys above it go only when nothing else (FoamCAD's own registration) is left
+; in them. The first two lines take away what 1.1.13 wrote.
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithProgids"; ValueType: none; ValueName: "{#FoamCadProgId}"; Flags: deletevalue dontcreatekey uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}"; ValueType: none; Flags: deletekey dontcreatekey
 Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}"; Flags: uninsdeletekeyifempty
-Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithProgids"; ValueType: string; ValueName: "{#FoamCadProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}"; ValueType: string; ValueName: ""; ValueData: "FoamCAD model"; Flags: uninsdeletekey
-Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey
-Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" --import ""%1"""; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithList"; Flags: uninsdeletekeyifempty
+Root: HKLM64; Subkey: "SOFTWARE\Classes\{#FoamCadExtension}\OpenWithList\{#AppExeName}"; Flags: uninsdeletekey
+; The name "Open with" shows, the one type the program is offered for this way,
+; and the command it runs.
+Root: HKLM64; Subkey: "{#ApplicationKey}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "{#ApplicationKey}\SupportedTypes"; ValueType: string; ValueName: "{#FoamCadExtension}"; ValueData: ""; Flags: uninsdeletekey
+Root: HKLM64; Subkey: "{#ApplicationKey}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" --import ""%1"""; Flags: uninsdeletekey
 ; The .foammesh file type (DP-6970). FoamMesh's ProgID is the default, so a
 ; double click opens FoamMesh, and is in "Open with" too. Only FoamMesh's
 ; values are removed on uninstall; the .foammesh keys go only when nothing

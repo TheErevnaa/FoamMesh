@@ -124,15 +124,24 @@ def entry_regions(entry: dict) -> list[dict]:
 
 def _region_face_ids(entry: dict, region: dict) -> set[int]:
     """The ``cadFaceId`` values of the faces that bound *region*."""
+    from foammesh.core.geometry.patches.cad_faces import FACE_NAME
+
     wanted = {str(value) for value in region.get('boundary_patch_uuids') or ()}
     ids: set[int] = set()
     for patch in entry.get('patches') or ():
         if str(patch.get('patch_uuid') or '') not in wanted:
             continue
         for member in [patch, *(patch.get('members') or ())]:
+            if member.get('no_faces'):
+                continue
             order = member.get('face_order')
             if isinstance(order, int) and order >= 0:
                 ids.add(order)
+                # DP-6993. A face a repair cut up is several.
+                ids.update(int(str(piece['original_name'])[4:])
+                           for piece in member.get('source_refs') or ()
+                           if FACE_NAME.match(
+                               str(piece.get('original_name') or '')))
                 continue
             ref = member.get('source_ref') or {}
             index = ref.get('face_index')

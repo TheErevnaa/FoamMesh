@@ -9,7 +9,8 @@ import shiboken6
 
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel,
-                               QMessageBox, QMenu, QPushButton, QWidget)
+                               QMessageBox, QMenu, QPushButton, QSizePolicy,
+                               QSpacerItem, QWidget)
 from PySide6.QtCore import QEvent, QObject, Signal
 
 from foammesh.app import app
@@ -299,7 +300,7 @@ class GeometryPage(StepPage):
         self._tessReadout = None
         self._cadFolder = None
         self._lockBanner = None
-        #: Plan 44 MF20. The one row of secondary actions under Import / Add.
+        #: The column of secondary actions under Import / Add (DP-7025).
         self._toolLinks = None
         #: Plan 42 SG22 (Q1): Geometry > Convert CAD to surface.
         self._convertCad = None
@@ -317,6 +318,9 @@ class GeometryPage(StepPage):
         #: Plan 54 W4: Geometry > Rotating or porous zone…
         self._zoneButton = None
         self._zoneSheet = None
+        self._setupButton = None
+        self._setupSheet = None
+        self._setupActor = None
         #: Plan 54 W3: Geometry > Add periodic pair… (Gmsh).
         self._periodicButton = None
         #: Plan 54 W2: the Gmsh picking section, and whether the page
@@ -390,6 +394,9 @@ class GeometryPage(StepPage):
 
     async def hide(self):
         self._showFarfieldOverlay(False)
+        if self._setupSheet is not None:
+            # Its surfaces are picked on this page.
+            self._setupSheet.reject()
         return True
 
     def load(self):
@@ -402,6 +409,7 @@ class GeometryPage(StepPage):
         self._ensureFarfieldButton()
         self._ensureConstructButton()
         self._ensureZoneButton()
+        self._ensureSetupButton()
         self._ensurePeriodicButton()
         self._ensureModelSize()
         self._ensureGmshSection()
@@ -538,9 +546,11 @@ class GeometryPage(StepPage):
         self._boundaries.geometryChanged.connect(self._reloadFromDatabase)
         index = layout.indexOf(self._ui.geometryList)
         if index < 0:
-            layout.addWidget(self._boundaries)
+            self._addRow(layout, self._boundaries)
         else:
-            layout.insertWidget(index + 1, self._boundaries)
+            # DP-7025. The line for an empty list belongs to the list.
+            empty = layout.indexOf(self._listEmpty) if self._listEmpty else -1
+            layout.insertWidget(max(index, empty) + 1, self._boundaries)
         self._menu.setBoundaryActions(self._boundaries.boundaryActions())
         # DP-6094. Split by angle is offered while the selection is one body.
         self._ui.geometryList.itemSelectionChanged.connect(
@@ -736,8 +746,8 @@ class GeometryPage(StepPage):
             self._cad = CadPanel(self._widget)
             self._cad.setObjectName('geometryCadPanel')
             self._cad.retessellateRequested.connect(self._retessellateCad)
-            layout.addWidget(self._cadFolder)
-            layout.addWidget(self._cad)
+            self._addRow(layout, self._cadFolder)
+            self._addRow(layout, self._cad)
             self._cadFolder.setContents(self._cad)
             # Plan 54 T2/T3: what the facets are against the cells.
             from foammesh.view.geometry.tessellation_readout import (
@@ -751,7 +761,7 @@ class GeometryPage(StepPage):
                 self._setBodyDeflection)
             self._tessReadout.overrideCleared.connect(
                 self._clearBodyDeflection)
-            layout.addWidget(self._tessReadout)
+            self._addRow(layout, self._tessReadout)
         self._cad.setStoreEntries(entries)
         # The case says whether there is anything to re-facet; the fold says
         # whether the user has asked to see it.
@@ -986,8 +996,8 @@ class GeometryPage(StepPage):
         index = (layout.indexOf(self._cadFolder)
                  if self._cadFolder is not None else -1)
         if index < 0:
-            layout.addWidget(self._interfacePairsFolder)
-            layout.addWidget(self._interfacePairs)
+            self._addRow(layout, self._interfacePairsFolder)
+            self._addRow(layout, self._interfacePairs)
         else:
             layout.insertWidget(index, self._interfacePairs)
             layout.insertWidget(index, self._interfacePairsFolder)
@@ -1182,6 +1192,9 @@ class GeometryPage(StepPage):
         label.setAccessibleName(self.tr('Geometry list is empty'))
         layout.insertWidget(layout.indexOf(tree) + 1, label)
         self._listEmpty = label
+        # DP-7025. The last thing in the page, see ``_setSlack``.
+        self._slack = QSpacerItem(0, 0)
+        layout.addItem(self._slack)
         self._listNormalMinimum = tree.minimumHeight()
         model = tree.model()
         for signal in (model.rowsInserted, model.rowsRemoved,
@@ -1189,6 +1202,34 @@ class GeometryPage(StepPage):
                        tree.expanded, tree.collapsed):
             signal.connect(weak_slot(self._scheduleListSync))   # DP-6644
         self._syncListEmptyState()
+
+    def _setSlack(self, taken: bool):
+        """DP-7025. Let the foot of the page take its spare height, or not.
+
+        With geometry in the list the list takes it. On an empty page no row
+        wants it, and Qt shared it out as gaps between the rows.
+        """
+        slack = getattr(self, '_slack', None)
+        if slack is None:
+            return
+        layout = self._widget.layout()
+        slack.changeSize(
+            0, 0, QSizePolicy.Policy.Minimum,
+            QSizePolicy.Policy.Expanding if taken
+            else QSizePolicy.Policy.Minimum)
+        for index in range(layout.count()):
+            if layout.itemAt(index).spacerItem() is not None:
+                layout.setStretch(index, 1 if taken else 0)
+        layout.invalidate()
+
+    def _addRow(self, layout, widget):
+        """Add *widget* as the last row, above the page's spare height."""
+        count = layout.count()
+        last = layout.itemAt(count - 1) if count else None
+        if last is not None and last.spacerItem() is not None:
+            layout.insertWidget(count - 1, widget)
+        else:
+            layout.addWidget(widget)
 
     def _scheduleListSync(self, *_args):
         """DP-6499. One sizing pass per event-loop turn, not one per row.
@@ -1222,6 +1263,7 @@ class GeometryPage(StepPage):
             return
         empty = tree.model().rowCount() == 0
         label.setVisible(empty)
+        self._setSlack(empty)
         if empty:
             tree.setMinimumHeight(0)
             tree.setMaximumHeight(self.EMPTY_LIST_HEIGHT)
@@ -1255,22 +1297,23 @@ class GeometryPage(StepPage):
         return max(self.EMPTY_LIST_HEIGHT, min(wanted, self._listNormalMinimum))
 
     #: DP-6737. The icon of each secondary action, by its MF20 rank.
-    _TOOL_ICONS = {0: ':/graphicsIcons/construct.svg',
+    _TOOL_ICONS = {-1: ':/graphicsIcons/isolate.svg',
+                   0: ':/graphicsIcons/construct.svg',
                    1: ':/graphicsIcons/convertSurface.svg',
                    2: ':/graphicsIcons/outerDomain.svg',
                    3: ':/graphicsIcons/volume.svg',
                    4: ':/graphicsIcons/face.svg'}
 
     def _mountToolLink(self, importButton, link, rank):
-        """Plan 44 MF20. Put a secondary Geometry action in the link row.
+        """DP-7025. Put a secondary Geometry action in the tool column.
 
         Import and Add are the page's two actions. Construct, Convert CAD
-        and Farfield sit in one 20 px row of text links under
-        them, so six buttons never share a row narrower than they are. The
-        links are the same buttons, in the order *rank* gives.
+        and Farfield sit under them, one beneath the other: in one row they
+        were wider than the panel and the last one was cut off. They are the
+        same buttons, in the order *rank* gives.
         """
         from foammesh.view.widgets.link_button import (
-            as_tool_action, link_row)
+            as_tool_action, tool_column)
 
         buttonsRow = importButton.parentWidget()
         pageLayout = self._widget.layout() if self._widget is not None else None
@@ -1282,8 +1325,12 @@ class GeometryPage(StepPage):
             return
         row = self._toolLinks
         if row is None:
-            row = link_row(self._widget, 'geometryToolLinks')
-            pageLayout.insertWidget(pageLayout.indexOf(buttonsRow) + 1, row)
+            row = tool_column(self._widget, 'geometryToolLinks')
+            # One column on the page, so that Set-up data…, which a locked
+            # page leaves on, is spaced as the rows above it are.
+            tools = tool_column(self._widget, 'geometryTools')
+            tools.layout().addWidget(row)
+            pageLayout.insertWidget(pageLayout.indexOf(buttonsRow) + 1, tools)
             self._toolLinks = row
             # The link row holds the page's secondary actions; a locked page
             # greys them with the Import/Add row.
@@ -1300,8 +1347,28 @@ class GeometryPage(StepPage):
                 position = index + 1
         box.insertWidget(position, link)
 
+    def _stackAddEntry(self, importButton):
+        """DP-7025. Import file… across the page, Refinement shape… under it.
+
+        Side by side they were 262 px with the page's margins, in a panel
+        that gives the page 246. Import is the page's main action; everything
+        else that adds something is in the column under it.
+        """
+        add = getattr(self._ui, 'add', None)
+        if add is None or self._toolLinks is None:
+            return
+        box = importButton.parentWidget().layout()
+        for index in reversed(range(box.count())):
+            if box.itemAt(index).spacerItem() is not None:
+                box.takeAt(index)
+        importButton.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                   importButton.sizePolicy().verticalPolicy())
+        # The page's own row spacing stands above and below it.
+        box.setContentsMargins(0, 0, 0, 0)
+        self._mountToolLink(importButton, add, -1)
+
     def toolLinksRow(self):
-        """The row of secondary Geometry actions, or None before it is built."""
+        """The column of secondary Geometry actions, or None before it is built."""
         return self._toolLinks
 
     def _ensureConvertCadButton(self, cadEntries=None):
@@ -1418,6 +1485,7 @@ class GeometryPage(StepPage):
                 'turn, scale or mirror them'))
             self._constructButton.clicked.connect(self.openConstruct)
             self._mountToolLink(button, self._constructButton, 0)
+            self._stackAddEntry(button)
         self._updateAddEntry()
 
     # -- Geometry > Rotating or porous zone… (Plan 54 W4, Q10) -------------- #
@@ -1493,6 +1561,101 @@ class GeometryPage(StepPage):
     def _zoneAdded(self, _geometryId=None):
         """The zone is in the case: the tree and the viewport follow."""
         self._reloadFromDatabase()
+
+    # -- Geometry > Set-up data… (Plan 55 S7, DP-6668) ----------------------- #
+
+    def _ensureSetupButton(self):
+        """Mount the entry to what the export says about the set-up.
+
+        A FoamCAD model brings rotating parts' centres and axes, the flow
+        axis, planes and points; they are read and corrected in one sheet
+        (``setup_sheet.SetupSheet``, ``setup.items.*``) on both routes. No
+        mesh depends on them, so the entry has a row of its own and stays
+        live while the page is locked.
+        """
+        from foammesh.view.widgets.link_button import as_tool_action, tool_column
+
+        button = getattr(getattr(self, '_ui', None), 'import_', None)
+        pageLayout = self._widget.layout() if self._widget is not None else None
+        if (button is None or self._setupButton is not None
+                or pageLayout is None or self._toolLinks is None):
+            return
+        self._setupButton = QPushButton(self.tr('Set-up data…'))
+        self._setupButton.setObjectName('geometrySetupData')
+        self._setupButton.setToolTip(self.tr(
+            'The centre and axis of rotating parts, the flow axis, points and '
+            'planes the export hands on to the solver set-up: read them, '
+            'correct them or add them'))
+        self._setupButton.clicked.connect(self.openSetupSheet)
+        row = tool_column(self._widget, 'geometrySetupLinks')
+        self._setupButton.setParent(row)
+        as_tool_action(self._setupButton, ':/graphicsIcons/alignAxis.svg')
+        row.layout().addWidget(self._setupButton)
+        self._toolLinks.parentWidget().layout().addWidget(row)
+
+    def setupButton(self):
+        return self._setupButton
+
+    def setupSheet(self):
+        return self._setupSheet
+
+    def openSetupSheet(self, *_args):
+        """Open the set-up data sheet; the page stays live beside it."""
+        from .setup_sheet import SetupSheet
+
+        if self._setupSheet is not None:
+            self._setupSheet.raise_()
+            return self._setupSheet
+        sheet = SetupSheet(app.facadeClient, self._widget,
+                           surfaces=self._selectedSurfaces,
+                           bounds=self._setupBounds())
+        sheet.itemShown.connect(self._drawSetupItem)
+        sheet.finished.connect(self._setupSheetClosed)
+        self._setupSheet = sheet
+        sheet.reload()
+        sheet.show()
+        return sheet
+
+    def _setupSheetClosed(self, _result=None):
+        sheet, self._setupSheet = self._setupSheet, None
+        self._drawSetupItem(None)
+        if sheet is not None:
+            sheet.deleteLater()
+
+    def _setupBounds(self):
+        """The model's ``(x0, y0, z0, x1, y1, z1)``, or ``None``."""
+        bounds = self._modelBounds()
+        return None if bounds is None else tuple(float(v) for v in bounds)
+
+    def _selectedSurfaces(self):
+        """The selected surfaces, and those of a selected solid."""
+        view = configuration_view(app.facadeClient)
+        chosen = [str(gId) for gId in self._selectedGeometryIds() or ()]
+        found = []
+        for key, row in view.getElements('geometry').items():
+            kind = row.value('gType')
+            if (str(getattr(kind, 'value', kind)) == GeometryType.SURFACE.value
+                    and (str(key) in chosen
+                         or str(row.value('volume')) in chosen)):
+                found.append(str(key))
+        return found
+
+    def _drawSetupItem(self, item):
+        """Draw the sheet's chosen item in the viewport; ``None`` clears it."""
+        from foammesh.rendering.setup_item_actor import setupItemActor, shapes
+
+        display = getattr(getattr(app, 'window', None), 'displayControl', None)
+        old, self._setupActor = self._setupActor, None
+        if display is None:
+            return
+        if old is not None:
+            display.removeOverlay(old)
+        if not item:
+            return
+        self._setupActor = setupItemActor(shapes(
+            item['section'], item['fields'], self._setupBounds()))
+        if self._setupActor is not None:
+            display.addOverlay(self._setupActor)
 
     # -- Geometry > Add periodic pair… (Plan 54 W3, Q9) ---------------------- #
 
@@ -1570,7 +1733,7 @@ class GeometryPage(StepPage):
         index = (layout.indexOf(self._interfacePairsFolder)
                  if self._interfacePairsFolder is not None else -1)
         if index < 0:
-            layout.addWidget(section)
+            self._addRow(layout, section)
         else:
             layout.insertWidget(index, section)
         section.setVisible(True)
@@ -1986,6 +2149,9 @@ class GeometryPage(StepPage):
     def _openEditDialog(self):
         def updateVolume():
             gId = self._dialog.gId()
+            if getattr(self._dialog, 'geometryMoved', False):
+                self._reloadFromDatabase()
+                return
             db = app.facadeClient.checkout()
             volume = db.getElement('geometry',  gId)
             self._list.update(gId, volume)
@@ -2000,7 +2166,8 @@ class GeometryPage(StepPage):
             # DP-6089. Automatic pairing may have cut the bodies: the rows
             # the dialog was opened on can be gone and the interface surfaces
             # are new, so the whole page is rebuilt. Re-reading the old rows left the cut out of the viewport.
-            if getattr(self._dialog, 'geometryRebuilt', False):
+            if getattr(self._dialog, 'geometryRebuilt', False) \
+                    or getattr(self._dialog, 'geometryMoved', False):
                 self._reloadFromDatabase()
             else:
                 self._surfacesEdited(self._dialog.gIds())
@@ -2723,6 +2890,9 @@ class GeometryPage(StepPage):
         builds its own. Left open it kept the window from quitting."""
         super().unload()
         self._enableStep()
+        if self._setupSheet is not None:
+            # It shows the closing case's data (DP-6668).
+            self._setupSheet.reject()
         dialog, self._constructDialog = self._constructDialog, None
         if dialog is not None:
             try:

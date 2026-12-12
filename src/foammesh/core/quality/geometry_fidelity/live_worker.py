@@ -174,6 +174,9 @@ def distances_at(reference, centres: np.ndarray) -> np.ndarray:
         return np.full(count, np.nan, dtype=np.float64)
     triangles = vtkTriangleFilter()
     triangles.SetInputData(reference)
+    # DP-6992. The distance crashes on a line or a point cell.
+    triangles.PassLinesOff()
+    triangles.PassVertsOff()
     triangles.Update()
     implicit = vtkImplicitPolyDataDistance()
     implicit.SetInput(triangles.GetOutput())

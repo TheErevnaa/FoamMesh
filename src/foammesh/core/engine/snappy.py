@@ -806,7 +806,10 @@ class SnappyMeshingEngine:
                 # DP-669: unset is "Auto", the block diagonal / 40.
                 from foammesh.core.mesh.sizing import auto_target_cell_size
 
-                extent = hex_bounds or bounds
+                from foammesh.core.mesh import fine_zone
+                zone = fine_zone.of_grid(value, bounds)
+                extent = (zone.bounds if zone is not None
+                          else hex_bounds or bounds)
                 from foammesh.core.sizing import diagonal_divisor
 
                 base = (auto_target_cell_size(

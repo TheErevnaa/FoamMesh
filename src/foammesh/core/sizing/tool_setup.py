@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from foammesh.core import solver_environment
 from foammesh.core.openfoam_runtime.detect import _run, _text
 
 #: The tool as the app ships it, relative to ``src/resources``.
@@ -36,9 +37,11 @@ RECORD_NAME = 'installed.json'
 
 #: The refusal text. The card shows the action when it sees this one.
 SETUP_ACTION = 'Set up automatic sizing'
-MISSING_TOOL = (
+_NOT_THERE = (
     'Automatic sizing needs the size-field tool in the OpenFOAM 13 runtime, '
-    'and it is not there yet. Use "' + SETUP_ACTION + '" to copy it from '
+    'and it is not there yet. ')
+MISSING_TOOL = (
+    _NOT_THERE + 'Use "' + SETUP_ACTION + '" to copy it from '
     'FoamMesh (about 1 MB, into your home folder in the runtime; nothing is '
     'downloaded and nothing needs administrator rights).')
 
@@ -71,6 +74,9 @@ VERSION_COMMAND = f'{WATCHDOG}{VERSION_TIMEOUT_SECONDS} "$p" --version 2>/dev/nu
 
 _STATUS_SCRIPT = (
     SINGLETON_ENV
+    + '[ -r ' + solver_environment.MARKER_PATH + ' ] && '
+    'echo "marker=$(head -c 4096 ' + solver_environment.MARKER_PATH
+    + ' | tr -d "\\r\\n")"; '
     + 'for tag in user legacy; do '
     f'if [ "$tag" = user ]; then p="{USER_PATH}"; else p="{LEGACY_PATH}"; fi; '
     'if [ -f "$p" ]; then '
@@ -95,6 +101,31 @@ _COPY_SCRIPT = (
 
 class ToolSetupError(RuntimeError):
     pass
+
+
+class LookedAfterError(ToolSetupError):
+    """Plan 56. Another program looks after the machine."""
+
+
+def missing_text(distribution: str | None = None) -> str:
+    """:data:`MISSING_TOOL`, or who to ask when another program looks after
+    the machine (the one in use when none is named)."""
+    owner = (solver_environment.current_keeper() if distribution is None
+             else solver_environment.keeper(distribution))
+    return (_NOT_THERE + solver_environment.missing_text(owner) if owner
+            else MISSING_TOOL)
+
+
+def _copy_again(distribution: str) -> str:
+    return (solver_environment.change_refusal(distribution)
+            or 'Use "' + SETUP_ACTION + '" to copy it again.')
+
+
+def _refuse_looked_after(profile) -> None:
+    refusal = solver_environment.change_refusal(
+        str(getattr(profile, 'distribution', '') or ''))
+    if refusal:
+        raise LookedAfterError(refusal)
 
 
 def bundle_path() -> Path:
@@ -143,10 +174,14 @@ def status(profile, *, runner=_run, timeout: float = 60.0,
     expected = expected_sha if expected_sha is not None else bundle_sha256()
     code, output = runner(_wsl(profile, _STATUS_SCRIPT), timeout)
     values = _values(output)
-    result = {'distribution': str(getattr(profile, 'distribution', '') or ''),
+    distribution = str(getattr(profile, 'distribution', '') or '')
+    if code == 0 and values.get('user.name'):
+        solver_environment.note_marker(distribution, values.get('marker'))
+    result = {'distribution': distribution,
               'user': values.get('user.name', ''), 'bundle_sha256': expected,
               'path': '', 'version': '', 'sha256': '', 'source': '',
-              'state': 'missing', 'message': MISSING_TOOL}
+              'state': 'missing', 'message': missing_text(distribution),
+              'looked_after_by': solver_environment.keeper(distribution)}
     if code != 0 or not values.get('user.name'):
         result.update(state='unreachable', message=(
             'The OpenFOAM 13 runtime did not answer, so the size-field tool '
@@ -169,12 +204,12 @@ def status(profile, *, runner=_run, timeout: float = 60.0,
         if _usable(user_version):
             result.update(state='stale', message=(
                 'The size-field tool in the runtime is not the one this '
-                'FoamMesh ships. Use "' + SETUP_ACTION + '" to copy it again.'))
+                'FoamMesh ships. ' + _copy_again(distribution)))
         else:
             result.update(state='broken', message=(
                 f'The size-field tool at {values["user.path"]} does not start '
-                f'in {result["distribution"]}. Use "' + SETUP_ACTION
-                + '" to copy it again.'))
+                f'in {result["distribution"]}. '
+                + _copy_again(distribution)))
     return result
 
 
@@ -186,6 +221,7 @@ def set_up(profile, *, runner=_run, timeout: float = 120.0,
     measured reason when the copy or the check fails. Nothing is installed
     and nothing is downloaded: it is one ``cp`` of a file FoamMesh ships.
     """
+    _refuse_looked_after(profile)
     source = Path(bundle) if bundle is not None else bundle_path()
     if not source.is_file():
         raise ToolSetupError(
@@ -197,6 +233,7 @@ def set_up(profile, *, runner=_run, timeout: float = 120.0,
         raise ToolSetupError(before['message'])
     if before['state'] == 'ok' and before['source'] == 'user':
         return before
+    _refuse_looked_after(profile)       # the status read its marker
     code, output = runner(_wsl(profile, _COPY_SCRIPT + ' 2>&1',
                                profile.translate_host_path(source)), timeout)
     if code != 0 or 'done=' not in _text(output):

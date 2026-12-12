@@ -17,8 +17,13 @@ Two signals feed it, so the time to notice a lost runtime is bounded:
   CR5 idle prompt.
 * **At other times**, the probe ``wsl.exe -d <distro> --exec true``: at start,
   before a run when nothing has answered recently, after a job that lost its
-  transport, every ``IDLE_PROBE_SECONDS`` while no job runs, and on the next
-  user action once the last probe is that old.
+  transport, and on the next user action once the last probe is
+  ``IDLE_PROBE_SECONDS`` old.
+* **While nothing happens**, every ``IDLE_PROBE_SECONDS``, ``wsl.exe --list
+  --running``: it says the WSL service answers and starts nothing. The probe
+  itself would start a stopped WSL and keep an idle one from ever shutting
+  itself down, for as long as FoamMesh is open (DP-7023). It follows only
+  when the list gets no answer, or the runtime was not well before.
 
 Every ``wsl.exe`` call here runs on the WSL executor
 (``support.wsl_executor.run_wsl``, Plan 50 IP22 DP-6403: its own few workers,
@@ -391,9 +396,21 @@ class WslHealthMonitor:
         return self.jobs_running == 0 and self._age(self.last_probe_at) >= IDLE_PROBE_SECONDS
 
     async def idle_tick(self) -> str | None:
-        """One step of the idle cadence: probe when due, otherwise nothing."""
+        """One step of the idle cadence: ask when due, otherwise nothing.
+
+        DP-7023. A runtime that was well is only asked whether WSL answers,
+        which leaves a stopped one stopped.
+        """
         if not self.probe_due():
             return None
+        if self.state == READY:
+            listed = await run_wsl(
+                self._call, [self.executable, '--list', '--running'],
+                self.probe_timeout)
+            # No distribution running is a failure code, and a good answer.
+            if not listed.timed_out:
+                self.last_probe_at = self._clock()
+                return self.state
         return await self.probe('idle')
 
     async def run_idle(self, interval: float = IDLE_PROBE_SECONDS) -> None:

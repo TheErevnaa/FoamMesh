@@ -53,6 +53,18 @@ EXACT_NAMES: dict[str, str] = {
     'metis': 'METIS',
     'kahip': 'KaHIP',
     'ptscotch': 'PT-Scotch',
+    # Plan 58. The two ways the base grid grows away from its fine zone.
+    'fine_zone': 'Cubes in steps',
+    'bands': 'Graded bands',
+    # Plan 58. The size patterns and the formula typed by hand.
+    'around_body': 'Around a body',
+    'body_wake': 'Body and wake',
+    'axis_band': 'Band along an axis',
+    'near_plane': 'Near a plane',
+    'around_point': 'Around a point',
+    'around_line': 'Around a line',
+    'axis_ramp': 'Steady change along an axis',
+    'math_eval': 'Own formula',
     # Dimensionality, which nobody writes out in words.
     'two_d': '2D',
     'three_d': '3D',

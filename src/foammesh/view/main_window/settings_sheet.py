@@ -14,9 +14,9 @@ region B -- is now a *sheet*:
   viewport.
 
 Either way it is 300, 360 or 440 px wide, or any width from 280 to 960 px set
-by dragging its grip; the width is remembered per page, and a table page
-(Sizing, Periodic) opens at 440 px by itself. *Minimised* (Ctrl+\\) leaves a
-32 px tab with the step's name at the edge.
+by dragging its grip. One width holds for every step (user, 2026-12-11: each
+page used to keep its own, and Geometry came out narrower than the rest).
+*Minimised* (Ctrl+\\) leaves a 32 px tab with the step's name at the edge.
 
 Nothing inside the page changes: the column is the same ``regionBHost``
 that was in the dock.
@@ -34,7 +34,7 @@ took live, with the 4,372 widgets of the column.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -53,11 +53,10 @@ from widgets.async_dialog import popupMenu
 
 #: The three widths on offer in View > Settings sheet.
 PRESETS = (300, 360, 440)
-#: Where a table page (Sizing, Periodic) opens, whatever the preset.
-TABLE_WIDTH = 440
-#: At this window width or below the sheet opens at 300 px (Plan 43 section 1).
+#: At this window width or below the sheet opens at 330 px: the narrowest
+#: at which every step, the Gmsh sizing page included, fits (DP-7035).
 COMPACT_WINDOW = 1280
-COMPACT_WIDTH = 300
+COMPACT_WIDTH = 330
 STANDARD_WIDTH = 360
 #: Plan 44 MF5. The minimised pill: 26 px wide, 10 px below the top edge, as
 #: tall as its text plus 28 px.
@@ -70,10 +69,6 @@ INSET = 10
 
 MODES = ('floating', 'pinned')
 SIDES = ('left', 'right')
-
-#: A page whose class (or any base class) or object name contains one of these
-#: is a table page.
-TABLE_MARKERS = ('sizing', 'periodic', 'sizefield')
 
 #: The events of the slot, the viewport host and the widgets between them
 #: and the dock manager that move the frame (Plan 45 PINQ).
@@ -88,31 +83,15 @@ def clamp_width(width: int) -> int:
     return min(max(int(width), SHEET_MINIMUM), SHEET_MAXIMUM)
 
 
-def page_key(page: QWidget | None) -> str:
-    """The name a page's width is remembered under."""
-    if page is None:
-        return ''
-    return page.objectName() or type(page).__name__
-
-
-def is_table_page(page: QWidget | None) -> bool:
-    """Whether ``page`` is a table page (opens at 440 px unless told otherwise)."""
-    if page is None:
-        return False
-    names = [page.objectName()] + [cls.__name__ for cls in type(page).__mro__]
-    return any(marker in name.lower() for name in names for marker in TABLE_MARKERS)
-
-
 @dataclass
 class SheetState:
     """What the user chose, with no widgets in it."""
 
     mode: str = 'floating'
     side: str = 'left'
-    #: The width chosen from the menu (a preset or a drag); ``None`` = standard.
+    #: The width the user gave the sheet (a preset or a drag), on every step;
+    #: ``None`` = standard.
     width: int | None = None
-    #: Page key to the width the user gave that page.
-    memory: dict = field(default_factory=dict)
     minimised: bool = False
 
     @classmethod
@@ -122,38 +101,16 @@ class SheetState:
             mode=record.get('mode') if record.get('mode') in MODES else 'floating',
             side=record.get('side') if record.get('side') in SIDES else 'left',
             width=record.get('width'),
-            memory=(dict(record['memory'])
-                    if isinstance(record.get('memory'), dict) else {}),
             minimised=bool(record.get('minimised', False)))
 
     def to_record(self) -> dict:
         return {'mode': self.mode, 'side': self.side, 'width': self.width,
-                'memory': dict(self.memory), 'minimised': self.minimised}
+                'minimised': self.minimised}
 
     def base_width(self, window_width: int) -> int:
         if self.width is not None:
             return clamp_width(self.width)
         return COMPACT_WIDTH if window_width <= COMPACT_WINDOW else STANDARD_WIDTH
-
-    def width_for(self, key: str, table: bool, window_width: int) -> int:
-        """The width the page ``key`` opens at: its memory, else its kind's."""
-        if key in self.memory:
-            return clamp_width(self.memory[key])
-        if table:
-            return TABLE_WIDTH
-        return self.base_width(window_width)
-
-    def remember(self, key: str, width: int) -> int:
-        width = clamp_width(width)
-        if key:
-            self.memory[key] = width
-        return width
-
-    def choose_width(self, key: str, width: int) -> int:
-        """A width picked from the menu: it is the sheet's width from now on."""
-        width = self.remember(key, width)
-        self.width = width
-        return width
 
 
 def _token(name: str, fallback: str) -> str:
@@ -653,7 +610,19 @@ class SettingsSheet(QObject):
 
     def shows_floating_sheet(self) -> bool:
         return (self.is_floating and not self.state.minimised
-                and not self._focus)
+                and not self._focus and not self._withheld)
+
+    #: True while no case is open (Plan 57): neither the sheet nor its tab is
+    #: on screen. The user's own choices (``state``) are left as they are.
+    _withheld = False
+
+    def set_withheld(self, on: bool) -> None:
+        """Off the screen until a case is open; back as the user left it."""
+        if bool(on) == self._withheld:
+            return
+        self._withheld = bool(on)
+        self._apply()
+        self.changed.emit()
 
     def _window_width(self) -> int:
         window = self._host.window()
@@ -666,16 +635,11 @@ class SettingsSheet(QObject):
         """The page the sheet shows now."""
         return self._page()
 
-    def current_key(self) -> str:
-        return page_key(self._page())
-
     def current_width(self) -> int:
-        page = self._page()
-        return self.state.width_for(
-            page_key(page), is_table_page(page), self._window_width())
+        return self.state.base_width(self._window_width())
 
     def frame_width(self) -> int:
-        """The width the floating sheet takes: the page's, and at least its own floor."""
+        """The width the floating sheet takes: the one chosen, and at least its floor."""
         floor = max(self._b.minimumSizeHint().width(), SHEET_MINIMUM)
         return min(max(self.current_width(), floor), max(self._host.width() - 40, SHEET_MINIMUM))
 
@@ -711,8 +675,8 @@ class SettingsSheet(QObject):
             self._commit()
 
     def set_width(self, width: int) -> None:
-        """A preset from the menu: this page and the sheet's standard."""
-        self.state.choose_width(self.current_key(), width)
+        """A preset from the menu."""
+        self.state.width = clamp_width(width)
         self._commit()
 
     def set_minimised(self, minimised: bool) -> None:
@@ -752,6 +716,7 @@ class SettingsSheet(QObject):
     def _over_slot(self) -> bool:
         """The frame lies over the dock's slot now (pinned, open, docked)."""
         return (self._flat and not self.state.minimised and not self._focus
+                and not self._withheld
                 and self._b.parent() is self._holder
                 and self._slot.isVisible()
                 and self._layout.manager.isAncestorOf(self._slot))
@@ -893,7 +858,8 @@ class SettingsSheet(QObject):
         state = self.state
         dock = self._layout.dock(SETTINGS_DOCK)
         pinned = state.mode == 'pinned'
-        want_dock = pinned and not state.minimised
+        want_dock = (pinned and not state.minimised
+                     and not self._withheld)
         # Plan 45 PINQ. Pinned or floating, the column stays in the frame;
         # pinned, the frame lies flat over the dock's empty slot. Only a dock
         # the user floated out of the window (a window of its own) takes the
@@ -1036,7 +1002,8 @@ class SettingsSheet(QObject):
                 self._frame.hide()
         else:
             self._frame.hide()
-        if self.state.minimised and not self._focus:
+        if (self.state.minimised and not self._focus
+                and not self._withheld):
             x = 0 if self.state.side == 'left' else host.width() - TAB_WIDTH
             self._tab.set_side(self.state.side)
             self._tab.setGeometry(x, TAB_TOP, TAB_WIDTH, self._tab.wanted_height())
@@ -1154,8 +1121,8 @@ class SettingsSheet(QObject):
                 name = ''
         if not name:
             page = self._page()
-            name = (page.windowTitle() if page is not None else '') \
-                or self.current_key()
+            if page is not None:
+                name = page.windowTitle() or page.objectName()
         self._tab.set_text(name)
         question = ''
         if self._step_question is not None:
@@ -1182,18 +1149,18 @@ class SettingsSheet(QObject):
         self._set_tab_text()
 
     def _grip_dragged(self, width: int) -> None:
-        self.state.remember(self.current_key(), width)
+        self.state.width = clamp_width(width)
         self._position()
         self._save()
         self.changed.emit()
 
     def _pinned_drag(self) -> None:
-        """A drag of the splitter handle while pinned is a width the page keeps."""
+        """A drag of the splitter handle while pinned is the sheet's width from now on."""
         if not (self.state.mode == 'pinned' and self._in_dock()):
             return
         width = self._layout.regions.sizes()[1]
         if width > 0:
-            self.state.remember(self.current_key(), width)
+            self.state.width = clamp_width(width)
             self._save()
 
     # -- the View menu (LY8 owns the entries) ------------------------------- #
@@ -1201,8 +1168,7 @@ class SettingsSheet(QObject):
     def bind_view_state(self, view_state, view_menu=None) -> None:
         """Make View > Settings sheet (LY8, ``ViewMenuState`` keys ``sheet.*``)
         read by the sheet, and the sheet's own changes (a grip drag, the grip's
-        menu, the tab) shown in the menu. The sheet keeps the per-page memory;
-        the state holds mode, side and the chosen width."""
+        menu, the tab) shown in the menu. The state holds mode, side and the chosen width."""
         self._view_state = view_state
         self._syncing = False
         self._push_to_state()      # the sheet's saved record is the truth
