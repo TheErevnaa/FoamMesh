@@ -1,5 +1,58 @@
 # FoamMesh Release Notes
 
+## 1.1.14 — 2026-12-12
+
+- **Get started.** FoamMesh opens on an empty window with a Get started box:
+  make a new case or open one, and the case starts when you press Create. The
+  start-up recovery question is gone. The title row holds the case name, the
+  mesh settings, and CPU and RAM meters; every step's settings column has the
+  same width.
+- **The base grid's fine zone.** Between two positions you choose, the base
+  grid is fine, as cubes in steps or as graded bands, with handles in the
+  viewport on every side; the page says the size the bands reach. A grading
+  that would fill the coarse far field is warned about.
+- **Base-grid lines.** Base grid > Grid lines shows the grid on one slice or
+  three, moved with the mouse.
+- **Gmsh size patterns.** Seven ready-made size patterns, chosen by name and
+  written as Gmsh formulas.
+- **Set-up data.** The set-up data a hand-off carries for FoamFlow can be
+  read, edited and checked on its own sheet.
+- **Moved models.** A moved or rotated geometry moves as one (solid, seeds,
+  edited body), meshes in place on both engines, keeps fused face names and
+  periodic pairs; a mesh transform after a parallel run moves every piece, and
+  Restore puts the axis back.
+- **CAD repairs** are what both meshers read, never crash, and undo gives the
+  solid back.
+- **The local API** opens any `.foammesh` file and has a route for every new
+  control above.
+- **One `.foammesh` file.** Export > FoamMesh file updates the project file you
+  have open, and no second `.foammesh` is written. FoamFlow opens that same
+  file. A case that was never saved is saved first. A `.foammesh` that cannot
+  be opened now says what is wrong with it, and a mesh-only `.foammesh` from
+  1.1.13 or older opens as a new untitled case with its mesh. When you mesh
+  the case again, the next save sets the earlier export aside (one old copy
+  is kept in the file), so FoamFlow is never handed a mesh the case no longer
+  has; export again to hand it the new one.
+- **One place to say where OpenFOAM and Gmsh are.** Preferences > OpenFOAM
+  runtime now holds the WSL machine (found by FoamMesh, or the one you name),
+  its user, OpenFOAM's bashrc, the Python that has Gmsh and the most cores Auto
+  may take. **Validate** says what is missing in the machine shown and why, and
+  stores nothing. A change counts at once: the menus follow without a restart.
+  With nothing set, FoamMesh works as before. The local API has the same
+  setting: `application.solver_environment.get`, `.set` and `.validate`.
+- **Linux.** Give the path of OpenFOAM's `etc/bashrc` and FoamMesh reads it
+  before every OpenFOAM call; OpenFOAM need not be on `PATH`.
+- **Set for one start.** `FOAMMESH_EXEC_MODE`, `FOAMMESH_WSL_DISTRO`,
+  `FOAMMESH_WSL_USER`, `FOAMMESH_OPENFOAM_BASHRC`, `FOAMMESH_MAX_CORES` and
+  `FOAMMESH_ENVIRONMENT_MANAGED_BY` win over the stored setting until FoamMesh
+  closes, and are never stored.
+- **An environment another program looks after** is used and never changed:
+  nothing is installed or copied into it, and a message about a missing part
+  says where that program repairs it.
+- **WSL's own memory limit is counted.** A Gmsh mesh that needs more memory
+  than WSL may use is refused before it starts and snappyHexMesh is warned;
+  the message names the limit and where it is set.
+
 ## 1.1.13 — 2026-12-09
 
 - **Choose the route when a project starts.** The new-project dialog asks
