@@ -28,6 +28,9 @@ from PySide6.QtWidgets import (
 import qasync
 
 from foammesh.app import app
+from foammesh.core.case import flow_apps
+from foammesh.core.facade.errors import (
+    PreconditionFailedError, ValidationFailedError)
 from foammesh.core.import_export.authored import (
     export_destination_missing, export_record)
 from foammesh.core.import_export.couplings import LAST_EXPORT
@@ -463,13 +466,27 @@ class ExportTaskPage(EngineTaskPage):
                 'program') or '')
         if not chosen:
             if not ask:
-                raise ValueError(
+                raise PreconditionFailedError(
                     f'{name} was not found on this computer; give program, '
-                    f'the path of {name}.exe')
+                    f'the path of {name}.exe', details={
+                        'error': 'flow_program_not_found',
+                        'app': state['app'], 'app_name': name})
             chosen = await self.askFlowProgram(name)
             if not chosen:
                 return {'opened': False, 'app': state['app'],
                         'reason': f'no {name} program was chosen'}
+        # DP-7058. A program that is not there, or not a program, is refused
+        # here with case.open_in_flow's reason and code: run through the
+        # export, the refusal reached the reader as "<name> was not opened".
+        problem = flow_apps.program_problem(chosen)
+        if problem:
+            reason = f'{name} cannot be started: {problem}.'
+            self._say(reason)
+            if not ask:
+                raise ValidationFailedError(reason, details={
+                    'error': 'flow_program_invalid', 'field': 'program',
+                    'app': state['app']})
+            return {'opened': False, 'app': state['app'], 'reason': reason}
         parameters = {'program': chosen}
         form = getattr(self, '_form', None)
         if form is not None and form.dimensionality():
