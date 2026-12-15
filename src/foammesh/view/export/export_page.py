@@ -262,7 +262,7 @@ class ExportPage(StepPage):
         console.clear()
         try:
             if operation in ('case.export.authored',
-                             'case.export.foammesh'):
+                             'case.export.foammesh', 'case.open_in_flow'):
                 # The authored pipeline runs OpenFOAM utilities and has
                 # progress to report, and the FoamMesh file is packed from
                 # it. The other single-file writers do not run anything, and
@@ -270,14 +270,21 @@ class ExportPage(StepPage):
                 parameters = dict(parameters,
                                   on_line=console.append,
                                   on_progress=progress.setLabelText)
+            self.lastPayload = {}
             result = await app.facadeClient.run(operation, parameters)
+            # DP-7039. What the run answered, for the Open in button.
+            self.lastPayload = dict(result.payload or {})
             if result.status != 'accepted':
                 payload = result.payload or {}
                 raise RuntimeError(next(
                     (str(payload[key]) for key in ('error', 'message', 'reason')
                      if str(payload.get(key) or '').strip()),
                     self.tr('the export operation failed and gave no reason')))
-            progress.finish(self.tr('Export completed'))
+            if operation == 'case.open_in_flow':
+                progress.finish(self.tr('Saved and opened in {0}').format(
+                    self.lastPayload.get('app_name') or 'FoamFlow'))
+            else:
+                progress.finish(self.tr('Export completed'))
             # R104/R162. The one moment at which the Export task is finished,
             # whichever button opened the dialog. It used to be announced only
             # to the progress dialog the user was about to dismiss.

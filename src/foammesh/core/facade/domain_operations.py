@@ -1338,7 +1338,7 @@ class DomainOperations:
     #: can say which of them describe the mesh it discards. DP-6561:
     #: ``case.export.authored`` is the Export page's OpenFOAM route.
     _PROVENANCE_EXPORTS = frozenset({
-        'case.export.authored', 'case.export.foammesh',
+        'case.export.authored', 'case.export.foammesh', 'case.open_in_flow',
         'case.export.native', 'case.export.vtk', 'case.export.cgns',
         'case.export.gmsh', 'case.export.su2', 'case.export.med',
         'case.export.unv', 'case.export.fluent',
@@ -1403,7 +1403,7 @@ class DomainOperations:
 
         def note(session, command, result):
             destination = (command.parameters or {}).get('destination')
-            if operation == 'case.export.foammesh':
+            if operation in ('case.export.foammesh', 'case.open_in_flow'):
                 # DP-7036: it takes none when the case has a project file.
                 destination = (getattr(result, 'payload', None)
                                or {}).get('destination')
@@ -1623,6 +1623,7 @@ class DomainOperations:
             'case.export.format_convert': self._export_format_convert,
             'case.export.authored': self._export_authored,
             'case.export.foammesh': self._export_foammesh,
+            'case.open_in_flow': self._open_in_flow,
         }
         # Plan 48 seam: handlers declared in core/facade/plan48/*_routes.py.
         from .plan48 import discover_handlers
@@ -18245,8 +18246,22 @@ runTimeModifiable true;
         entries = ImportExportService(utilities).export_entries(
             case_path=session.case_path, target_solver=target)
         recommended = 'su2' if target == 'su2' else 'openfoam'
+        # DP-7039 (user, 2026-12-15). The project file is not an export
+        # format: it is what Open in FoamFlow / SU2Flow saves and hands
+        # over. Its availability and reason are that button's.
+        from foammesh.core.case import flow_apps
+        handoff = next((entry for entry in entries
+                        if entry.entry_id == 'foammesh'), None)
+        flow = flow_apps.app_for_target(target)
+        open_in = {'app': flow.app_id, 'app_name': flow.name,
+                   'label': f'Open in {flow.name}',
+                   'available': bool(handoff and handoff.available),
+                   'reason': (handoff.reason if handoff is not None else
+                              'this build cannot write the FoamMesh file')}
         return self._read_result(session, command, {
-            'entries': [entry.to_dict() for entry in entries],
+            'entries': [entry.to_dict() for entry in entries
+                        if entry.entry_id != 'foammesh'],
+            'open_in': open_in,
             'target_solver': target,
             'target_solver_name': solver_display_name(target),
             'recommended_entry_id': recommended,
@@ -18450,6 +18465,94 @@ runTimeModifiable true;
         if self._target_solver(session) == 'su2':
             return await self._export_foammesh_su2(session, command)
         return await self._export_authored_as(session, command, 'foammesh')
+
+    async def _open_in_flow(self, session: CaseSession,
+                            command: Command) -> OperationResult:
+        """DP-7039 (user, 2026-12-15). The Export page's Open in FoamFlow /
+        Open in SU2Flow: the project file is updated with the mesh the
+        application reads (``case.export.foammesh``: the same gates, final
+        check and refusals), saved whole, and the application is started
+        with it. Nothing is exported anywhere else.
+
+        ``app`` is ``foamflow`` or ``su2flow``; left out, the case's target
+        decides (SU2 → SU2Flow, else FoamFlow). ``program`` is the
+        application's program; left out, the one remembered from the last
+        press, the ``FOAMMESH_FOAMFLOW`` / ``FOAMMESH_SU2FLOW`` variable or
+        an installed copy. With none it is refused (``flow_program_not_found``)
+        and the window asks where it is. ``check_only`` answers which
+        application and program a press would use, and does nothing."""
+        from dataclasses import replace
+        from foammesh.core.case import flow_apps
+        from foammesh.core.case import project_files
+        from foammesh.settings.app_settings import appSettings
+        parameters = dict(command.parameters or {})
+        requested = parameters.pop('app', None)
+        given = str(parameters.pop('program', '') or '').strip()
+        check_only = bool(parameters.pop('check_only', False))
+        try:
+            flow = (flow_apps.app_named(requested) if requested
+                    else flow_apps.app_for_target(self._target_solver(session)))
+        except ValueError as error:
+            raise ValidationFailedError(str(error), details={
+                'error': 'flow_app_unknown', 'field': 'app'}) from error
+        if given:
+            problem = flow_apps.program_problem(given)
+            if problem:
+                raise ValidationFailedError(
+                    f'{flow.name} cannot be started: {problem}.', details={
+                        'error': 'flow_program_invalid', 'field': 'program',
+                        'app': flow.app_id})
+            program = Path(given).expanduser()
+        else:
+            try:
+                remembered = appSettings.getFlowProgram(flow.app_id)
+            except Exception:                                # noqa: BLE001
+                remembered = ''
+            program = flow_apps.find_program(flow, remembered)
+        facts = {'app': flow.app_id, 'app_name': flow.name,
+                 'target_solver': flow.target,
+                 'program': str(program) if program else ''}
+        held = project_files.session_for(session.case_path)
+        facts['project_file'] = str(held.path) if held is not None else ''
+        if check_only:
+            return self._read_result(session, command, facts)
+        if program is None:
+            raise PreconditionFailedError(
+                f'{flow.name} was not found on this computer. Choose its '
+                f'program ({flow.name}.exe) and press Open in {flow.name} '
+                f'again.', details={'error': 'flow_program_not_found',
+                                    'app': flow.app_id, 'app_name': flow.name})
+        if held is None:
+            raise PreconditionFailedError(
+                f'This case has no project file yet, so there is nothing to '
+                f'open in {flow.name}. Save the case first.', details={
+                    'error': 'no_project_file', 'app': flow.app_id})
+        exported = await self._export_foammesh(session, replace(
+            command, operation='case.export.foammesh', parameters=parameters))
+        payload = dict(getattr(exported, 'payload', None) or {})
+        progress = parameters.get('on_progress') or (lambda _message: None)
+        progress('Saving the FoamMesh file')
+        # Packed whole now, mesh included, so no background pack rewrites
+        # the file while the application is reading it.
+        await asyncio.to_thread(held.save, include_mesh=True)
+        progress(f'Opening {flow.name}')
+        try:
+            pid = flow_apps.launch(program, held.path)
+        except OSError as error:
+            raise PreconditionFailedError(
+                f'The FoamMesh file was saved, but {flow.name} could not be '
+                f'started ({program}): {error}.', details={
+                    'error': 'flow_launch_failed', 'app': flow.app_id,
+                    'program': str(program),
+                    'project_file': str(held.path)}) from error
+        try:
+            appSettings.setFlowProgram(flow.app_id, str(program))
+        except Exception:                                    # noqa: BLE001
+            logger.warning('the %s program was not remembered', flow.name,
+                           exc_info=True)
+        payload.update(facts, project_file=str(held.path), pid=pid,
+                       opened=True)
+        return self._read_result(session, command, payload)
 
     async def _export_foammesh_su2(self, session: CaseSession,
                                    command: Command) -> OperationResult:

@@ -42,6 +42,7 @@ from foammesh.view.geometry.feature_angle_panel import (project_feature_angle,
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel, unit_cell
 from foammesh.view.configuration_read import configuration_view
 from foammesh.view.widgets.limited_inputs import LimitedNumber
+from foammesh.view.widgets.info_hint import InfoHint, with_hint
 from widgets.fit_to_text import FlowLayout, fit_to_text
 from widgets import async_dialog as dialogs
 from widgets import async_message_box as messages
@@ -102,13 +103,11 @@ class FeatureAngleDialog(QDialog):
                                    width=SPLIT_ANGLE_BOX_WIDTH)
         self.angle.setObjectName('featureAngle')
         self.angle.setToolTip(self.tr('From 1 to 179 deg'))
-        form.addRow(self.tr('Feature angle'), unit_cell(self.angle, 'deg', self))
-        layout.addLayout(form)
-        self.note = QLabel(note, self)
+        self.note = InfoHint(note, self)
         self.note.setObjectName('featureAngleNote')
-        self.note.setWordWrap(True)
-        self.note.setProperty('foammeshRole', 'note')
-        layout.addWidget(self.note)
+        form.addRow(self.tr('Feature angle'), with_hint(
+            unit_cell(self.angle, 'deg', self), self.note, self, stretch=False))
+        layout.addLayout(form)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel, self)
@@ -762,13 +761,13 @@ class BoundaryPanel(QWidget, BoundaryOperations):
     def _build(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        note = QLabel(self.tr(
+        note = InfoHint(self.tr(
             'Rename a boundary in place. Select several and merge them into '
             'one — an inlet is one boundary condition, not forty CAD faces. '
             'Splitting a merged boundary restores the faces it was made from.'),
             self)
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        note.setObjectName('boundaryPanelHint')
+        layout.addWidget(note, 0, Qt.AlignmentFlag.AlignRight)
 
         self._patchTable = QTableWidget(0, 3, self)
         self._patchTable.setObjectName('boundaryPatchTable')

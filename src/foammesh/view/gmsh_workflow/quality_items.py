@@ -164,8 +164,9 @@ class GmshQualityItems(QualityItems):
         # a padded button (139 px) beside Run checkMesh (120 px) it asked
         # 265 px of a 249 px row, the F4 flow layout wrapped it onto a second
         # line and the page ran 38 px past its 491 px scroller.
-        from foammesh.view.widgets.link_button import as_link
-        as_link(page._runReadiness)
+        # 2026-12-15 GUI audit: two runs side by side are two buttons; a
+        # link beside a button read as a different kind of thing. In a
+        # narrow sheet the flow row puts it on a second line.
         row.addWidget(page._runReadiness, 0)
 
     def mount_findings_extras(self, layout) -> None:

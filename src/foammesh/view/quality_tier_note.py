@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QLabel
 from foammesh.core.quality.policy import (
     TIER_RELAXED, TIER_REPORT, TIER_ROLES, TIER_STRICT, tier_default_value,
     tier_label, tier_legend)
+from foammesh.view.widgets.info_hint import InfoHint
 
 #: Registry field id of the value each tier is.
 TIER_FIELDS = {
@@ -48,16 +49,14 @@ def tier_note_text(tier: str, values: dict) -> str:
             + tier_legend(values, current=tier))
 
 
-class TierNote(QLabel):
+class TierNote(InfoHint):
     """One group's tier, and the other two beside it."""
 
     def __init__(self, tier: str, client=None, parent=None):
-        super().__init__(parent)
+        super().__init__('', parent)
         self._tier = tier
         self._client = client
         self.setObjectName('maxNonOrthoTierNote')
-        self.setWordWrap(True)
-        self.setProperty('foammeshTone', 'secondary')
         self.refresh()
 
     def tier(self) -> str:

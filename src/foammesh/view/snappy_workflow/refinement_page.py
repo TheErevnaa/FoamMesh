@@ -103,6 +103,8 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
         for task_id, page in (('snappy.castellation', castellation),
                               ('snappy.snap', snap)):
             _embed(page, self)
+            # DP-7052. The tasks this step runs together.
+            page._sameStepTasks = (self.task_id, *self.hosted_task_ids)
             page.setObjectName(f'refinementHosted_{task_id.split(".")[-1]}')
             page.dirtyChanged.connect(self._on_hosted_dirty)
             self._hosted[task_id] = page

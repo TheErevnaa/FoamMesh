@@ -454,7 +454,7 @@ class FieldGroupPage(QWidget):
             changed = sum(1 for editor in self._editors.values()
                           if editor.tier == EXPERT and editor.applies()
                           and not editor.isAtDefault())
-            base = self.tr('Show expert settings')
+            base = self.tr('Expert settings')
             toggle.setText(base if shown or not changed
                            else f'{base} ({changed} not at default)')
 

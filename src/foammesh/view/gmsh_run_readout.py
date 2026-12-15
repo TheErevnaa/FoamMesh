@@ -297,10 +297,12 @@ class GmshOptionsTier:
         title = (self.tr('Gmsh options') if complete
                  else self.tr('More Gmsh options'))
         self._optionsTitle = title
-        self._optionsHeader = QPushButton(title, self)
+        # 2026-12-15 GUI audit: it shows more settings in place, so it is a
+        # fold like *Advanced* and *Expert settings*, not a link.
+        from foammesh.view.widgets.folder_header import FolderHeader
+        self._optionsHeader = FolderHeader(title, self)
         self._optionsHeader.setObjectName('gmshOptionsHeader')
-        self._optionsHeader.setCheckable(True)
-        as_link(self._optionsHeader)
+        self._optionsHeader.setChecked(False)
         self._optionsHeader.setAccessibleDescription(
             self.tr('Show every Gmsh option on this page, with its '
                     'default and its manual text.'))

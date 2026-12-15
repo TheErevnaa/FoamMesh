@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QRadioButton, QSizePolicy, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem,
-    QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QApplication, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget)
 
 from widgets.fit_to_text import FlowLayout, fit_to_text
 
@@ -1460,7 +1461,25 @@ class GeometryRepairPage(StepPage):
         pages = QTabWidget(dialog)
         pages.setObjectName('preparationDetailsTabs')
         layout.addWidget(pages)
-        view = QTextEdit(dialog)
+        # DP-7051. The records as a tree a person reads first; the JSON the
+        # mesher receives stays, last, with a copy button.
+        from foammesh.view.widgets.record_tree import record_tree
+        if records:
+            summary = record_tree(records, dialog)
+        else:
+            summary = QLabel(self.tr('Nothing has been checked yet.'), dialog)
+            summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        summary.setObjectName('preparationDetailsSummary')
+        summary.setAccessibleName(self.tr('Preparation summary'))
+        pages.addTab(summary, self.tr('Summary'))
+        # DP-513. The identity tree is lent to the dialog and taken back,
+        # so one tree is filled per report whether or not it is on screen.
+        home = self._bodyTree.parentWidget()
+        pages.addTab(self._bodyTree, self.tr('Bodies and patches'))
+        self._bodyTree.setVisible(True)
+        raw = QWidget(dialog)
+        rawLayout = QVBoxLayout(raw)
+        view = QTextEdit(raw)
         view.setObjectName('preparationDetailsText')
         view.setReadOnly(True)
         view.setAccessibleName(self.tr('Preparation details'))
@@ -1468,12 +1487,13 @@ class GeometryRepairPage(StepPage):
                                      default=str)
                           if records else
                           self.tr('Nothing has been checked yet.'))
-        pages.addTab(view, self.tr('Records'))
-        # DP-513. The identity tree is lent to the dialog and taken back,
-        # so one tree is filled per report whether or not it is on screen.
-        home = self._bodyTree.parentWidget()
-        pages.addTab(self._bodyTree, self.tr('Bodies and patches'))
-        self._bodyTree.setVisible(True)
+        rawLayout.addWidget(view)
+        copy = QPushButton(self.tr('Copy'), raw)
+        copy.setObjectName('preparationDetailsCopy')
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(
+            view.toPlainText()))
+        rawLayout.addWidget(copy, 0, Qt.AlignmentFlag.AlignRight)
+        pages.addTab(raw, self.tr('Raw records'))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close,
                                    parent=dialog)
         buttons.rejected.connect(dialog.reject)

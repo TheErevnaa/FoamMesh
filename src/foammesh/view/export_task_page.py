@@ -23,7 +23,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget)
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton,
+    QWidget)
+import qasync
 
 from foammesh.app import app
 from foammesh.core.import_export.authored import (
@@ -193,6 +195,15 @@ class ExportTaskPage(EngineTaskPage):
         targetLayout.addWidget(self._changeTarget)
         layout.addWidget(self._targetRow)
         self._showTarget()
+        # DP-7039 (user, 2026-12-15). The project file is not an export
+        # format. Open in FoamFlow (OpenFOAM target) or Open in SU2Flow
+        # (SU2 target) saves the .foammesh with the mesh the application
+        # reads and starts the application with it.
+        self._openIn = QPushButton(self.tr('Open in FoamFlow'), self)
+        self._openIn.setObjectName('exportOpenInFlow')
+        self._openIn.clicked.connect(self._openInPressed)
+        layout.addWidget(self._openIn)
+        self._showOpenIn()
         self._form = ExportForm(self, entries, recommended)
         # W-O1. The derived "Will be created in ..." line restates the two
         # destination fields above it and stood on the form before the reader
@@ -345,6 +356,7 @@ class ExportTaskPage(EngineTaskPage):
             if section is not None:
                 section(getattr(self, '_section', False))
             form.setEntries(entries, recommended)
+        self._showOpenIn()
         self._refreshReadiness()
 
     def exportEntries(self):
@@ -376,6 +388,7 @@ class ExportTaskPage(EngineTaskPage):
             self._entriesFailure = str(error)
             return (), 'openfoam'
         self._entriesFailure = ''
+        self._openInInfo = dict(payload.get('open_in') or {})
         self._section = bool(payload.get('meshes_a_section'))
         solver = str(payload.get('target_solver') or 'unselected')
         self._targetName = (str(payload.get('target_solver_name') or '')
@@ -383,6 +396,113 @@ class ExportTaskPage(EngineTaskPage):
         entries = tuple(entry for entry in payload.get('entries', ())
                         if entry.get('entry_id') in MESH_FORMATS)
         return entries, str(payload.get('recommended_entry_id') or 'openfoam')
+
+    # -- Open in FoamFlow / SU2Flow (DP-7039) ------------------------------- #
+
+    def openInState(self) -> dict:
+        """The button as shown: its words, whether it can be pressed and
+        why not, and the application it opens."""
+        info = dict(getattr(self, '_openInInfo', None) or {})
+        button = getattr(self, '_openIn', None)
+        return {'app': info.get('app', 'foamflow'),
+                'app_name': info.get('app_name', 'FoamFlow'),
+                'text': button.text() if button is not None else '',
+                'enabled': bool(button is not None and button.isEnabled()),
+                'reason': '' if info.get('available', True)
+                else str(info.get('reason') or '')}
+
+    def _showOpenIn(self) -> None:
+        button = getattr(self, '_openIn', None)
+        if button is None:
+            return
+        info = dict(getattr(self, '_openInInfo', None) or {})
+        name = str(info.get('app_name') or 'FoamFlow')
+        button.setText(self.tr('Open in {0}').format(name))
+        available = bool(info.get('available', True)) and self.canExport()
+        button.setEnabled(available)
+        reason = '' if available else str(
+            info.get('reason') or self.tr('There is no mesh to hand over.'))
+        button.setToolTip(reason or self.tr(
+            'Save this case\'s FoamMesh file with the mesh {0} reads, and '
+            'open it in {0}.').format(name))
+        button.setAccessibleDescription(button.toolTip())
+
+    @qasync.asyncSlot()
+    async def _openInPressed(self):
+        await self.openInFlow()
+
+    async def askFlowProgram(self, name: str) -> str:
+        """Where is FoamFlow (or SU2Flow)? The program the reader chose,
+        or '' when they cancelled. Asked without a nested event loop
+        (Plan 50 IP19), as every other file dialog of the window is."""
+        from widgets import async_dialog
+        path, _filter = await async_dialog.getOpenFileNameAsync(
+            self, self.tr('Where is {0}?').format(name), '',
+            self.tr('Programs (*.exe *.bat *.cmd)'))
+        return str(path or '')
+
+    async def openInFlow(self, program: str = '', *, ask: bool = True) -> dict:
+        """Press Open in FoamFlow / SU2Flow. Answers what happened:
+        ``opened``, ``app``, ``app_name``, ``program``, ``project_file`` and
+        ``pid``, or ``reason`` when nothing was opened. With *ask* False (the
+        local API) a missing program is refused instead of asked for."""
+        state = self.openInState()
+        name = state['app_name']
+        if not state['enabled']:
+            reason = state['reason'] or self.tr(
+                'There is no mesh to hand over to {0} yet.').format(name)
+            self._say(reason)
+            if not ask:
+                raise ValueError(reason)
+            return {'opened': False, 'app': state['app'], 'reason': reason}
+        chosen = str(program or '').strip()
+        if not chosen:
+            check = await self._client.run('case.open_in_flow',
+                                           {'check_only': True})
+            chosen = str((getattr(check, 'payload', None) or {}).get(
+                'program') or '')
+        if not chosen:
+            if not ask:
+                raise ValueError(
+                    f'{name} was not found on this computer; give program, '
+                    f'the path of {name}.exe')
+            chosen = await self.askFlowProgram(name)
+            if not chosen:
+                return {'opened': False, 'app': state['app'],
+                        'reason': f'no {name} program was chosen'}
+        parameters = {'program': chosen}
+        form = getattr(self, '_form', None)
+        if form is not None and form.dimensionality():
+            # A section case is handed over extruded as the page says, as
+            # the OpenFOAM case export would write it.
+            boundaries, options = form.extrudeOptions()
+            parameters.update({'boundaries': boundaries,
+                               'options': extrude_payload(options)})
+        page = self.legacyPage()
+        runner = getattr(page, 'runExportOperation', None)
+        if runner is None:                                   # pragma: no cover
+            result = await self._client.run('case.open_in_flow', parameters)
+            opened = getattr(result, 'status', '') == 'accepted'
+            payload = dict(getattr(result, 'payload', None) or {})
+        else:
+            opened = bool(await runner('case.open_in_flow', parameters))
+            payload = dict(getattr(page, 'lastPayload', None) or {})
+        if opened:
+            self.refresh()
+            window = getattr(app, 'window', None)
+            bar = getattr(window, 'statusBar', None)
+            if callable(bar):
+                bar().showMessage(self.tr('Saved {0} and opened it in {1}.')
+                                  .format(Path(str(payload.get(
+                                      'project_file') or '')).name, name),
+                                  8000)
+            return {'opened': True, **{key: payload.get(key) for key in (
+                'app', 'app_name', 'program', 'project_file', 'pid')}}
+        reason = str(payload.get('message') or payload.get('error') or
+                     self.tr('{0} was not opened').format(name))
+        if not ask:
+            raise ValueError(reason)
+        return {'opened': False, 'app': state['app'], 'reason': reason}
 
     # -- the press --------------------------------------------------------- #
 
@@ -648,6 +768,7 @@ class ExportTaskPage(EngineTaskPage):
                 'text': self._changeTarget.text(),
                 'enabled': self._changeTarget.isEnabled()},
             'can_export': self.canExport(),
+            'open_in': self.openInState(),
             'open_folder_mode': self.openFolderMode(),
             'script': self.scriptState()}
 

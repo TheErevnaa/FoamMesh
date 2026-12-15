@@ -338,16 +338,17 @@ def _tier_header(window, page, name: str):
     no longer its children. "Open or merge a file" is in a window that has
     to be opened first.
     """
-    from PySide6.QtWidgets import QPushButton
+    # A tier header is a fold now (DP-7042, a FolderHeader check box), so
+    # any button with the name is the header.
 
     section_of = getattr(page, 'section', None)
     if not callable(section_of):
-        return page.findChild(QPushButton, name)
+        return page.findChild(QAbstractButton, name)
     from . import geometry_sections as sections
 
     for key in (sections.GEOMETRY, sections.BUILD, sections.IMPORT):
         section = section_of(key)
-        header = (section.findChild(QPushButton, name)
+        header = (section.findChild(QAbstractButton, name)
                   if section is not None else None)
         if header is None:
             continue
@@ -355,7 +356,7 @@ def _tier_header(window, page, name: str):
             # not shown yet: its window has to be opened first
             _open_section_window(window, key)
         return header
-    return page.findChild(QPushButton, name)
+    return page.findChild(QAbstractButton, name)
 
 
 def _open_section_window(window, key: str) -> None:

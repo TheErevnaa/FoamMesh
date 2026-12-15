@@ -1261,6 +1261,8 @@ class EngineTaskPage(QWidget):
             # ask of the reader about, which is every state but these three.
             return _STATUS_TEXT.get(status, '')
         blocking = self._blocking_prerequisites()
+        if blocking == ['']:
+            return ''
         if not blocking:
             return _STATUS_TEXT['locked']
         return self.tr('Locked — complete {0} first.').format(
@@ -1295,6 +1297,14 @@ class EngineTaskPage(QWidget):
                     if str(states.get(item) or '') not in _ACCEPTED_STATES]
         if states and not blocking:
             return []
+        # DP-7052 (GUI audit 2026-12-15). A page drawn inside another step
+        # (Castellation and Snap inside Refinement) said "Locked — complete
+        # Refinement first." on the Refinement step itself. One press on that
+        # step runs every part of it, and the step's own lock speaks for
+        # them; a prerequisite on the same step is not named here.
+        same_step = set(getattr(self, '_sameStepTasks', ()) or ())
+        if same_step and blocking and set(blocking) <= same_step:
+            return ['']
         return [str(titles.get(item, item)) for item in (blocking or depends)]
 
     #: Task states that mean a run has already happened with these settings,
@@ -1816,7 +1826,10 @@ class EngineTaskPage(QWidget):
                  self._expert.layout()]
         forms.extend(self.field_forms())
         forms.extend(self.aligned_forms())
-        forms = [form for form in forms if form is not None]
+        forms.extend(self._contained_forms())
+        seen = set()
+        forms = [form for form in forms if form is not None
+                 and not (id(form) in seen or seen.add(id(form)))]
         # Plan 44 MF14. One label column for every form on the page: the
         # widest label, capped at 44 % of the width the page is given. The
         # watcher re-measures when the page is resized.
@@ -1830,6 +1843,30 @@ class EngineTaskPage(QWidget):
         # same x whether its unit is `deg`, `cells` or nothing.
         align_unit_column(forms)
         self._dedupe_expert_toggles()
+
+    def _contained_forms(self) -> list:
+        """2026-12-15 GUI audit: every other form drawn in the page's body.
+
+        A card that builds its own form (the automatic sizing card's Field
+        inputs, for one) put its fields 20 px left of the page's column. A
+        form in a dialog the page opens is in another window and is left out.
+        """
+        from PySide6.QtWidgets import QFormLayout
+        from foammesh.view.theming.sheet_form import SheetForm
+        body = getattr(self, '_body', None)
+        if body is None:
+            return []
+        window = body.window()
+        out = []
+        for widget in body.findChildren(QWidget):
+            layout = widget.layout()
+            if layout is None or widget.window() is not window:
+                continue
+            for form in [layout, *layout.findChildren(QFormLayout),
+                         *layout.findChildren(SheetForm)]:
+                if isinstance(form, (QFormLayout, SheetForm)):
+                    out.append(form)
+        return out
 
     def aligned_forms(self):
         """Forms the page does not own but which read as part of its form.
@@ -1984,7 +2021,7 @@ class EngineTaskPage(QWidget):
         else:
             self._expert.setVisible(bool(box_rows) and shown)
         changed = self._expert_changed()
-        base = self.tr('Show expert settings')
+        base = self.tr('Expert settings')
         self._expertToggle.setText(
             base if shown or not changed
             else f'{base} ({changed} not at default)')

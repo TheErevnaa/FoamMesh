@@ -213,7 +213,10 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         self._meshSettingsLink = mesh_settings_link(
             self, 'generateMeshSettings')
         layout.addWidget(self._meshSettingsLink)
-        self._gateNote = QLabel(self)
+        # 2026-12-15: a warning of one line; the reasons open on hover or a
+        # press (the FoldedNote idiom of the run read-outs).
+        from foammesh.view.widgets.folded_note import FoldedNote
+        self._gateNote = FoldedNote(self)
         self._gateNote.setObjectName('gmshLayerGateNote')
         self._gateNote.setWordWrap(True)
         self._gateNote.setProperty('foammeshStatus', 'warning')
@@ -585,12 +588,22 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             'allowed below it on Quality that you can defend, or turn layers '
             'off on Layers, before running.')
 
+    def gateNoteSummary(self, refusal: str, lines: list) -> str:
+        """The one line the folded note shows."""
+        if refusal:
+            return refusal.split('. ')[0].rstrip('.') + '.'
+        if lines:
+            return self.tr('Layers are on and the sicn gate allows no cell '
+                           'below it: the run will likely be refused.')
+        return ''
+
     def updateGateNote(self) -> None:
         # DP-115. A refusal is not a warning: when one is in the note the
         # note says so, and the run button carries the same sentence.
         refusal = self.assemblyRefusal()
         lines = self.noteLines()
         self._gateNote.setText('\n'.join(lines))
+        self._gateNote.setSummary(self.gateNoteSummary(refusal, lines))
         self._gateNote.setVisible(bool(lines))
         status = 'error' if refusal else 'warning'
         if self._gateNote.property('foammeshStatus') != status:

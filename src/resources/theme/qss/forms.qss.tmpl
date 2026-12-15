@@ -92,6 +92,22 @@ QGroupBox::title {
     color: {{foreground.primary}};
 }
 
+/* DP-7053 (GUI audit 2026-12-15). A section of a list inside a fold (the six
+ * background faces): a hairline and a body-size heading, not a card each. */
+QWidget QGroupBox[foammeshSubsection="true"] {
+    border: none;
+    border-top: 1px solid {{border.group}};
+    border-radius: 0;
+    padding: 24px 8px 4px 9px;
+    font-size: {{type.body}}px;
+}
+/* The 9 px is a card's 1 px border and 8 px padding: the faces' labels stay
+ * on the column every card's labels are on. */
+QWidget QGroupBox[foammeshSubsection="true"]::title {
+    left: 9px;
+    top: 5px;
+}
+
 /* -- sheet form rows and the one disclosure idiom (Plan 44 MF14) --------- */
 /* Mockup `.row .u`: the unit that ends a row is 12px and quiet. */
 QLabel#fieldUnit {

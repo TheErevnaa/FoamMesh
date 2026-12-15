@@ -101,6 +101,9 @@ class SettingKey(Enum):
     MESH_RESOURCES = 'mesh_resources'
     # Plan 54 W1 (Q13 a). Show the Mesh settings sheet when a project opens.
     SHOW_MESH_SETTINGS_ON_OPEN = 'show_mesh_settings_on_open'
+    # DP-7039. Where FoamFlow and SU2Flow are, as the Export page's Open in
+    # button last found them: {app id: program path}.
+    FLOW_PROGRAMS = 'flow_programs'
 
 
 from types import SimpleNamespace  # noqa: E402
@@ -273,6 +276,19 @@ class AppSettings:
 
     def setWorkFolder(self, path) -> None:
         self._set(SettingKey.WORK_FOLDER, str(path or '').strip())
+
+    def getFlowProgram(self, app_id: str) -> str:
+        """DP-7039. The FoamFlow or SU2Flow program the Export page's Open
+        in button last used; '' when none was chosen."""
+        held = self._get(SettingKey.FLOW_PROGRAMS, {})
+        value = held.get(app_id, '') if isinstance(held, dict) else ''
+        return value if isinstance(value, str) else ''
+
+    def setFlowProgram(self, app_id: str, path) -> None:
+        held = self._get(SettingKey.FLOW_PROGRAMS, {})
+        held = dict(held) if isinstance(held, dict) else {}
+        held[str(app_id)] = str(path or '').strip()
+        self._set(SettingKey.FLOW_PROGRAMS, held)
 
     #: Plan 54 W1. The modes a run can be asked for (``mesh/execution/mode``).
     MESH_RESOURCE_MODES = ('auto', 'serial', 'parallel')

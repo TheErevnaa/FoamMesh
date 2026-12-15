@@ -38,6 +38,9 @@ SHEET_INSET = 34   # page margins (2 x 8) + card padding (2 x 9)
 COLUMN_GAP = 6
 ROW_GAP = 6
 
+#: ``QWIDGETSIZE_MAX``: a widget that never set a maximum width.
+_UNSET = 16777215
+
 #: ``QFormLayout.ItemRole`` values, so a caller may pass either enum.
 _LABEL, _FIELD, _SPAN = 0, 1, 2
 _ROLE_ENUM = {
@@ -239,6 +242,12 @@ class SheetForm(QGridLayout):
         for obj in (field, span):
             if isinstance(obj, QWidget):
                 elide_combos(obj)
+        # 2026-12-15 GUI audit: a choice box placed straight in a form stops
+        # at the width every field row gives its choices (DP-2873), so one
+        # column has one right edge; a box that set its own width keeps it.
+        if isinstance(field, QComboBox) and field.maximumWidth() >= _UNSET:
+            from foammesh.view.theming.metrics import NUMBER_FIELD_MAX_WIDTH
+            field.setMaximumWidth(NUMBER_FIELD_MAX_WIDTH)
         return _Row(label, field, span, unit)
 
     def insertRow(self, row: int, *args) -> None:
@@ -843,7 +852,11 @@ class LabelWidthWatcher(QObject):
     def __init__(self, host: QWidget, forms) -> None:
         super().__init__(host)
         self._host = host
-        self._forms = forms
+        # 2026-12-15 GUI audit (DP-7057). A page's column now also holds the
+        # forms of the panels it contains (DP-7043), and a panel can be
+        # deleted while the page lives on: a form whose C++ side is gone is
+        # left out, never read.
+        self._forms = lambda: [form for form in forms() if _alive(form)]
         host.installEventFilter(self)
         self._busy = False
         self._viewport = None

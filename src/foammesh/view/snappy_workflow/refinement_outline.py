@@ -154,6 +154,13 @@ class RefinementOutline(QGroupBox):
             level = self._cell(kind, 'volume_refinement_level', row)
             return self.tr('%s, level %s') % (mode, level)
         distance = row.get('distance')
+        # 2026-12-15 GUI audit: a stored distance may arrive as text
+        # ("0.00244360902255639"); it is a length all the same.
+        if isinstance(distance, str):
+            try:
+                distance = float(distance)
+            except ValueError:
+                pass
         text = (display_unit.format_length(distance)
                 if isinstance(distance, (int, float))
                 and not isinstance(distance, bool) else _text(distance))

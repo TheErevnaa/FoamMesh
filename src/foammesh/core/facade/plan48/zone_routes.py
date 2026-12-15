@@ -24,6 +24,16 @@ The roles are planned and written by ``db/surface_authoring.py`` exactly as
 the surface tab writes them, so the sheet and the tab cannot differ. No
 speed, axis of rotation or resistance is stored: the mesh holds the zone
 and the interface, and the solver set-up says what the zone does.
+
+DP-7040. A rotating zone (``mrf`` or ``sliding``) of a cylinder also adds a
+rotating part to the set-up data, in the same edit: its name, centre (the
+middle of the axis), axis (``point1`` to ``point2``), zone radius and zone
+height, tied to the solid (``bodyRow``). The hand-off then carries the part
+with its cell zone, as it carries one from a FoamCAD model, and checks it
+against the mesh. A part that names the solid already is left as it is (a
+FoamCAD model's part wins); a box, a sphere or a solid of the model has no
+axis to take, so no part is added and the answer says why: the person adds
+one on the set-up page. Still no speed or direction is stored.
 """
 from __future__ import annotations
 
@@ -34,6 +44,8 @@ from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
 from foammesh.db import surface_authoring as authoring
 from foammesh.db import surface_intent as model
+from foammesh.core.import_export.setup_data import (
+    items as sd_items, read as sd_read, write as sd_write)
 
 MRF = 'mrf'
 SLIDING = 'sliding'
@@ -91,9 +103,15 @@ OPERATIONS = (
                 'Its surfaces become internal faces (mrf, porous) or a '
                 'non-conformal interface between the zone and the region '
                 'around it, the surface on both sides (sliding). Returns '
-                'geometry_id, surfaces, kind and surface_issues (what is '
-                'still unresolved or not buildable on the configured '
-                'route).',
+                'geometry_id, surfaces, kind, rotating_part and '
+                'surface_issues (what is still unresolved or not buildable '
+                'on the configured route). DP-7040: an mrf or sliding zone '
+                'of a cylinder also adds a rotating part to the set-up data '
+                '(name, centre, axis, zone radius and height, tied to the '
+                'solid), which the hand-off to FoamFlow / SU2Flow carries; '
+                'rotating_part says {added, item_id} or why none was added '
+                '(a box, sphere or model solid has no axis to take; a part '
+                'for the solid is there already).',
         parameters_schema=_CREATE_SCHEMA),
 )
 
@@ -239,6 +257,75 @@ def _new_solid(session, data, parameters) -> str:
     return str(key)
 
 
+ROTATING_KINDS = (MRF, SLIDING)
+
+
+def _cylinder(row) -> dict | None:
+    """``{point1, point2, radius}`` of a drawn cylinder row, else ``None``."""
+    if not isinstance(row, dict) or _text(row.get('shape')) != 'cylinder':
+        return None
+    try:
+        points = [[float((row.get(name) or {})[axis]) for axis in 'xyz']
+                  for name in ('point1', 'point2')]
+        radius = float(row.get('radius'))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if points[0] == points[1] or not radius > 0:
+        return None
+    return {'point1': points[0], 'point2': points[1], 'radius': radius}
+
+
+def part_of_cylinder(name: str, cylinder: dict) -> dict:
+    """The set-up values of a rotating part that turns *cylinder*."""
+    import math
+
+    low, high = cylinder['point1'], cylinder['point2']
+    along = [b - a for a, b in zip(low, high)]
+    length = math.sqrt(sum(value * value for value in along))
+    return {'name': name,
+            'origin': [(a + b) / 2.0 for a, b in zip(low, high)],
+            'axis': [value / length for value in along],
+            'zoneRadius': cylinder['radius'], 'zoneHeight': length}
+
+
+def add_rotating_part(data, key: str, kind: str) -> dict:
+    """DP-7040. Add the rotating part a rotating zone of a cylinder is.
+
+    Answers ``{'added': bool, 'item_id' or 'reason'}``.
+    """
+    from foammesh.core.facade.plan48.setup_routes import _body
+    from foammesh.core.import_export import setup_data as sd
+
+    if kind not in ROTATING_KINDS:
+        return {'added': False, 'reason': 'a porous zone turns nothing'}
+    document = data.data()
+    row = (document.get('geometry') or {}).get(str(key))
+    name = _text((row or {}).get('name'))
+    stored = sd.read(document)
+    body = _body(document, key)
+    for _item_id, section, item in sd.items(stored):
+        if section == sd.PARTS and (
+                str(item.get('bodyRow') or '') == str(key)
+                or (body['regionUuid'] and str(item.get('regionUuid') or '')
+                    == body['regionUuid'])):
+            return {'added': False, 'item_id': _item_id,
+                    'reason': f'the set-up data has a rotating part for '
+                              f'{name} already'}
+    cylinder = _cylinder(row)
+    if cylinder is None:
+        return {'added': False,
+                'reason': f'{name} is not a cylinder drawn in the case, so '
+                          'its axis is not known: add its rotating part on '
+                          'the set-up page'}
+    try:
+        item_id = sd.add(stored, 'rotatingPart',
+                         part_of_cylinder(name, cylinder), body=body)
+    except sd.SetupDataError as error:
+        return {'added': False, 'reason': error.message}
+    sd.write(data, stored)
+    return {'added': True, 'item_id': item_id}
+
+
 def _existing_solid(data, key) -> str:
     key = str(key)
     row = (data.data().get('geometry') or {}).get(key)
@@ -295,12 +382,26 @@ def handlers():
                           'boundary of', geometry_id=key)
         for surface in surfaces:
             api.write(data, [surface], surface_edit(kind, key))
+        part = add_rotating_part(data, key, kind)            # DP-7040
         refuse_locked_edit(session, data)
         transaction = session.state.commit(
             data, action='add zone', source=_source(command.source),
             target=f'geometry.items/{key}',
             reason=f'actor={command.actor.id}')
-        key = str(data.remappedKey('geometry', key))
+        moved = str(data.remappedKey('geometry', key))
+        if part.get('added') and moved != str(key):
+            # The solid was renumbered at the commit: the part follows it.
+            follow = session.state.checkout()
+            stored = sd_read(follow.data())
+            for _id, section, item in sd_items(stored):
+                if str(item.get('bodyRow') or '') == str(key):
+                    item['bodyRow'] = moved
+            sd_write(follow, stored)
+            session.state.commit(follow, action='add zone',
+                                 source=_source(command.source),
+                                 target=f'geometry.items/{moved}',
+                                 reason=f'actor={command.actor.id}')
+        key = moved
         surfaces = [str(data.remappedKey('geometry', surface))
                     for surface in surfaces]
         latest = session.latest_change_set()
@@ -310,6 +411,7 @@ def handlers():
         result = OperationResult(
             'accepted', command.operation, session.revisions,
             payload={'geometry_id': key, 'surfaces': surfaces, 'kind': kind,
+                     'rotating_part': part,
                      'transaction_id': transaction.tx_id,
                      'change_set_id': (latest['change_set_id'] if latest
                                        else None)},

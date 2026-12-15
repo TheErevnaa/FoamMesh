@@ -28,6 +28,8 @@ PASSED, FAILED, NOT_CHECKED = 'passed', 'failed', 'notChecked'
 
 #: The item's links between :func:`prepared` and :func:`finish`.
 _LINKS = '_links'
+#: DP-7040. The face zones round a part whose solid was drawn in the case.
+_FACES = '_faces'
 
 #: How far, as a fraction of the mesh's diagonal, a point may be outside a
 #: box and still be on it.
@@ -69,6 +71,10 @@ def prepared(stored: dict, document, matrix=None) -> dict:
     for _item_id, section, item in sd.items({'setup': setup}):
         found = sd.links(section, item, names)
         lost = sd.unresolved(section, item, names)
+        if section == sd.PARTS:
+            faces = drawn_zone_faces(document, item)
+            if faces:
+                item[_FACES] = faces
         for key in sd.PRIVATE:
             item.pop(key, None)
         if found:
@@ -411,8 +417,13 @@ def _check_interface(item, mesh: _Mesh, verdict) -> None:
         return
     largest = 0.0
     for region, kind, name in sides:
-        found = ((mesh.details.get(region) or {}).get('about') or {}).get(
-            _about_key(item, kind, name))
+        key = _about_key(item, kind, name)
+        held = ([mesh.details.get(region)] if region
+                else list(mesh.details.values()))           # DP-7040
+        found = next((((detail or {}).get('about') or {}).get(key)
+                      for detail in held
+                      if ((detail or {}).get('about') or {}).get(key)),
+                     None)
         if not found or found.get('offShare') is None:
             verdict.skip(f'its interface {name} was not measured')
             continue
@@ -609,6 +620,22 @@ _CHECKS = {sd.PARTS: _check_part, sd.DOMAIN: _check_domain,
 # The interface of a rotating part
 # --------------------------------------------------------------------------- #
 
+def drawn_zone_faces(document, part: dict) -> list[str]:
+    """DP-7040. The face zones round a part whose solid was drawn in the
+    case and left inside the mesh (an MRF zone): its surfaces, each written
+    as a face zone of its own name. Empty for any other part."""
+    key, row = sd._body_row(document, part)
+    if key is None or sd._text((row or {}).get('cfdType')) != 'cellZone':
+        return []
+    rows = (document or {}).get('geometry') or {}
+    return [sd._text(child.get('name')) for child in rows.values()
+            if isinstance(child, dict)
+            and sd._text(child.get('gType')) == 'surface'
+            and str(child.get('volume')) == str(key)
+            and sd._text(child.get('name'))
+            and not sd._text(child.get('path'))]
+
+
 def interface_faces(part: dict, relations) -> list[tuple[str, str, str]]:
     """``(region, 'patch' | 'faceZone', name)`` of the faces round *part*.
 
@@ -644,7 +671,9 @@ def interface_faces(part: dict, relations) -> list[tuple[str, str, str]]:
                           if isinstance(side, dict)
                           and side.get('solverName')]
             return found
-    return []
+    # DP-7040. A zone drawn in the case with no interface relation: its
+    # surfaces are face zones, in whichever region the zone lies (``''``).
+    return [('', 'faceZone', name) for name in part.get(_FACES) or ()]
 
 
 def _about_key(part: dict, kind: str, name: str) -> str:
@@ -701,6 +730,7 @@ def finish(document: dict, *, details=None, bodies=None) -> None:
         if not verdict.wrong:
             _CHECKS[section](item, links, patches, mesh, verdict)
         item['check'] = verdict.record()
+        item.pop(_FACES, None)
         said = None
         if item['check']['status'] == FAILED:
             said = item['check']['reason']

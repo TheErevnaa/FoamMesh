@@ -349,12 +349,23 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         elif action == 'script':
             page.setScriptShown(bool(values.get('shown')))
         elif action is not None:
-            raise ValueError('action is change_target or script')
+            raise ValueError('action is change_target, script or '
+                             'open_in_flow')
         # DP-6271. A page off screen re-reads its status when it opens; this
         # read answers as the page would show now.
         page.refresh_status()
         result = page.readouts()
         result['script_panel'] = page.scriptState()
+        return result
+
+    async def open_in_flow(self, program: str = '') -> dict:
+        """DP-7039. Press Open in FoamFlow / SU2Flow on the Export page."""
+        page = self._export_page()
+        page.refresh()
+        outcome = await page.openInFlow(program, ask=False)
+        result = page.readouts()
+        result['script_panel'] = page.scriptState()
+        result['opened'] = outcome
         return result
 
     # -- File > Save, Save as ---------------------------------------------- #

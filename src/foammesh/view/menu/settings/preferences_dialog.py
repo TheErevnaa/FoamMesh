@@ -52,6 +52,7 @@ from foammesh.view.theming.metrics import (
 )
 from foammesh.view.theming.theme_manager import ThemeMode
 from foammesh.support.tasks import spawn
+from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
 _BUDGET_LABELS = {
     BudgetPolicy.ABORT: 'Stop the check',
@@ -303,7 +304,13 @@ class PreferencesDialog(QDialog):
             self.themeCombo.addItem(humanise_option(mode.value), mode.value)
         self.themeCombo.setCurrentIndex(
             self.themeCombo.findData(ThemeMode(self._themes.mode).value))
-        form.addRow(self.tr('Theme'), self.themeCombo)
+        # 2026-12-15 GUI audit: what System means is an explanation; it is
+        # the (i) beside the choice, not a line under it.
+        self._themeHint = InfoHint(self.tr(
+            'System follows the light or dark setting of the desktop.'), page)
+        self._themeHint.setObjectName('preferencesThemeHint')
+        form.addRow(self.tr('Theme'), with_hint(
+            self.themeCombo, self._themeHint, page, stretch=False))
         # DP-6971. Started from Erevnaa_AI, FoamMesh shows its theme for this
         # run; the combo keeps the user's own saved choice, and picking one
         # in it ends the following.
@@ -317,7 +324,6 @@ class PreferencesDialog(QDialog):
             form.addRow(self.hostThemeNote)
         else:
             self.hostThemeNote.hide()
-        form.addRow(_note(self.tr('System follows the light or dark setting of the desktop.')))
 
         stored = appearance.Appearance.from_settings(self._settings)
         self.scaleCombo = QComboBox(page)
@@ -338,10 +344,12 @@ class PreferencesDialog(QDialog):
         self.hidpiCombo.setToolTip(self.tr(
             'How a display scale such as 125 % or 150 % is turned into whole '
             'pixels. Leave it unless text looks blurred or uneven.'))
-        form.addRow(self.tr('Display scaling'), self.hidpiCombo)
-        self._restartNote = _note(self.tr(
-            'The scale and display scaling apply the next time FoamMesh starts.'))
-        form.addRow(self._restartNote)
+        self._restartNote = InfoHint(self.tr(
+            'The scale and display scaling apply the next time FoamMesh starts.'),
+            page)
+        self._restartNote.setObjectName('preferencesRestartHint')
+        form.addRow(self.tr('Display scaling'), with_hint(
+            self.hidpiCombo, self._restartNote, page, stretch=False))
 
         self.densityCombo = QComboBox(page)
         self.densityCombo.setObjectName('preferencesDensity')
@@ -391,13 +399,21 @@ class PreferencesDialog(QDialog):
             'card. If that does not work FoamMesh uses the integrated '
             'graphics. A per-app choice you made in Windows is never '
             'overwritten.'))
-        form.addRow(self.useDedicatedGpu)
+        # 2026-12-15 GUI audit: the line under the switch says what draws the
+        # viewport now; the adapters and the reason for the choice are the
+        # (i) beside the switch.
+        self.gpuDetail = InfoHint('', page)
+        self.gpuDetail.setObjectName('preferencesGpuDetail')
+        form.addRow(with_hint(self.useDedicatedGpu, self.gpuDetail, page,
+                              stretch=False))
         self.gpuNote = _note()
         self.gpuNote.setObjectName('preferencesGpuNote')
         try:
             # DP-6607. One labelled line each: In use, Adapters, Preference.
-            self.gpuNote.setText(gpu_status_text(
-                gpu_preference.diagnostic_lines(self._settings)))
+            full = gpu_status_text(
+                gpu_preference.diagnostic_lines(self._settings))
+            self.gpuDetail.setText(full)
+            self.gpuNote.setText(full.split('\n', 1)[0])
         except Exception:                               # noqa: BLE001
             pass
         form.addRow(self.gpuNote)

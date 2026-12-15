@@ -28,6 +28,7 @@ from foammesh.core.mesh import farfield_spec
 from foammesh.view.theming.metrics import align_unit_column, apply_form_metrics
 from foammesh.view.workflow_controls.field_widgets import (
     FieldEditor, add_editor_row)
+from foammesh.view.widgets.info_hint import InfoHint
 
 PREFIX = 'gmsh.describe_geometry.'
 
@@ -133,14 +134,12 @@ class FarfieldDialog(QDialog):
         self._fitTimer.timeout.connect(self._fitContents)
 
         outer = QVBoxLayout(self)
-        intro = QLabel(self.tr(
+        intro = InfoHint(self.tr(
             'The outer domain of an external flow: a box, sphere or '
             'cylinder of air around the geometry, with the bodies cut out '
             'of it. It is stored with the case and built by the mesher when '
             'the mesh is made.'), self)
-        intro.setWordWrap(True)
         intro.setObjectName('farfieldDialogIntro')
-        outer.addWidget(intro)
 
         form_host = QWidget(self)
         self._form = QFormLayout(form_host)
@@ -165,6 +164,10 @@ class FarfieldDialog(QDialog):
             self._editors[field_id] = editor
             self._cells[field_id] = cell
         outer.addWidget(form_host)
+        # 2026-12-15: the intro is an instruction; its (i) mark sits on the
+        # first row, beside "Enclose in outer domain".
+        first = self._cells[FIELDS[0][0]].layout()
+        first.addWidget(intro, 0, Qt.AlignmentFlag.AlignVCenter)
         # DP-6617. "diagonals" alone did not say of what.
         padding = self._editors[PREFIX + 'padding']
         padding.unit_label.setText(self.tr(PADDING_UNIT))

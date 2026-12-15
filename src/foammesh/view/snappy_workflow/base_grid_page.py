@@ -212,6 +212,18 @@ class SnappyBaseGridPage(SnappyTaskPage):
         from .grid_lines_box import GridLinesBox
         self.grid_lines = GridLinesBox(self)
         self.grid_lines.chosen.connect(self.draw_grid)
+        # DP-7055 (2026-12-15): where the viewport draws the grid is a view
+        # aid, not a setting of the mesh; open, its four rows pushed Base grid
+        # 85 px past the 300 px sheet of a 1280x800 window. It folds closed
+        # like the faces below it, and the fold says its name once.
+        self._lines_fold = FolderHeader(self.tr('Grid lines'), self)
+        self._lines_fold.setObjectName('baseGridLinesFold')
+        self._lines_fold.setChecked(False)
+        self.grid_lines.setAccessibleName(self._lines_fold.text())
+        self.grid_lines.setTitle('')
+        self.grid_lines.setProperty('foammeshUntitled', True)
+        self._lines_fold.setContents(self.grid_lines)
+        layout.addWidget(self._lines_fold)
         layout.addWidget(self.grid_lines)
         self._faces_box = self._build_faces()
         # Plan 40 UXD9 (#41). Eighteen fields for six faces nobody has named
@@ -475,10 +487,17 @@ class SnappyBaseGridPage(SnappyTaskPage):
             'the blocks that use them, then a patch for every external '
             'face.'))
 
+        # 2026-12-15 GUI audit: the segments read whole at the column's
+        # width ("One block around the geo..." was cut); the radios keep
+        # the long words and the descriptions.
         self._modeSegments.addOption(
-            self._automatic.text(), key='automatic', alias=self._automatic)
+            self.tr('Automatic box'), key='automatic', alias=self._automatic,
+            tooltip=self._automatic.text() + ': '
+            + self._automatic.accessibleDescription())
         self._modeSegments.addOption(
-            self._custom.text(), key='custom', alias=self._custom)
+            self.tr('My own blocks'), key='custom', alias=self._custom,
+            tooltip=self._custom.text() + ': '
+            + self._custom.accessibleDescription())
         self._automatic.setChecked(True)
         self._automatic.toggled.connect(self._apply_mode)
         return box
@@ -559,6 +578,8 @@ class SnappyBaseGridPage(SnappyTaskPage):
             group = QGroupBox('%s (%s)' % (self.tr(side), label),
                               self._face_grid)
             group.setObjectName('baseGridFace_' + key)
+            # DP-7053: a hairline section of one list, not a card each.
+            group.setProperty('foammeshSubsection', True)
             form = SheetForm(group)
             form.setContentsMargins(0, 0, 0, 0)
             # The same setters every other registry-backed form on the page

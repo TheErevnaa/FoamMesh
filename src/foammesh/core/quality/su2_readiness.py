@@ -561,11 +561,17 @@ def su2_readiness_readout(document):
     rows = []
     for finding in result.get('blocking_findings') or ():
         rows.append(ReadoutRow('blocking', 'fail', str(finding)))
-    for finding in result.get('advisory_findings') or ():
-        rows.append(ReadoutRow('advisory', 'warning', str(finding)))
+    # DP-7054. OpenFOAM's housekeeping ("No time specified or available,
+    # selecting 'constant'") is console chatter, not a finding on the mesh;
+    # checkMesh's readout drops it the same way.
+    from foammesh.core.quality.checkmesh_parser import substantive_warnings
+    for finding in substantive_warnings(
+            [str(f) for f in result.get('advisory_findings') or ()]):
+        rows.append(ReadoutRow('advisory', 'warning', finding))
     if not rows:
-        for finding in result.get('warnings') or ():
-            rows.append(ReadoutRow('advisory', 'warning', str(finding)))
+        for finding in substantive_warnings(
+                [str(f) for f in result.get('warnings') or ()]):
+            rows.append(ReadoutRow('advisory', 'warning', finding))
     # The counts first, because they are what a user checks a converted mesh
     # against, then the metrics SU2 itself is sensitive to.
     for label, key in (('Volume cells', 'cells'),

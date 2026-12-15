@@ -136,13 +136,21 @@ OPERATIONS = (
         'window.export', 'Export page read-outs', 'case', ImpactClass.READ,
         summary='What the Export page shows: readiness, failed checks, the '
                 'export notes, the record, the missing-destination warning, the target '
-                'and whether its Mesh settings link applies, and the Gmsh '
+                'and whether its Mesh settings link applies, the Open in '
+                'FoamFlow / SU2Flow button (open_in) and the Gmsh '
                 'script panel. action change_target opens Mesh settings, '
                 'where the target and the mesher are set; script shows or '
-                'hides the Gmsh script panel.',
+                'hides the Gmsh script panel; open_in_flow presses Open in '
+                'FoamFlow (OpenFOAM target) or Open in SU2Flow (SU2 target): '
+                'the project file is saved with the mesh the application '
+                'reads and the application is started with it (DP-7039). '
+                'program names the application when it is not found; it is '
+                'then remembered. Answers opened (app, app_name, program, '
+                'project_file, pid) with the read-outs.',
         parameters_schema=_schema(
-            action={'type': 'string', 'enum': ['change_target', 'script']},
-            shown=_BOOL)),
+            action={'type': 'string',
+                    'enum': ['change_target', 'script', 'open_in_flow']},
+            shown=_BOOL, program=_STRING)),
     OperationDescriptor(
         'window.save', 'File → Save', 'case', ImpactClass.READ,
         summary='Save the case as File → Save does (the current page '
@@ -153,9 +161,9 @@ OPERATIONS = (
                 'mesh_packed (false while the mesh is packed in the '
                 'background); each null for an untitled case. '
                 'handoff_set_aside is true when the mesh changed since the '
-                'last Export to FoamMesh file: that export moved to the '
+                'last Open in FoamFlow / SU2Flow: that hand-off moved to the '
                 "file's one earlier copy, so FoamFlow is handed no mesh "
-                'until the case is exported again (DP-7037).'),
+                'until Open in is pressed again (DP-7037, DP-7039).'),
     OperationDescriptor(
         'window.save_as', 'File → Save as', 'case',
         ImpactClass.READ,
@@ -362,6 +370,9 @@ def handlers():
     async def export(session, command):
         p = _p(command)
         api = _api(session)
+        if p.get('action') == 'open_in_flow':
+            return _done(session, command, await _aguard(
+                api.open_in_flow(p.get('program') or '')))
         return _done(session, command, _guard(lambda: api.export(
             p.get('action'), shown=p.get('shown'))))
 

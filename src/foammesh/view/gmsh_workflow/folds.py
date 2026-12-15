@@ -54,6 +54,15 @@ def add_fold(page, layout, *, name: str, title: str, description: str,
         layout.insertWidget(index, header)
         layout.insertWidget(index + 1, panel)
     header.setContents(panel)
+    # 2026-12-15 GUI audit: a card behind a fold of its own name said its
+    # heading twice, one line apart. The fold carries it; the card keeps its
+    # frame and gives up the title row.
+    from PySide6.QtWidgets import QGroupBox
+    if isinstance(panel, QGroupBox) and panel.title() \
+            and title.startswith(panel.title()):
+        panel.setAccessibleName(panel.accessibleName() or panel.title())
+        panel.setTitle('')
+        panel.setProperty('foammeshUntitled', True)
     return header
 
 

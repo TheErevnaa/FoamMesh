@@ -176,6 +176,13 @@ class MeshSizePage(FieldGroupPage):
         except Exception:                                   # noqa: BLE001
             return None
 
+    def showEvent(self, event) -> None:
+        # 2026-12-15 GUI audit: the line was written when the page was built,
+        # before a geometry was there, and still said "Import a geometry"
+        # with one on screen. It is read again whenever the page shows.
+        super().showEvent(event)
+        self._refreshReadout()
+
     def readoutText(self) -> str:
         return self._readout.text()
 

@@ -4126,6 +4126,7 @@ class CaseBuilder:
                               'patchInfo': {'type': 'wall'}})
             else:
                 entry.update({'faceZone': surface_name, 'faceType': 'internal'})
+                entry.update(self._primitive_cell_zone(volume))
                 if role == 'externalBoundary':
                     self.warn(
                         'refinement.primitive_surface.kept_internal',
@@ -4139,7 +4140,82 @@ class CaseBuilder:
                         requested='boundary', applied='internal faceZone',
                         severity='info')
             result[volume_name] = entry
+        result.update(self._unbound_zone_primitives(
+            {key for key, *_rest in bound}))
         return result
+
+    def _primitive_cell_zone(self, volume) -> dict:
+        """``cellZone`` + ``mode inside`` for a shape that is a cell zone.
+
+        DP-7038. Geometry > Rotating or porous zone types the new box,
+        sphere or cylinder ``cfdType cellZone`` and its surface an internal
+        face, but the surface was written as a ``faceZone`` alone: snappy
+        made the face zone and no cell zone, so an MRF, sliding or porous
+        set-up had no cells to act on. A closed searchable shape knows its
+        own inside, so ``mode inside`` selects the zone's cells.
+        """
+        cfd_type = str(self._enum_value(
+            self._item_value(volume, 'cfdType', 'none')) or 'none')
+        if cfd_type != 'cellZone':
+            return {}
+        return {'cellZone': self._zone_name(volume), 'mode': 'inside'}
+
+    def _unbound_zone_primitives(self, bound_keys) -> dict:
+        """Cell-zone shapes no surface refinement group refines.
+
+        DP-7038. A zone made on the sheet binds no surface group, and only
+        a bound surface reached ``refinementSurfaces``, so such a zone wrote
+        neither its face zone nor its cell zone. Its surface is written at
+        level (0 0), adding no refinement, with the zone keys.
+        """
+        result: dict[str, dict] = {}
+        bounding = self._bounding_hex6_key()
+        elements = self._elements('geometry')
+        intent = None
+        for geometry_id, surface in elements.items():
+            if self._item_value(surface, 'gType') != 'surface':
+                continue
+            if self._item_value(surface, 'shape') not in self._CLOSED_PRIMITIVE_SHAPES:
+                continue
+            volume_key = self._item_value(surface, 'volume')
+            if volume_key is None or str(volume_key) in bound_keys:
+                continue
+            if bounding is not None and str(volume_key) == str(bounding):
+                continue
+            volume = self._owning_volume(surface)
+            if (volume is None or self._item_value(volume, 'shape')
+                    not in self._CLOSED_PRIMITIVE_SHAPES):
+                continue
+            zone = self._primitive_cell_zone(volume)
+            if not zone:
+                continue
+            volume_name = str(self._item_value(
+                volume, 'name', f'volume_{volume_key}'))
+            surface_name = str(self._item_value(
+                surface, 'name', f'{volume_name}_surface'))
+            if intent is None:
+                intent = self._surface_intent()
+            # An MRF or porous zone's surface is an internal face; a sliding
+            # zone's is a non-conformal interface, lowered elsewhere.
+            if self._intent_role_of(intent, surface) != 'internalFace':
+                continue
+            result[volume_name] = {'level': [0, 0], 'faceZone': surface_name,
+                                   'faceType': 'internal', **zone}
+        return result
+
+    def _intent_role_of(self, intent, surface):
+        """The role of a modelled shape's surface row, or ``None``; never refuses."""
+        from foammesh.db import surface_intent as model
+
+        for candidate, row in intent.geometry.items():
+            if (model._is_surface(row) and str(row.get('name')) ==
+                    str(self._item_value(surface, 'name'))
+                    and model._text(row.get('shape')) ==
+                    str(self._item_value(surface, 'shape'))):
+                if intent.state(candidate) == model.UNRESOLVED:
+                    return None
+                return intent.role(candidate)
+        return None
 
     def _primitive_surface_role(self, intent, surface, label) -> str:
         """The SR1 role of a modelled shape's surface row, or a refusal."""

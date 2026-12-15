@@ -116,7 +116,8 @@ class ResourcesRows(QWidget):
             self._cores.setEnabled(held.mode == 'parallel')
         finally:
             self._syncing = False
-        self._basis.setText(machine.tooltip(held, self._engine))
+        self._basis.setText(machine.basis_line(held, self._engine))
+        self._basis.setToolTip(machine.tooltip(held, self._engine))
 
     def _edited(self, *_):
         if self._syncing:

@@ -161,8 +161,19 @@ def tooltip(resources: Resources, engine_id: str = 'snappy') -> str:
             head += '.'
     else:
         head = f'Parallel: {number} {unit}.'
-    return (head + ' Kept for this machine; a change applies to the next '
-            'run and unlocks nothing.')
+    return head + ' ' + KEPT_NOTE
+
+
+#: What the count is not (2026-12-15: said on hover, not under the box).
+KEPT_NOTE = ('Kept for this machine; a change applies to the next run and '
+             'unlocks nothing.')
+
+
+def basis_line(resources: Resources, engine_id: str = 'snappy') -> str:
+    """The line under the cores box: the count and how it was reached,
+    without the note on what it is not (that is its tooltip)."""
+    text = tooltip(resources, engine_id)
+    return text[:-len(KEPT_NOTE)].rstrip() if text.endswith(KEPT_NOTE) else text
 
 
 def case_patch(resources: Resources, client) -> dict:

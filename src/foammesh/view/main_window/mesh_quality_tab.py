@@ -38,6 +38,7 @@ from foammesh.core.quality.verdict import verdict_source, verdict_tier_line
 from .flow_layout import FlowLayout
 from .quality_histogram import QualityHistogram
 from foammesh.view.main_window.surface_rows import SurfaceRowsBox
+from foammesh.view.widgets.info_hint import InfoHint
 
 _ELEMENT_ROLE = int(Qt.ItemDataRole.UserRole)
 
@@ -186,12 +187,11 @@ class MeshQualityTab(QWidget):
 
         # Plan 40 UXD9 (N7). Which tier of max non-orthogonality judged this
         # verdict: the checkMesh report tier, never the mesher's two gates.
-        self._tier_line = QLabel(self)
+        # 2026-12-15: which tier judged is an explanation; it is the (i).
+        self._tier_line = InfoHint('', self)
         self._tier_line.setObjectName('meshQualityTierLine')
-        self._tier_line.setWordWrap(True)
-        self._tier_line.setProperty('foammeshTone', 'secondary')
         self._tier_line.setVisible(False)
-        layout.addWidget(self._tier_line)
+        layout.addWidget(self._tier_line, 0, Qt.AlignmentFlag.AlignRight)
 
         self._metrics = _table(_METRIC_COLUMNS, self,
                                'Quality metrics and their limits')
@@ -751,6 +751,15 @@ class MeshQualityTab(QWidget):
         self._statistics_box.setVisible(on)
         self._claim_body_space()
 
+    @staticmethod
+    def _gmsh_route() -> bool:
+        try:
+            from foammesh.app import app
+            from foammesh.view.engine_context import read_engine
+            return str(read_engine(app.db)).startswith('gmsh')
+        except Exception:                                   # noqa: BLE001
+            return False
+
     def clear(self) -> None:
         self._verdict = {}
         self._headline.setText(self.tr(NO_MESH_YET))
@@ -800,6 +809,11 @@ class MeshQualityTab(QWidget):
         self._populate_findings(self._verdict.get('blocking') or (),
                                 self._verdict.get('advisory') or ())
         tier_line = verdict_tier_line(self._verdict)
+        if tier_line and self._gmsh_route():
+            # 2026-12-15 GUI audit: the strict and relaxed gates are
+            # snappyHexMesh's; the Gmsh route has no Refinement or Layers
+            # page to send the reader to. Only the tier that judged is said.
+            tier_line = tier_line.split('). ', 1)[0] + ').'
         self._tier_line.setText(tier_line)
         self._tier_line.setVisible(bool(tier_line))
         self._populate_metrics(self._verdict.get('metrics') or ())

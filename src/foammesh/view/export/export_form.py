@@ -48,7 +48,9 @@ from .export_2D_region_widgets import (
 #: the operation that writes each one. Both lists used to be attributes of the
 #: legacy page; they are here because the form is what reads them now and the
 #: page imports them back, so there is still exactly one of each.
-MESH_FORMATS = ('foammesh', 'openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
+#: DP-7039 (user, 2026-12-15): the FoamMesh file is not an export format;
+#: the Export page's Open in FoamFlow / SU2Flow button saves and hands it over.
+MESH_FORMATS = ('openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
                 'unv', 'fluent', 'openfoam_format')
 
 #: Plan 43 LY13 (D10). The entries that rewrite the case where it is and
@@ -56,8 +58,9 @@ MESH_FORMATS = ('foammesh', 'openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
 #: the case, ``openfoam_format`` converts the case files between ASCII and
 #: binary in place. They sat on the menu route only; the Export page lists
 #: them with the other formats now.
-#: DP-7036: ``foammesh`` updates the case's own project file.
-IN_CASE = ('foammesh', 'fluent', 'openfoam_format')
+#: DP-7039: the project file is not listed; Open in FoamFlow / SU2Flow
+#: saves it.
+IN_CASE = ('fluent', 'openfoam_format')
 
 #: The values ``case.export.format_convert`` accepts for ``write_format``.
 WRITE_FORMATS = (('ascii', 'ASCII'), ('binary', 'Binary'))
@@ -66,7 +69,6 @@ WRITE_FORMATS = (('ascii', 'ASCII'), ('binary', 'Binary'))
 OVERWRITABLE = ('openfoam', 'su2')
 
 EXPORT_OPERATIONS = {
-    'foammesh': 'case.export.foammesh',
     'openfoam': 'case.export.authored',
     'su2': 'case.export.su2',
     'gmsh': 'case.export.gmsh',
@@ -100,12 +102,12 @@ DIMENSIONALITIES = (
 )
 
 #: The entries whose destination an extrusion can be written into. Extrusion
-#: rewrites an OpenFOAM case; the FoamMesh file is packed from one, and no
-#: other single-file writer takes one.
-EXTRUDABLE = ('openfoam', 'foammesh')
+#: rewrites an OpenFOAM case, and no single-file writer takes one. Open in
+#: FoamFlow hands over the same extrusion (DP-7039).
+EXTRUDABLE = ('openfoam',)
 
 #: The operations that write an extruded mesh, by entry.
-EXTRUDING_OPERATIONS = {'foammesh': 'case.export.foammesh'}
+EXTRUDING_OPERATIONS: dict[str, str] = {}
 
 #: EXPORT-02. A border above and below the text of a row. Qt draws a framed
 #: line edit with rather more than this, so it is a floor and not a size.

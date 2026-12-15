@@ -25,6 +25,7 @@ from foammesh.view.facade_client import query, submit
 from foammesh.view.widgets.folder_header import FolderHeader
 from foammesh.view.widgets.link_button import as_link, link_row
 from foammesh.view.workflow_controls.field_widgets import FieldEditor
+from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
 #: Field ids of the card's inputs, in the order they are drawn. The feature
 #: angle is the project's own (shown as text); anisotropic is Gmsh-only.
@@ -197,7 +198,8 @@ class AutomaticSizingCard(QFrame):
         outer.addWidget(self.inputs)
         # M-20. The shortcut to the row that holds the settings.
         self.row_button = None
-        self.row_note = _label('automaticSizingRowNote', self)
+        self.row_note = InfoHint('', self)
+        self.row_note.setObjectName('automaticSizingRowNote')
         if engine_holds(self.engine, *WHEN_GMSH):
             self.row_button = QPushButton(
                 self.tr('Open the settings row'), self)
@@ -207,9 +209,9 @@ class AutomaticSizingCard(QFrame):
                 'the Gmsh size fields table, with every option Gmsh gives '
                 'it. This opens that row, making it first if there is none.'))
             self.row_button.clicked.connect(self.openRow)
-            outer.addWidget(link_row(
-                self, 'automaticSizingOpenRowRow', self.row_button))
-            outer.addWidget(self.row_note)
+            outer.addWidget(with_hint(link_row(
+                self, 'automaticSizingOpenRowRow', self.row_button),
+                self.row_note, self, stretch=False))
         else:
             self.row_note.setVisible(False)
         self._commonHeader.toggled.connect(self.inputs.setVisible)
@@ -254,13 +256,18 @@ class AutomaticSizingCard(QFrame):
         self.status_label = _label('automaticSizingStatus', self)
         self.estimate_label = _label('automaticSizingEstimate', self)
         self.histogram = SizeHistogram(self)
-        self.proposals_label = _label('automaticSizingProposals', self)
+        # 2026-12-15: why some controls got no proposal is an explanation.
+        self.proposals_label = InfoHint('', self)
+        self.proposals_label.setObjectName('automaticSizingProposals')
         self.thin_label = _label('automaticSizingThin', self)
         self.thin_label.setProperty('foammeshStatus', 'warning')
         self.split_label = _label('automaticSizingSplit', self)
-        for widget in (self.status_label, self.estimate_label, self.histogram,
-                       self.proposals_label, self.thin_label,
-                       self.split_label):
+        for widget in (self.status_label,
+                       # 2026-12-15: the (i) sits at the end of the cell
+                       # count it explains, not on a line of its own.
+                       with_hint(self.estimate_label, self.proposals_label,
+                                 self),
+                       self.histogram, self.thin_label, self.split_label):
             outer.addWidget(widget)
 
         # Snappy only: the conformity map and the opt-in Refine to field.

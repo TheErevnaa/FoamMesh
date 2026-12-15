@@ -1078,7 +1078,8 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     details = {
         name: mesh_details.measure(poly_mesh, cell_level=cell_level,
                                    free_bytes=free_bytes,
-                                   about=about.get(name, ()))
+                                   about=(*about.get(name, ()),
+                                          *about.get('', ())))
         for name, poly_mesh, _kind in v1.mesh_regions(case_root)}
     known = {(zone['region'], zone['kind'], zone['name'])
              for zone in document.get('zones') or ()}

@@ -844,11 +844,19 @@ class UnitPinsBox(QWidget):
         self.setObjectName('gmshUnitPins')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self._title = QLabel(self.tr('Import units'), self)
-        self._title.setObjectName('gmshUnitPinsTitle')
-        layout.addWidget(self._title)
-        form = QFormLayout()
-        apply_form_metrics(form)
+        # 2026-12-15 GUI audit: a card like every other group on the page
+        # (its title in the card heading, its rows on the page's label
+        # column), not a bold line over a form of its own indents.
+        from PySide6.QtWidgets import QGroupBox
+        from foammesh.view.theming.sheet_form import SheetForm
+        card = QGroupBox(self.tr('Import units'), self)
+        card.setObjectName('gmshUnitPinsCard')
+        layout.addWidget(card)
+        self._title = card
+        inner = QVBoxLayout(card)
+        inner.setContentsMargins(0, 0, 0, 0)
+        layout = inner
+        form = SheetForm()
         self._form = form
         layout.addLayout(form)
         self._unit = QLineEdit(self)
@@ -871,6 +879,7 @@ class UnitPinsBox(QWidget):
         row = QHBoxLayout()
         self._state = QLabel('', self)
         self._state.setObjectName('gmshPinState')
+        self._state.setProperty('foammeshTone', 'secondary')
         self._state.setWordWrap(True)
         self._toggle = QPushButton(self)
         self._toggle.setObjectName('gmshPinUnlock')
@@ -946,8 +955,10 @@ class UnitPinsBox(QWidget):
             edit.setText(str(row['value']))
             edit.blockSignals(False)
             edit.setReadOnly(not unlocked)
-        self._state.setText(unit['state'] if unit['state'] == scale['state']
-                            else '%s / %s' % (unit['state'], scale['state']))
+        state = (unit['state'] if unit['state'] == scale['state']
+                 else '%s / %s' % (unit['state'], scale['state']))
+        # A sentence on its own line starts with a capital ("Set by FoamMesh").
+        self._state.setText(state[:1].upper() + state[1:])
         self._toggle.setText(self.tr('Lock again') if unlocked
                              else self.tr('Unlock'))
         self._toggle.setEnabled(self._client is not None)

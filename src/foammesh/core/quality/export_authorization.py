@@ -68,6 +68,8 @@ OUTBOUND_REGISTRY: Mapping[str, OutboundClass] = {
     'case.export.fluent': OutboundClass.ENGINEERING,
     'case.export.authored': OutboundClass.ENGINEERING,
     'case.export.foammesh': OutboundClass.ENGINEERING,
+    # DP-7039: Open in FoamFlow / SU2Flow hands the project file over.
+    'case.open_in_flow': OutboundClass.ENGINEERING,
     # Republishes this case's own mesh; invalidates the fingerprint rather
     # than emitting an artifact anyone computes on elsewhere.
     'case.export.format_convert': OutboundClass.INTERNAL,

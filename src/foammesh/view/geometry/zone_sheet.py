@@ -32,6 +32,7 @@ from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import unit_cell
 from foammesh.view.widgets.commit_guard import commit_guard
 from foammesh.view.widgets.limited_inputs import LimitedNumber, VectorRow
+from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
 #: What each kind makes, said under the choice.
 KIND_NOTES = {
@@ -77,20 +78,16 @@ class ZoneSheet(QDialog):
         self._kind = QComboBox(self)
         self._kind.setObjectName('zoneKind')
         self._kind.setAccessibleName(self.tr('Kind of zone'))
-        form.addRow(self.tr('Kind'), self._kind)
-        self._kindNote = QLabel(self)
+        self._kindNote = InfoHint('', self)
         self._kindNote.setObjectName('zoneKindNote')
-        self._kindNote.setWordWrap(True)
-        form.addRow('', self._kindNote)
+        form.addRow(self.tr('Kind'), with_hint(self._kind, self._kindNote, self))
 
         self._solid = QComboBox(self)
         self._solid.setObjectName('zoneSolid')
         self._solid.setAccessibleName(self.tr('Solid of the zone'))
-        form.addRow(self.tr('Solid'), self._solid)
-        self._shapeNote = QLabel(self)
+        self._shapeNote = InfoHint('', self)
         self._shapeNote.setObjectName('zoneShapeNote')
-        self._shapeNote.setWordWrap(True)
-        form.addRow('', self._shapeNote)
+        form.addRow(self.tr('Solid'), with_hint(self._solid, self._shapeNote, self))
 
         # The new shape's own values, shown while a new shape is chosen.
         self._shapeBox = QWidget(self)
@@ -299,6 +296,29 @@ class ZoneSheet(QDialog):
 
     # -- OK ------------------------------------------------------------------- #
 
+    def rotatingPartText(self, part) -> str:
+        """DP-7040. What the status line says about the zone's rotating
+        part: added to the set-up data, or why not."""
+        if not isinstance(part, dict):
+            return ''
+        if part.get('added'):
+            return self.tr('Rotating part added to the set-up data (centre, '
+                           'axis, radius and height of the cylinder); it '
+                           'goes to FoamFlow / SU2Flow with the mesh.')
+        reason = str(part.get('reason') or '')
+        if not reason or reason == 'a porous zone turns nothing':
+            return ''
+        return self.tr('No rotating part was added: {0}.').format(reason)
+
+    def _sayRotatingPart(self, part) -> None:
+        from foammesh.app import app
+
+        text = self.rotatingPartText(part)
+        window = getattr(app, 'window', None)
+        bar = getattr(window, 'statusBar', None)
+        if text and callable(bar):
+            bar().showMessage(text, 15000)
+
     def _accept(self) -> None:
         if self.problem():
             return
@@ -314,6 +334,7 @@ class ZoneSheet(QDialog):
                         'The zone was not added.')))
                 return
             self.result_payload = dict(result.payload or {})
+            self._sayRotatingPart(self.result_payload.get('rotating_part'))
             self.zoneAdded.emit(str(self.result_payload.get('geometry_id')))
             self.accept()
 

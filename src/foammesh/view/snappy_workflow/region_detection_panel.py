@@ -49,6 +49,7 @@ from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT, CompactSpinBox
 from foammesh.view.theming.patch_palette import zone_colour
 from foammesh.view.theming.status_colors import set_status
+from foammesh.view.widgets.info_hint import InfoHint
 
 #: The operations this panel drives.
 DETECT = 'geometry.fluid_regions.detect'
@@ -292,11 +293,12 @@ class RegionDetectionPanel(QFrame):
             self.tr('The flow is external (around the body)'), page)
         self._externalBox.setObjectName('regionDetectionExternal')
         layout.addWidget(self._externalBox)
-        help_line = QLabel(self.tr(
+        # 2026-12-15: what a region is, on the (i) beside the count.
+        help_line = InfoHint(self.tr(
             'A space closed off by the surfaces. A jacketed pipe has two: '
             'the pipe and the jacket.'), page)
-        help_line.setWordWrap(True)
-        layout.addWidget(help_line)
+        help_line.setObjectName('regionDetectionHint')
+        row.addWidget(help_line)
         self._askError = QLabel(page)
         self._askError.setWordWrap(True)
         self._askError.hide()

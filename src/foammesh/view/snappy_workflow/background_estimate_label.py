@@ -125,6 +125,12 @@ def prepare(label: QLabel, object_name: str) -> QLabel:
     label.setObjectName(object_name)
     label.setWordWrap(True)
     label.setAccessibleName('Background cell and memory estimate')
+    # 2026-12-15 GUI audit: it sits between two cards and was flush with
+    # the sheet's edge; its text now starts where a card's text starts
+    # (the card's 1 px border and 8 px padding).
+    from foammesh.view.theming.metrics import SPACE_SM
+    label.setContentsMargins(SPACE_SM + 1, 0, SPACE_SM + 1, 0)
+    label.setProperty('foammeshTone', 'secondary')
     return label
 
 

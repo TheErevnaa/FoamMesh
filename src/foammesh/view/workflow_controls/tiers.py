@@ -99,8 +99,13 @@ class _BoxFollower(QObject):
 def make_expert_toggle(parent=None) -> QCheckBox:
     """The *Show expert settings* checkbox, kept in step with the switch."""
     from PySide6.QtCore import QCoreApplication
-    box = QCheckBox(
-        QCoreApplication.translate('tiers', 'Show expert settings'), parent)
+    # 2026-12-15 GUI audit: everything that reveals more settings is a fold
+    # (a chevron), the same control as *Advanced*; a tick box is kept for a
+    # setting that is on or off. The switch stays one application-wide
+    # setting; only its look changed.
+    from foammesh.view.widgets.folder_header import FolderHeader
+    box = FolderHeader(
+        QCoreApplication.translate('tiers', 'Expert settings'), parent)
     box.setObjectName('showExpertSettings')
     box.setToolTip(QCoreApplication.translate(
         'tiers', 'Show the settings only a specialist changes. Hidden '

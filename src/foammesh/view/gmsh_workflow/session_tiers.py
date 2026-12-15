@@ -65,16 +65,15 @@ class SessionTiers:
     def addTier(self, layout, *, name: str, title: str, description: str,
                 panel) -> QPushButton:
         """A closed tier: a flat toggle header over *panel*."""
-        header = QPushButton(title, self)
+        # 2026-12-15 GUI audit: every control that shows more settings in
+        # place is one kind, the fold (chevron); this one was a text link.
+        from foammesh.view.widgets.folder_header import FolderHeader
+        header = FolderHeader(title, self)
         header.setObjectName(f'gmsh{name}Header')
-        header.setCheckable(True)
-        header.setFlat(True)
+        header.setChecked(False)
         header.setAccessibleDescription(description)
         panel.setVisible(False)
         header.toggled.connect(panel.setVisible)
-        # Plan 44 MF20. A closed tier is a 20 px text link, not a row the
-        # width of the sheet; opening it still shows its whole panel.
-        as_link(header)
         layout.addWidget(header, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(panel)
         return header

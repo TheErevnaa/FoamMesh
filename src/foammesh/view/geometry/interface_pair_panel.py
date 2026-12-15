@@ -20,6 +20,7 @@ from foammesh.view.facade_client import query
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 from foammesh.view.workflow_controls.pair_form import FORM_KEY, PairFormMixin
 from widgets import async_message_box as messages
+from foammesh.view.widgets.info_hint import InfoHint
 
 _MASTER, _SLAVE = 'master_scope_token', 'slave_scope_token'
 
@@ -62,9 +63,9 @@ class InterfacePairPanel(PairFormMixin, ChildControlPanel):
         super().__init__(facade_client, collection_id, title, *args,
                          choices=choices, **kwargs)
         # DP-6008. Said where the conformal and non-conformal choices were.
-        self.surfaceInterfaceNote = QLabel(self.surfaceInterfaceText(), self)
+        # 2026-12-15: an instruction, so it waits behind an (i) mark.
+        self.surfaceInterfaceNote = InfoHint(self.surfaceInterfaceText(), self)
         self.surfaceInterfaceNote.setObjectName('interfacePairsSurfaceNote')
-        self.surfaceInterfaceNote.setWordWrap(True)
         layout = self.layout()
         if layout is not None:
             layout.insertWidget(0, self.surfaceInterfaceNote)

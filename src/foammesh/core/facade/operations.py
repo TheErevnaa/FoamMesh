@@ -951,9 +951,38 @@ FOAMMESH_EXPORT_SUMMARY = (
     'Updates the case\'s project file (.foammesh) with the mesh FoamFlow '
     'and SU2Flow read: the authored OpenFOAM mesh (or the SU2 mesh) with its '
     'manifest of regions, patches, surfaces, relations, zones and mesh '
-    'details. No second file is written. The Export page\'s "FoamMesh file" '
-    'entry. The file is left as it was when the final check of the exported '
-    'mesh fails.')
+    'details. No second file is written. It is what the Export page\'s '
+    'Open in FoamFlow / Open in SU2Flow runs first (case.open_in_flow); the '
+    'project file is not an export format (DP-7039). The file is left as it '
+    'was when the final check of the exported mesh fails.')
+
+#: DP-7039 (user, 2026-12-15). The Export page's Open in FoamFlow / SU2Flow.
+_OPEN_IN_FLOW_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'app': {'type': 'string', 'enum': ['foamflow', 'su2flow'],
+                'description': 'left out, the target decides: SU2 opens in '
+                               'SU2Flow, anything else in FoamFlow'},
+        'program': {'type': 'string',
+                    'description': 'the application\'s program (.exe); left '
+                                   'out, the one last used, the '
+                                   'FOAMMESH_FOAMFLOW / FOAMMESH_SU2FLOW '
+                                   'variable, or an installed copy'},
+        'check_only': {'type': 'boolean', 'default': False,
+                       'description': 'answer the application and program a '
+                                      'press would use, and do nothing'},
+        **{name: _AUTHORED_EXPORT_SCHEMA['properties'][name]
+           for name in ('options', 'boundaries')}}}
+
+OPEN_IN_FLOW_SUMMARY = (
+    'Open in FoamFlow (OpenFOAM target) or Open in SU2Flow (SU2 target) on '
+    'the Export page: the project file (.foammesh) is updated with the mesh '
+    'the application reads, with the same gates and final check as '
+    'case.export.foammesh, saved whole, and the application is started with '
+    'it. Answers app, app_name, program, project_file, pid and the hand-off. '
+    'With no program known it is refused (flow_program_not_found); give '
+    'program, which is then remembered. check_only answers app, app_name and '
+    'program and does nothing.')
 
 
 def _import_export_operations() -> list[OperationDescriptor]:
@@ -1055,6 +1084,15 @@ def _import_export_operations() -> list[OperationDescriptor]:
                             artifact_contract=('export',),
                             summary=FOAMMESH_EXPORT_SUMMARY,
                             parameters_schema=_FOAMMESH_EXPORT_SCHEMA),
+        OperationDescriptor('case.open_in_flow', 'Open in FoamFlow / SU2Flow',
+                            'case', ImpactClass.FILE_PRODUCING,
+                            capabilities=('splitMeshRegions', 'createZones',
+                                          'createPatch', 'extrudeMesh',
+                                          'collapseEdges', 'reconstructPar',
+                                          'mpirun'),
+                            artifact_contract=('export',),
+                            summary=OPEN_IN_FLOW_SUMMARY,
+                            parameters_schema=_OPEN_IN_FLOW_SCHEMA),
     ]
 
 
