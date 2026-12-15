@@ -1,5 +1,32 @@
 # FoamMesh Release Notes
 
+## 1.1.15 — 2026-12-15
+
+- **Open in FoamFlow / SU2Flow.** The project file is no longer one of the
+  Export formats. The Export page has one button, *Open in FoamFlow* for an
+  OpenFOAM target or *Open in SU2Flow* for an SU2 target. It writes the
+  hand-off, saves the `.foammesh` with its mesh and starts that program on it.
+  The program is found from the path you gave before, `FOAMMESH_FOAMFLOW` /
+  `FOAMMESH_SU2FLOW`, or the usual install folders, and asked for once if it
+  is not found. The local API has `case.open_in_flow`.
+- **Rotating zones drawn in FoamMesh.** A cylinder zone with a cell zone now
+  writes its `cellZone` in snappyHexMeshDict as well as its face zone. A
+  rotating zone (MRF or sliding) drawn as a cylinder adds a rotating part to
+  the set-up data: centre, axis, radius and height. The hand-off links that
+  part to its cell zone.
+- **A quieter window.** Instruction paragraphs moved behind an (i) hint or a
+  fold, so each page shows its fields and results. Every control that shows
+  more settings is now a fold: Advanced, Expert, More Gmsh options and the
+  Gmsh tool tiers. Fields line up on one column across stacked panels. A card
+  behind a fold no longer repeats the fold's title.
+- **Smaller fixes.** Preparation *Details...* opens on a summary tree, not raw
+  JSON. The Refinement page no longer says it is locked behind itself. Base
+  grid shows its six background faces as one list and fits a 1280x800 window.
+  Distance refinements show lengths, not long decimals. The SU2 readiness
+  table drops OpenFOAM's console chatter. On the Gmsh route, the Quality line
+  names only the tier that route uses. Run SU2 readiness is a button beside
+  Run checkMesh. The mesh-size line updates once a geometry is imported.
+
 ## 1.1.14 — 2026-12-12
 
 - **Get started.** FoamMesh opens on an empty window with a Get started box:
