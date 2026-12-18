@@ -1,5 +1,14 @@
 # FoamMesh Release Notes
 
+## 1.1.17 — 2026-12-18
+
+- **Every export updates the FoamMesh file.** Exporting the mesh in any
+  format (OpenFOAM case, VTK, CGNS, Gmsh, SU2, MED, UNV, Fluent) now also
+  writes the mesh into the project's FoamMesh file, so FoamFlow can open the
+  project whichever export you chose. The format you asked for is written
+  whatever happens to the FoamMesh file; the Export console says whether the
+  FoamMesh file was updated, and why not when it was not.
+
 ## 1.1.16 — 2026-12-18
 
 - **User manual in Help.** *Help → User manual* opens the FoamMesh user
