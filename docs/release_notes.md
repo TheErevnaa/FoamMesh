@@ -1,5 +1,70 @@
 # FoamMesh Release Notes
 
+## 1.1.16 — 2026-12-18
+
+- **User manual in Help.** *Help → User manual* opens the FoamMesh user
+  manual in your web browser, with no internet connection needed: every step,
+  tool and option, with pictures.
+- **Gmsh: element order.** A second-order mesh is now drawn and counted, and
+  SU2 readiness finds it. For order 3 and above, a note beside Element order
+  says before the run that FoamMesh can neither show nor export that mesh;
+  the run keeps Gmsh's own .msh in the run folder. Order 3 and above with
+  boundary layers on is refused before the run, because Gmsh 4.15.2 stops
+  with a crash when it raises the layer's prisms above order 2; a run that
+  stops that way for another reason now says so in plain words.
+- **Gmsh: runs say what happened.** A run that made no mesh says so and gives
+  the reason, and is no longer announced as meshed. When the run's checkMesh
+  finds the mesh not runnable, the run line says so beside "accepted". When a
+  step-by-step action fails, the row shows Gmsh's message.
+- **Gmsh: geometry and import.** A Boolean built in Build geometry meshes the
+  model you see, even when Gmsh renumbers the shapes. A second case in the
+  same window gets its own Build geometry, Entities and picks. A file merged
+  on the Gmsh model, and the Open/Merge Scale, now say that Generate does not
+  mesh them. The import scaling option shows as held at 1. The Script panel
+  records the import and the run. Run script, Plugins, Analyse mesh quality
+  and CVT Remesh work on a finished case.
+- **Gmsh: options, sizing and export.** The Gmsh options list counts options
+  set elsewhere and gives the option name the room it needs. Options stored
+  in Generate reach the Export page. A UNV or CGNS format Gmsh cannot write
+  is refused before the write, with the reason. Size at points and the size
+  field tables show rows set outside the window. A Frustum field keeps its
+  inside size across the cone, and Box, Ball, Cylinder and Frustum fields are
+  drawn in the viewport. The BoundaryLayer field's help says which settings
+  it reads. Priority, which did nothing, is no longer shown, and the formula
+  box is as wide as the form. A further quality limit now counts toward the
+  verdict. Entity control rows typed in the window are saved and reach the
+  mesh, and a Recombine row uses the recombination algorithm you chose; its
+  help says that the angle, measured with Gmsh 4.15.2, changes no mesh. A
+  periodic rotation that maps the domain onto itself is refused, and the
+  run's own record says why.
+- **Gmsh: Generate step by step.** Partition no longer fails with "Unknown
+  element", and the stage table counts what the viewport draws, the same as
+  the Mesh statistics line.
+- **Wrap.** A preview or wrap the wrap refuses explains itself in plain
+  words. A gap smaller than the maximum gap now stays closed, so the
+  wrapped surface can go on to the next step.
+- **snappyHexMesh.** A region seed placed on a wall can no longer be kept.
+  A span refinement bound to a drawn box, sphere or cylinder is refused
+  when you set it up, instead of failing later at Generate grid & Proceed.
+  The refinement outline shows volume distances. A refinement group bound
+  to no geometry says so on its own row. The help for Max local cells says
+  what the setting does.
+- **Quality.** Run checkMesh saves the page first, so a limit you just
+  typed is the one used. The checkMesh limits stay editable on a locked
+  Quality step, and a new check judges the same mesh again without
+  unlocking anything.
+- **Refusals stay on screen.** When a run is refused, the reason stays on
+  the line beside the Console after its box is closed.
+- **Smaller fixes.** Proceed on an empty Geometry step no longer locks it.
+  A new version or copy of a case is no longer disturbed by the autosave
+  writing at the same moment.
+  Fold headings, the Structure step's button rows and the Entities dock fit
+  their space instead of being cut short. The Layers notes and filter name
+  the right things. The section panel closes when sectioning is turned off.
+  Bounding boxes and Fit to visible work on a meshed case. The Gmsh
+  visibility buttons say what they hide. Menu paths are written one way
+  across the window.
+
 ## 1.1.15 — 2026-12-15
 
 - **Open in FoamFlow / SU2Flow.** The project file is no longer one of the
