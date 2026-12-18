@@ -18,7 +18,7 @@ One panel serves two places:
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QCoreApplication, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from foammesh.core import display_unit
 from foammesh.core.facade.plan48.pa4_routes import replacement_set
 from foammesh.core.gmsh import option_catalogue as catalogue
+from foammesh.core.gmsh.export_writers import SCALING_HELD_NOTE
 from foammesh.view.main_window.flow_layout import FlowLayout
 from foammesh.view.workflow_controls.length_box import (
     LENGTH_ROLE, LengthItemDelegate, mark_length_item,
@@ -53,12 +54,27 @@ VALUE_COLUMN_WIDTH = 140
 #: DP-6618 (live 2026-12-04). The Default column takes its content up to
 #: this width (one long default string made it 5,041 px wide).
 DEFAULT_COLUMN_MAX = 90
+#: DP-7160. The narrowest the Value and Default columns are made to give the
+#: option name room on a narrow sheet: "255, 255, 255, 255" and the longest
+#: number Gmsh writes still read whole at these widths.
+VALUE_COLUMN_MIN = 104
+DEFAULT_COLUMN_MIN = 64
+#: DP-7160. Padding a name cell needs beside its text (margins and the frame).
+NAME_PADDING = 14
 #: The columns. "Also on a page" and "Unit" stay in the model (hidden), and
 #: what they say is shown where it reads: the unit after each length number
 #: and "· page" after the name of an option a page control also sets.
 COLUMN_NAME, COLUMN_VALUE, COLUMN_DEFAULT, COLUMN_PAGE, COLUMN_UNIT = range(5)
 #: The item role that marks an option a page control also sets.
 PAGE_ROLE = Qt.ItemDataRole.UserRole + 7
+
+#: DP-7167. Options FoamMesh holds whatever is typed: shown, not editable,
+#: with the reason. The manual round (lane N4) set Geometry.OCCScaling to 0.5
+#: and 2 here and got the mesh of 1; the row said a value set here wins.
+HELD_OPTIONS = {
+    'Geometry.OCCScaling': (
+        'Held at 1 by FoamMesh: ' + SCALING_HELD_NOTE + '.'),
+}
 
 
 class _NameDelegate(QStyledItemDelegate):
@@ -95,6 +111,9 @@ class GmshOptionsPanel(QWidget):
         self._page_id = page_id
         self._embedded = False
         self._stored: dict = {}
+        #: Whether the table has been filled once (IP10: a same-value reload
+        #: leaves it as it is).
+        self._filled = False
         self._pending: dict = {}
         self._filling = False
         self._error = ''
@@ -124,13 +143,17 @@ class GmshOptionsPanel(QWidget):
             self._group.addItem(group, group)
         self._group.currentIndexChanged.connect(self._fill)
         row.addWidget(self._group)
+        layout.addLayout(row)
         # DP-6618. "Set by me" was cut to "Set ..."; the short words fit.
+        # DP-7082. They did not either: beside the search box and the group
+        # list on the Generate sheet (about 380 px) the sheet's eliser gave
+        # the box its 60 px minimum and it read "Ch…". It has a line of its
+        # own under the search, where the whole label always fits.
         self._changed = QCheckBox(self.tr('Changed only'), self)
         self._changed.setToolTip(self.tr('Show only the options you have set'))
         self._changed.setObjectName('gmshOptionsChangedOnly')
         self._changed.toggled.connect(self._fill)
-        row.addWidget(self._changed)
-        layout.addLayout(row)
+        layout.addWidget(self._changed)
         if page_id is not None:
             self._group.setVisible(False)
 
@@ -174,6 +197,9 @@ class GmshOptionsPanel(QWidget):
         self._table.setMinimumHeight(220)
         self._table.itemChanged.connect(self._on_item_changed)
         self._table.currentCellChanged.connect(self._on_current)
+        # DP-7160. The widths are shared again whenever the table is resized.
+        self._nameWidth = 0
+        self._table.viewport().installEventFilter(self)
         layout.addWidget(self._table)
 
         self._help = QLabel(self)
@@ -219,6 +245,9 @@ class GmshOptionsPanel(QWidget):
 
     # -- the FieldGroupPage-shaped surface a task page adopts --------------- #
 
+    #: DP-7091: the page reloads this panel when it refreshes.
+    reloadOnRefresh = True
+
     def setEmbedded(self, embedded: bool = True) -> None:
         self._embedded = bool(embedded)
 
@@ -243,9 +272,18 @@ class GmshOptionsPanel(QWidget):
                 catalogue.overrides_to_text(self.effective())}
 
     def reload(self, *, discard_pending: bool = True) -> None:
+        dropped = discard_pending and bool(self._pending)
         if discard_pending:
             self._pending.clear()
-        self._stored = self._read_stored()
+        stored = self._read_stored()
+        # Plan 50 IP10 (DP-6343). A page refresh reloads this panel (DP-7091);
+        # when the stored overrides are the ones already shown and no edit was
+        # dropped, the table stays as it is: rebuilding it made and destroyed
+        # some 2,000 widgets (a combo box per bool and enum option) on every
+        # refresh of the Generate page.
+        if self._filled and not dropped and stored == self._stored:
+            return
+        self._stored = stored
         self._fill()
         self.dirtyChanged.emit(self.is_dirty)
 
@@ -275,6 +313,7 @@ class GmshOptionsPanel(QWidget):
         return list(catalogue.search(self._search.text(), group))
 
     def _fill(self, *_args) -> None:
+        self._filled = True
         mapping = self.effective()
         options = self._scope()
         if self._changed.isChecked():
@@ -297,7 +336,8 @@ class GmshOptionsPanel(QWidget):
                 value_item = QTableWidgetItem(_text(value))
                 flags = (Qt.ItemFlag.ItemIsEnabled
                          | Qt.ItemFlag.ItemIsSelectable)
-                if not option.read_only:
+                held = option.name in HELD_OPTIONS
+                if not option.read_only and not held:
                     flags |= Qt.ItemFlag.ItemIsEditable
                 value_item.setFlags(flags)
                 value_item.setToolTip(self._describe(option))
@@ -352,9 +392,54 @@ class GmshOptionsPanel(QWidget):
         header = table.horizontalHeader()
         wanted = max(table.sizeHintForColumn(COLUMN_DEFAULT),
                      header.sectionSizeFromContents(COLUMN_DEFAULT).width())
-        table.setColumnWidth(COLUMN_DEFAULT,
-                             max(header.minimumSectionSize(),
-                                 min(wanted, DEFAULT_COLUMN_MAX)))
+        self._defaultWanted = max(header.minimumSectionSize(),
+                                  min(wanted, DEFAULT_COLUMN_MAX))
+        metrics = table.fontMetrics()
+        suffix = metrics.horizontalAdvance('  · ' + self.tr('page'))
+        widest = 0
+        for row in range(table.rowCount()):
+            item = table.item(row, COLUMN_NAME)
+            if item is None:
+                continue
+            width = metrics.horizontalAdvance(item.text())
+            if item.data(PAGE_ROLE):
+                width += suffix
+            widest = max(widest, width)
+        self._nameWidth = widest + NAME_PADDING if widest else 0
+        self._shareColumns()
+
+    def _shareColumns(self) -> None:
+        """DP-7160. Give the option name the width it needs before Value
+        and Default take theirs.
+
+        MEASURED in the manual round (Generate sheet at 1600x1000, Search
+        "Color"): Value held a fixed 140 px and Default 90 px of a 380 px
+        table, so the name had about 140 px and read "General.Co...bientLight".
+        Value now gives way first (down to :data:`VALUE_COLUMN_MIN`), then
+        Default (down to :data:`DEFAULT_COLUMN_MIN`); the name stretches into
+        what is left. A wide table keeps the old widths.
+        """
+        table = self._table
+        available = table.viewport().width()
+        default = getattr(self, '_defaultWanted', DEFAULT_COLUMN_MAX)
+        value = VALUE_COLUMN_WIDTH
+        need = self._nameWidth
+        if need and available > 0:
+            short = need + value + default - available
+            if short > 0:
+                give = min(short, max(0, value - VALUE_COLUMN_MIN))
+                value -= give
+                short -= give
+            if short > 0:
+                default -= min(short, max(0, default - DEFAULT_COLUMN_MIN))
+        table.setColumnWidth(COLUMN_VALUE, value)
+        table.setColumnWidth(COLUMN_DEFAULT, default)
+
+    def eventFilter(self, watched, event):                 # noqa: N802
+        if (event.type() == QEvent.Type.Resize
+                and watched is self._table.viewport()):
+            self._shareColumns()
+        return super().eventFilter(watched, event)
 
     @staticmethod
     def _choices_of(option):
@@ -413,6 +498,10 @@ class GmshOptionsPanel(QWidget):
             text += f' | range: {low} to {high}'
         if option.read_only:
             text += ' | read-only'
+        if option.name in HELD_OPTIONS:
+            # DP-7167: say it is pinned, and why, instead of the page note
+            # that said a value here wins.
+            return text + ' | ' + HELD_OPTIONS[option.name]
         note = catalogue.precedence_note(option.name)
         if note:
             text += ' | ' + note

@@ -189,15 +189,39 @@ def _page_of(view, task_id: str):
     return peek(task_id) if peek is not None else pages.get(task_id)
 
 
-def _page_needs_save(view, task_id: str) -> bool:
-    """Whether a run of ``task_id`` has edits on its page to wait for."""
-    page = _page_of(view, task_id)
-    if page is None:
-        return False
+def _feeding_pages(view, task_id: str) -> list:
+    """Built pages other than ``task_id``'s own that edit fields its run reads.
+
+    DP-7201. The Gmsh gate's limits belong to `gmsh.compute` and are edited
+    on Quality (`GATE_EDITED_ON_QUALITY`). A further limit added there, then
+    Back, Unlock and Generate & Proceed, was never written: the run saved
+    the Generate page only, meshed without the limit, and the table still
+    showed it. A page names the runs it feeds in ``SAVED_BEFORE_RUNS_OF``.
+    """
+    own = _page_of(view, task_id)
+    out = []
+    for _key, page in _built_pages(view):
+        if page is None or page is own:
+            continue
+        if task_id in tuple(getattr(page, 'SAVED_BEFORE_RUNS_OF', ()) or ()):
+            out.append(page)
+    return out
+
+
+def _has_pending(page) -> bool:
     pending = getattr(page, 'save_pending', None)
     if pending is None:
         pending = getattr(page, 'is_dirty', False)
     return bool(pending)
+
+
+def _page_needs_save(view, task_id: str) -> bool:
+    """Whether a run of ``task_id`` has edits on its page to wait for."""
+    page = _page_of(view, task_id)
+    if page is not None and _has_pending(page):
+        return True
+    return any(_has_pending(other)
+               for other in _feeding_pages(view, task_id))
 
 
 async def _save_page_edits(view, task_id: str, stage: str) -> str:
@@ -210,26 +234,44 @@ async def _save_page_edits(view, task_id: str, stage: str) -> str:
     put the stored values back over them. A run meshes what is on the page,
     or it does not run and says why.
     """
-    page = _page_of(view, task_id)
-    if page is None or not _page_needs_save(view, task_id):
-        return ''
-    saver = getattr(page, 'save', None)
-    if saver is None:
-        return ''
+    own = _page_of(view, task_id)
     tr = getattr(view, 'tr', None) or (lambda text: text)
+    # DP-7201. The page the run is pressed on first, then every page that
+    # edits fields this run reads (`_feeding_pages`).
+    for page in ([own] if own is not None else []) + _feeding_pages(
+            view, task_id):
+        if not _has_pending(page):
+            continue
+        saver = getattr(page, 'save', None)
+        if saver is None:
+            continue
+        try:
+            saved = await saver()
+        except Exception as error:                           # noqa: BLE001
+            logger.exception('the %s page could not be saved before a run',
+                             getattr(page, 'task_id', task_id))
+            saved, reason = False, str(error)
+        else:
+            reason = str(getattr(page, 'last_save_refusal', '') or '')
+        if saved:
+            continue
+        if page is own:
+            text = tr('The edits on this page were not saved, so %s did '
+                      'not run.') % (stage or tr('the step'))
+        else:
+            text = tr('The edits on %s were not saved, so %s did not run.'
+                      ) % (_page_title(page) or tr('another step'),
+                           stage or tr('the step'))
+        return text + ('\n\n' + reason if reason else '')
+    return ''
+
+
+def _page_title(page) -> str:
+    title = getattr(page, 'title', None)
     try:
-        saved = await saver()
-    except Exception as error:                               # noqa: BLE001
-        logger.exception('the %s page could not be saved before a run',
-                         task_id)
-        saved, reason = False, str(error)
-    else:
-        reason = str(getattr(page, 'last_save_refusal', '') or '')
-    if saved:
+        return str(title() if callable(title) else title or '')
+    except Exception:                                        # noqa: BLE001
         return ''
-    text = tr('The edits on this page were not saved, so %s did not run.'
-              ) % (stage or tr('the step'))
-    return text + ('\n\n' + reason if reason else '')
 
 
 def _reload_page_keeping_edits(page) -> None:
@@ -2411,6 +2453,7 @@ class EngineBranchView(QWidget):
         unsubscribe = self._stream_to_console()
         result = None
         failure = ''
+        not_prepared = False
         baseline = self._skipBaseline()
         published_before = self.publicationRevision(task_id, active_only=False)
         try:
@@ -2428,6 +2471,16 @@ class EngineBranchView(QWidget):
             failure = (self.insufficientDiskText(
                 getattr(error, 'details', None),
                 self.tr('The %s run') % stage) or str(error))
+            # DP-7084. Geometry that never went through Preparation: the
+            # step is refused before anything runs, and OK opens Preparation.
+            not_prepared = ((getattr(error, 'details', None) or {}).get(
+                'error') == 'prepared_surface_manifest_missing')
+            if not_prepared:
+                failure = self.tr(
+                    'The geometry has not been prepared yet, so this step '
+                    'cannot run.\n\nPress OK to open step 2 Preparation, '
+                    'then choose Use as-is and proceed (or repair the '
+                    'surfaces there) and run this step again.')
         finally:
             self._stage_running = False
             unsubscribe()
@@ -2441,6 +2494,8 @@ class EngineBranchView(QWidget):
         if failure:
             await modal(lambda: messages.warning(
                 self, self.tr('Stage run'), failure))
+            if not_prepared:
+                self._open_preparation()
         payload = getattr(result, 'payload', {}) or {}
         accepted = getattr(result, 'status', '') == 'accepted'
         if result is not None and not accepted:
@@ -2734,6 +2789,19 @@ class EngineBranchView(QWidget):
         except TypeError:
             # An older window (or a test double) that predates the log.
             show(message, failed=failed)
+
+    @staticmethod
+    def _open_preparation() -> None:
+        """DP-7084. Open step 2 Preparation, as its row in the step bar does.
+
+        Through ``app.window`` for the reason `_publish_verdict` gives.
+        """
+        from foammesh.app import app
+
+        window = getattr(app, 'window', None)
+        opener = getattr(window, 'openLikelyStep', None)
+        if opener is not None:
+            opener('setup.preparation')
 
     def _publish_verdict(self, payload: dict) -> None:
         """Hand a run's quality verdict to the window's strip and Quality tab.

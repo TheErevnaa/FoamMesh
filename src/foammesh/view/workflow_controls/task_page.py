@@ -405,6 +405,9 @@ class EngineTaskPage(QWidget):
         #: Set only for the length of one `refresh()`, so the status re-read
         #: it makes reuses the page `refresh()` has already read.
         self._reuse_page_once = False
+        #: DP-7103. The case this page last drew, so a refresh for another
+        #: case opened in the same window drops what the panels held.
+        self._shownCaseId: str | None = self._open_case_id()
         self._last_change_set_id: str | None = None
         #: Task state as of the last `refresh_status`, so the revisit note can
         #: be recomputed once the editors it reads exist.
@@ -736,10 +739,46 @@ class EngineTaskPage(QWidget):
 
     def _stays_live_when_locked(self, widget) -> bool:
         """A locked page still folds, unfolds and shows its details: those
-        change what is on screen, never a setting."""
-        return (isinstance(widget, FolderHeader)
+        change what is on screen, never a setting. DP-7215: an editor of a
+        field that only judges the mesh stays live too."""
+        if (isinstance(widget, FolderHeader)
                 or widget is getattr(self, '_detailsLink', None)
-                or widget is getattr(self, '_expertToggle', None))
+                or widget is getattr(self, '_expertToggle', None)):
+            return True
+        editors = list(self._editors.items())
+        for panel in self._panels:
+            editors.extend(getattr(panel, '_editors', {}).items())
+        # DP-7219. An editor's input, label, unit, badge and reset are laid
+        # out in its form row, not inside the editor, so the editor alone
+        # being exempt left them held: drawn read-only (dashed and faded)
+        # and refusing the keyboard. Each part is exempt with its editor.
+        for field_id, editor in editors:
+            if not self.stays_editable_when_locked(field_id):
+                continue
+            parts = [editor] + [getattr(editor, name, None) for name in (
+                '_editor', '_row_widget', 'label', 'unit_label',
+                'badge_label', 'reset_button')]
+            if any(widget is part for part in parts if part is not None):
+                return True
+        return False
+
+    def stays_editable_when_locked(self, field_id: str) -> bool:
+        """DP-7215. Whether ``field_id`` only judges the finished mesh.
+
+        Such a field changes the verdict of a check, never the mesh, so the
+        lock (which protects the mesh on disk) does not hold it: it stays
+        editable, its save sends no ``configure`` (which a locked step
+        refuses), and running the check again judges with it. No field
+        here; a page whose task judges says which of its fields do.
+        """
+        return False
+
+    def _judging_only(self, field_ids) -> bool:
+        """DP-7215. Whether every one of ``field_ids`` only judges."""
+        field_ids = list(field_ids)
+        return bool(field_ids) and all(
+            self.stays_editable_when_locked(str(field_id))
+            for field_id in field_ids)
 
     def _on_lock_confirming(self, confirming: bool) -> None:
         """The ask line takes the filter box's place while it is up."""
@@ -1095,6 +1134,27 @@ class EngineTaskPage(QWidget):
         from .child_controls import ChildControlPanel
         for panel in self.findChildren(ChildControlPanel):
             panel.refresh()
+        # DP-7091. An adopted panel that reads its own stored setting (the
+        # Gmsh options list) reads it again, unless it holds an edit not yet
+        # applied: a value written over the local API shows in it.
+        # DP-7103. A page reused for another case opened in the same window
+        # drops every adopted panel's unapplied edits and reads the new
+        # case's rows: the Structure step's entity controls of one case were
+        # listed, and then written, in the next.
+        case = self._open_case_id()
+        new_case = (case is not None and self._shownCaseId is not None
+                    and case != self._shownCaseId)
+        if case is not None:
+            self._shownCaseId = case
+        for panel in self._panels:
+            if new_case and hasattr(panel, 'reload'):
+                try:
+                    panel.reload(discard_pending=True)
+                except TypeError:
+                    panel.reload()
+            elif (getattr(panel, 'reloadOnRefresh', False)
+                    and not panel.is_dirty):
+                panel.reload()
         self._update_empty_sections()
         # Plan 41 GN25c. "field: 4" beside every control the size field has
         # proposed a value for.
@@ -1882,6 +1942,14 @@ class EngineTaskPage(QWidget):
         """
         return ()
 
+    def _open_case_id(self):
+        """The id of the case the client speaks to, or ``None``."""
+        try:
+            case = getattr(self._client, 'case_id', None)
+        except Exception:                                # noqa: BLE001
+            return None
+        return case if isinstance(case, str) and case else None
+
     def adoptPanel(self, panel):
         """Mount a `FieldGroupPage` as a section of this page.
 
@@ -2154,7 +2222,10 @@ class EngineTaskPage(QWidget):
         # one is an edit made on this page and has to light this page's
         # Update.
         dirty = bool(dirty) or any(panel.is_dirty for panel in self._panels)
-        dirty = dirty and not self._resultLockedFlag
+        # DP-7215. A locked page still saves an edit of a field that only
+        # judges the mesh.
+        dirty = dirty and (not self._resultLockedFlag
+                           or self._judging_only(self.pending_patch()))
         self._update.setEnabled(dirty)
         self._preview.setEnabled(dirty)
         self.dirtyChanged.emit(dirty)
@@ -2245,7 +2316,14 @@ class EngineTaskPage(QWidget):
         # nothing, so there is nothing to configure: sending the transition
         # anyway staled a finished mesh that the settings still describe,
         # and Proceed then meshed it again for no reason.
-        if not payload.get('no_op'):
+        # DP-7215. An edit of fields that only judge the mesh, saved while
+        # the step is locked, configures nothing: the locked step refused
+        # that ("Quality is locked ... Unlock it"), and the mesh it protects
+        # is not changed by a verdict. Running the check judges again.
+        judging = (self._resultLockedFlag and carried is not None
+                   and self._judging_only(carried)
+                   and not payload.get('staled_tasks'))
+        if not payload.get('no_op') and not judging:
             signal = self.proposalStored if proposal else self.updateRequested
             signal.emit(self._configured_task(payload))
         # DP-1220. What the patch did not carry is still on the page.

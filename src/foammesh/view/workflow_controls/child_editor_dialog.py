@@ -22,8 +22,8 @@ import re
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QBoxLayout, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSpinBox,
-    QVBoxLayout, QWidget,
+    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy,
+    QSpinBox, QVBoxLayout, QWidget,
 )
 
 from foammesh.core.gmsh import fields as _gmsh_fields
@@ -56,6 +56,9 @@ _COMPONENT_MIN_WIDTH = 52
 #: DP-7028. The narrowest a text box of a docked form is drawn: "Size field 1"
 #: is read whole.
 _TEXT_MIN_WIDTH = 130
+
+#: DP-7113. Text fields drawn under their label at the form's full width.
+_WIDE_TEXT_KEYS = frozenset({'expression'})
 
 
 #: Plan 30 WP12 (F-43). The size-field branches come from the Gmsh control
@@ -465,6 +468,12 @@ class ChildEditorDialog(QDialog):
                     form.addRow(blank, self._scalar(editor))
                     editor.editor.setMinimumWidth(
                         editor.editor.sizeHint().width())
+                elif (keys[0] in _WIDE_TEXT_KEYS
+                        and isinstance(editor.editor, QLineEdit)):
+                    # DP-7200. One widget spanning both columns: beside a
+                    # blank label the docked form left it the field column
+                    # alone, and the box was 134 px of a 347 px form.
+                    form.addRow(self._wideText(editor))
                 else:
                     # The editor's own label carries the schema's title and
                     # its tooltip; reusing it keeps documentation attached to
@@ -965,6 +974,38 @@ class ChildEditorDialog(QDialog):
                             widget.setEnabled(on)
                     except RuntimeError:
                         continue
+
+    def _wideText(self, editor) -> QWidget:
+        """DP-7113. A formula box under its label, as wide as the form.
+
+        Lane Z1-3: the Own formula Expression box was capped at the compact
+        field width (about 140 px) and showed `1 + 0.05*abs(x - 0.4)` of
+        `0.01 + 0.05*abs(x - 0.4)`. One form row still, so the relevance
+        rules hide it as one.
+        """
+        host = QWidget(self)
+        column = QVBoxLayout(host)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(GAP_TIGHT)
+        editor.label.setParent(host)
+        column.addWidget(editor.label)
+        line = QHBoxLayout()
+        line.setContentsMargins(0, 0, 0, 0)
+        add_editor_row(line, editor)
+        editor.editor.setMaximumWidth(16777215)
+        editor.editor.setMinimumWidth(_TEXT_MIN_WIDTH)
+        editor.editor.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Fixed)
+        # The box takes the row, not the trailing stretch. DP-7200: nor an
+        # empty unit column -- a formula has no unit, and the column kept
+        # its aligned width beside the box.
+        line.setStretch(line.count() - 1, 0)
+        line.setStretchFactor(editor.editor, 1)
+        if not (editor.unit_label.text() or '').strip():
+            editor.unit_label.setVisible(False)
+        column.addLayout(line)
+        editor.editor.setCursorPosition(0)
+        return host
 
     def _scalar(self, editor) -> QWidget:
         host = QWidget(self)

@@ -872,7 +872,14 @@ class ExportForm(QWidget):
                 # working folder removed at Close, so its exports are
                 # offered in <project>/FoamMesh/exports/<model>-vN/.
                 from foammesh.core.case import project as projects
-                offered = projects.exports_folder(case) or case
+                exports = projects.exports_folder(case)
+                offered = exports or case
+                # DP-7069. The exports folder is made by the first export;
+                # until then the row offers it rather than refusing it.
+                setter = getattr(self._pathWidget, 'setCreatableLocation',
+                                 None)
+                if setter is not None:
+                    setter(exports)
                 if location is not None and location.text() != str(offered):
                     location.setText(str(offered))
             name = self._unusedName(

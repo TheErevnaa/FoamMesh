@@ -135,6 +135,91 @@ def apply(gmsh, ops) -> dict:
                                               if o.get('enabled', True)])}
 
 
+#: DP-7105. Controls on a surface's own mesh: they follow a patch onto the
+#: face the boundary-layer step rebuilds in its place.
+FOLLOW_REBUILT = frozenset({'recombine', 'algorithm', 'smoothing',
+                            'sizeFromBoundary', 'reverse', 'compound'})
+
+
+def _refuse_on_layer_bases(op, bases) -> None:
+    """A Reverse or a Compound on a surface the boundary layer grows from.
+
+    The layer is extruded along the normal of its base's own mesh, so a
+    reversed base grows its layer out of the domain, and a compound
+    re-parametrises the bases into one discrete surface the extrusion does
+    not stand on. Both ended a run on the duct with no mesh and only the
+    3D mesher's complaint to read.
+    """
+    kind, dim = op['kind'], int(op['dim'])
+    if dim != 2 or kind not in ('reverse', 'compound'):
+        return
+    on_base = sorted(int(t) for t in op['tags'] if int(t) in bases)
+    if not on_base:
+        return
+    words = ', '.join(str(t) for t in on_base)
+    if kind == 'reverse':
+        raise BuildError(
+            f'entity control {op["name"]!r} (Reverse) is on surface {words}, '
+            'which grows a boundary layer: the layer is grown along the '
+            'normal of that surface\'s mesh, so reversing it grows the layer '
+            'out of the domain. Remove the row or grow no layer on that '
+            'surface.')
+    raise BuildError(
+        f'entity control {op["name"]!r} (Compound) includes surface {words}, '
+        'which grows a boundary layer: a compound is meshed as one '
+        're-parametrised surface, and the layer cannot be grown from it. '
+        'Remove the row, or leave the layered surfaces out of the compound.')
+
+
+def carry_over_layers(gmsh, ops, replaced, rebuilt, bases) -> dict:
+    """DP-7105. Set the surface controls again on the faces the boundary-layer
+    step rebuilt in place of the patches they named.
+
+    *replaced* maps each removed patch to what stands in for it (laterals
+    and rebuilt face), *rebuilt* is the set of rebuilt faces, *bases* the
+    surfaces the layer grows from. A control set on a patch the layer step
+    deleted was lost with it: Surface smoothing, Surface algorithm and
+    Recombine surface on such a patch left the mesh unchanged.
+
+    Returns ``carried`` (name, old tags, new tags) and ``dropped`` (name,
+    tags with no rebuilt face).  Raises :class:`BuildError` for a control
+    the layer cannot be grown with.
+    """
+    replaced = {int(k): [int(t) for t in v] for k, v in (replaced or {}).items()}
+    rebuilt = {int(t) for t in rebuilt or ()}
+    bases = {int(t) for t in bases or ()}
+    carried, dropped, again = [], [], []
+    for op in ops or ():
+        if not op.get('enabled', True):
+            continue
+        _refuse_on_layer_bases(op, bases)
+        if int(op['dim']) != 2 or op['kind'] not in FOLLOW_REBUILT:
+            continue
+        tags = [int(t) for t in op['tags']]
+        moved = [t for t in tags if t in replaced]
+        if not moved:
+            continue
+        new_tags, lost = [], []
+        for tag in tags:
+            if tag not in replaced:
+                new_tags.append(tag)
+                continue
+            faces = [t for t in replaced[tag] if t in rebuilt]
+            if faces:
+                new_tags.extend(t for t in faces if t not in new_tags)
+            else:
+                lost.append(tag)
+        if lost:
+            dropped.append((op['name'], lost))
+        if new_tags and new_tags != tags:
+            again.append(dict(op, tags=new_tags))
+            carried.append((op['name'], moved,
+                            [t for t in new_tags if t not in tags]))
+    if again:
+        apply(gmsh, again)
+    return {'carried': carried, 'dropped': dropped}
+
+
 def families(gmsh, dim: int, tag: int) -> dict:
     """Elements on one entity by family, read from the mesh."""
     types, _tags, _nodes = gmsh.model.mesh.getElements(dim, tag)

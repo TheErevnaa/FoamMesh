@@ -249,6 +249,11 @@ def build_notice(session) -> str:
 
 
 def _live(controller):
+    # DP-7169 (lane G2): a finished case's mesh is the accepted run's; open
+    # it when the session holds none, as Plugins and Analyse now do.
+    load = getattr(controller, 'load_accepted_mesh_if_empty', None)
+    if callable(load):
+        load()
     session = getattr(controller, 'session', None)
     if session is None or not session.alive:
         raise CvtRefusal('there is no mesh yet; generate the surface mesh '

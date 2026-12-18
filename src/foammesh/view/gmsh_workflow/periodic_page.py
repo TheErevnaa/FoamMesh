@@ -6,7 +6,8 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 from foammesh.view.widgets.empty_state import attach_empty_state
 
 from .base import GmshTaskPage
-from .periodic_arrow import PeriodicArrowView, scope_centre
+from .periodic_arrow import (
+    PeriodicArrowView, model_centre, scope_centre, scope_normal)
 from .periodic_pair_panel import GmshPeriodicPairPanel
 
 
@@ -194,9 +195,13 @@ class GmshPeriodicPage(GmshTaskPage):
         if row is None:
             self.arrow.showRow(None)
             return
+        master = str(row.get('master_scope_token') or '')
+        slave = str(row.get('slave_scope_token') or '')
+        # DP-7131. The normals and the model's centre let the preview say
+        # when the transform turns the source to face like the target.
         self.arrow.showRow(
-            row, scope_centre(str(row.get('master_scope_token') or '')),
-            scope_centre(str(row.get('slave_scope_token') or '')))
+            row, scope_centre(master), scope_centre(slave),
+            scope_normal(master), scope_normal(slave), model_centre())
 
     def _showGeometryPairs(self) -> None:
         lines = self.geometryPairLines()

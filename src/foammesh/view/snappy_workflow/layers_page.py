@@ -610,6 +610,13 @@ class SnappyLayersPage(SnappyTaskPage):
                     if isinstance(row, dict)]
         return candidate_patch_names(prepared, geometry)
 
+    def _caseKey(self):
+        """Which case the page shows now (DP-7180)."""
+        try:
+            return str(getattr(self._client, 'case_path', None) or '')
+        except Exception:                        # noqa: BLE001
+            return ''
+
     def defaultTargets(self) -> tuple:
         """The boundaries a layer group would default to, by role."""
         return default_layer_targets(self.preparedBoundaries())
@@ -667,6 +674,7 @@ class SnappyLayersPage(SnappyTaskPage):
                 finished()
                 return
             self._defaultedTargets = tuple(targets)
+            self._defaultedCase = self._caseKey()
             remember_defaulted(self._client, then=finished)
 
         submit(self._client, 'meshing.layers.groups.create', {'fields': {
@@ -684,6 +692,15 @@ class SnappyLayersPage(SnappyTaskPage):
         if not hasattr(self, '_defaultNote'):
             return
         targets = tuple(getattr(self, '_defaultedTargets', ()) or ())
+        # DP-7180 (manual lane L8). The targets were chosen for one case; a
+        # page that later shows another case in the same window named the
+        # earlier case's boundary ("saved for this case: sphere" on a duct).
+        # They count only for the case they were chosen for; a case that
+        # was defaulted before is described by its own boundaries.
+        if targets and getattr(self, '_defaultedCase', None) \
+                != self._caseKey():
+            targets = (self.defaultTargets()
+                       if case_was_defaulted(self._client) else ())
         # DP-1028. The sentence is about a group on screen; once the user has
         # deleted every group it describes nothing.
         panel = getattr(self, 'panel', None)

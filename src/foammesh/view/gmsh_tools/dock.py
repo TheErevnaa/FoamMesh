@@ -53,7 +53,7 @@ class GmshToolDock:
         self.display = display
         self.client = client
         self.bounding = bounding_boxes.BoundingBoxLayer(
-            view, self.polydata, self.hidden)
+            view, self.polydata, self.hidden, self.mesh_arrays)
         self.placement = point_placement.PlacementTool(
             view, self._place_point, self._model_actors)
         self.sweep = overlays.SegmentLayer(
@@ -81,6 +81,15 @@ class GmshToolDock:
     def entity_map(self):
         picker = self._picker()
         return picker.map if picker is not None else None
+
+    def mesh_arrays(self):
+        """DP-7171. The arrays of the Gmsh mesh drawn now, or ``None``."""
+        try:
+            panel = self.elements()
+            view = panel.meshView() if panel is not None else None
+        except Exception:                             # noqa: BLE001
+            return None
+        return getattr(view, 'arrays', None)
 
     def polydata(self):
         """The ``geometry.vtp`` data of the model on screen, or ``None``."""

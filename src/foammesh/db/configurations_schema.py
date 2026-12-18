@@ -327,12 +327,13 @@ class DecompositionCellsType(TextType):
     """
 
     CLAUSE = ('must be three whole numbers of at least 1, one per axis '
-              '(for example 2 2 1), or empty to split the ranks evenly')
+              '(for example 2 2 1 or (2 2 1)), or empty to split the ranks '
+              'evenly')
 
     @classmethod
     def usable(cls, text) -> bool:
-        values = [item for item in str(text or '').replace(',', ' ').split()
-                  if item]
+        from foammesh.openfoam.decomposition import cell_values
+        values = cell_values(text)
         if not values:
             return True
         if len(values) != 3:

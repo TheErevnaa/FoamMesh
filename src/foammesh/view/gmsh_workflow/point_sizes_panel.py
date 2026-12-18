@@ -32,6 +32,8 @@ class PointSizesPanel(QWidget):
     """Edits ``gmsh.pointSizes.rows``; adoptable by a task page."""
 
     dirtyChanged = Signal(bool)
+    #: DP-7092: the page reloads this panel when it refreshes.
+    reloadOnRefresh = True
 
     def __init__(self, client, entity_panel=None, parent=None):
         super().__init__(parent)

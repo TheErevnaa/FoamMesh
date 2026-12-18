@@ -415,6 +415,14 @@ class ElementCensus:
     #: DP-674. ``2`` for a planar or axisymmetric section, whose cells are
     #: triangles and quadrilaterals; ``3`` for a volume mesh.
     dimension: int = 3
+    #: DP-7220. ``((order, count), ...)`` for the volume elements above order
+    #: 2: their codes are known volume codes, so the mesh is a volume mesh
+    #: this application does not read, not a surface mesh.
+    unread_volumes: tuple = ()
+
+    @property
+    def unread_volume_count(self) -> int:
+        return int(sum(count for _order, count in self.unread_volumes))
 
     @property
     def volume_count(self) -> int:
@@ -461,6 +469,14 @@ class ElementCensus:
                 f'{number} {name}{"" if number == 1 else "s"}'
                 for name, number in sorted(cells.items()) if number)
             return f'{count} two-dimensional cells ({shapes})'
+        if not self.has_volume_elements and self.unread_volume_count:
+            # DP-7220. A cubic mesh is a volume mesh; say what it holds.
+            orders = ' and '.join(str(order) for order, _count
+                                  in self.unread_volumes)
+            return (f'{self.unread_volume_count} volume elements of order '
+                    f'{orders} in {self.path.name}, kept as Gmsh wrote them; '
+                    'FoamMesh draws and counts first- and second-order '
+                    'elements only')
         if not self.has_volume_elements:
             if self.unreadable_codes:
                 # Plan 31 FC-D. "No volume elements" is a statement about the
@@ -499,6 +515,8 @@ class ElementCensus:
             'unreadable_codes': list(self.unreadable_codes),
             'unreadable_count': self.unreadable_count,
             'dimension': self.dimension,
+            'unread_volumes': [list(item) for item in self.unread_volumes],
+            'unread_volume_count': self.unread_volume_count,
         }
 
 
@@ -576,6 +594,9 @@ class _MshTally:
         self.order = 0
         self.unknown: set = set()
         self.unknown_rows = 0
+        #: DP-7220. Volume elements above order 2, by order: not read, but
+        #: known to be volume elements.
+        self.higher: dict = {}
 
     def add(self, element_type: int, count: int = 1) -> None:
         if element_type in MSH_VOLUME_TYPES:
@@ -589,6 +610,9 @@ class _MshTally:
         else:
             self.unknown.add(element_type)
             self.unknown_rows += count
+            if element_type in MSH_HIGHER_ORDER_VOLUME_TYPES:
+                order = MSH_HIGHER_ORDER_VOLUME_TYPES[element_type]
+                self.higher[order] = self.higher.get(order, 0) + count
             return
         self.order = max(self.order, order)
 
@@ -841,7 +865,8 @@ def msh_element_census(path) -> ElementCensus:
         surface_by_family=tally.surface, element_order=tally.order,
         markers=tuple(names), point_count=points, warnings=tuple(warnings),
         unreadable_codes=tuple(sorted(tally.unknown)),
-        unreadable_count=tally.unknown_rows)
+        unreadable_count=tally.unknown_rows,
+        unread_volumes=tuple(sorted(tally.higher.items())))
 
 
 def su2_element_census(path) -> ElementCensus:

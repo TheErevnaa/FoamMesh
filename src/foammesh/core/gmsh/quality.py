@@ -384,7 +384,16 @@ def derive_thresholds(values: dict) -> QualityThresholds:
         raise QualityError(f'netgenPasses {passes} is outside 0-10')
     extra = []
     seen = {primary.measure}
-    for index, row in enumerate(extra_limit_rows(values.get('extraLimits'))):
+    extra_rows = values.get('extraLimits')
+    if extra_rows in (None, '') and isinstance(values.get('limits'),
+                                               (list, tuple)):
+        # DP-7101. The run's job carries the thresholds as `to_dict` writes
+        # them: every limit under `limits`, the primary first, and no
+        # `extraLimits`. Reading that job back for the verdict dropped every
+        # further limit, so the runner measured Gamma and the gate never
+        # judged it: the mesh was accepted with no Gamma row.
+        extra_rows = list(values['limits'])[1:]
+    for index, row in enumerate(extra_limit_rows(extra_rows)):
         limit = derive_limit(row, context=f'extraLimits[{index}]')
         if limit.measure in seen:
             raise QualityError(
@@ -430,17 +439,38 @@ def _judge(limit: QualityLimit, block: dict) -> MetricVerdict:
                       or block.get('substitutedFor') or '')
 
     share = 100.0 * below / total if total else 0.0
-    if minimum <= limit.hard_floor:
+    # DP-7067. ``inverted`` counts every cell, the boundary layer included
+    # (DP-76), while ``minimum`` reads only the cells judged against the
+    # limit. MEASURED on wedge.step with layers: minimum 0.0512, one layer
+    # prism at -5.9e-05 and ``inverted`` 1 -- judged FAIL, overridable, so
+    # "Accept anyway" published an inverted cell. Either one is the floor.
+    inverted = int(block.get('inverted', 0) or 0)
+    layer = dict(block.get('layerCells') or {})
+    worst = minimum
+    if inverted and layer.get('minimum') is not None:
+        worst = min(minimum, float(layer.get('minimum') or 0.0))
+    if minimum <= limit.hard_floor or inverted:
         # An inverted or zero-volume element. No allowance reaches this and no
         # human may accept it -- a solver cannot integrate over it at all.
-        inverted = int(block.get('inverted', 0) or 0) or None
-        counted = inverted if inverted is not None else below
+        counted = inverted or below
+        inside_layer = (minimum > limit.hard_floor and inverted
+                        and int(layer.get('inverted', 0) or 0))
         verdict, reason = INVALID, (
             f'{count_text(counted, "element")} '
             f'{agreeing(counted, "is", "are")} at or below the hard '
             f'floor of {limit.hard_floor:g} for {limit.measure} '
-            f'(worst {minimum:.4g}); an inverted or zero-volume cell cannot '
-            'be accepted')
+            f'(worst {worst:.4g})'
+            + (' in the boundary layer' if inside_layer else '')
+            + '; an inverted or zero-volume cell cannot be accepted')
+        # DP-7108. The row said what the cells outside the layer read
+        # ("0 of 3,226, worst 0.2024") under an INVALID verdict whose reason
+        # named -0.03077 in the layer, and the banner counted 7,612 cells
+        # (lane Z3, elbow with applied proposals). ``inverted`` counts every
+        # cell, so the row now counts every cell too and gives the worst.
+        layer_total = int(layer.get('total', 0) or 0)
+        if inverted and layer_total:
+            total += layer_total
+        minimum, below = worst, max(below, counted)
     elif below == 0:
         verdict, reason = PASS, ''
     elif below <= allowance:
@@ -620,6 +650,18 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
             warnings.append(
                 f'{limit.measure} was limited but the run recorded no '
                 f'measurement for it, so it was not judged')
+            # DP-7094. A limit nobody measured is not a limit that passed:
+            # a further limit added after the mesh was made (the limits are
+            # not inputs the mesh on disk was made from) left the verdict at
+            # "accepted" with no row for it. It is a refusal that says to
+            # measure it, which a person can accept anyway.
+            verdicts.append(MetricVerdict(
+                measure=limit.measure, requested_minimum=limit.minimum,
+                achieved_minimum=0.0, achieved_mean=0.0, below_threshold=0,
+                total=total, allowance=0, verdict=FAIL,
+                reason=(f'{limit.measure} has a limit of {limit.minimum:g} '
+                        'but this mesh was not measured for it; generate '
+                        'the mesh again to judge it')))
             continue
         judged = _judge(limit, dict(block))
         if judged.substituted_for:

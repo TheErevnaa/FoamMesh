@@ -768,13 +768,67 @@ def _within_shell_intersections(polydata, budget, *, sample_limit: int = 50):
         left = triangles[index]
         for candidate in candidates:
             right = triangles[candidate]
-            if vtkTriangle.TrianglesIntersect(left[0], left[1], left[2],
-                                              right[0], right[1], right[2]):
+            if (vtkTriangle.TrianglesIntersect(left[0], left[1], left[2],
+                                               right[0], right[1], right[2])
+                    and _crossing_confirmed(left, right)):
                 found += 1
                 if len(locations) < sample_limit:
                     locations.append(tuple(float(value)
                                            for value in left.mean(axis=0)))
     return found, locations, cells
+
+
+def _crossing_confirmed(left, right) -> bool:
+    """Whether two triangles VTK says cross do more than touch in roundoff.
+
+    DP-7120. ``vtkTriangle::TrianglesIntersect`` decides on the signs of
+    the vertices' distances to the other plane, and a vertex that lies *on*
+    that plane gets a sign from its last bit. MEASURED on a wrap of
+    slit_box.stl: two triangles of the 45-degree chamfer a binary contour
+    leaves at a box corner lie in one plane (distances 1e-22 and 7e-12),
+    apart by half a triangle within it, and VTK called them crossing; with
+    the coordinates rounded to eight digits it did not. That one pair made
+    every such wrap "wrap recommended". A pair is kept as crossing unless,
+    within a millionth of its size, one triangle lies wholly on one side of
+    the other's plane (they can touch, not cross), or both lie in one plane
+    and an edge of either separates them there.
+    """
+    import numpy as np
+
+    left = np.asarray(left, dtype=float)
+    right = np.asarray(right, dtype=float)
+    both = np.vstack((left, right))
+    edges = np.vstack([np.roll(item, -1, axis=0) - item
+                       for item in (left, right)])
+    scale = max(float(np.abs(both).max()),
+                float(np.linalg.norm(edges, axis=1).max()))
+    eps = 1e-6 * scale
+
+    def distances(triangle, other):
+        normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
+        size = float(np.linalg.norm(normal))
+        if size == 0.0:
+            return None, None
+        normal = normal / size
+        return (other - triangle[0]) @ normal, normal
+
+    to_left, normal = distances(left, right)
+    to_right, _ = distances(right, left)
+    if to_left is None or to_right is None:
+        return True
+    if np.all(np.abs(to_left) <= eps) and np.all(np.abs(to_right) <= eps):
+        for triangle in (left, right):
+            for edge in np.roll(triangle, -1, axis=0) - triangle:
+                axis = np.cross(normal, edge)
+                a, b = left @ axis, right @ axis
+                reach = eps * float(np.linalg.norm(axis))
+                if a.max() < b.min() - reach or b.max() < a.min() - reach:
+                    return False
+        return True
+    for values in (to_left, to_right):
+        if np.all(values >= -eps) or np.all(values <= eps):
+            return False
+    return True
 
 
 def _cancelled_before_pairs(count, total_pairs, region):

@@ -290,6 +290,14 @@ JSON_SCHEMA = {
                            'sources': {'type': 'array', 'items': _SOURCE}}}},
         'auxiliaryPatches': {'type': 'array', 'items': _REF},
         'unsupported': {'type': 'array', 'items': {'type': 'object'}},
+        # DP-7074. Optional, information only: the exported mesh is the
+        # joined one (``decomposed`` false), whatever the run meshed on.
+        'meshLayout': {
+            'type': 'object',
+            'required': ['decomposed', 'meshedOnCores'],
+            'properties': {'decomposed': {'const': False},
+                           'meshedOnCores': _INT,
+                           'decompositionMethod': _STR_OR_NULL}},
         'validation': {
             'type': 'object', 'required': ['status', 'failures'],
             'properties': {
@@ -1037,14 +1045,16 @@ def _route(source_case, identity) -> str:
 
 
 def build_openfoam_document(case_root, *, source_case=None, db=None,
-                            couplings=None, route: str = '') -> dict:
+                            couplings=None, route: str = '',
+                            mesh_layout: dict | None = None) -> dict:
     """The sidecar document for the exported OpenFOAM case at *case_root*.
 
     *source_case* is the meshing case (its patch-identity sidecar and run
     records); *db* the project (roles, relations, region table); *couplings*
     what the export coupled after the split. Each may be ``None``: the
     sidecar then describes the patches as they are, and says what it could
-    not check.
+    not check. *mesh_layout* (DP-7074) is the run's layout as information,
+    under ``meshLayout``; with ``None`` there is no such key.
     """
     case_root = Path(case_root)
     identity = (pid.read_case_identity(source_case)
@@ -1216,6 +1226,7 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
             'unresolved': unresolved,
             'sharedValidation': shared_validation(db),
         },
+        **({'meshLayout': dict(mesh_layout)} if mesh_layout else {}),
     }
 
 
@@ -1946,7 +1957,8 @@ def _raise_if_failed(result: HandoffResult, what: str) -> HandoffResult:
 def write_openfoam_handoff(case_root, *, source_case=None, db=None,
                            couplings=None, route: str = '',
                            raise_on_failure: bool = True,
-                           check_warnings=()) -> HandoffResult:
+                           check_warnings=(),
+                           mesh_layout: dict | None = None) -> HandoffResult:
     """Write ``<case_root>/constant/foammesh_handoff.json`` and verify.
 
     Run once, at the very end of the OpenFOAM export, after the last utility
@@ -1961,7 +1973,7 @@ def write_openfoam_handoff(case_root, *, source_case=None, db=None,
     case_root = Path(case_root)
     document = build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
-        route=route)
+        route=route, mesh_layout=mesh_layout)
     listed = document['validation']['warnings']
     listed.extend(line for line in dict.fromkeys(check_warnings or ())
                   if line and line not in listed)

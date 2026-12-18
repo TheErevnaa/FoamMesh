@@ -5,7 +5,7 @@ import asyncio
 
 from widgets.async_dialog import openLater
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import (
     QBoxLayout, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel, QMessageBox,
     QSizePolicy, QWidget,
@@ -380,6 +380,54 @@ class SheetMessageBox(QMessageBox):
         return result
 
 
+class _WindowCloseWatch(QObject):
+    """Closes a notice when the window it was shown over closes (DP-7081).
+
+    A notice is answered as soon as it is shown, so nothing holds the window
+    open behind it any more. A window that closes (a refused close-event
+    leaves it visible, so that is read after the event) or is destroyed
+    takes its notices with it: one left over would sit on screen over the
+    next window, which never showed it.
+    """
+
+    def __init__(self, box: QMessageBox, window: QWidget):
+        super().__init__(box)
+        self._box = box
+        self._window = window
+        window.installEventFilter(self)
+        window.destroyed.connect(self._closeBox)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Close, QEvent.Type.Hide):
+            QTimer.singleShot(0, self._closeIfGone)
+        return False
+
+    def _closeIfGone(self):
+        try:
+            gone = not self._window.isVisible() and not self._window.isMinimized()
+        except RuntimeError:                 # the window's C++ side is gone
+            gone = True
+        if gone:
+            self._closeBox()
+
+    def _closeBox(self, *_):
+        try:
+            if self._box.isVisible():
+                self._box.close()
+        except RuntimeError:
+            pass
+
+
+def closeWithWindow(box: QMessageBox, parent) -> None:
+    """Close *box* when the top-level window of *parent* closes."""
+    if not isinstance(parent, QWidget):
+        return
+    window = parent.window()
+    if window is None or window is box:
+        return
+    _WindowCloseWatch(box, window)
+
+
 class AsyncMessageBox:
     _messageBoxes = set()  # To keep "AsyncQMessageBox" objects created at the same line with "await"
 
@@ -439,10 +487,26 @@ class AsyncMessageBox:
 
         self._mbox.show()
 
+        if not decision:
+            # DP-7081 / DP-7076. A notice is shown without taking the window,
+            # so the caller must not wait for it either. The future used to
+            # resolve only when the box closed, and every `await` on a notice
+            # held its caller until someone pressed OK: Generate & Proceed
+            # awaited "Process completed" (and, on a refused mesh, "Gmsh mesh
+            # was not accepted"), so the press never finished, its button
+            # stayed grey, Quality never opened and a Proceed or a navigate
+            # over the local API waited without end. The box stays on screen
+            # (kept alive in `_messageBoxes` until it closes); the caller
+            # carries on at once with the only answer a notice has.
+            self._future.set_result(QMessageBox.StandardButton.Ok)
+            # A notice answered at once outlives its press, but never its
+            # window: it closes with the window that showed it.
+            closeWithWindow(self._mbox, parent)
+
         return self._future
 
     def _finished(self, result: int):
-        if not self._future.cancelled():
+        if not self._future.done():
             self._future.set_result(result)
 
         self._messageBoxes.discard(self)
@@ -665,6 +729,7 @@ def showNotice(icon, parent, title, text, *, informativeText='', detailedText=''
     _noticeBoxes.add(mbox)
     mbox.finished.connect(lambda *_: _noticeBoxes.discard(mbox))
     mbox.show()
+    closeWithWindow(mbox, parent)
     return _OK
 
 

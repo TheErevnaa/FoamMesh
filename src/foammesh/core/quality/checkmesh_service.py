@@ -59,6 +59,24 @@ def _is_default(value, default: float) -> bool:
         return True
 
 
+def thresholds_from_command(command) -> tuple[float | None, float | None]:
+    """DP-7080. The ``-nonOrthThreshold`` and ``-skewThreshold`` a checkMesh
+    command line carries, ``None`` for one it does not (OpenFOAM's own)."""
+    words = [str(item) for item in (command or ())]
+    # The window's launcher wraps the utility in ``bash -c "<line>"``, so the
+    # flags may sit inside one word; split every word on blanks.
+    tokens = [token for word in words for token in word.split()]
+    found = {}
+    for index, token in enumerate(tokens[:-1]):
+        key = token.strip('"\'')
+        if key in ('-nonOrthThreshold', '-skewThreshold'):
+            try:
+                found[key] = float(tokens[index + 1].strip('"\';'))
+            except ValueError:
+                continue
+    return found.get('-nonOrthThreshold'), found.get('-skewThreshold')
+
+
 def _number(value) -> str:
     """A threshold as OpenFOAM's argument parser wants to read it."""
     number = float(value)
@@ -431,6 +449,17 @@ class QualityReport:
     #: the check read, rather than the permanent "STALE" a missing polyMesh
     #: would otherwise force on every SU2 project.
     mesh_source: str = ''
+
+    def __post_init__(self):
+        # DP-7080. The limits a check ran with are on its command line; a
+        # report read back (or one written before the result carried them)
+        # states and grades its metrics against those, not OpenFOAM's own.
+        result = self.result
+        non_orth, skew = thresholds_from_command(self.command)
+        if getattr(result, 'non_orth_threshold', None) is None:
+            result.non_orth_threshold = non_orth
+        if getattr(result, 'skew_threshold', None) is None:
+            result.skew_threshold = skew
 
     def to_dict(self) -> dict:
         return {

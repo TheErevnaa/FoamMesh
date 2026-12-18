@@ -1832,11 +1832,16 @@ class GeometryPage(StepPage):
             work = Path(app.project.path) / 'construct'
             panel = ConstructPanel(self._storeEntries, lambda: work)
             panel.resultReady.connect(self._constructResult)
+            # DP-7075. The list says it is being updated from the click on.
+            panel.adding.connect(self._buildAddingChanged)
             self._constructDialog = ConstructDialog(panel, self._widget)
         self._constructDialog.panel.refresh()
         self._constructDialog.show()
         self._constructDialog.raise_()
         return self._constructDialog
+
+    def _buildAddingChanged(self, on: bool) -> None:
+        self._showBuildInProgress(on)
 
     @qasync.asyncSlot(str, list)
     async def _constructResult(self, path, sourceIds):
@@ -1844,6 +1849,10 @@ class GeometryPage(StepPage):
         from pathlib import Path
 
         panel = self._constructDialog.panel
+        # DP-7075. The panel shut its buttons at Add to the case; the list
+        # says it is being updated (``_showBuildInProgress``) until the
+        # import and the removal of the sources are done, either way.
+        self._showBuildInProgress(True)
         try:
             await self.importFiles([Path(path)])
             if sourceIds:
@@ -1851,9 +1860,49 @@ class GeometryPage(StepPage):
         except Exception as ex:                          # noqa: BLE001
             panel._say(str(ex) or ex.__class__.__name__)
             return
+        finally:
+            panel.setAdding(False)
+            self._showBuildInProgress(False)
         panel.closeSession()
         panel.startOver()
         panel._say(self.tr('The constructed geometry is in the case.'))
+
+    def _showBuildInProgress(self, on: bool) -> None:
+        """DP-7075. Say the Geometry list is being updated by Build solid.
+
+        From Add to the case until the built solid is imported and the
+        shapes it was made from are removed, the list still holds the old
+        bodies (3 s after the click on ERE-2 it showed duct and sphere; 12 s
+        after it, the one fused body). A line under the list says the work
+        is going on and the list is shut, so the old rows are not taken for
+        the result or edited half-way through.
+        """
+        on = bool(on)
+        tree = getattr(self._ui, 'geometryList', None)
+        label = getattr(self, '_buildWorking', None)
+        if label is None and on and self._widget is not None:
+            layout = self._widget.layout()
+            label = QLabel(self.tr(
+                'Adding the built solid to the case… The list shows it, '
+                'without the shapes it was made from, when the import is '
+                'done.'), self._widget)
+            label.setObjectName('geometryListWorking')
+            label.setWordWrap(True)
+            label.setProperty('foammeshRole', 'busyState')
+            label.setAccessibleName(self.tr('Geometry list is being updated'))
+            if layout is not None and tree is not None \
+                    and layout.indexOf(tree) >= 0:
+                layout.insertWidget(layout.indexOf(tree) + 1, label)
+            self._buildWorking = label
+        if label is not None:
+            label.setVisible(on)
+        if tree is not None:
+            tree.setEnabled(not on)
+        self._buildInProgress = on
+
+    def buildInProgress(self) -> bool:
+        """DP-7075. Build solid's Add to the case is still under way."""
+        return bool(getattr(self, '_buildInProgress', False))
 
     async def removeSourceGeometries(self, geometryIds):
         """Remove the rows (volumes and surfaces) of these imported sources."""

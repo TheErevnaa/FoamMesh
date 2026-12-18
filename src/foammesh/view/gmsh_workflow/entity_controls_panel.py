@@ -1,7 +1,7 @@
 """Plan 41 GN9: embedded entities, per-surface recombine, algorithm, smoothing,
 reverse, outward orientation, compounds and size from boundary.
 
-The panel edits ``gmsh.entityControls.rows`` (``core/gmsh/entity_controls``).
+The panel edits ``gmsh.entity_controls.rows`` (``core/gmsh/entity_controls``).
 Every parameter is a control generated from the catalogue; the entities are
 typed as tags (the viewport picker of GN4 fills the same box through
 ``set_tags``), and the reason a row cannot be applied is shown beside the
@@ -33,9 +33,11 @@ DIM_FILTERS = {0: 'Points', 1: 'Curves', 2: 'Surfaces', 3: 'Volumes'}
 
 
 class EntityControlsPanel(QWidget):
-    """Edits ``gmsh.entityControls.rows``."""
+    """Edits ``gmsh.entity_controls.rows``."""
 
     dirtyChanged = Signal(bool)
+    #: DP-7103: the page reloads this panel when it refreshes.
+    reloadOnRefresh = True
 
     def __init__(self, client, parent=None):
         super().__init__(parent)

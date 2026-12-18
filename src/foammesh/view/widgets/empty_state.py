@@ -25,7 +25,9 @@ def attach_empty_state(table, text: str, name: str, cap_rows: int = 8):
     label = QLabel(text, table.parentWidget())
     label.setObjectName(name)
     label.setProperty('foammeshRole', EMPTY_ROLE)
-    label.setWordWrap(False)
+    # DP-7099. Wrapped: one that is not sets the minimum width of the
+    # whole column to the length of its sentence.
+    label.setWordWrap(True)
     parent = table.parentWidget()
     layout = parent.layout() if parent is not None else None
     if isinstance(layout, QBoxLayout):

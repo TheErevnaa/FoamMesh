@@ -56,6 +56,19 @@ GMSH_BUNDLE = ROOT / 'src' / 'resources' / 'gmsh_runtime' / 'linux-x86_64' / 'gm
 if not GMSH_BUNDLE.is_file():
     raise SystemExit(f'{GMSH_BUNDLE} is missing: the packaged app could not set up its own Gmsh')
 
+# DP-7190: the user manual ships inside the program (Help > User manual opens
+# docs/manual/index.html); tree(ROOT / 'docs') below collects it. Install the
+# built public site first: scripts/manual/install_manual.py --site <site>.
+# Without it a build warns (Help > User manual falls back to the getting-started
+# guide); a release build (FOAMMESH_RELEASE_BUILD=1) stops.
+USER_MANUAL = ROOT / 'docs' / 'manual' / 'index.html'
+if not USER_MANUAL.is_file():
+    _manual_message = (f'{USER_MANUAL} is missing: the packaged app would have no user manual '
+                       '(run scripts/manual/install_manual.py --site <built public site>)')
+    if os.environ.get('FOAMMESH_RELEASE_BUILD') == '1':
+        raise SystemExit(_manual_message + ' (FOAMMESH_RELEASE_BUILD=1)')
+    print('WARNING: ' + _manual_message, file=sys.stderr)
+
 datas = [
     *tree(ROOT / 'src' / 'resources', 'resources'),
     *tree(ROOT / 'docs', 'docs'),
@@ -113,6 +126,11 @@ def crash_resilience_modules():
         'foammesh.core.geometry.diagnostics._intersect_worker': (
             SRC / 'foammesh' / 'core' / 'geometry' / 'diagnostics'
             / '_intersect_worker.py'),
+        # DP-7065: `FoamMesh.exe --wrap-worker`, reached only by argv.
+        'foammesh.core.geometry._wrap_worker': (
+            SRC / 'foammesh' / 'core' / 'geometry' / '_wrap_worker.py'),
+        'foammesh.core.geometry.wrap_process': (
+            SRC / 'foammesh' / 'core' / 'geometry' / 'wrap_process.py'),
     }
     found = [name for name, path in wanted.items() if path.is_file()]
     missing = [name for name, path in wanted.items() if not path.is_file()]
@@ -223,8 +241,8 @@ if sys.platform == 'darwin':
         info_plist={
             'CFBundleDisplayName': 'FoamMesh',
             'CFBundleName': 'FoamMesh',
-            'CFBundleShortVersionString': '1.1.15',
-            'CFBundleVersion': '1.1.15',
+            'CFBundleShortVersionString': '1.1.16',
+            'CFBundleVersion': '1.1.16',
             'NSHighResolutionCapable': True,
         },
     )

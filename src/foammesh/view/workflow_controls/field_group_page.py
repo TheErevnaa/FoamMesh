@@ -170,6 +170,15 @@ class FieldGroupPage(QWidget):
                 self._commonHeader.toggled.connect(self._onCommonTouched)
                 self._commonHeader.toggled.connect(self._apply_tiers)
                 layout.addRow(self._commonHeader)
+            # DP-7096. The Expert rows follow their own switch. With the
+            # switch at the end of the form they stood under the Advanced
+            # header, so folding Advanced seemed to hide only some of its
+            # rows: the Expert ones stayed on show below it.
+            if (self.tiered and self._expertToggle is None
+                    and tier_of(field_id) == EXPERT):
+                self._expertToggle = make_expert_toggle(self._form)
+                layout.addRow(self._expertToggle)
+                expert_visibility().changed.connect(self._apply_tiers)
             try:
                 descriptor = self._client.descriptor(field_id)
             except (KeyError, ValidationFailedError, AttributeError):
@@ -210,11 +219,6 @@ class FieldGroupPage(QWidget):
             # crossing a plane" and "Add feature edges from file".
             editor.setRow(layout, container)
             self._editors[field_id] = editor
-        if self.tiered and any(
-                editor.tier == EXPERT for editor in self._editors.values()):
-            self._expertToggle = make_expert_toggle(self._form)
-            layout.addRow(self._expertToggle)
-            expert_visibility().changed.connect(self._apply_tiers)
         for editor in self._editors.values():
             editor.setFilterText(self._filterText)
         self._filter.setVisible(

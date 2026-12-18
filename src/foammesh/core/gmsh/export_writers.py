@@ -158,8 +158,7 @@ WRITERS: tuple[Writer, ...] = (
            options=_GROUPS + ('Mesh.MedFileMinorVersion',
                               'Mesh.MedImportGroupsOfNodes')),
     Writer('cgns', 'CGNS (.cgns)', '.cgns',
-           options=_COMMON + ('Mesh.CgnsExportCPEX0045',
-                              'Mesh.CgnsExportStructured',
+           options=_COMMON + ('Mesh.CgnsExportStructured',
                               'Mesh.CgnsImportOrder',
                               'Mesh.CgnsImportIgnoreBC',
                               'Mesh.CgnsImportIgnoreSolution')),
@@ -254,6 +253,18 @@ ABSENT_WRITER_OPTIONS = {
         'files are written as the mesh holds them',
 }
 
+#: DP-7135. Options Gmsh 4.15.2 has, that the Gmsh FoamMesh runs was not
+#: built to act on: setting one makes the write fail. They are not offered on
+#: the Export page; a value that turns one on is refused with the sentence,
+#: and the default (off) passes.
+UNBUILT_WRITER_OPTIONS = {
+    'Mesh.CgnsExportCPEX0045':
+        'the Gmsh FoamMesh runs is not compiled with the CGNS CPEX0045 '
+        'capability, so a CGNS file cannot be written with it (measured in '
+        'the Plan 59 r3 round: Gmsh refuses the write); write CGNS without '
+        'it',
+}
+
 #: Read-side options of F-16: they act when a file is read, so the Export page
 #: applies them to the read-back it makes of what it wrote.
 READ_OPTIONS = ('Mesh.ReadGroupsOfElements', 'Mesh.IgnorePeriodicity',
@@ -283,6 +294,27 @@ def writer_options(writer_id: str) -> tuple:
         if option is not None:
             rows.append(option)
     return tuple(rows)
+
+
+def stored_writer_values(writer_id: str, stored) -> dict:
+    """DP-7136. The project's stored Gmsh options this writer reads.
+
+    A value stored through the Generate step's Gmsh options list (say
+    ``Mesh.MshFileVersion`` 2.2) is where a write of this writer starts: the
+    Export page shows it and the write uses it unless the page changes it.
+    """
+    try:
+        item = writer(writer_id)
+    except KeyError:
+        return {}
+    wanted = set(item.options)
+    values = {}
+    for name, value in dict(stored or {}).items():
+        name = catalogue.canonical_name(name)
+        if (name in wanted and name not in UNBUILT_WRITER_OPTIONS
+                and name not in ABSENT_WRITER_OPTIONS):
+            values[name] = value
+    return values
 
 
 def all_writer_option_names() -> tuple[str, ...]:
@@ -558,6 +590,8 @@ def msh_choice_drops(options) -> list:
 PIN_UNIT, PIN_SCALING = 'Geometry.OCCTargetUnit', 'Geometry.OCCScaling'
 #: What FoamMesh sets before every CAD import (``execution.importer_option_rows``).
 PIN_DEFAULTS = {PIN_UNIT: 'M', PIN_SCALING: 1.0}
+#: DP-7167. Why the import scaling pin takes no other value than 1.
+SCALING_HELD_NOTE = catalogue.SCALING_HELD_NOTE     # DP-7192: one wording
 SET_BY_FOAMMESH = 'set by FoamMesh'
 SET_BY_USER = 'set by you'
 SET_BY_STARTUP = 'set by your start-up defaults'
@@ -611,6 +645,12 @@ def with_unit_pins(overrides, *, unlock: bool, unit=None, scaling=None) -> dict:
     scale = catalogue.parse_value(PIN_SCALING, scale_value)
     if not float(scale) > 0:
         raise catalogue.OptionRefusal('the import scaling must be above zero')
+    if float(scale) != 1.0:
+        # DP-7167. The value was stored and never applied: the runner sets
+        # Geometry.OCCScaling to 1 before every CAD import (DP-631), and the
+        # files are written at the target unit alone. MEASURED in the manual
+        # round (lane N4): 0.5 and 2 meshed exactly as 1, 4,712 cells each.
+        raise catalogue.OptionRefusal(SCALING_HELD_NOTE)
     mapping[PIN_UNIT] = catalogue.parse_value(PIN_UNIT, unit_value)
     mapping[PIN_SCALING] = scale
     return mapping
@@ -798,6 +838,40 @@ def cell_for(item: Writer, facts: MeshFacts, options=None) -> Cell | None:
                 evidence=str(raw.get('evidence') or ''))
 
 
+#: DP-7134. The matrix's family names as a sentence names a mesh.
+_KIND_WORDS = {
+    'mixed': 'with more than one element family (a layered mesh, for one)',
+    'tetrahedron': 'of tetrahedra', 'hexahedron': 'of hexahedra',
+    'prism': 'of prisms', 'triangle': 'of triangles',
+    'quadrangle': 'of quadrangles',
+}
+
+
+def measured_refusal(item: Writer, facts: MeshFacts, reason: str) -> str:
+    """DP-7134. A REFUSED matrix cell, said as the refusal before a write.
+
+    MEASURED in the Plan 59 r3 manual round (lane N5, elbow with layers):
+    every I-DEAS Universal write answered "Gmsh cannot read the file back:
+    Gmsh stopped (exit -11)". That sentence is the matrix's measurement of
+    this format on a mesh of this kind, given *before* anything is written;
+    shown bare it read as a crash of the write the user just asked for.
+    """
+    if not reason:
+        return f'{item.label} cannot carry this mesh'
+    cell_class = mesh_class(facts) or {}
+    kind = _KIND_WORDS.get(str(cell_class.get('family') or ''), 'of this kind')
+    dimension = cell_class.get('dimension')
+    shape = f'{dimension}D ' if dimension in (2, 3) else ''
+    # The measured reason stays its own sentence, as the matrix wrote it:
+    # the matrix text is what the user (and the gm4 matrix tests) can find.
+    measured = reason.strip()
+    if not measured.endswith(('.', '!', '?')):
+        measured += '.'
+    return (f'{item.label} is not written for a {shape}mesh {kind}. '
+            f'Measured with Gmsh 4.15.2 writing one to this format: '
+            f'{measured} Nothing was written; choose another format.')
+
+
 def _matrix_verdict(item: Writer, facts: MeshFacts, options, convert,
                     hint) -> str | None:
     """What the matrix says for a file writer: ``''`` (write it), a refusal, or
@@ -818,7 +892,7 @@ def _matrix_verdict(item: Writer, facts: MeshFacts, options, convert,
         # writer rules state stays.
         return legacy
     if cell.state == REFUSED:
-        return legacy or cell.reason or f'{item.label} cannot carry this mesh'
+        return legacy or measured_refusal(item, facts, cell.reason)
     chosen = {convert} if isinstance(convert, str) else set(convert or ())
     missing = [name for name in cell.conversions if name not in chosen]
     if not missing:
@@ -837,7 +911,7 @@ def matrix_refusal(item: Writer, facts: MeshFacts, options=None,
     if cell is None or cell.state == SUPPORTED:
         return ''
     if cell.state == REFUSED:
-        return cell.reason or f'{item.label} cannot carry this mesh'
+        return measured_refusal(item, facts, cell.reason)
     chosen = {convert} if isinstance(convert, str) else set(convert or ())
     missing = [name for name in cell.conversions if name not in chosen]
     if not missing:
@@ -883,6 +957,10 @@ def option_values(writer_id: str, raw: dict | None) -> dict:
     for name, value in dict(raw or {}).items():
         if name in ABSENT_WRITER_OPTIONS:
             raise catalogue.OptionRefusal(ABSENT_WRITER_OPTIONS[name])
+        if name in UNBUILT_WRITER_OPTIONS:
+            if _truthy(value):
+                raise catalogue.OptionRefusal(UNBUILT_WRITER_OPTIONS[name])
+            continue
         if name not in allowed:
             raise catalogue.OptionRefusal(
                 f'{item.label} does not read {name}')

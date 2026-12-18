@@ -11,14 +11,24 @@ from PySide6.QtCore import QUrl
 FALLBACK_TUTORIAL_URL = 'https://wiki.openfoam.com/Meshing'
 
 
+#: Where the built user manual (static HTML) sits, under the package root
+#: when frozen and under the repository root from source.
+MANUAL_INDEX = Path('docs') / 'manual' / 'index.html'
+
+
+def _default_roots() -> tuple[Path, ...]:
+    """The packaged data folder when frozen, then the repository root."""
+    return tuple(filter(None, (
+        Path(getattr(sys, '_MEIPASS')) if hasattr(sys, '_MEIPASS') else None,
+        Path(__file__).resolve().parents[3],
+    )))
+
+
 def document_path(name: str, *, roots: tuple[Path, ...] | None = None) -> Path | None:
     if Path(name).name != name:
         raise ValueError('document name must not contain a path')
     if roots is None:
-        roots = tuple(filter(None, (
-            Path(getattr(sys, '_MEIPASS')) if hasattr(sys, '_MEIPASS') else None,
-            Path(__file__).resolve().parents[3],
-        )))
+        roots = _default_roots()
     for root in roots:
         candidate = root / name
         if candidate.is_file():
@@ -38,12 +48,33 @@ def tutorial_url(*, environment: dict[str, str] | None = None,
     if configured:
         return QUrl.fromUserInput(configured)
     if roots is None:
-        roots = tuple(filter(None, (
-            Path(getattr(sys, '_MEIPASS')) if hasattr(sys, '_MEIPASS') else None,
-            Path(__file__).resolve().parents[3],
-        )))
+        roots = _default_roots()
     for root in roots:
         guide = root / 'docs' / 'user_manual' / 'getting_started.md'
         if guide.is_file():
             return QUrl.fromLocalFile(str(guide.resolve()))
     return QUrl(FALLBACK_TUTORIAL_URL)
+
+
+def manual_path(*, roots: tuple[Path, ...] | None = None) -> Path | None:
+    """The shipped user manual's ``index.html``, or None when it is not there."""
+    for root in roots if roots is not None else _default_roots():
+        index = root / MANUAL_INDEX
+        if index.is_file():
+            return index.resolve()
+    return None
+
+
+def manual_url(*, environment: dict[str, str] | None = None,
+               roots: tuple[Path, ...] | None = None) -> QUrl:
+    """Help > User manual: the manual shipped in ``docs/manual``.
+
+    It is a static site that works from ``file://``, so it opens in the
+    default browser with no server. A build without it (a source checkout
+    before the release installs the site) falls back to the getting-started
+    guide that Help > Tutorials opens.
+    """
+    index = manual_path(roots=roots)
+    if index is not None:
+        return QUrl.fromLocalFile(str(index))
+    return tutorial_url(environment=environment, roots=roots)

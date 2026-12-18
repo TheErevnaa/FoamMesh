@@ -291,8 +291,9 @@ class GmshSizeFieldsPage(GmshTaskPage):
 
     def overlapHelp(self) -> str:
         """The two sentences that say what happens where fields overlap."""
-        return ' '.join((self.tr(self.OVERLAP_HELP[self.fieldCombiner()]),
-                         self.tr(self.PRIORITY_HELP)))
+        # DP-7111. The row form no longer draws Priority, so the help no
+        # longer explains it.
+        return self.tr(self.OVERLAP_HELP[self.fieldCombiner()])
 
     def helpDetail(self) -> str:
         return ' '.join((self.tr(self.HELP_DETAIL), self.overlapHelp()))

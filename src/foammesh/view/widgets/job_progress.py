@@ -6,6 +6,8 @@ process tree through the manager; the widget itself never touches processes.
 """
 from __future__ import annotations
 
+import functools
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -15,6 +17,41 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 from foammesh.core.project import Event
 from foammesh.view.theming.metrics import FORM_MARGIN
 from foammesh.support.tasks import spawn
+
+
+#: An operation id: dotted lower-case words (``workflow.run_stage``).
+_OPERATION_ID = re.compile(r'^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$')
+
+
+@functools.lru_cache(maxsize=1)
+def _operation_titles() -> dict[str, str]:
+    """``{operation id: title}`` from the facade's own descriptors."""
+    from foammesh.core.facade import operations as ops
+    titles = {}
+    for build in (ops._lifecycle_operations, ops._geometry_operations,
+                  ops._workflow_operations, ops._mesh_operations,
+                  ops._import_export_operations):
+        try:
+            for descriptor in build():
+                titles[descriptor.operation] = descriptor.title
+        except Exception:                                    # noqa: BLE001
+            continue
+    return titles
+
+
+def job_display_name(name: str) -> str:
+    """Words for a person for a job's name.
+
+    DP-7073. A job started by a facade operation is named by its id, and the
+    status line showed "workflow.run_stage" during every mesh run. The id
+    stays the job's name everywhere else (run records, the local API); only
+    the status line says it in words: the operation's own title, or
+    "Working" for an id without one. Program names (snappyHexMesh) stand.
+    """
+    text = str(name or '')
+    if not _OPERATION_ID.match(text):
+        return text
+    return _operation_titles().get(text) or 'Working'
 
 
 @dataclass
@@ -86,7 +123,7 @@ class JobProgressTracker:
         if job_id is None:
             return ''
         job = self._jobs[job_id]
-        name = job.name
+        name = job_display_name(job.name)
         if job.stage:
             name = f'{name} — {job.stage}'
         if job.cancelling:

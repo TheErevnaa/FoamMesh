@@ -480,6 +480,11 @@ class GmshDisplayPanel(QWidget):
                            (self.tr('Show all'), 'all')):
             button = QPushButton(text, self)
             button.setObjectName('gmshVis_' + mode)
+            button.setToolTip(self.tr(
+                'Gmsh entity visibility: the Gmsh element drawing (Show '
+                'elements in Display) and, with Visibility affects meshing, '
+                'the next Generate follow it. The Boundary mesh drawing '
+                'shows every entity.'))
             button.clicked.connect(
                 lambda _c=False, m=mode: self.applyVisibility(m))
             row.addWidget(button)
@@ -513,11 +518,39 @@ class GmshDisplayPanel(QWidget):
             dims=tuple(d for d, b in self._dimBoxes.items() if b.isChecked()),
             tags=self._tagRanges.text(), physical=self._physical.text())
 
+    #: DP-7172. Said under the count while entities are hidden and nothing
+    #: draws the mask (the Boundary mesh drawing has no entity mask).
+    NOT_DRAWN_NOTE = ('The Boundary mesh drawing still shows every entity: '
+                      'the hidden ones are hidden in the Gmsh model (and from '
+                      'meshing, with Visibility affects meshing). Tick Show '
+                      'elements in Display to draw only the visible ones.')
+
+    def maskDrawn(self) -> bool:
+        """Whether something on screen draws the entity mask: the Gmsh
+        element drawing, when it is on."""
+        elements = self.elements()
+        try:
+            return bool(elements is not None
+                        and getattr(elements, '_source', None) is not None
+                        and elements.meshView() is not None)
+        except RuntimeError:
+            return False
+
     def _showCount(self) -> None:
         total = len(self._records)
         shown = len(self._visibility.visible)
-        self._visLabel.setText(
-            self.tr('%d of %d entities visible.') % (shown, total))
+        text = self.tr('%d of %d entities visible.') % (shown, total)
+        # DP-7172 (manual lane G3). After Hide 1-3 the line said "24 of 27
+        # entities visible" over a Boundary mesh drawing that did not
+        # change. The hide is Gmsh's entity visibility, which also decides
+        # what Generate meshes; it is kept, and the line says what draws it.
+        if shown < total and not self.maskDrawn():
+            text += ' ' + self.tr(self.NOT_DRAWN_NOTE)
+        self._visLabel.setText(text)
+        self._visLabel.setWordWrap(True)
+
+    def visibilityCountText(self) -> str:
+        return self._visLabel.text()
 
     def applyVisibility(self, mode: str) -> list:
         """Show, hide, show only or show all of the filtered entities."""
@@ -661,8 +694,13 @@ class GmshDisplayPanel(QWidget):
                 'only_visible', {'visible': bool(on)}))
 
     def _controllerOrNone(self):
+        # DP-7205. The open case's controller, asked every time: one kept
+        # from the first case acted on that case's session. A job in flight
+        # keeps its own.
+        if self.busy() and self._controller is not None:
+            return self._controller
         try:
-            self._controller = self._controller or self._provider()
+            self._controller = self._provider()
         except Exception:                                 # noqa: BLE001
             return None
         return self._controller

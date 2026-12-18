@@ -52,6 +52,8 @@ _APPEARANCE = {
     'unrated': ('?', 'not checked', ''),
 }
 _DORMANT = ('○', 'no mesh yet', '')
+#: DP-7218. The no-mesh line when the last run said why it made none.
+_NOTE = ('✗', 'no mesh for this run', 'error')
 #: R119. A verdict a human had to override to reach. The glyph is the one the
 #: outline already uses for :class:`WorkflowRowState.WAIVED`, so the same
 #: decision reads the same way in both places. R166 moved both off the
@@ -167,20 +169,63 @@ class VerdictStrip(QFrame):
     def verdict(self) -> dict:
         return dict(self._verdict)
 
-    def clear(self) -> None:
-        """No mesh has been produced in this session."""
+    def clear(self, *, keep_note: bool = False) -> None:
+        """No mesh has been produced in this session.
+
+        DP-7218. *keep_note* keeps the line a run that made no mesh left
+        (:meth:`show_run_note`): the redraw after the run clears the strip
+        to say there is no mesh, which is the moment the reason matters.
+        """
+        if not keep_note:
+            self._runNote = ''
         self._state = 'dormant'
         self._verdict = {}
         self._setHint(None)
         glyph, word, role = _DORMANT
+        note = getattr(self, '_runNote', '')
+        if note:
+            self._render(_NOTE[0], note, _NOTE[2], note)
+            self._details.setEnabled(False)
+            return
         # DP-107. The same sentence the Mesh quality tab a centimetre
         # below uses, because it is the same fact.
         self._render(glyph, self.tr(NO_MESH_YET), role,
                      self.tr('Mesh quality: %s') % word)
         self._details.setEnabled(False)
 
+    def show_run_note(self, text: str, *, over_verdict: bool = False) -> None:
+        """DP-7218. Why the last run left no mesh, on the no-mesh line.
+
+        MEASURED live on 1.1.16 (2018eeed, lanes FA and FC): a run refused
+        with a box ("Gmsh did not run: ... a Param field needs FY", and the
+        duct's folded periodic pair) left this line reading "No mesh has been
+        produced in this case yet" once the box was closed. The status bar's
+        messages go to the notification list and the run strip shows only
+        in Run details, so this line beside the Console was the one place the
+        user looked, and it did not say why. Shown only while there is no
+        mesh: over a mesh, this line is that mesh's verdict.
+
+        DP-7221. *over_verdict*: the verdict on the line is a candidate's
+        the publisher refused (the duct's folded periodic pair), so the case
+        has no mesh and the line says why, in that verdict's place.
+        """
+        self._runNote = ' '.join(str(text or '').split())
+        if self._state == 'dormant' or over_verdict:
+            self.clear(keep_note=True)
+
+    def forget_run_note(self) -> None:
+        """DP-7218. A new run, or another case: the old reason goes."""
+        had = bool(getattr(self, '_runNote', ''))
+        self._runNote = ''
+        if had and self._state == 'dormant':
+            self.clear()
+
+    def run_note(self) -> str:
+        return str(getattr(self, '_runNote', ''))
+
     def show_verdict(self, verdict: dict) -> None:
         """Display a fresh verdict for the mesh that was just produced."""
+        self._runNote = ''
         self._verdict = dict(verdict or {})
         self._state = 'current'
         self._details.setEnabled(True)

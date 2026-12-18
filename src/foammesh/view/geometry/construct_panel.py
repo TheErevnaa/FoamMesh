@@ -44,6 +44,9 @@ class ConstructPanel(QWidget):
 
     #: (STEP path, geometry ids of the sources it was made from)
     resultReady = Signal(str, list)
+    #: DP-7075. Add to the case was pressed (True) or is over (False): the
+    #: Geometry page says the list is being updated until the import is in.
+    adding = Signal(bool)
 
     def __init__(self, entries_provider, work_dir_provider, session_provider=None,
                  parent=None):
@@ -57,6 +60,7 @@ class ConstructPanel(QWidget):
         self._worker = None
         self._fields: dict = {}
         self._exports = 0
+        self._adding = False
         self._bridge = _Bridge(self)
         self._bridge.done.connect(self._onDone)
         self._bridge.failed.connect(self._onFailed)
@@ -328,7 +332,31 @@ class ConstructPanel(QWidget):
     # -- running ------------------------------------------------------------- #
 
     def busy(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        return self._adding or (
+            self._worker is not None and self._worker.is_alive())
+
+    def isAdding(self) -> bool:
+        """DP-7075. Add to the case is writing or importing the result."""
+        return self._adding
+
+    def setAdding(self, on: bool) -> None:
+        """DP-7075. From Add to the case until the import is in the case.
+
+        The STEP is written on a worker thread and then imported like any
+        file; until the import and the removal of the sources are done the
+        Geometry list still holds the old bodies. MEASURED on ERE-2
+        (1.1.15): 3 s after Add to the case the list showed duct and sphere,
+        12 s after it showed the one fused body. The buttons are shut and
+        the page says the work is going on, so the stale rows are never
+        taken for the result.
+        """
+        on = bool(on)
+        if on == self._adding:
+            return
+        self._adding = on
+        for button in (self._apply, self._add, self._reset):
+            button.setEnabled(not on)
+        self.adding.emit(on)
 
     def status(self) -> str:
         return self._status.text()
@@ -414,6 +442,7 @@ class ConstructPanel(QWidget):
 
     def _onFailed(self, message: str) -> None:
         self._worker = None
+        self.setAdding(False)
         self._say(message)
 
     def addToCase(self) -> None:
@@ -426,11 +455,15 @@ class ConstructPanel(QWidget):
         self._exports += 1
         path = Path(self._workDir()) / ('constructed_%d.step' % self._exports)
         self._say(self.tr('Writing the STEP file…'))
+        self.setAdding(True)
         self._start(lambda: construction.export(path))
 
     def startOver(self) -> None:
         if self.busy():
             return
+        self._startOver()
+
+    def _startOver(self) -> None:
         construction, self._construction = self._construction, None
         self._loaded = {}
         self._steps.clear()

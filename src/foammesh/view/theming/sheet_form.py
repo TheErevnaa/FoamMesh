@@ -809,11 +809,34 @@ class _ButtonEliser(QObject):
         button.setProperty('foammeshFullText', self._full)
         button.setMinimumWidth(self.MINIMUM)
         button.installEventFilter(self)
+        # DP-7098. The room is what the button's parent offers, not only what
+        # the button was given: a button left-aligned in a column is given
+        # its size hint, and once its text was cut at a transient narrow
+        # moment (the page still being laid out) the hint followed the cut
+        # text and never grew back, so a fold read "Tra...".
+        self._parent = None
+        self._watchParent()
+
+    def _watchParent(self) -> None:
+        parent = self._button.parentWidget()
+        if parent is not None and parent is not self._parent:
+            self._parent = parent
+            parent.installEventFilter(self)
 
     def eventFilter(self, obj, event):
         kind = event.type()
-        if obj is self._button and kind == QEvent.Type.Resize:
+        if obj is self._button and kind in (QEvent.Type.Resize,
+                                            QEvent.Type.Show):
+            # DP-7145. Show too: a section cut on a narrow page and lent to
+            # a wide dialog (geometry_sections.lend) was laid out there
+            # while still hidden, and nothing measured it again once shown,
+            # so "Open or merge a file" read "Op...".
             self._elide()
+        elif obj is self._parent and kind == QEvent.Type.Resize:
+            self._watchParent()
+            self._elide()
+        elif obj is self._button and kind == QEvent.Type.ParentChange:
+            self._watchParent()
         return False
 
     def _elide(self) -> None:
@@ -823,7 +846,18 @@ class _ButtonEliser(QObject):
         if shown != self._elided and shown != self._full:
             self._full = shown
             button.setProperty('foammeshFullText', shown)
-        room = max(0, button.width() - self.ROOM)
+        if not button.isVisible():
+            # DP-7145. A hidden button has no width worth cutting to; it
+            # keeps its whole text (so its size hint is whole) until shown.
+            self._elided = self._full
+            if shown != self._full:
+                button.setText(self._full)
+            return
+        width = button.width()
+        parent = self._parent
+        if parent is not None and button.isVisible():
+            width = max(width, self._freeWidth(button, parent))
+        room = max(0, width - self.ROOM)
         text = button.fontMetrics().elidedText(
             self._full, Qt.TextElideMode.ElideRight, room)
         self._elided = text
@@ -831,6 +865,28 @@ class _ButtonEliser(QObject):
             button.setText(text)
         if text != self._full and not button.toolTip():
             button.setToolTip(self._full)
+
+    @staticmethod
+    def _freeWidth(button, parent) -> int:
+        """The width from the button's left edge to whatever stops it.
+
+        DP-7102. The parent's right edge, or the nearest visible sibling to
+        the right on the same line: measuring to the parent's edge alone
+        (DP-7098) let a check box with a box beside it take back its whole
+        text and be cut without an ellipsis.
+        """
+        own = button.geometry()
+        right = parent.contentsRect().right() + 1
+        for sibling in parent.children():
+            if (sibling is button or not isinstance(sibling, QWidget)
+                    or sibling.isWindow() or not sibling.isVisible()):
+                continue
+            other = sibling.geometry()
+            if (other.left() >= own.right()
+                    and other.top() <= own.bottom()
+                    and other.bottom() >= own.top()):
+                right = min(right, other.left())
+        return right - own.left()
 
     _elided = ''
 

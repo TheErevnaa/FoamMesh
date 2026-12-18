@@ -116,7 +116,21 @@ class SeedFeedback(QLabel):
         #: RP10. What `announce` last wrote, or ``''``.
         self._spoken = ''
         self._spaceText = ''
+        #: DP-7191. Verdicts whose sentence the form says itself.
+        self._saidByForm = frozenset()
         self.clear()
+
+    def setSaidByForm(self, verdicts) -> None:
+        """DP-7191. Leave this line empty for *verdicts* the form refuses
+        with a sentence of its own, so one state shows one message.
+
+        MEASURED live on 1.1.16 (ERE-2, snappy regions, seed on a wall): the
+        line said "On the surface -- move the point off the wall; snappy
+        cannot tell which side it is on." and, under the form, DP-7162's
+        refusal "The point is on the surface: ..." -- two red lines for one
+        state. The verdict is still kept, spoken and drawn.
+        """
+        self._saidByForm = frozenset(verdicts or ())
 
     def verdict(self):
         """The last verdict shown, or ``None`` when nothing is being placed."""
@@ -214,6 +228,8 @@ class SeedFeedback(QLabel):
             note = state.get('note') if isinstance(state, dict) else None
             if note:
                 self.setText(self.text() + ' ' + self.tr(note))
+        if self._verdict in self._saidByForm:
+            self.setText('')
         if announce:
             self.announce()
         return self._verdict

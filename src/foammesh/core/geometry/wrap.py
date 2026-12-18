@@ -16,6 +16,7 @@ class WrapError(ValueError):
     def __init__(self, code: str, message: str, *, details=None):
         super().__init__(f'{code}: {message}')
         self.code = code
+        self.message = message
         self.details = details or {}
 
 
@@ -78,7 +79,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
          smoothing_strength: float = 1.0, max_deviation: float | None = None,
          minimum_component_size: int = 27, decimation: float = 0.0,
          regions_to_retain=None, mode: str = 'external', fluid_seeds=None,
-         cancelled=None):
+         cancelled=None, reached=None):
     from vtkmodules.all import (
         vtkFlyingEdges3D, vtkImageDilateErode3D, vtkImageThresholdConnectivity,
         vtkPoints, vtkPolyDataConnectivityFilter, vtkQuadricDecimation,
@@ -87,6 +88,10 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     from .occupancy import sampled_distance, wall_occupancy
 
     def checkpoint(stage):
+        # DP-7065. *reached* hears each stage as it is passed: the wrap
+        # child (``wrap_process``) tells its parent how far it got.
+        if reached is not None:
+            reached(stage)
         if cancelled is not None and cancelled():
             raise WrapError('operation_cancelled',
                             f'wrap cancelled after {stage}',
@@ -178,12 +183,6 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     dilate.SetDilateValue(1)
     dilate.SetErodeValue(0)
     dilate.Update()
-    erode = vtkImageDilateErode3D()
-    erode.SetInputConnection(dilate.GetOutputPort())
-    erode.SetKernelSize(kernel, kernel, kernel)
-    erode.SetDilateValue(0)
-    erode.SetErodeValue(1)
-    erode.Update()
     checkpoint('morphological_closing')
     stages.append({'stage': 'morphological_closing', 'status': 'done',
                    'metrics': {'maximum_gap': gap,
@@ -198,8 +197,19 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     else:
         for seed in fluid_seeds:
             seeds.InsertNextPoint(*map(float, seed))
+    # DP-7120. The fluid is found on the dilated walls, before they are
+    # eroded back. Eroding first (a closing, then the flood) undid the bridge
+    # the dilation had just built over a gap in a thin sheet: at the middle
+    # of the gap the bridge survives the erosion only if the walls' thickness
+    # pays for it, which a surface has none of. MEASURED on slit_box.stl (a
+    # 0.1 m slit along a 1 m box top, grid 64, maximum gap 0.25 m): the
+    # slit reopened, the fluid ran into the box, and the "wrap" was a
+    # double-walled skin round the walls with no inside to seed. Flooding
+    # first decides what is connected while the gap is closed; growing the
+    # fluid back by the same kernel then gives the closing's surface
+    # everywhere the two agree, which is everywhere except such a bridge.
     classify = vtkImageThresholdConnectivity()
-    classify.SetInputConnection(erode.GetOutputPort())
+    classify.SetInputConnection(dilate.GetOutputPort())
     classify.SetSeedPoints(seeds)
     classify.ThresholdBetween(0, 0)
     classify.SetInValue(1)
@@ -217,8 +227,15 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         breach_locations = _boundary_samples(polydata) or breach_locations
         raise WrapError('leak_detected', 'internal fluid region reaches wrap padding',
                         details={'breach_locations': breach_locations})
+    regrow = vtkImageDilateErode3D()
+    regrow.SetInputConnection(classify.GetOutputPort())
+    regrow.SetKernelSize(kernel, kernel, kernel)
+    regrow.SetDilateValue(1)
+    regrow.SetErodeValue(0)
+    regrow.Update()
+    checkpoint('fluid_regrowth')
     contour = vtkFlyingEdges3D()
-    contour.SetInputConnection(classify.GetOutputPort())
+    contour.SetInputConnection(regrow.GetOutputPort())
     contour.SetValue(0, .5)
     contour.Update()
     triangles = vtkTriangleFilter()
@@ -293,6 +310,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
                    'metrics': {'target_reduction': decimation,
                                'cells': int(output.GetNumberOfCells())}})
     checkpoint('decimation')
+    output = _wound_outward(output)
     repaint = _repaint_patches(polydata, output, 2 * sizing.voxel_size)
     checkpoint('patch_repaint')
     stages.append({'stage': 'patch_repaint', 'status': 'done', 'metrics': repaint})
@@ -328,6 +346,42 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         ],
     }
     return output, report
+
+
+def _wound_outward(output):
+    """The skin, wound so that its normals point out of what it encloses.
+
+    DP-7120. The contour is taken round the fluid that the flood reached, and
+    its triangles are wound towards the lower value. For an external wrap
+    that value is the solid, so every wrap came back inside-out and the
+    readiness check said so: MEASURED on a wrapped cube and on slit_box.stl,
+    "the whole closed surface is wound inside-out". The winding is read off
+    the enclosed volume rather than off the mode, so either mode is right.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkFiltersCore import vtkReverseSense
+
+    polys = output.GetPolys()
+    if output.GetNumberOfCells() == 0 or polys is None:
+        return output
+    corners = vtk_to_numpy(polys.GetConnectivityArray())
+    offsets = vtk_to_numpy(polys.GetOffsetsArray())
+    if corners.size != 3 * (offsets.size - 1):
+        return output
+    points = vtk_to_numpy(output.GetPoints().GetData()).astype(float)
+    triangles = points[corners.reshape(-1, 3)]
+    triangles = triangles - triangles.reshape(-1, 3).mean(axis=0)
+    volume = np.einsum('ij,ij->i', triangles[:, 0],
+                       np.cross(triangles[:, 1], triangles[:, 2])).sum()
+    if volume >= 0:
+        return output
+    reverse = vtkReverseSense()
+    reverse.SetInputData(output)
+    reverse.ReverseCellsOn()
+    reverse.ReverseNormalsOn()
+    reverse.Update()
+    return reverse.GetOutput()
 
 
 def _classification_breaches(image, limit: int = 50):

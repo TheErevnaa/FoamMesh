@@ -36,6 +36,25 @@ from foammesh.core.gmsh import import_formats as formats
 from widgets import async_dialog
 
 
+#: DP-7138. Open and Merge act on this Gmsh model; the Generate step's run
+#: writes its job from the Geometry step's geometry (and the geometry build),
+#: so a file opened or merged here is not in it. Merging the elbow into the
+#: duct and pressing Generate meshed the duct alone (1,033 cells) and left the
+#: elbow grey with nothing saying why.
+NOT_IN_THE_RUN = (
+    'This file is on the Gmsh model only: Generate meshes the geometry of the '
+    'Geometry step, so it is not in that run and is shown unmeshed after it. '
+    'To mesh it with the case, import it on the Geometry step.')
+
+#: DP-7143. What Unit and Scale act on.
+ON_THE_MODEL_ONLY = (
+    'It applies to the file opened or merged here, on the Gmsh model only; '
+    'Generate meshes the Geometry step\'s geometry at the unit set there.')
+SCALE_HELP = (
+    'Scale factor applied as the file is read (Gmsh Geometry.OCCScaling). '
+    + ON_THE_MODEL_ONLY)
+
+
 class _Bridge(QObject):
     done = Signal(str, object)
     failed = Signal(str)
@@ -100,16 +119,34 @@ class GmshImportPanel(QWidget):
         self._scale.setDecimals(9)
         self._scale.setRange(1e-9, 1e9)
         self._scale.setValue(1.0)
+        # DP-7143. Plan 59 r3 (lane G2-6): Scale 0.5, 1 and 2 on Open of
+        # elbow.step then Generate gave the same 4,712 cells. The scale acts
+        # on the Gmsh model this panel opens into; Generate meshes the
+        # Geometry step's file (DP-7138), and its batch run holds
+        # Geometry.OCCScaling at 1 (DP-631, DP-7167).
+        self._scale.setToolTip(self.tr(SCALE_HELP))
+        self._unit.setToolTip(self._unit.toolTip() + ' ' + self.tr(
+            ON_THE_MODEL_ONLY))
         # Plan 42 SG4 (DP-1417). The prepared model is in the shared unit.
         self._unit.setCurrentIndex(self._unit.findData(formats.SHARED_UNIT))
         form.addRow(self.tr('Unit'), self._unit)
         form.addRow(self.tr('Scale'), self._scale)
         layout.addLayout(form)
 
+        # DP-7178 (manual lane G2): "as it opens" promised that Open reads
+        # an STL, and Open refuses STL and OBJ (they come in through the
+        # Geometry step, or Merge). The label names where each one is read.
         self._classifyOnImport = QCheckBox(
-            self.tr('Reclassify a surface (STL, OBJ, PLY, OFF) as it opens'),
+            # DP-6618: short enough for the 360 px panel; the tooltip says
+            # the rest.
+            self.tr('Reclassify PLY, OFF on Open; STL, OBJ on Merge'),
             self)
         self._classifyOnImport.setObjectName('gmshImportClassifyOnOpen')
+        self._classifyOnImport.setToolTip(self.tr(
+            'Reclassifies a surface as it is read. '
+            'Open takes the formats only Gmsh reads (PLY, OFF and others). '
+            'STL and OBJ come in through the Geometry step; Merge adds one '
+            'to this model and reclassifies it as it is read.'))
         layout.addWidget(self._classifyOnImport)
         self._load = QPushButton(self.tr('Open'), self)
         self._load.setObjectName('gmshImportRun')
@@ -232,6 +269,21 @@ class GmshImportPanel(QWidget):
     def busy(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
 
+    def controller(self):
+        """The open case's controller; a job in flight keeps its own.
+
+        DP-7205. MEASURED live (1.1.16 5dae1f4f, ERE-5, lane RF2): Merge of
+        elbow.stl as the second or third case in one window answered
+        "session.open: FileNotFoundError ... duct-v1/foammesh/gmsh/
+        script.calls.jsonl": the panel kept the first controller it was
+        given, whose session records into the earlier case's folder. The
+        provider follows the case (WALK-2); it is asked every time.
+        """
+        if self.busy() and self._controller is not None:
+            return self._controller
+        self._controller = self._provider()
+        return self._controller
+
     def timeLimit(self) -> float:
         return float(self._timeLimit.value())
 
@@ -253,7 +305,7 @@ class GmshImportPanel(QWidget):
         super().showEvent(event)
         self.registerApi()
         try:
-            controller = self._controller or self._provider()
+            controller = self.controller()
             limits = getattr(controller, 'time_limits', None)
             if limits is not None and not self.busy():
                 self.showTimeLimit(limits())
@@ -366,8 +418,7 @@ class GmshImportPanel(QWidget):
 
     def _start(self, what: str, call) -> None:
         try:
-            controller = self._controller = (
-                self._controller or self._provider())
+            controller = self.controller()
         except Exception as error:                      # noqa: BLE001
             self._say(str(error))
             return
@@ -404,6 +455,14 @@ class GmshImportPanel(QWidget):
         after = result.get('after') or result.get('entities') or {}
         if what == 'open':
             counts = result.get('entities') or {}
+            # DP-7206. MEASURED live (1.1.16 5dae1f4f, ERE-5, lane RF2):
+            # Merge of elbow.stl with the Reclassify tick said "1 surface"
+            # at Angle 15 and at 80. The session classifies after the read
+            # and returns the model then under ``reclassified``; the line
+            # counted the model as read, before the classification.
+            classified = result.get('reclassified') or {}
+            if classified.get('after'):
+                counts = classified['after']
             text = self.tr(
                 '%(kind)s opened: %(p)s points, %(c)s curves, %(s)s surfaces, '
                 '%(v)s volumes; %(n)d nodes, %(e)d elements.') % {
@@ -411,7 +470,11 @@ class GmshImportPanel(QWidget):
                     'c': counts.get('1', 0), 's': counts.get('2', 0),
                     'v': counts.get('3', 0), 'n': result.get('nodes', 0),
                     'e': result.get('elements', 0)}
-            self._say(text)
+            angle = (classified.get('args') or {}).get('angle')
+            if classified.get('after') and angle is not None:
+                text += ' ' + self.tr(
+                    'Counted after the reclassification at %g deg.') % angle
+            self._say(text + ' ' + self.tr(NOT_IN_THE_RUN))
         else:
             self._say(self.tr('Done: %s surfaces, %s volumes.')
                       % (after.get('2', 0), after.get('3', 0)))

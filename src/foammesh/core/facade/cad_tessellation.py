@@ -75,7 +75,7 @@ OPERATIONS = (
         OVERRIDE_OPERATION,
         'Per-body CAD deflection override', 'case',
         ImpactClass.MESH_MUTATION, recovery='artifact_backup',
-        summary='Plan 54 T4. Give one CAD body (geometry_id) its own linear '
+        summary='Give one CAD body (geometry_id) its own linear '
                 'deflection in metres and angular deflection in degrees '
                 '(default: the angle it is faceted at now). It wins over the '
                 'size-aware first deflection and the CAD tessellation panel, '

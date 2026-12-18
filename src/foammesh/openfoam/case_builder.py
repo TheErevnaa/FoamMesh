@@ -6325,7 +6325,23 @@ class CaseBuilder:
             # one -- serial -- and the rank count is written by the engine
             # seam at launch, from the allocation that actually ran.
             n = int(self.requested_ranks or 1)
+            serial_placeholder = not self.requested_ranks
+        else:
+            serial_placeholder = False
         settings = DecompositionSettings.read(self.db)
+        if serial_placeholder and settings.cells:
+            # DP-7087. Generation writes the serial stand-in above, and the
+            # cell split a user typed for hierarchical or simple (2 2 1 for
+            # four cores) does not make one subdomain, so building it raised
+            # "makes 4 subdomains but the run uses 1": Generate grid failed
+            # before any run, on a split that was right for the run. The
+            # stand-in is written with the even split of one rank; the split
+            # as typed is written, and checked against the ranks, at launch.
+            from foammesh.openfoam.decomposition import parse_cells
+            try:
+                parse_cells(settings.cells, n)
+            except DecompositionError:
+                settings = _replace_dataclass(settings, cells='')
         if method is not None:
             # `replace`, not a positional rebuild: the constraint and weight
             # settings are further down the field list and a positional call

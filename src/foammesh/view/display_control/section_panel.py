@@ -293,6 +293,9 @@ class SectionPanel(QWidget):
     sectionChanged = Signal()
     #: The set of planes that want a visible gizmo changed.
     gizmosChanged = Signal()
+    #: DP-7078. *Clear* was pressed (or the local API's section off, which
+    #: presses it): every plane is down, and the panel's host folds it away.
+    cleared = Signal()
     #: The user asked for the plane normal to follow the current camera.
     viewNormalRequested = Signal()
     #: A plane row was selected; the argument is its index.
@@ -2094,6 +2097,7 @@ class SectionPanel(QWidget):
         self.clear()
         self.sectionChanged.emit()
         self.gizmosChanged.emit()
+        self.cleared.emit()
 
     def _gizmoToggled(self, index, checked):
         """The ◈ was pressed (or the state set it): a preference of the plane."""

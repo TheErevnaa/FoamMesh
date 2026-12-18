@@ -87,7 +87,11 @@ _STATUS_SCRIPT = (
 
 #: ``$1`` is the shipped file as the distribution sees it.
 _COPY_SCRIPT = (
-    SINGLETON_ENV
+    # DP-7109. ``2>&1`` after the script caught only its last command, so a
+    # failing ``cp`` or ``mkdir`` under ``set -e`` left the card with "exit
+    # code 1" and nothing else (lane Z3, ERE-5). Every line's error is kept.
+    'exec 2>&1; '
+    + SINGLETON_ENV
     + 'set -e; umask 022; '
     f'D="$HOME/{USER_DIRECTORY}"; mkdir -p "$D"; '
     f'cp -f "$1" "$D/{TOOL_NAME}.new"; chmod 755 "$D/{TOOL_NAME}.new"; '
@@ -234,12 +238,13 @@ def set_up(profile, *, runner=_run, timeout: float = 120.0,
     if before['state'] == 'ok' and before['source'] == 'user':
         return before
     _refuse_looked_after(profile)       # the status read its marker
-    code, output = runner(_wsl(profile, _COPY_SCRIPT + ' 2>&1',
+    code, output = runner(_wsl(profile, _COPY_SCRIPT,
                                profile.translate_host_path(source)), timeout)
     if code != 0 or 'done=' not in _text(output):
         raise ToolSetupError(
             'Copying the size-field tool into the runtime failed: '
-            + (_text(output).strip()[-400:] or f'exit code {code}'))
+            + (_text(output).strip()[-400:] or f'exit code {code}')
+            + f' (copying {profile.translate_host_path(source)})')
     after = status(profile, runner=runner, timeout=timeout,
                    expected_sha=expected)
     if after['state'] != 'ok' or after['source'] != 'user':

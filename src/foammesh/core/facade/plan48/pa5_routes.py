@@ -143,7 +143,7 @@ OPERATIONS = (
                 'hides the Gmsh script panel; open_in_flow presses Open in '
                 'FoamFlow (OpenFOAM target) or Open in SU2Flow (SU2 target): '
                 'the project file is saved with the mesh the application '
-                'reads and the application is started with it (DP-7039). '
+                'reads and the application is started with it. '
                 'program names the application when it is not found; it is '
                 'then remembered. Answers opened (app, app_name, program, '
                 'project_file, pid) with the read-outs.',
@@ -156,14 +156,14 @@ OPERATIONS = (
         summary='Save the case as File → Save does (the current page '
                 'first). A case changed outside FoamMesh is refused with '
                 'the reason; nothing is reloaded or copied. A version file '
-                '(Plan 54 Addendum A) has its changed parts packed: answers '
+                'has its changed parts packed: answers '
                 'path (the .foammesh file), working_folder (read-only) and '
                 'mesh_packed (false while the mesh is packed in the '
                 'background); each null for an untitled case. '
                 'handoff_set_aside is true when the mesh changed since the '
                 'last Open in FoamFlow / SU2Flow: that hand-off moved to the '
                 "file's one earlier copy, so FoamFlow is handed no mesh "
-                'until Open in is pressed again (DP-7037, DP-7039).'),
+                'until Open in is pressed again.'),
     OperationDescriptor(
         'window.save_as', 'File → Save as', 'case',
         ImpactClass.READ,
@@ -185,10 +185,9 @@ OPERATIONS = (
     OperationDescriptor(
         'window.save_case', 'Save case into the project folder', 'case',
         ImpactClass.READ,
-        summary='Save an untitled case as Save case does before Generate '
-                '(Plan 53): it becomes the next version file '
-                '<project>/FoamMesh/<model>-vN.foammesh (Plan 54 Addendum '
-                'A), which is opened. project names the project '
+        summary='Save an untitled case as Save case does before Generate: '
+                'it becomes the next version file '
+                '<project>/FoamMesh/<model>-vN.foammesh, which is opened. project names the project '
                 "folder; left out, the case's own (a reopened version, its "
                 'record, or the folder of the .foamcad it was loaded from) '
                 "is used, else location (the sheet's Project location box) "
@@ -205,7 +204,7 @@ OPERATIONS = (
     OperationDescriptor(
         'window.project', 'Project folder of the case', 'case',
         ImpactClass.READ,
-        summary='The project folder of the open case (Plan 53), the '
+        summary='The project folder of the open case, the '
                 'version it is (<model>-vN of its file in '
                 '<project>/FoamMesh, or null) and every version file '
                 '(<model>-vN.foammesh) in the project, each with name, '

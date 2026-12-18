@@ -54,20 +54,56 @@ def case_session_of(client=None):
         return None
 
 
+#: DP-7175. The panel API each attribute was last registered with, so a
+#: route on the window's current case finds the panel that window shows
+#: even when the panel registered before the case's session existed.
+_latest: dict = {}
+
+
 def register(session, attribute: str, api) -> None:
     """Make *api* the panel the routes call for *session*."""
     setattr(session, attribute, api)
+    _latest[attribute] = api
+
+
+def _panel_alive(api) -> bool:
+    panel = getattr(api, '_panel', None)
+    if panel is None:
+        return False
+    try:
+        import shiboken6
+        return shiboken6.isValid(panel)
+    except Exception:                                    # noqa: BLE001
+        return False
 
 
 def unregister(session, attribute: str, api) -> None:
     """Forget *api* (only if it is still the registered one)."""
     if getattr(session, attribute, None) is api:
         setattr(session, attribute, None)
+    if _latest.get(attribute) is api:
+        _latest.pop(attribute, None)
 
 
 def window_api(session, attribute: str):
-    """The registered panel API, or ``None`` with no window."""
-    return getattr(session, attribute, None)
+    """The registered panel API, or ``None`` with no window.
+
+    DP-7175 (manual lane G1). On the second case of one window the Entity
+    panel's pick routes answered "no window is showing this case" while the
+    window showed the case and its panel: the panel had registered on the
+    session the window held when it was built. A live panel registered last
+    serves the case the window holds now, and is registered on it.
+    """
+    api = getattr(session, attribute, None)
+    if api is not None:
+        return api
+    latest = _latest.get(attribute)
+    if latest is None or not _panel_alive(latest):
+        return None
+    if session is None or case_session_of() is not session:
+        return None
+    setattr(session, attribute, latest)
+    return latest
 
 
 def begin_session_action(controller, name: str):
@@ -123,7 +159,7 @@ OPERATIONS = (
             dim={'type': 'integer'}, rows=_ROWS),
         summary='The rows with a new row of a kind, named and filled as the '
                 'Add control button does; send them back with '
-                'configuration.patch on gmsh.entityControls.rows to keep '
+                'configuration.patch on gmsh.entity_controls.rows to keep '
                 'them.'),
     OperationDescriptor(
         'gmsh.entity_controls.check', 'Check the entity controls', 'case',

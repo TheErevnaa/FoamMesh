@@ -43,7 +43,7 @@ from foammesh.db.project import StateSaveCancelled
 from foammesh.app import app
 from foammesh.view.configuration_read import case_configuration
 from foammesh.core.facade import FacadeError
-from foammesh.core.documentation import tutorial_url
+from foammesh.core.documentation import manual_url, tutorial_url
 from foammesh.core.case import CaseConflictError, WorkflowMode
 from foammesh.core.format_registry import foamcad_among
 from foammesh.core.shell import (
@@ -591,6 +591,7 @@ class MainWindow(QMainWindow):
         self._installStepHelpActions()
         self._installDiagnosticsActions()
         self._installShortcutsHelp()
+        self._installUserManualHelp()
         #: Plan 35 CR0 step 6: the banner about a session that died, if any.
         self._crashNotice = None
 
@@ -2068,6 +2069,10 @@ class MainWindow(QMainWindow):
             anchor=getattr(self._renderingTool, '_sectionButton', None),
             clearRect=clearRect)
         self._sectionPopover = popover
+        # DP-7078. Clear took every plane down and left the panel standing
+        # over the view; only its cross put it away. Clear now folds it too
+        # (the toolbar's second press still folds it and keeps the planes).
+        cut.panel().cleared.connect(self.closeSectionPanel)
         if clearArea is not None:
             changed = getattr(clearArea, 'changed', None)
             if changed is not None:
@@ -2589,6 +2594,11 @@ class MainWindow(QMainWindow):
                 info.clearHighlight()
             self._renderingTool.setInspectionActive('poorCells', False)
         self._viewMode = plan.mode
+        # DP-7077. Boundary mesh mode hides the model and shows the boundary
+        # patches; the rail's Surface opacity sets what is on screen.
+        from foammesh.rendering import actor_info as _actor_info
+        _actor_info.setSurfaceTarget(
+            'mesh' if plan.mode == view_modes.BOUNDARY else 'model')
         # Plan 45 V5. The Parts count follows the mode: what the mode hides
         # is not a part the user hid.
         if (getattr(self, '_viewportOverlay', None) is not None
@@ -6171,15 +6181,31 @@ class MainWindow(QMainWindow):
         self._updateMenuStates()
 
     def _geometryFromApi(self, **_payload):
-        """Queue adoption of geometry an API command put in the store."""
+        """Show geometry an API command changed in the open case.
+
+        DP-2730 adopts store entries an import wrote. DP-7059: any other
+        change (``geometry.patches.split_by_angle``, a rename, a removal) was
+        left out of the Geometry list: the scene refresh this event asks for
+        keeps the page on screen as it is (DP-363), so its tree went on
+        showing the boundaries from before. A change made from outside the
+        window now has the tree read again, as coming back to the page does.
+        """
         try:
             source = app.facadeClient.session().event_source()
         except (AttributeError, RuntimeError):
             return
-        if source != 'rest' or self._apiGeometryPending:
+        if source not in self._OUTSIDE_SOURCES:
+            return
+        # The refresh itself is already asked for: this event is one of the
+        # scene events (`_scheduleProjectRefresh`), which flushes next turn.
+        self._geometryRowsOwed = True
+        if self._apiGeometryPending:
             return
         self._apiGeometryPending = True
         QTimer.singleShot(0, self._adoptApiGeometry)
+
+    #: DP-7059. Command sources that are not the window's own controls.
+    _OUTSIDE_SOURCES = frozenset({'rest', 'cli', 'automation'})
 
     # -- DP-2851..2853: work done over the local API, shown as the window's --
 
@@ -6759,7 +6785,9 @@ class MainWindow(QMainWindow):
         if has_mesh is None:
             return
         if not has_mesh:
-            self.clearMeshVerdict()
+            # DP-7218. The redraw after a run that made no mesh keeps the
+            # reason that run gave.
+            self.clearMeshVerdict(keep_note=True)
             return
 
         # The strip's dormant state means "there is no mesh". Once a mesh
@@ -6828,9 +6856,16 @@ class MainWindow(QMainWindow):
         # elements on a native mesh, so it follows the verdict.
         self._refreshQualityActions()
 
-    def clearMeshVerdict(self) -> None:
-        self._verdictStrip.clear()
+    def clearMeshVerdict(self, *, keep_note: bool = False) -> None:
+        self._verdictStrip.clear(keep_note=keep_note)
         self._meshQualityTab.clear()
+
+    def showNoMeshReason(self, line: str, *,
+                         over_verdict: bool = False) -> None:
+        """DP-7218. Why the last run made no mesh, on the no-mesh line."""
+        strip = getattr(self, '_verdictStrip', None)
+        if strip is not None:
+            strip.show_run_note(line, over_verdict=over_verdict)
 
     def _acceptMeshQuality(self, verdict: dict) -> None:
         """Re-run the publication with the user's recorded acceptance.
@@ -9427,6 +9462,34 @@ class MainWindow(QMainWindow):
         first = menu.actions()[0] if menu.actions() else None
         menu.insertAction(first, self._shortcutsAction)
 
+    #: Object name of Help > User manual (DP-7190).
+    USER_MANUAL_ACTION = 'actionUserManual'
+
+    def _installUserManualHelp(self):
+        """Help > User manual, the first entry (DP-7190).
+
+        Opens the manual shipped in docs/manual in the default browser. F1
+        stays Keyboard shortcuts (Plan 40 UXE1), so this has no key of its
+        own; the command palette finds it by name.
+        """
+        menu = getattr(self._ui, 'menuHelp', None)
+        if menu is None:
+            return
+        self._userManualAction = QAction(self.tr('User manual'), self)
+        self._userManualAction.setObjectName(self.USER_MANUAL_ACTION)
+        self._userManualAction.setToolTip(self.tr(
+            'Open the FoamMesh user manual in your web browser: every step, '
+            'tool and option, with pictures'))
+        self._userManualAction.triggered.connect(
+            lambda _checked=False: self._openUserManual())
+        first = menu.actions()[0] if menu.actions() else None
+        menu.insertAction(first, self._userManualAction)
+
+    def _openUserManual(self):
+        if not QDesktopServices.openUrl(manual_url()):
+            self.statusBar().showMessage(
+                self.tr('Could not open the FoamMesh user manual.'), 6000)
+
     def showShortcuts(self):
         from foammesh.view.main_window import shortcuts_dialog
         SHORTCUTS.sweep(self)
@@ -10486,6 +10549,10 @@ class MainWindow(QMainWindow):
         self._overlayRebuildHeld = True
         self._overlayRebuildPending = False
         MainWindow._dropCaseDeviation(self)
+        # DP-7218. The closing case's last refusal is not the next case's.
+        strip = getattr(self, '_verdictStrip', None)
+        if strip is not None and hasattr(strip, 'forget_run_note'):
+            strip.forget_run_note()
         # DP-6556. The last snapshot was the closing case's.
         renderer = getattr(self, '_presentationRenderer', None)
         forget = getattr(renderer, 'forgetCase', None)

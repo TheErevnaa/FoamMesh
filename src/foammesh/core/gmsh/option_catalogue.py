@@ -292,16 +292,31 @@ def control_for_option() -> dict:
     one of these wins over the control (it is applied after it) and the ledger
     and the derivation's warning both say so.
     """
-    from .fields import CONTROLS, OPTION
+    return dict(_control_map())
 
-    mapping = {}
-    for control in CONTROLS.values():
-        if control.native_kind == OPTION and control.native_name:
-            # GM2. A control may set several options ('A+B+C') or write a
-            # deprecated name; the Options list is keyed by the live names.
-            for part in control.native_name.split('+'):
-                mapping.setdefault(canonical_name(part.strip()), control.path)
-    return mapping
+
+#: DP-7065. ``CONTROLS`` is a fixed register, so its option map is built once.
+#: Rebuilt for every row (twice per row), it was half of the Gmsh options
+#: table's fill on the GUI thread (725 rows, 1,668 rebuilds), which the
+#: watchdog caught at 3.6-11.4 s on a loaded machine.
+_CONTROL_MAP: dict | None = None
+
+
+def _control_map() -> dict:
+    global _CONTROL_MAP
+    if _CONTROL_MAP is None:
+        from .fields import CONTROLS, OPTION
+
+        mapping = {}
+        for control in CONTROLS.values():
+            if control.native_kind == OPTION and control.native_name:
+                # GM2. A control may set several options ('A+B+C') or write a
+                # deprecated name; the Options list is keyed by the live names.
+                for part in control.native_name.split('+'):
+                    mapping.setdefault(canonical_name(part.strip()),
+                                       control.path)
+        _CONTROL_MAP = mapping
+    return _CONTROL_MAP
 
 
 def precedence_note(name: str) -> str:
@@ -311,7 +326,7 @@ def precedence_note(name: str) -> str:
     one :func:`resolve_overrides` applies: the Options value is applied after
     the page controls, so it wins.
     """
-    control = control_for_option().get(canonical_name(name))
+    control = _control_map().get(canonical_name(name))
     if not control:
         return ''
     return (f'Also set by the page control {control}. A value set here is '
@@ -465,6 +480,16 @@ def overrides_to_text(mapping) -> str:
                       separators=(',', ':'))
 
 
+#: DP-7167 / DP-7192. Geometry.OCCScaling is held at 1 (DP-631): the unit is
+#: chosen once, at import. Said the same way by every path that refuses it
+#: (``export_writers.with_unit_pins`` reads it from here).
+SCALING_OPTION = 'Geometry.OCCScaling'
+SCALING_HELD_NOTE = (
+    'the import scaling is held at 1: the unit is chosen when the file is '
+    'imported (File\u00a0\u2192\u00a0Import), and a second factor would size '
+    'the mesh apart from the viewport and every size on the Gmsh pages')
+
+
 def resolve_overrides(mapping) -> tuple[tuple, tuple[str, ...]]:
     """``(rows, warnings)``: validated ``(name, storage, value)`` rows.
 
@@ -494,6 +519,14 @@ def resolve_overrides(mapping) -> tuple[tuple, tuple[str, ...]]:
             continue
         option = CATALOGUE[canonical]
         name = canonical
+        if name == SCALING_OPTION and float(value) != 1.0:
+            # DP-7192. MEASURED live on 1.1.16 (ERE-1, elbow.step at 0.03
+            # m): written through a raw patch of the overrides, 0.5 and 2
+            # did scale the model (4,641 and 9,239 cells against 4,712),
+            # because the catalogue rows are applied after the runner's pin.
+            # Refused here as `with_unit_pins` refuses it (DP-7167).
+            refused.append(f'{name} = {value:g}: {SCALING_HELD_NOTE}')
+            continue
         if controls is None:
             controls = control_for_option()
         control = controls.get(name)

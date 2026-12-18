@@ -405,6 +405,19 @@ class GmshVolumeControlsPage(SessionTiers, GmshTaskPage):
         'Each included volume publishes as its own cell zone. Clear Included '
         'to drop a volume from the mesh entirely.')
 
+    def renders_field(self, field_id: str) -> bool:
+        """DP-7097. The two row stores are the tables' own.
+
+        ``gmsh.entity_controls.rows`` and ``gmsh.structure.rows`` are the
+        text each table writes; drawn as boxes they duplicated the tables
+        and invited raw text. DP-7204: named by the catalogues' own ids; a
+        spelling of the entity id the registry never had left its box drawn.
+        """
+        from foammesh.core.gmsh import entity_controls, structure
+        if field_id in (entity_controls.FIELD_ID, structure.FIELD_ID):
+            return False
+        return super().renders_field(field_id)
+
     def build_sections(self, layout) -> None:
         # VOLUME-02. The box the automatic switch sits in is headed by the
         # meshing it turns on, not by the half of the form it is in.

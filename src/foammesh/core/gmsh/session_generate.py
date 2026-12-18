@@ -1064,15 +1064,55 @@ class GenerateController:
                 stage = actions.run(self._session, action_id, values,
                                     timeline=self.timeline, timeout=timeout,
                                     limits=limits)
+            except Exception as error:                   # noqa: BLE001
+                explained = self._explain_layer_extrusion(action_id, error)
+                if explained is None:
+                    raise
+                raise RuntimeError(explained) from error
             finally:
                 self._give_netgen_back(held)
             if stage.ok and action_id in ('generate2d', 'generate3d',
                                           'generate_all'):
                 self._refuse_empty_bipartite_recombination(stage)
             if stage.ok and volume:
-                self._explicit_netgen_passes(timeout)
+                before = len(getattr(self.timeline, 'stages', ()) or ())
+                if self._explicit_netgen_passes(timeout):
+                    self._after_netgen_passes(stage, before)
         self._notify(stage)
         return stage
+
+    #: DP-7188. What Gmsh says when a boundary-layer volume cannot be
+    #: extruded from the surface mesh in place.
+    EXTRUDED_VERTEX = 'Could not find extruded vertex'
+
+    def _explain_layer_extrusion(self, action_id: str, error) -> str | None:
+        """DP-7188. The volume pass of a layered model, after a 2D made in a
+        step of its own, ended in Gmsh's "Could not find extruded vertex".
+
+        MEASURED in the manual round (lane G4, ERE-5, sphere.step, Boundary
+        layers on, defaults): 1D, then 2D (350 nodes, 706 elements), then 3D
+        answered only "mesh.generate: Exception: Could not find extruded
+        vertex (0.0342, -0.0645, -0.2339)", while Generate & Proceed meshed
+        the same case. The batch run meshes the surfaces and the volume in
+        one go; the stepped 3D meshes the volumes on a surface mesh made by
+        an earlier call, and the boundary-layer stack Gmsh extrudes then
+        does not land on it. The error now says which route works. The
+        stage on the timeline carries the same words.
+        """
+        text = str(error)
+        if action_id not in ('generate3d', 'generate_all') \
+                or self.EXTRUDED_VERTEX not in text:
+            return None
+        explained = (
+            'Gmsh could not extrude the boundary layer onto the surface mesh '
+            'made in an earlier step (' + text.split(': ')[-1].strip()
+            + '). With boundary layers on, mesh the surfaces and the volume '
+            'in one pass: use Generate & Proceed, or Clear mesh and run 3D '
+            'without a 1D or 2D step first.')
+        stages = getattr(getattr(self, 'timeline', None), 'stages', None)
+        if stages and stages[-1].action == action_id and not stages[-1].ok:
+            stages[-1].error = explained
+        return explained
 
     BIPARTITE_EMPTY = (
         'Mesh.RecombinationAlgorithm 4 (bipartite labelling) left no surface '
@@ -1198,6 +1238,24 @@ class GenerateController:
             done += 1
         return done
 
+    def _after_netgen_passes(self, stage, before: int) -> None:
+        """DP-7223. The volume stage reports the mesh its Netgen passes left.
+
+        MEASURED live (1.1.16 ef9168ec, lane HC, ERE-2, duct 0.04 m, layers
+        off, Optimize on): the All row read 2,246 elements (2,243 on a second
+        run) while the Mesh statistics line, drawn from the mesh after the
+        explicit Netgen passes, read 2,244; Partition and Unpartition, which
+        have no passes after them, agreed with the line. The passes ran
+        after All's counts were taken and are not rows of their own, so the
+        All row described a mesh that no longer existed. Its counts are now
+        those of the last pass.
+        """
+        stages = getattr(self.timeline, 'stages', None) or []
+        passes = [item for item in stages[before:]
+                  if item is not stage and item.ok and item.after]
+        if passes:
+            stage.after = dict(passes[-1].after)
+
     def _notify(self, stage) -> None:
         if self._on_stage is not None:
             self._on_stage(stage)
@@ -1242,6 +1300,7 @@ class GenerateController:
     def analyse(self, dim: int = 3, hiding: float | None = None) -> dict:
         """Gmsh's AnalyseMeshQuality plugin on the session mesh (GN14)."""
         with self._lock:
+            self.load_accepted_mesh_if_empty()          # DP-7169
             if self._session is None or not self._session.alive:
                 raise actions.ActionRefusal(
                     'there is no mesh yet; generate one first')
@@ -1285,6 +1344,7 @@ class GenerateController:
                 '(Distance, Analyse mesh quality, Skin of a view) and choose '
                 'it as the input view.')
         with self._lock:
+            self.load_accepted_mesh_if_empty()
             if self._session is None or not self._session.alive:
                 raise actions.ActionRefusal(
                     'there is no mesh yet; generate one first')
@@ -1301,6 +1361,34 @@ class GenerateController:
             except Exception as error:                  # noqa: BLE001
                 self._raise_limit(error, f'the {name} plugin', seconds)
                 raise
+
+    def load_accepted_mesh_if_empty(self) -> bool:
+        """DP-7169. Open the accepted run's mesh when the session holds none.
+
+        The guided Generate & Proceed meshes through the facade, so the
+        resident session held no mesh, and Gmsh tools > Plugins answered
+        "there is no mesh yet; generate one first" under a mesh the viewport
+        showed and the Run table counted (manual round, lane G3, duct.step,
+        3,568 cells). The tools that work on the session's mesh now read the
+        accepted run's ``mesh.msh`` first, as the Export page does (SG15A).
+        Answers whether a mesh was loaded; with no accepted run, nothing.
+        """
+        from . import run_mesh
+        with self._lock:
+            live = self._session
+            if live is not None and live.alive and (
+                    live.state() or {}).get('nodes'):
+                return False
+            try:
+                run = run_mesh.accepted_mesh(
+                    getattr(self, 'case_path', None))
+            except run_mesh.RunMeshRefused:
+                return False
+            try:
+                run_mesh.load(self, run)
+            except run_mesh.RunMeshRefused:
+                return False
+            return True
 
     def plugin_views(self) -> list:
         with self._lock:

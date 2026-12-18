@@ -195,6 +195,12 @@ class CheckMeshResult:
     #: DP-2635. The thin-region judgement a snappy run attaches
     #: (``core/quality/thin_regions.assess``), or ``None``.
     thin_regions: dict | None = None
+    #: DP-7080. The ``-nonOrthThreshold`` and ``-skewThreshold`` this check
+    #: ran with, or ``None`` for OpenFOAM's own (70 and 4). The limits the
+    #: metrics are stated and graded against are the ones the user asked
+    #: for on the Quality step, not the shipped defaults.
+    non_orth_threshold: float | None = None
+    skew_threshold: float | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -228,6 +234,8 @@ class CheckMeshResult:
             'blocking_findings': list(self.blocking_findings),
             'advisory_findings': list(self.advisory_findings),
             'runnable': self.runnable,
+            'non_orth_threshold': self.non_orth_threshold,
+            'skew_threshold': self.skew_threshold,
             'verdict': self.verdict,
             'regions': self.regions,
             'region_cells': list(self.region_cells),
@@ -305,6 +313,16 @@ class CheckMeshResult:
                 return 'marginal'
             return 'good'
 
+        non_ortho_limit = _limit(self.non_orth_threshold, 70.0)
+        skew_limit = _limit(self.skew_threshold, 4.0)
+        non_ortho_note = 'above 70 the solver needs non-orthogonal correctors'
+        if non_ortho_limit != 70.0:
+            non_ortho_note = (f'reported above {_text(non_ortho_limit)} (the '
+                              'limit set on the Quality step); ' + non_ortho_note)
+        skew_note = "4 is OpenFOAM's own limit; checkMesh reports no average"
+        if skew_limit != 4.0:
+            skew_note = (f'reported above {_text(skew_limit)} (the limit set '
+                         'on the Quality step); ' + skew_note)
         # Every indicator names which end is critical, because it differs by
         # metric: a mesh is spoiled by its *worst* non-orthogonality and by its
         # *smallest* determinant. The average sits beside it, since one says
@@ -314,20 +332,24 @@ class CheckMeshResult:
             {'name': 'non-orthogonality', 'critical_kind': 'max',
              'critical': self.max_non_ortho, 'average': self.avg_non_ortho,
              'value': self.max_non_ortho,
-             'grade': grade(self.max_non_ortho, 70, 80),
-             'ideal': 'max below 65', 'acceptable': 'max below 70',
+             'grade': grade(self.max_non_ortho, non_ortho_limit,
+                            max(80.0, non_ortho_limit)),
+             'ideal': 'max below 65',
+             'acceptable': f'max below {_text(non_ortho_limit)}',
              'units': 'deg',
              # One convention on screen -- OpenFOAM's, since that is what
              # judges the mesh. The Fluent equivalent stays available as
              # ``min_orthogonal_quality`` for anyone who needs it.
-             'note': 'above 70 the solver needs non-orthogonal correctors'},
+             'note': non_ortho_note},
             {'name': 'skewness', 'critical_kind': 'max',
              'critical': self.max_skewness, 'average': None,
              'value': self.max_skewness,
-             'grade': grade(self.max_skewness, 4, 8),
-             'ideal': 'max below 1', 'acceptable': 'max below 4',
+             'grade': grade(self.max_skewness, skew_limit,
+                            max(8.0, skew_limit)),
+             'ideal': 'max below 1',
+             'acceptable': f'max below {_text(skew_limit)}',
              'units': '',
-             'note': "4 is OpenFOAM's own limit; checkMesh reports no average"},
+             'note': skew_note},
             {'name': 'aspect ratio', 'critical_kind': 'max',
              'critical': self.max_aspect_ratio, 'average': None,
              'value': self.max_aspect_ratio,
@@ -366,6 +388,21 @@ class CheckMeshResult:
              'units': 'm3',
              'note': 'a zero or negative volume stops the solver outright'},
         ]
+
+
+def _limit(value, default: float) -> float:
+    """A threshold the check ran with, or OpenFOAM's own when none was set."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return number if number > 0 else float(default)
+
+
+def _text(number: float) -> str:
+    """``70`` rather than ``70.0``; ``0.4`` as typed."""
+    number = float(number)
+    return str(int(number)) if number.is_integer() else f'{number:g}'
 
 
 _INT = r'([0-9]+)'

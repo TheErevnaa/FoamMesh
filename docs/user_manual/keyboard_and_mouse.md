@@ -135,7 +135,7 @@ Gmsh's own *Help > Keyboard and Mouse Usage* list, key by key. A key either does
 | `F2` | Mesh surfaces | Runs the Generate action |
 | `3` | Mesh volumes | Runs the Generate action |
 | `F3` | Mesh volumes | Runs the Generate action |
-| `Escape` | Cancel selection | Not bound, taken: Escape leaves focus mode and closes an open editor; while a Generate run is going it aborts the run (Plan 41 I-06) |
+| `Escape` | Cancel selection | Not bound, taken: Escape leaves focus mode and closes an open editor; while a Generate run is going it aborts the run |
 | `e` | Accept selection in geometry creation mode | Not bound, typed: Enter accepts a pick here |
 | `g` | Go to geometry module | Not bound, typed: the rows are the modules |
 | `m` | Go to mesh module | Not bound, typed: the rows are the modules |

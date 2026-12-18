@@ -43,9 +43,34 @@ def locked_titles(result) -> list | None:
     return [str(title) for title in (titles or ()) if str(title).strip()]
 
 
-def locked_sentence(titles=()) -> str:
-    """``<step> is locked because it has run; unlock it to change its groups.``"""
+def finished_only(result) -> bool:
+    """DP-7085. Whether the refusal says the steps were only finished with
+    Proceed (no mesh was made from them), from its ``reason`` detail."""
+    if result is None:
+        return False
+    error = getattr(result, 'error', None)
+    for details in (getattr(result, 'payload', None),
+                    getattr(error, 'details', None),
+                    getattr(result, 'details', None)):
+        if isinstance(details, dict) and details.get('reason'):
+            return details.get('reason') == 'finished'
+    return False
+
+
+def locked_sentence(titles=(), finished: bool = False) -> str:
+    """``<step> is locked because it has run; unlock it to change its groups.``
+
+    DP-7085. *finished*: the step is locked because Proceed finished it, and
+    no run has made a mesh from it."""
     titles = [str(title) for title in (titles or ()) if str(title).strip()]
+    if finished:
+        if len(titles) > 1:
+            return _tr('{0} are locked because they were finished with '
+                       'Proceed; unlock them to change their groups.').format(
+                           ', '.join(titles))
+        name = titles[0] if titles else _tr('This step')
+        return _tr('{0} is locked because it was finished with Proceed; '
+                   'unlock it to change its groups.').format(name)
     if len(titles) > 1:
         return _tr('{0} are locked because they have run; unlock them to '
                    'change their groups.').format(', '.join(titles))
@@ -59,5 +84,5 @@ def refusal_message(result, fallback: str = '') -> str:
     otherwise the facade's own message (or *fallback*)."""
     titles = locked_titles(result)
     if titles is not None:
-        return locked_sentence(titles)
+        return locked_sentence(titles, finished_only(result))
     return str(getattr(result, 'message', '') or fallback)

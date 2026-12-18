@@ -154,8 +154,20 @@ class GmshEntityPanel(QWidget):
         self._table.setHorizontalHeaderLabels(
             [self.tr('Kind'), self.tr('Tag'), self.tr('Name'),
              self.tr('Entities'), self.tr('Origin')])
-        self._table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.Stretch)
+        # DP-7185 (manual lane G1): every column but Entities kept Qt's
+        # default 100 px, so in the dock Entities showed two letters and
+        # Origin was off to the right. The short columns take their
+        # contents' width and Entities the rest; a cut Entities cell shows
+        # all its members in the tooltip.
+        header = self._table.horizontalHeader()
+        header.setMinimumSectionSize(24)
+        for column in (0, 1, 2, 4):
+            header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self._table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -497,6 +509,9 @@ class GmshEntityPanel(QWidget):
         """The pick ended with *chosen*, by the Accept button or by Enter in
         the viewport (it used to reach only the button)."""
         self._pending = chosen
+        # DP-7176 (manual lane G1): the picker tells "accept" before this
+        # runs, so the chips were drawn from the previous accepted pick.
+        self._refreshChips()
         self._syncMeshPicker()
         self._say(self.tr('%d picked.') % len(chosen))
         self._syncButtons()
@@ -711,6 +726,8 @@ class GmshEntityPanel(QWidget):
                     str(group.tag), group.name, members, origin)):
                 item = QTableWidgetItem(text)
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if column in (2, 3):
+                    item.setToolTip(text)
                 self._table.setItem(row, column, item)
         self.groupsChanged.emit()
 

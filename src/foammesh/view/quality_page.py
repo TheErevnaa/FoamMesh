@@ -186,6 +186,15 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         return (self._items.renders_field(field_id)
                 and super().renders_field(field_id))
 
+    def stays_editable_when_locked(self, field_id: str) -> bool:
+        """DP-7215. The checkMesh report thresholds and switches judge the
+        mesh you have and never change it (they are checkMesh's command line
+        and ``meshCheck/*``; no mesher reads them), so a step locked by the
+        mesh on disk keeps them editable and Run checkMesh judges again."""
+        from foammesh.view.quality_panels import CHECK_MESH_FIELDS
+
+        return field_id in CHECK_MESH_FIELDS
+
     def aligned_forms(self):
         group = getattr(self, '_check', None)
         form = getattr(group, 'form_layout', None)
@@ -262,7 +271,39 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             self._setCheckButtons(True)
             self.refresh_status()
 
-        run_mesh_check(self._client, done, operation=operation)
+        if not getattr(self, 'save_pending', False):
+            run_mesh_check(self._client, done, operation=operation)
+            return
+        # DP-7203. The check reads its thresholds and switches from the
+        # stored settings, so a threshold typed here and not yet saved was
+        # ignored: the check ran on the old value. What the page holds is
+        # saved first; a refused save runs nothing and says why (DP-7201).
+        from foammesh.support.tasks import spawn
+
+        async def save_then_check() -> None:
+            try:
+                saved = await self.save()
+                reason = str(getattr(self, 'last_save_refusal', '') or '')
+            except Exception as error:                       # noqa: BLE001
+                saved, reason = False, str(error)
+            if not saved:
+                self._checkRunning = False
+                text = self.tr('The edits on this page were not saved, so '
+                               'the check did not run.')
+                self._qaNote.setText(text + ('\n\n' + reason if reason
+                                             else ''))
+                self._qaNote.setVisible(True)
+                self._setCheckButtons(True)
+                return
+            run_mesh_check(self._client, done, operation=operation)
+
+        try:
+            self._checkSave = spawn(save_then_check(),
+                                    what=self.tr('Saving the check settings'))
+        except RuntimeError:
+            self._checkRunning = False
+            self._setCheckButtons(True)
+            raise
 
     def _setCheckButtons(self, enabled: bool) -> None:
         self._runCheckMesh.setEnabled(bool(enabled))

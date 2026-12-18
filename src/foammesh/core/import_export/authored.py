@@ -63,6 +63,9 @@ class _WrittenCase:
     #: DP-6678. What createNonConformalCouples reported for each couple it
     #: made (``couplings.coverage_summary``), in its order.
     coverage: tuple = ()
+    #: DP-7074. The manifest's ``meshLayout``: the run's cores and method,
+    #: and that the export holds the joined mesh only.
+    mesh_layout: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -598,6 +601,39 @@ def _storedExtraCheckWarnings(case_path) -> list:
         return []
 
 
+def _dropPieces(case_root) -> None:
+    """DP-7074. Remove the processor cases, the dictionary that was
+    written only to join them, and the map of which processor held each
+    cell (``cellProc``, which reconstructPar writes beside the joined mesh;
+    MEASURED on ERE-5), from an exported case that now holds the joined
+    mesh."""
+    case_root = Path(case_root)
+    for path in sorted(case_root.glob('processor*')):
+        if path.is_dir():
+            rmtree(path)
+    (case_root / 'system' / 'decomposeParDict').unlink(missing_ok=True)
+    constant = case_root / Directory.CONSTANT_DIRECTORY_NAME
+    for mesh in (constant / Directory.POLY_MESH_DIRECTORY_NAME,
+                 *constant.glob('*/' + Directory.POLY_MESH_DIRECTORY_NAME)):
+        for name in ('cellProc', 'cellProc.gz'):
+            (mesh / name).unlink(missing_ok=True)
+
+
+def _meshLayout(parallel, db) -> dict:
+    """DP-7074. What the hand-off says about the run's layout: the cores
+    it meshed on and how it split them, as information. ``decomposed`` is
+    about the exported content, which is always the joined mesh."""
+    method = None
+    if parallel.isParallelOn():
+        try:
+            method = decomposition.DecompositionSettings.read(db).method
+        except Exception:                                   # noqa: BLE001
+            method = None
+    return {'decomposed': False,
+            'meshedOnCores': parallel.np(),
+            'decompositionMethod': str(method) if method else None}
+
+
 def export_layout_details(source: str, run_id: str, cores, decomposed=None
                           ) -> dict:
     """The four details every export files about the layout it reproduced.
@@ -613,7 +649,10 @@ def export_layout_details(source: str, run_id: str, cores, decomposed=None
     return {'mesh_layout_source': str(source or ''),
             'mesh_layout_run_id': str(run_id or ''),
             'decomposed': bool(count > 1 if decomposed is None else decomposed),
-            'cores': count}
+            'cores': count,
+            # DP-7074. The run's cores, under a name that cannot be read as
+            # the export's: an OpenFOAM export is the joined mesh.
+            'meshed_on_cores': count}
 
 
 def export_record(entries) -> dict:
@@ -1071,8 +1110,9 @@ class AuthoredExportService:
         one in ASCII. Anything still binary after that refuses the export by
         name -- before the hand-off manifest checksums it.
 
-        A parallel export keeps its processor cases beside the reconstructed
-        mesh; they are converted too, by the same utility run ``-parallel``.
+        DP-7074. A parallel export holds the joined mesh only, so there are
+        no processor cases left to convert; any found are converted too, by
+        the same utility run ``-parallel``.
         """
         from foammesh.openfoam.working_format import binary_meshes
         case_root = Path(exported.caseRoot())
@@ -1187,68 +1227,6 @@ class AuthoredExportService:
             if keep_cell_zones(exported.polyMeshPath(name), own):
                 kept.append(name)
         return tuple(kept)
-
-    async def _decomposeAgain(self, session, exported, splits, parallel,
-                              progress, on_line, *, regions=None):
-        """Make the processor directories again, from the finished mesh.
-
-        *regions* (the export's region table) makes it every region of a
-        case of several, and has each piece checked against the finished
-        mesh: MEASURED on the two-region fixture exported over 15
-        processors, the reconstructed regions held the coupled
-        ``nonConformalMappedWall`` patches and none of the 15 pieces did
-        (``plans/evidence/dp6678/zones/parallel_two_region_pieces.txt``),
-        because the regions are coupled in the reconstructed mesh only.
-
-        DP-6678. A parallel run's processor cases are exported beside the
-        reconstructed mesh, and the cell-zone interfaces are made in the
-        reconstructed mesh only: the pieces would be the mesh before the
-        split, with no face zone and no pair of patches. So they are
-        replaced by a decomposition of the finished mesh over the same
-        number of processors, with the dictionary the export already wrote
-        (``decomposePar -noFields``, as OpenFOAM 13's ``propeller`` tutorial
-        does after ``createNonConformalCouples``), and checked on disk.
-        """
-        case_root = Path(exported.caseRoot())
-        progress('Decomposing the exported mesh')
-        for path in sorted(case_root.glob('processor*')):
-            if path.is_dir():
-                rmtree(path)
-        await self._run(
-            session, 'decomposePar',
-            ('-noFields',
-             # A case of several regions: every region, from regionSolvers.
-             *(('-allRegions',) if (regions is not None and len(regions) > 1)
-               or any(zone_split.regions_of(splits)) else ()),
-             '-case', str(case_root)),
-            cwd=case_root, on_line=on_line)
-        zone_split.verify_pieces(splits, case_root, parallel.np())
-        if regions is not None:
-            self._requirePiecesOfTheMesh(exported, regions, parallel.np())
-
-    @staticmethod
-    def _requirePiecesOfTheMesh(exported, regions, count: int) -> None:
-        """Each processor directory holds every patch of the finished mesh.
-
-        ``decomposePar`` keeps every patch of the mesh it cuts, with no
-        faces where a piece has none, so a piece that lacks one -- a coupled
-        patch above all -- is not a piece of the exported mesh.
-        """
-        case_root = Path(exported.caseRoot())
-        for region, boundary in _exportedMeshes(exported, regions).items():
-            wanted = _boundaryNames(boundary)
-            for index in range(int(count)):
-                piece = (case_root / f'processor{index}' / 'constant'
-                         / (region or '') / 'polyMesh' / 'boundary')
-                missing = sorted(wanted - _boundaryNames(piece))
-                if missing:
-                    where = f' of region {region}' if region else ''
-                    raise zone_split.ZoneSplitRefusal(
-                        zone_split.PIECES_NOT_MADE,
-                        f'decomposePar ran but processor{index} holds no '
-                        f'patch {", ".join(missing)}{where}, so the '
-                        'processor directories are not the exported mesh; '
-                        'the case is not exported as if they were.')
 
     async def _coupleAfterSplit(self, session, exported, regions,
                                 couplings, progress, on_line, *,
@@ -1424,7 +1402,8 @@ class AuthoredExportService:
                 couplings=written.couplings,
                 foamcad=foammesh_export.foamcad_origin(project),
                 check_mesh=check_mesh, expansion=expansion,
-                provenance={'sizing': sizing})
+                provenance={'sizing': sizing},
+                mesh_layout=written.mesh_layout)
         finally:
             _removeExportedCase(staging, keep_folder=False)
         kept = None
@@ -1459,7 +1438,8 @@ class AuthoredExportService:
 
     @staticmethod
     def _packFoamMesh(staging, destination, *, source_case, db, couplings,
-                      foamcad, check_mesh, expansion, provenance):
+                      foamcad, check_mesh, expansion, provenance,
+                      mesh_layout=None):
         """Measure, describe and pack the staged case (a worker thread).
 
         The layer records are matched to the exported patches, so they are
@@ -1482,7 +1462,7 @@ class AuthoredExportService:
             staging, destination, source_case=source_case, db=db,
             couplings=couplings, foamcad=foamcad, check_mesh=check_mesh,
             layers=layers or None, layer_record=layer_record,
-            provenance=provenance)
+            provenance=provenance, mesh_layout=mesh_layout)
 
     async def _checkExported(self, session, case_root, *, on_line=None
                              ) -> dict:
@@ -1578,6 +1558,7 @@ class AuthoredExportService:
         file_system = FileSystem(session.case_path, case_root=case_root)
         parallel = _exportLayout(session)
         progress = on_progress or (lambda _message: None)
+        mesh_layout = _meshLayout(parallel, db)
 
         # DP-6058. On Gmsh the regions are the typed solids.
         regions = export_regions(db)
@@ -1595,27 +1576,16 @@ class AuthoredExportService:
         zone_splits = zone_split.project_splits(
             project_document(db), session.case_path,
             region_count=len(regions))
-        # A split changes the mesh after it was reconstructed, so the
-        # processor directories of a parallel run are made again from the
-        # finished mesh (``_decomposeAgain``).
+        # DP-7074. A split changes the mesh after it was reconstructed; the
+        # export ships the joined mesh only, so nothing is cut again.
         # DP-6678 (R19). A jump surface (a fan, a porous sheet): its pair of
         # patches is made in the destination too, in the region that holds
         # its faces.
         jump_splits = jump_surfaces.project_jumps(
             project_document(db), session.case_path)
-        # A case of several regions meshed in parallel is decomposed again
-        # region by region after the split (``_decomposeAgain`` with the
-        # region table), and each piece is checked for the pair.
         # DP-6678. In a case of several regions the zone is kept inside
         # its region when the mesh is split into them (``_nestZoneBodies``).
         nested = zone_split.nested_zones(zone_splits)
-        # The same holds for every interface coupled in the reconstructed
-        # mesh (``createNonConformalCouples``): the pieces a parallel run
-        # left are the mesh before it was coupled.
-        decompose_again = (parallel.isParallelOn()
-                           and (zone_split.changes_mesh(zone_splits)
-                                or bool(nested) or bool(jump_splits)
-                                or bool(couplings)))
         # DP-562 (0924 rerun). The destination the Export page shows is the
         # case: ``FileSystem(destination)`` put the case one folder deeper, in
         # ``<destination>/case`` -- the project layout of the application this
@@ -1648,7 +1618,6 @@ class AuthoredExportService:
             *(name for name in jump_surfaces.utilities(jump_splits)
               if name not in zone_split.utilities(zone_splits)
               and not (name == 'createNonConformalCouples' and couplings)),
-            *(('decomposePar',) if decompose_again else ()),
             *(('extrudeMesh', 'collapseEdges') if options is not None else ())))
 
         # DP-6678. What splitMeshRegions leaves in the meshing case beside
@@ -1743,6 +1712,10 @@ class AuthoredExportService:
                      *(('-allRegions',) if len(regions) > 1 else ()),
                      '-case', str(exported.caseRoot())),
                     cwd=exported.caseRoot(), on_line=on_line)
+                # DP-7074 (user, 2026-12-17). A mesh made on several cores is
+                # saved joined: the pieces were only the way to the joined
+                # mesh, and every later step works on that one.
+                await asyncio.to_thread(_dropPieces, exported.caseRoot())
             elif len(regions) > 1:
                 for region in regions.values():
                     shutil.move(output_path / region.value('name'), exported.constantPath())
@@ -1753,7 +1726,7 @@ class AuthoredExportService:
             # Plan 50 IP15 (DP-6424): a binary working case is converted, not
             # copied, before any later step reads or rewrites the exported mesh.
             await self._convertToAscii(session, exported, regions, progress,
-                                       on_line, parallel)
+                                       on_line)
 
             kept = (self._keepZoneBodies(exported, regions, nested)
                     if nested else ())
@@ -1795,10 +1768,6 @@ class AuthoredExportService:
             # DP-6678. Each record carries what was measured for it, so the
             # hand-off says it on the relation.
             couplings = couplings_module.with_coverage(couplings, coverage)
-            if decompose_again:
-                await self._decomposeAgain(
-                    session, exported, [*zone_splits, *jump_splits],
-                    parallel, progress, on_line, regions=regions)
 
             if options is not None:
                 progress('Extruding Mesh')
@@ -1851,7 +1820,7 @@ class AuthoredExportService:
             # Quality step is listed in the sidecar's warnings by name.
             handoff = write_openfoam_handoff(
                 exported.caseRoot(), source_case=session.case_path, db=db,
-                couplings=couplings,
+                couplings=couplings, mesh_layout=mesh_layout,
                 check_warnings=await asyncio.to_thread(
                     _storedExtraCheckWarnings, session.case_path),
             ).summary() if sidecar else None
@@ -1867,7 +1836,6 @@ class AuthoredExportService:
                 leftovers.remove()
         return _WrittenCase(
             handoff=handoff, couplings=couplings, db=db,
-            coverage=tuple(coverage),
+            coverage=tuple(coverage), mesh_layout=mesh_layout,
             layout=export_layout_details(
-                parallel.source, parallel.run_id, parallel.np(),
-                parallel.isParallelOn()))
+                parallel.source, parallel.run_id, parallel.np(), False))

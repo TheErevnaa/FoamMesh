@@ -18,6 +18,7 @@ goes away (an engine switch rebuilds the pages) its sections go with it.
 from __future__ import annotations
 
 import shiboken6
+from PySide6.QtCore import QEvent, QObject
 
 GEOMETRY = 'geometry'
 BUILD = 'build'
@@ -78,9 +79,57 @@ def host(key: str, attach, place=None) -> None:
     _hosts[key] = attach
     if place is not None:
         place.destroyed.connect(lambda *_a, a=attach: unhost(key, a))
+        # DP-7174 (manual lane G1). A place that is deleted takes its
+        # children with it: a section offered by the next case while the old
+        # Build solid window was still waiting to be deleted went with that
+        # window, and the second case's Build solid had no builder. The
+        # section goes back to its page before the place's children go
+        # (``destroyed`` comes after them, so the deferred delete is caught).
+        # The place is also deleted with an ancestor (the Build solid
+        # window is a child of the Geometry page of its case).
+        guard = _DeleteGuard(key, place)
+        holder = place
+        while holder is not None:
+            holder.installEventFilter(guard)
+            holder = holder.parent()
     widget = section(key)
     if widget is not None:
         attach(widget)
+
+
+class _DeleteGuard(QObject):
+    """Rescue the section before its place is deleted (DP-7174)."""
+
+    def __init__(self, key: str, place):
+        super().__init__(place)
+        self._key = key
+        self._place = place
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.DeferredDelete \
+                and _alive(self._place):
+            _rescue(self._key, self._place)
+        return False
+
+
+def _rescue(key: str, place) -> None:
+    """Give the section *key* back to its page when *place* is deleted."""
+    entry = _offered.get(key)
+    if entry is None:
+        return
+    widget, page = entry
+    if not (_alive(widget) and _alive(page)):
+        return
+    try:
+        parent = widget.parentWidget()
+        while parent is not None and parent is not page:
+            if parent is place:
+                widget.hide()
+                widget.setParent(page)
+                return
+            parent = parent.parentWidget()
+    except RuntimeError:
+        pass
 
 
 def unhost(key: str, attach=None) -> None:

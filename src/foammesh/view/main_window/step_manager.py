@@ -1855,6 +1855,13 @@ class StepManager(QObject):
                 self._ui.wizardProceedButton.setText(
                     override[0].replace('&', '&&'))
                 self._ui.wizardProceedButton.setToolTip(override[1])
+            else:
+                # DP-7069. Not live under the red line that says the
+                # destination is refused: the press could only say it again.
+                refused = getattr(inline_export_page(), 'destinationRefusal',
+                                  None)
+                if refused is not None and refused():
+                    self._ui.wizardProceedButton.setEnabled(False)
 
     def footerMenuActions(self) -> list:
         """What the primary button's drop-down offers on this page.
@@ -2052,6 +2059,21 @@ class StepManager(QObject):
                 self._updateWizardActions()
                 return
             self._routeHistory.append((widget, token))
+        step = _numberedStepOf(getattr(self, '_pages', None), widget)
+        if step is not None and step != getattr(self, '_displayedStep', None):
+            # DP-7066. Back onto a numbered step's page (Geometry, after
+            # Proceed took the panel to Preparation) only raised the page:
+            # the step bar and the sheet title stayed on the step left
+            # ("2 Preparation" over the Geometry list). It goes through the
+            # door the step bar itself uses, which moves the bar, the title
+            # and the outline with the page; the history entry it records is
+            # the one already on top, so nothing is added.
+            navigation = getattr(self, '_navigation', None)
+            setCurrent = getattr(navigation, 'setCurrentStep', None)
+            if callable(setCurrent):
+                setCurrent(step)
+                self._updateWizardActions()
+                return
         self._contentStack.setCurrentWidget(widget)
         self._updateWizardActions()
 
@@ -2107,6 +2129,23 @@ class StepManager(QObject):
                 grade()
             elif runToEnd is not None:
                 runToEnd.setEnabled(True)
+
+    @staticmethod
+    def _geometryToProceedFrom(page) -> bool:
+        """DP-7161. Whether the Geometry step holds anything to prepare.
+
+        Asked of the page (``isNextStepAvailable``: a geometry row in the
+        case). A page that cannot answer is not held back by this.
+        """
+        available = getattr(page, 'isNextStepAvailable', None)
+        if not callable(available):
+            return True
+        try:
+            return bool(available())
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the Geometry step could not say whether it holds '
+                         'geometry', exc_info=True)
+            return True
 
     @qasync.asyncSlot()
     @_one_press_at_a_time
@@ -2172,6 +2211,20 @@ class StepManager(QObject):
                 # the import and healing settings that page now carries.
                 # Plan 54 R5: the mesher is chosen when the case is made, so
                 # the order is Geometry, Preparation, then the mesher's rows.
+                #
+                # DP-7161. Not with nothing on it. MEASURED in the manual
+                # round (lanes N1, N4, N5): a new case whose import had not
+                # landed was proceeded over the local API; the empty step
+                # was locked, Preparation refused to open, and the case sat
+                # on "Locked: this geometry has been prepared" over "No
+                # geometry yet" with Import file... shut, so Generate said
+                # "nothing to mesh". The footer button is dead on an empty
+                # step; this holds for every other way a press arrives.
+                if not self._geometryToProceedFrom(page):
+                    self._ui.statusbar.showMessage(self.tr(
+                        'Import a file or add a shape before going on: '
+                        'there is no geometry to prepare yet.'), 8000)
+                    return
                 await self._lockStep(self._SETUP_STEP_IDS[Step.GEOMETRY])
                 self._open(Step.GEOMETRY_REPAIR)
                 return
@@ -2453,6 +2506,33 @@ class StepManager(QObject):
             return token[len(TASK_TOKEN_PREFIX):]
         return getattr(task_page, 'task_id', None)
 
+    async def _saveFeedingPages(self, engine_id: str) -> bool:
+        """DP-7201. Save the pages that edit what the whole run reads.
+
+        True when there was nothing to save or it landed; a refusal is said
+        in a warning and answers False, and the run does not start.
+        """
+        refusal = await self._feedingPagesRefusal(engine_id)
+        if refusal:
+            await AsyncMessageBox().warning(
+                app.window, self.tr('Mesh not started'), refusal)
+            return False
+        return True
+
+    async def _feedingPagesRefusal(self, engine_id: str) -> str:
+        """``''`` when the pages feeding the run are saved, else why not."""
+        from .engine_branch import _save_page_edits
+
+        branch = getattr(getattr(self, '_methodBranch', None), 'branch',
+                         None)
+        if branch is None or getattr(branch, 'engine_id', None) != engine_id:
+            return ''
+        first = getattr(branch, '_run_all_task_id', None)
+        task_id = first() if callable(first) else ''
+        if not task_id:
+            return ''
+        return await _save_page_edits(branch, task_id, self.tr('the mesh'))
+
     async def _runEnginePipeline(self, engine_id: str) -> None:
         if engine_id in ENGINE_REGISTRY.ids():
             await self._finishPipeline(engine_id)
@@ -2518,9 +2598,9 @@ class StepManager(QObject):
             # control asked for it.
             failure = await page.acceptGeometryAsIs()
             if failure is not None:
-                return self.tr(
-                    'The geometry was not prepared: {0}. Record a decision '
-                    'on the "Use as-is" tab.').format(failure)
+                # DP-7198. The page says it whole: no Use as-is advice
+                # after a wrap, and one full stop however the reason ended.
+                return page.asIsFailureText(failure)
             # Said out loud. A decision recorded on someone's behalf that
             # they never see is not one they made.
             self._ui.statusbar.showMessage(verdict.message, 8000)
@@ -3146,6 +3226,13 @@ class StepManager(QObject):
         # so until the temporary directory was swept.
         if not await app.window._requireSavedCase(self.tr('meshing')):
             return
+        # DP-7201. A field the run reads may be held on another step's page:
+        # the Gmsh gate's further limits are edited on Quality. A limit added
+        # there, then Back, Unlock and Generate & Proceed, was meshed without
+        # and the table still showed it. Saved first, or the run does not
+        # start and says why.
+        if not await self._saveFeedingPages(engine_id):
+            return
         self._batchRunning = True
         self._buttons.showButton(ButtonID.CANCEL)
         self.batchStarted.emit()
@@ -3165,6 +3252,8 @@ class StepManager(QObject):
             # beside the sentence. Until now the strip's Cancel had no caller
             # at all, and the only record of the split was the processor
             # directories the run left on disk.
+            # DP-7218. The last run's reason is not this run's.
+            self._forgetNoMeshNote()
             await self._announceRunPlan()
             parameters = {
                 'timeout_seconds':
@@ -3207,7 +3296,8 @@ class StepManager(QObject):
                     log=str(payload.get('log') or ''),
                     details=str(payload.get('details') or ''),
                     resume=payload.get('resume'),
-                    refused=refused_before_start(payload))
+                    refused=refused_before_start(payload),
+                    unpublished=bool(unpublished))
         except Exception as error:
             if resume and self._resumeUnavailable(error):
                 await self._reportResumeUnavailable(
@@ -3444,6 +3534,17 @@ class StepManager(QObject):
             message = self.tr('The run was cancelled before it finished. It '
                               'left no mesh, so the viewport was cleared '
                               'rather than left showing an earlier run.')
+        elif str(getattr(handle, 'reason', '') or '').strip():
+            # DP-7133. The run's own reason, where the user looks: the strip
+            # and the status bar said only that there was no mesh, while the
+            # reason sat in a run line the console cut off.
+            reason = str(handle.reason).strip().rstrip('.')
+            message = self.tr('No mesh for this run: {0}. The viewport was '
+                              'cleared rather than left showing an earlier '
+                              'run.').format(reason)
+            # DP-7218. And on the no-mesh line beside the Console.
+            self._noteNoMesh(self.tr('No mesh for this run: {0}.').format(
+                reason))
         else:
             # DP-6494. No internal run id on the status line.
             message = self.tr('No mesh for this run: it left nothing this '
@@ -3541,7 +3642,8 @@ class StepManager(QObject):
     async def _reportPipelineFailure(self, engine: str, reason: str,
                                      *, built: bool = False, log: str = '',
                                      details: str = '',
-                                     resume=None, refused=False) -> bool:
+                                     resume=None, refused=False,
+                                     unpublished=False) -> bool:
         """Say a run did not finish, where the user is already looking (R204).
 
         MEASURED on tee_gmsh_r2: Compute Mesh refused because no prepared
@@ -3588,24 +3690,89 @@ class StepManager(QObject):
         window = getattr(app, 'window', None)
         strip = getattr(window, '_runStatusStrip', None)
         status = getattr(window, 'showRunStatus', None)
-        if callable(status) and getattr(strip, 'state', 'running') in (
-                'running', 'cancelling'):
-            # DP-6487. A run the recovery gate refused says "not started"
-            # once, in its own sentence, not under "did not run".
-            status(detail if refused else '{0}: {1}'.format(headline, detail),
-                   failed=True, log=log)
+        # DP-6487. A run the recovery gate refused says "not started"
+        # once, in its own sentence, not under "did not run".
+        line = detail if refused else '{0}: {1}'.format(headline, detail)
+        # DP-7197. ``idle`` too: nothing about this run is on the strip then
+        # either, and a refusal that came before the run's plan was put up
+        # left it saying nothing.
+        ours = callable(status) and getattr(strip, 'state', 'running') in (
+            'running', 'cancelling', 'idle')
+        if ours:
+            status(line, failed=True, log=log)
+        if not built or unpublished:
+            # DP-7218. The line the user reads once the box is closed.
+            # DP-7221. A mesh the publisher refused is not the case's mesh:
+            # the line says why there is none, not the candidate's verdict.
+            self._noteNoMesh(line, over_verdict=unpublished)
         # DP-1262. A failed Run to end keeps the stages that finished before
         # the failure; offer to resume from them once the cause is fixed.
         offer = self._resumeOffer(resume)
         if offer is not None:
             kept = self._resumeSentence(offer)
-            return await self._askResume(
+            chosen = await self._askResume(
                 'warning', headline,
                 '{0}\n\n{1}'.format(detail, kept) if kept else detail,
                 offer, **extra)
+            if chosen is not True:
+                self._keepFailureInView(line, log, ours, built=built,
+                                        unpublished=unpublished)
+            return chosen
         await AsyncMessageBox().warning(
             self._contentStack, headline, detail, **extra)
+        self._keepFailureInView(line, log, ours, built=built,
+                                unpublished=unpublished)
         return False
+
+    @staticmethod
+    def _noteNoMesh(line: str, *, over_verdict: bool = False) -> None:
+        """DP-7218. Put why there is no mesh on the line beside the Console.
+
+        DP-7221. *over_verdict*: the run built a mesh the publisher refused,
+        so the line drops that candidate's verdict for the reason.
+        """
+        show = getattr(getattr(app, 'window', None), 'showNoMeshReason', None)
+        if not callable(show):
+            return
+        if over_verdict:
+            show(line, over_verdict=True)
+        else:
+            show(line)
+
+    @staticmethod
+    def _forgetNoMeshNote() -> None:
+        strip = getattr(getattr(app, 'window', None), '_verdictStrip', None)
+        forget = getattr(strip, 'forget_run_note', None)
+        if callable(forget):
+            forget()
+
+    def _keepFailureInView(self, line: str, log: str, ours: bool, *,
+                           built: bool = False,
+                           unpublished: bool = False) -> None:
+        """DP-7197. The reason stays where the user looks once the box shuts.
+
+        MEASURED live on 1.1.16 (lane RF1): a Param field with FX = "F0"
+        alone was refused with a box "Gmsh did not run: size field 'par1': a
+        Param field needs FY"; once it was closed the status line and the run
+        strip said only "No mesh has been produced in this case yet". The
+        status-bar line was given ten seconds, and they ran out behind the
+        box. It is said again, with no time limit, once the box is closed, and
+        the strip is put back to it unless something newer replaced it.
+        """
+        self._ui.statusbar.showMessage(line)
+        if not built or unpublished:
+            # DP-7218. Measured live, cd2edc17 alone did not hold: the status
+            # bar's messages go to the notification list, and the run strip
+            # is in Run details. The line beside the Console is the one the
+            # user reads, and the redraw after the run had cleared it.
+            self._noteNoMesh(line, over_verdict=unpublished)
+        if not ours:
+            return
+        window = getattr(app, 'window', None)
+        strip = getattr(window, '_runStatusStrip', None)
+        status = getattr(window, 'showRunStatus', None)
+        if callable(status) and getattr(strip, 'state', 'idle') == 'idle':
+            status(line, failed=True, log=log)
 
     @qasync.asyncSlot()
     async def _cancelFinishSteps(self):
@@ -3665,3 +3832,18 @@ class StepManager(QObject):
             self._buttons.showButton(ButtonID.UNLOCK)
         else:
             self._buttons.hideAll()
+
+
+def _numberedStepOf(pages, widget):
+    """DP-7066. The numbered step whose page *widget* is, or None.
+
+    Not named ..._Page: the AF0 inventory reads a call ending in Page as a
+    control being built, and this only looks one up.
+    """
+    if widget is None:
+        return None
+    for step, page in (pages or {}).items():
+        # The empty-case page is no step the bar can stand on.
+        if step != Step.NONE and getattr(page, '_widget', None) is widget:
+            return step
+    return None

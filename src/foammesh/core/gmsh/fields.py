@@ -249,7 +249,7 @@ CONTROLS = _register(
     GmshControl('gmsh/algorithms/recombinationAlgorithm', RUNNER,
                 'Mesh.RecombinationAlgorithm',
                 note='only read when recombination is on; the whole Gmsh '
-                     'range 0-4 (Plan 48 D4), anything else refused'),
+                     'range 0-4, anything else refused'),
     # Plan 31 FC-B. One control, two options. Gmsh defaults both on, so what
     # this buys is not the retry -- that was always happening -- but the
     # ability to turn it off, and `measure_algorithms` in the runner, which
@@ -481,7 +481,7 @@ CONTROLS = _register(
     GmshControl('gmsh/optimization/extraLimits', GATE,
                 calculation_version='gmsh.quality.v2',
                 note='JSON list of further measures, each with its own '
-                     'limit and allowance (Plan 41 GN14)'),
+                     'limit and allowance'),
 
     # -- boundary layers -------------------------------------------------- #
     # R118. Which patches grow layers. MEASURED on the venturi: prisms sat on
@@ -648,7 +648,7 @@ CONTROLS = _register(
                      'reference beside it is what the run resolves'),
     GmshControl('gmsh/surfaceSizes/{id}/surfaceRef', DERIVATION,
                 'Distance.SurfacesList', 'gmsh.size_fields.v1', native_kind=API,
-                note='Plan 33 W-G1: the prepared boundary the row refines. A '
+                note='the prepared boundary the row refines. A '
                      'tag is a position in import order, so the reference is '
                      'the identity and the tag is derived from it'),
     GmshControl('gmsh/surfaceSizes/{id}/targetSize', RUNNER,

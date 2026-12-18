@@ -1039,9 +1039,13 @@ def _cross_field_refusal(text: str, operation: 'Op') -> str:
 
 
 def _summary(state: dict) -> dict:
-    return {'nodes': state.get('nodes', 0),
-            'elements': dict(state.get('elements') or {}),
-            'dims_meshed': list(state.get('dims_meshed') or [])}
+    summary = {'nodes': state.get('nodes', 0),
+               'elements': dict(state.get('elements') or {}),
+               'dims_meshed': list(state.get('dims_meshed') or [])}
+    if isinstance(state.get('drawn'), dict):
+        # DP-7222. What the Mesh statistics line counts, for the table.
+        summary['drawn'] = dict(state['drawn'])
+    return summary
 
 
 # --------------------------------------------------------------------------- #

@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from foammesh.view.main_window.flow_layout import FlowLayout
 from PySide6.QtCore import QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -91,6 +92,8 @@ class StructurePanel(QWidget):
     """Edits ``gmsh.structure.rows``."""
 
     dirtyChanged = Signal(bool)
+    #: DP-7103: the page reloads this panel when it refreshes.
+    reloadOnRefresh = True
     #: Plan 48 GM6. ``{tag: [r, g, b]}`` of the last "Make structured"
     #: answer (green: can be structured, red: cannot); the viewport paints it.
     qualificationChanged = Signal(object)
@@ -173,6 +176,11 @@ class StructurePanel(QWidget):
         self._form_host.setObjectName('gmshStructureForm')
         self._form = QFormLayout(self._form_host)
         self._form.setContentsMargins(0, 0, 0, 0)
+        # DP-7211. A row of tags (a box and Pick, Show and Clear) beside the
+        # widest label asked for 414 px, so in the manual's column the panel
+        # ran past the edge and cut Remove, Clear and the help text. A row
+        # too wide for its label's side now puts the field under the label.
+        self._form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         layout.addWidget(self._form_host)
 
         self._problem = QLabel(self)
@@ -182,7 +190,7 @@ class StructurePanel(QWidget):
         self._problem.setVisible(False)
         layout.addWidget(self._problem)
 
-        actions = QHBoxLayout()
+        actions = FlowLayout(spacing=6)
         self._apply = QPushButton(self.tr('Apply to model'), self)
         self._apply.setObjectName('gmshStructureApply')
         self._apply.clicked.connect(lambda _c=False: self.apply())
@@ -198,7 +206,7 @@ class StructurePanel(QWidget):
 
         # Plan 48 GM6: the corner pre-check, "Make structured where
         # possible" and the hex-dominant action -------------------------- #
-        more = QHBoxLayout()
+        more = FlowLayout(spacing=6)
         self._checkCorners = QPushButton(self.tr('Check this row'), self)
         self._checkCorners.setObjectName('gmshStructureCheckCorners')
         self._checkCorners.setToolTip(self.tr(
@@ -223,7 +231,7 @@ class StructurePanel(QWidget):
             more.addWidget(button)
         layout.addLayout(more)
 
-        hexes = QHBoxLayout()
+        hexes = FlowLayout(spacing=6)
         self._hexLevel = QComboBox(self)
         self._hexLevel.setObjectName('gmshStructureHexLevel')
         self._hexLevel.setAccessibleName(self.tr('3D recombination level'))
@@ -250,6 +258,12 @@ class StructurePanel(QWidget):
         self._hexButton.clicked.connect(lambda _c=False: self.hex_dominant())
         for widget in (self._hexLevel, self._hexConformity, self._hexButton):
             hexes.addWidget(widget)
+        # DP-7099. The drop-downs give their width back (they were as wide
+        # as their longest entry and pushed the panel past the column).
+        for combo in (self._hexLevel, self._hexConformity, self._kind):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
         layout.addLayout(hexes)
         self._preview = BlockPreview(self)
         self._preview.setVisible(False)
@@ -264,6 +278,9 @@ class StructurePanel(QWidget):
         title.setObjectName('gmshStructureGridTitle')
         layout.addWidget(title)
         grid = QFormLayout()
+        grid.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        grid.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         # UXB3c. Lengths: typed in the project display unit, written to the
         # grid file (and Gmsh) in model units.
         self._bounds = LengthListEdit(self)

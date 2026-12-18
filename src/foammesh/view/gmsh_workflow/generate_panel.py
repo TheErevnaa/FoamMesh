@@ -144,6 +144,7 @@ class GmshGeneratePanel(QWidget):
         super().__init__(parent)
         self._provider = controller_provider
         self._job_id = ''
+        self._running = None                 # DP-7189
         self._api = GenerateApi(self)
         self._controller = None
         self._worker = None
@@ -203,6 +204,13 @@ class GmshGeneratePanel(QWidget):
         self._table.setHorizontalHeaderLabels([
             self.tr('Stage'), self.tr('Time (s)'), self.tr('Nodes'),
             self.tr('Elements'), self.tr('Result')])
+        # DP-7222. The columns count what the Mesh statistics line counts.
+        for column in (2, 3):
+            self._table.horizontalHeaderItem(column).setToolTip(self.tr(
+                'The mesh the viewport draws, as the Mesh statistics line '
+                'counts it: the volume and surface elements of a volume mesh '
+                '(each once) and the nodes they use. Hover a cell for the '
+                'elements of every dimension, points and lines included.'))
         self._table.horizontalHeader().setSectionResizeMode(
             QHeaderView.Stretch)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -451,9 +459,44 @@ class GmshGeneratePanel(QWidget):
     # -- running -------------------------------------------------------------- #
 
     def controller(self):
-        if self._controller is None:
-            self._controller = self._provider()
+        """The open case's controller; a run in flight keeps its own.
+
+        DP-7194. MEASURED live (1.1.16 5dae1f4f, ERE-1, lane RF5): the panel
+        kept the first controller it was given, so on a second case in the
+        same window the Stage table went on listing the sphere's 2D, 3D,
+        Partition and Unpartition rows under the duct, and Run acted on the
+        sphere's closed session ("there is no prepared geometry to mesh").
+        The provider follows the case (WALK-2); the panel now asks it before
+        every run and starts a fresh table when it answers another one.
+        """
+        if self.busy() and self._controller is not None:
+            return self._controller
+        current = self._provider()
+        if current is not self._controller:
+            self.followCase(current)
         return self._controller
+
+    def followCase(self, controller) -> bool:
+        """Hold *controller*; a different one than held starts a new table.
+
+        The table and the status line are the record of what was run on the
+        held controller's session, so they go with it; the stages the new
+        controller already ran (over the local API, say) are listed.
+        Answers whether anything changed. Refused while a run is in flight.
+        """
+        previous = self._controller
+        if controller is previous or self.busy():
+            return False
+        self._controller = controller
+        if previous is None and self._table.rowCount() == 0:
+            return True                   # the first controller: nothing held
+        self._running = None
+        self._table.setRowCount(0)
+        self._status.setText('')
+        stages = getattr(getattr(controller, 'timeline', None), 'stages', None)
+        for stage in stages if isinstance(stages, list) else ():
+            self._addStageRow(stage)
+        return True
 
     def chooseAction(self, action_id: str) -> bool:
         """Select *action_id* in the list; ``False`` when there is no such one."""
@@ -499,6 +542,9 @@ class GmshGeneratePanel(QWidget):
         # and the one Cancel hear of it.
         self._handle = beginSessionAction(controller, title)
         self._job_id = getattr(self._handle, 'job_id', '')
+        # DP-7189. What a failed run's row is made of: the stage the
+        # controller recorded, if it got that far, else the action named.
+        self._running = (action_id, title, self._timelineLength(controller))
         self._run.setEnabled(False)
         self._cancel.setEnabled(True)
         self._watchEscape(True)
@@ -564,6 +610,7 @@ class GmshGeneratePanel(QWidget):
 
     def _onFinished(self, stage) -> None:
         self._finish()
+        self._running = None
         outcome = self._endHandle(bool(stage.ok), stage.error or '')
         if outcome == 'cancelled':
             self._addStageRow(stage)
@@ -594,6 +641,10 @@ class GmshGeneratePanel(QWidget):
         self._status.setText(self.tr('Cancelled; the session was rebuilt '
                                      'from its log.')
                              if outcome == 'cancelled' else message)
+        stage = self._failedStage(
+            self.tr('cancelled') if outcome == 'cancelled' else message)
+        if stage is not None:
+            self._addStageRow(stage)
         controller = self._controller
         if controller is not None:
             try:
@@ -601,21 +652,84 @@ class GmshGeneratePanel(QWidget):
             except Exception as error:               # noqa: BLE001
                 self._status.setText(f'{message} ({error})')
         self._announce('cancelled' if outcome == 'cancelled' else 'failed',
-                       None)
+                       stage)
+
+    @staticmethod
+    def _timelineLength(controller) -> int:
+        stages = getattr(getattr(controller, 'timeline', None), 'stages', None)
+        return len(stages) if isinstance(stages, list) else 0
+
+    def _failedStage(self, message: str):
+        """DP-7189. The row of a run that ended in an exception.
+
+        MEASURED in the manual round (lane G4, ERE-5, sphere at 0.2 m, after
+        3D): Partition with 4 partitions added no row to the Stage table and
+        the counts stayed, then Unpartition added its own. A run that ends
+        in an error from Gmsh (rather than a refusal) reached the panel as
+        a bare message: only the status line said it, and the table, which
+        is the record of what was run, skipped it. The controller's timeline
+        holds the failed stage; the table now shows it with its reason.
+        """
+        running = getattr(self, '_running', None)
+        self._running = None
+        if running is None:
+            return None
+        action_id, title, before = running
+        stages = getattr(getattr(self._controller, 'timeline', None),
+                         'stages', None)
+        if isinstance(stages, list) and len(stages) > before \
+                and stages[-1].action == action_id and not stages[-1].ok:
+            stage = stages[-1]
+        else:
+            stage = actions.Stage(action_id, title, ok=False)
+        stage.error = message or stage.error or self.tr('failed')
+        return stage
 
     def _addStageRow(self, stage) -> None:
         row = self._table.rowCount()
         self._table.insertRow(row)
-        elements = sum(int(v) for v in stage.after.get('elements', {}).values())
-        cells = [stage.title, f'{stage.seconds:.2f}',
-                 str(stage.after.get('nodes', '')), str(elements) if
-                 stage.after else '',
+        nodes, elements, detail = self._stageCounts(stage.after)
+        cells = [stage.title, f'{stage.seconds:.2f}', nodes, elements,
                  self.tr('ok') if stage.ok else stage.error]
         for column, text in enumerate(cells):
             item = QTableWidgetItem(text)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            # DP-7194. A reason the column cuts ("session....") is read
+            # whole on hover.
+            item.setToolTip(detail if column == 3 and detail else text)
             self._table.setItem(row, column, item)
         self._table.scrollToBottom()
+
+    #: Names of the element dimensions, for the Elements cell's tooltip.
+    _DIMENSION_NAMES = {'0': 'points', '1': 'lines', '2': 'surface',
+                        '3': 'volume'}
+
+    def _stageCounts(self, after) -> tuple:
+        """``(nodes, elements, tooltip)`` of one stage, as the table shows them.
+
+        DP-7222. The columns count the drawn mesh (the session's ``drawn``),
+        the numbers the Mesh statistics line gives; every dimension's count,
+        points and lines included, is in the Elements cell's tooltip. A
+        stage from a session without ``drawn`` keeps the old sums.
+        """
+        if not after:
+            return '', '', ''
+        per_dim = {str(k): int(v) for k, v in
+                   (after.get('elements') or {}).items()}
+        detail = ', '.join(
+            f'{per_dim[d]:,} {self._DIMENSION_NAMES.get(d, d)}'
+            for d in sorted(per_dim) if per_dim[d])
+        drawn = after.get('drawn')
+        if isinstance(drawn, dict):
+            return (f"{int(drawn.get('nodes', 0)):,}",
+                    f"{int(drawn.get('elements', 0)):,}",
+                    self.tr('Drawn: %s elements; every dimension: %s '
+                            '(%s in all, %s nodes in the model)') % (
+                        f"{int(drawn.get('elements', 0)):,}", detail,
+                        f'{sum(per_dim.values()):,}',
+                        f"{int(after.get('nodes', 0)):,}"))
+        return (str(after.get('nodes', '')), str(sum(per_dim.values())),
+                detail)
 
     def timelineRows(self) -> int:
         return self._table.rowCount()

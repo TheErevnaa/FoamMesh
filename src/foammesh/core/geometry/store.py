@@ -3621,7 +3621,8 @@ class GeometryArtifactStore:
         return updated
 
     def preview_wrap(self, geometry_id: str, *, cancelled=None, **parameters) -> dict:
-        from .wrap import estimate, wrap
+        from .wrap import estimate
+        from .wrap_process import wrap_apart
         _, entry = self._entry(self.entries(), geometry_id)
         source = self._polydata(entry)
         resolution = int(parameters.get('resolution', 64))
@@ -3637,7 +3638,10 @@ class GeometryArtifactStore:
         # (field audit 0924 D-SH-10): the payload says which grid apply will
         # use, so nobody reads a coarse triangle count as the applied one.
         coarse_parameters['resolution'] = min(PREVIEW_RESOLUTION, sizing.resolution)
-        coarse, report = wrap(source, cancelled=cancelled, **coarse_parameters)
+        # DP-7065. In a child process: VTK keeps the GIL through a filter,
+        # and on a worker thread a long wrap froze the window for minutes.
+        coarse, report = wrap_apart(source, cancelled=cancelled,
+                                    **coarse_parameters)
         return {
             'geometry_id': geometry_id, 'base_revision': int(entry['revision']),
             'base_fingerprint': self.entry_fingerprint(entry),
@@ -3666,13 +3670,14 @@ class GeometryArtifactStore:
             smallest_feature=smallest_feature).to_dict()}
 
     def apply_wrap(self, geometry_id: str, *, cancelled=None, **parameters) -> dict:
-        from .wrap import wrap
+        from .wrap_process import wrap_apart
         entries = self.entries()
         index, entry = self._entry(entries, geometry_id)
         expected = parameters.pop('expected_revision', None)
         if expected is not None and int(expected) != int(entry['revision']):
             raise ValueError('preview_stale')
-        output, report = wrap(self._polydata(entry), cancelled=cancelled, **parameters)
+        output, report = wrap_apart(self._polydata(entry), cancelled=cancelled,
+                                    **parameters)
         counts = report.get('patch_transfer', {}).get('per_patch_cells', {})
         preserved, lost = [], []
         for face_id, patch in enumerate(entry.get('patches', ())):

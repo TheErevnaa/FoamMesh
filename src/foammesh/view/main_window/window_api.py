@@ -465,7 +465,16 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
     def seed(self, action: str | None = None, **values) -> dict:
         from foammesh.view.snappy_workflow.domain_regions_page import (
             RegionSeedPanel)
-        panel = self._find(RegionSeedPanel, 'the region seed table')
+        # DP-7163. The panel whose editor is open, before any other: a
+        # window can hold more than one region table (a rebuilt step page
+        # waits for its deleteLater), and the first shown one is not always
+        # the one Add was pressed on. The manual round (lane L3b) pressed
+        # Add, saw the editor open, and was told "open a region editor
+        # first" until `open` started a second editor on the other table.
+        editing = [panel for panel in self.window.findChildren(RegionSeedPanel)
+                   if panel.isEditing()]
+        panel = _visible_first(editing) if editing else self._find(
+            RegionSeedPanel, 'the region seed table')
         done = None
         if action == 'open':
             # Dialog review 2026-12-04 (DP-6653): the editor the other

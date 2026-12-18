@@ -1925,7 +1925,12 @@ def publish(msh_path: str | Path, destination: str | Path, *,
             mesh, roles.non_conformal, topology)
         # DP-6678. Periodic pairs meshed non-conformal, coupled at export.
         couplings = couplings + periodic_couplings(mesh, roles.periodic)
-    except RolePublicationError as error:
+    except (RolePublicationError, PolyMeshWriteError) as error:
+        # DP-7221. The writer's topology refuses here, before the write:
+        # a cyclic pair that folds the domain onto itself (DP-7131). Left
+        # unwrapped it passed the run's `PublishError` handler, so the
+        # refusal never reached the run's manifest and the Generate page
+        # read the run's layer notes with nothing about why it had no mesh.
         raise PublishError(str(error)) from error
     try:
         written = FoamPolyMeshWriter().write(

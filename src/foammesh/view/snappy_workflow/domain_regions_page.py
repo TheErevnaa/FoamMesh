@@ -253,6 +253,9 @@ class RegionSeedPanel(ChildControlPanel):
                  *args, **kwargs):
         # Built with no parent (DP-312): the dialog it is shown in adopts it.
         self.seedFeedback = SeedFeedback()
+        # DP-7191. A seed on a wall is refused under the form (DP-7162);
+        # the line under the point does not say it a second time.
+        self.seedFeedback.setSaidByForm(('on_surface',))
         annotations = dict(kwargs.pop('annotations', None) or {})
         annotations.setdefault('point.z', self.seedFeedback)
         # M6. Where the geometry is, under the coordinates, in the shown unit.
@@ -384,6 +387,22 @@ class RegionSeedPanel(ChildControlPanel):
         self._note.setText(text)
         set_status(self._note, status)
         self._note.setVisible(bool(text))
+        # DP-7164. A note speaks of the rows as they are when it is said.
+        self._noteRows = self._rowSignature() if text else None
+
+    def _rowSignature(self) -> str:
+        return repr(getattr(self, '_rows', None) or ())
+
+    def _dropStaleNote(self) -> None:
+        """DP-7164. Take the note down once the rows it spoke of changed.
+
+        Manual round 2026-12-18 (lane L3): "Added 2 regions. Ctrl+Z ...
+        takes them all back" stayed under an empty table after an undo and
+        a new case, saying what the table no longer showed.
+        """
+        said = getattr(self, '_noteRows', None)
+        if said is not None and said != self._rowSignature():
+            self._say('')
 
     def seedPoint(self):
         """The point the editor holds now, or ``None`` if it is not a number."""
@@ -839,6 +858,17 @@ class RegionSeedPanel(ChildControlPanel):
         box = self._box()
         if point is not None and box is not None and not self._inBox(point, box):
             return self.tr('The point is outside the bounding box.')
+        # DP-7162. A seed on a wall is not a point snappy can place:
+        # locationInMesh must be inside one cell, on one side of the surface.
+        # The line under the point said so in red while OK stayed on
+        # (manual round, lane L3b). A seed outside every body stays allowed:
+        # that is external flow.
+        feedback = self.seedFeedback
+        if (point is not None and feedback.isActive()
+                and feedback.verdict() == 'on_surface'):
+            return self.tr('The point is on the surface: move it off the '
+                           'wall into the space this region meshes; snappy '
+                           'cannot tell which side it is on.')
         return ''
 
     @staticmethod
@@ -1503,6 +1533,7 @@ class RegionSeedPanel(ChildControlPanel):
         if getattr(self, '_seedWarning', None) is not None:
             self._describe()
             self._decorateRows()
+            self._dropStaleNote()
 
     def seedSpaces(self) -> dict:
         """Per region key, the space its seed is in (`fluid_regions.seeds`)."""
@@ -1815,12 +1846,20 @@ class ExcludePointPanel(ChildControlPanel):
         if details is not None and write is not None and not write['closed']:
             titles = [str(title) for title in (details.get('titles') or ())]
             what = ', '.join(titles) or self.tr('A meshing step')
-            self._lockNotice.setText(self.tr(
-                'Not saved: {0} {1} locked, because the mesh on disk was made '
-                'from these points. Unlock the step (right-click it in the '
-                'workflow) to change them; the results after it are '
-                'discarded.').format(
-                    what, self.tr('is') if len(titles) <= 1 else self.tr('are')))
+            verb = self.tr('is') if len(titles) <= 1 else self.tr('are')
+            if details.get('reason') == 'finished':
+                # DP-7085. Proceed locked it; no mesh was made from it.
+                self._lockNotice.setText(self.tr(
+                    'Not saved: {0} {1} locked, because it was finished with '
+                    'Proceed. Unlock the step (right-click it in the '
+                    'workflow) to change these points; the results after it '
+                    'are discarded.').format(what, verb))
+            else:
+                self._lockNotice.setText(self.tr(
+                    'Not saved: {0} {1} locked, because the mesh on disk was '
+                    'made from these points. Unlock the step (right-click it '
+                    'in the workflow) to change them; the results after it '
+                    'are discarded.').format(what, verb))
             self._lockNotice.setAccessibleDescription(self._lockNotice.text())
             self._lockNotice.setVisible(True)
             super()._close_write(write, False, None)

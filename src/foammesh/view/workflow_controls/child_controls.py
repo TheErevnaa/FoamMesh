@@ -35,6 +35,15 @@ from widgets import async_message_box as messages
 from widgets.async_dialog import openDialog
 
 
+#: DP-7111. Fields a collection keeps that no run reads, so the row editor
+#: does not draw them (DP-609 greyed them with the reason).
+INERT_EDITOR_FIELDS: dict = {
+    'gmsh.size_fields.controls': frozenset({'priority'}),
+    'gmsh.surface_sizes.controls': frozenset({'priority'}),
+    'gmsh.volume_controls.controls': frozenset({'priority'}),
+}
+
+
 def collection_adapter(collection_id: str) -> EntityAdapter:
     """The same element adapter the facade validates patches with.
 
@@ -258,6 +267,9 @@ class ChildControlPanel(QGroupBox):
     """Table of child items plus an editor form for the selected row."""
 
     childrenChanged = Signal()
+    #: DP-7147. The rows were read again (``refresh``), whoever wrote them:
+    #: a view drawn from ``rows()`` redraws on this, not only on a write here.
+    rowsRead = Signal()
     #: Plan 37 UF3 DP-1035. A row was created, changed or removed and the
     #: facade took it: the hosting task's settings have changed.
     editCommitted = Signal()
@@ -908,6 +920,12 @@ class ChildControlPanel(QGroupBox):
             reader = getattr(widget, 'unreadKeys', None)
             if callable(reader):
                 out |= set(reader())
+        # DP-7111. A greyed box that nothing reads is not drawn: the inert
+        # Priority of a size field, a per-surface size and a volume control
+        # (DP-609) sat greyed on every row and did nothing (lane Z1-5). It
+        # stays in the schema and the local API; the form leaves it out.
+        out |= set(INERT_EDITOR_FIELDS.get(
+            getattr(self, 'collection_id', None), ()))
         return frozenset(out)
 
     def open_add_dialog(self) -> None:
@@ -1185,6 +1203,7 @@ class ChildControlPanel(QGroupBox):
         # (`_selectionChanged`); a row it edits that is gone is said.
         if self._inline and self._editedRowGone():
             self._sayEditedRowGone()
+        self.rowsRead.emit()
 
     def _scope_fields(self) -> tuple:
         return tuple(key for key in self._descriptors
@@ -1444,6 +1463,12 @@ class ChildControlPanel(QGroupBox):
                 if str(option) == text:
                     return str(label), str(status_label)
             return text, ''
+        enum = tuple(getattr(descriptor, 'enum', None) or ())
+        if text in enum:
+            # DP-7112 (lane Z1-1). A choice is shown by the label its form
+            # combo shows: Field type read `body_wake` in the table and
+            # "Body and wake" in the form.
+            return humanise_option(text), ''
         if not self._is_scope_field(key):
             return text, ''
         entity = app.selectionService.entity(text)

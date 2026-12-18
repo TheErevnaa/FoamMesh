@@ -104,12 +104,12 @@ CONTROLS = _register(
              'a fraction of its largest span, before the vertices are '
              'written; ignored while a bounding hex6 is chosen'),
     SnappyControl('baseGrid/scale', WRITER, BLOCK, 'scale',
-                  note='held at 1 (Plan 37 #9): the vertices are already in '
+                  note='held at 1: the vertices are already in '
                        'metres, so any other stored value is reported and '
                        'not applied'),
     SnappyControl(
         'baseGrid/fineZone/method', DERIVATION,
-        note='Plan 58: none writes the block as it always was; fine_zone '
+        note='none writes the block as it always was; fine_zone '
              'writes it 2^levels coarser with a refinement region round the '
              'zone; bands writes a graded profile on each axis'),
     *(SnappyControl(f'baseGrid/fineZone/{path}', DERIVATION)
@@ -247,7 +247,7 @@ CONTROLS = _register(
     SnappyControl('snap/nFeatureSnapIter', WRITER, SNAP, 'nFeatureSnapIter'),
     SnappyControl('snap/featureSnapping', WRITER, SNAP,
                   'explicitFeatureSnap',
-                  note='one choice (DP-5712): explicit, implicit or none, '
+                  note='one choice: explicit, implicit or none, '
                        'written as explicitFeatureSnap and '
                        'implicitFeatureSnap with at most one true'),
     SnappyControl('snap/multiRegionFeatureSnap', WRITER, SNAP,

@@ -39,6 +39,17 @@ PYTHON, GEO = 'python', 'geo'
 NO_SESSION = ('There is no Gmsh session yet; generate or build something on '
               'the Gmsh pages first.')
 
+#: DP-7144. Plan 59 r3 (lane G2-2): after importing and meshing duct.step the
+#: panel said the script "appears as the model is built and meshed" and stayed
+#: empty; it recorded 37 calls only after a Merge. The script is the Gmsh
+#: model session's (Open/Merge, Build geometry, Gmsh tools, scripts run here);
+#: the Generate step meshes in a batch job of its own, which it never held.
+NOTHING_RECORDED = (
+    'Nothing has been recorded yet. This script holds the calls made on the '
+    'Gmsh model: Open or Merge, Build geometry, the Gmsh tools and scripts '
+    'run here. Generate meshes in a run of its own, which is not recorded '
+    'here; its settings are in job.json in the run\'s folder.')
+
 
 class GmshScriptPanel(QWidget):
     """Script view, editor, console and ONELAB parameters of the session."""
@@ -217,6 +228,27 @@ class GmshScriptPanel(QWidget):
         controller = self._controller_getter()
         return getattr(controller, 'session', None) if controller else None
 
+    def _startSession(self):
+        """DP-7179 (manual lane G2). After a finished run the session has
+        ended, and Run script answered "There is no Gmsh session yet" on a
+        meshed case. The session starts with the accepted run's mesh in it
+        (with no accepted run, an empty model), as Plugins do (DP-7169)."""
+        controller = self._controller_getter()
+        if controller is None:
+            return None
+        try:
+            load = getattr(controller, 'load_accepted_mesh_if_empty', None)
+            if callable(load):
+                load()
+            # The panel's own Gmsh session, read once as the other handlers
+            # read it (never the facade's session(), DP-361).
+            gmsh_session = self._session()
+            if gmsh_session is None and hasattr(controller, 'ensure_session'):
+                controller.ensure_session()
+        except Exception:                             # noqa: BLE001
+            return None
+        return self._session()
+
     def scriptText(self) -> str:
         return self._view.toPlainText()
 
@@ -301,9 +333,7 @@ class GmshScriptPanel(QWidget):
         self._reload.setEnabled(geo and bool(calls) and not self._busy)
         self._save.setEnabled(bool(calls))
         if not calls:
-            self._note.setText(self.tr(
-                'Nothing has been recorded yet; the script appears as the '
-                'model is built and meshed.'))
+            self._note.setText(self.tr(NOTHING_RECORDED))
         elif script.rebuildable:
             self._note.setText(self.tr(
                 '{0} calls. This script rebuilds the model in bare Gmsh.'
@@ -495,7 +525,7 @@ class GmshScriptPanel(QWidget):
         # The panel's own Gmsh session (None until the model is open), read
         # once as the other handlers do; not the facade's session(), which
         # raises with no case open (DP-361).
-        gmsh_session = self._session()
+        gmsh_session = self._session() or self._startSession()
         if gmsh_session is None:
             self._fail(self.tr(NO_SESSION))
             return

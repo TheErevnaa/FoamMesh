@@ -93,6 +93,45 @@ class MesherLimitsGroup(FieldGroupPage):
         self._widenNumericEditors()
         self._addRerunNote()
         self._addTierNote()
+        self._addExpertNote()
+
+    #: DP-7186. Said in the fold when every limit is an Expert setting and
+    #: the one Expert switch (at the foot of the page, MF14) is closed.
+    EXPERT_NOTE = ('These limits are Expert settings: open Expert settings '
+                   'at the foot of the page to edit them.')
+
+    def _addExpertNote(self) -> None:
+        """DP-7186 (manual lane L8). The fold opened on the two notes and
+        blank space: every relaxed limit is an Expert row, and the page
+        keeps one Expert switch, far below, so nothing said where the
+        thirteen fields were."""
+        note = QLabel(self.tr(self.EXPERT_NOTE), self._form)
+        note.setObjectName('mesherLimitsExpertNote')
+        note.setWordWrap(True)
+        note.setProperty('foammeshStatus', 'info')
+        self._form.layout().addRow(note)
+        self._expertNote = note
+        self._syncExpertNote()
+
+    def _syncExpertNote(self) -> None:
+        note = getattr(self, '_expertNote', None)
+        if note is None:
+            return
+        try:
+            hidden = not any(editor.isRowShown()
+                             for editor in self._editors.values())
+            note.setVisible(hidden and not self._filterText)
+        except RuntimeError:
+            pass
+
+    def expert_note(self) -> str:
+        """The note's words when it is shown, '' when it is not."""
+        note = getattr(self, '_expertNote', None)
+        return note.text() if note is not None and not note.isHidden() else ''
+
+    def _apply_tiers(self, *args) -> None:
+        super()._apply_tiers(*args)
+        self._syncExpertNote()
 
     def _addTierNote(self) -> None:
         """Plan 40 UXD9 (N7). Name the tier this group's values belong to."""
@@ -160,4 +199,30 @@ def fold_limits(page, layout, group: MesherLimitsGroup):
         tooltip=group.tr(group.purpose))
     group._form.setTitle('')
     open_on_filter(page, header)
+    follow_filter_matches(page, header, group)
     return header
+
+
+def follow_filter_matches(page, header, group) -> None:
+    """DP-7181 (manual lane L8). While the page filter holds text, the
+    header stands only over a group with a match.
+
+    With "smooth" in the filter of Layers no limit matched, yet the opened
+    "Relaxed mesher limits" header stayed, and the four smoothing counts
+    matched below it read as relaxed limits.
+    """
+    box = getattr(page, '_filter', None)
+    if box is None or not hasattr(box, 'textChanged'):
+        return
+
+    def follow(text, _header=header, _group=group):
+        text = str(text or '').strip()
+        try:
+            matched = (not text) or any(
+                editor.matchesFilter(text)
+                for editor in _group._editors.values())
+            _header.setVisible(matched)
+        except RuntimeError:
+            pass                                  # the page is gone
+
+    box.textChanged.connect(follow)

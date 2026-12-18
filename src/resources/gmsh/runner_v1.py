@@ -822,6 +822,13 @@ RESTORE_NEUTRAL = (('Geometry.OCCScaling', 1.0),
 UNIT_PIN = 'Geometry.OCCTargetUnit'
 UNIT_HELD_NOTE = ('the model is meshed in metres, so every size applies as '
                   'given; the files written for you are scaled to %(unit)s')
+#: DP-7192. The import-scaling pin (DP-631), held at 1 against the Options
+#: list too; mirrors ``option_catalogue.SCALING_HELD_NOTE``.
+SCALING_PIN = 'Geometry.OCCScaling'
+SCALING_HELD_NOTE = (
+    'the import scaling is held at 1: the unit is chosen when the file is '
+    'imported (File\u00a0\u2192\u00a0Import), and a second factor would size '
+    'the mesh apart from the viewport and every size on the Gmsh pages')
 
 #: Geometry options the import may have set, put back after a restore so the
 #: stages after it read what the first run's did.
@@ -1198,6 +1205,16 @@ class GmshRun(StageRun):
             control = f'gmsh/options/{name}'
             if name == UNIT_PIN:
                 self.hold_model_in_metres(control, value)
+                continue
+            if name == SCALING_PIN and float(value) != 1.0:
+                # DP-7192. The derivation refuses it; a job that carries it
+                # anyway does not undo the DP-631 pin.
+                self.gmsh.option.setNumber(SCALING_PIN, 1.0)
+                self.ledger.record(control, value, 1.0, applied=False,
+                                   note=SCALING_HELD_NOTE)
+                self.warnings.append(
+                    f'option {name} = {value!r} was not applied: '
+                    + SCALING_HELD_NOTE)
                 continue
             try:
                 if storage == 'string':
@@ -2651,6 +2668,42 @@ class GmshRun(StageRun):
             self.ledger.record(f'entityControl:{name}/{option}', requested,
                                effective)
         self.statistics['entityControls'] = {'applied': result['count']}
+
+    def carry_entity_controls_over_layers(self):
+        """DP-7105. The entity controls, after the boundary layer.
+
+        The layer step deletes every patch that grows no layer and closes the
+        core with a face rebuilt in its place, so a control set on the patch
+        (smoothing, a surface algorithm, recombination, reverse, compound)
+        was lost with it and the mesh came out as if the row were not there.
+        Those controls are set again on the rebuilt face, and a Reverse or
+        Compound on a surface the layer grows from is refused in words.
+        """
+        ops = [o for o in (self.intent.get('entityControls') or [])
+               if o.get('enabled', True)]
+        bases = getattr(self, 'layer_bases', None) or ()
+        if not ops or not ((self.intent.get('layers') or {}).get('enabled')):
+            return
+        try:
+            result = entity_controls_v1.carry_over_layers(
+                self.gmsh, ops, getattr(self, 'layer_replacements', {}),
+                getattr(self, 'layer_rebuilt_faces', ()), bases)
+        except entity_controls_v1.BuildError as error:
+            raise MeshFailure(str(error)) from error
+        for name, old, new in result['carried']:
+            self.ledger.record(f'entityControl:{name}/afterLayers',
+                               f'surface {old}', f'surface {new}',
+                               note='set again on the face the boundary '
+                                    'layer rebuilt in its place')
+        for name, lost in result['dropped']:
+            self.warnings.append(
+                f'entity control {name!r}: surface '
+                + ', '.join(str(t) for t in lost) + ' was replaced when '
+                'the boundary layer was grown and no rebuilt face stands for '
+                'it, so the control does not act on the mesh')
+        stats = self.statistics.setdefault('entityControls', {})
+        stats['carriedOverLayers'] = len(result['carried'])
+        stats['droppedByLayers'] = len(result['dropped'])
 
     def apply_structure(self):
         """Plan 41 GN8 (M-24..M-26). Transfinite surfaces and volumes with
@@ -6796,6 +6849,9 @@ class GmshRun(StageRun):
             # extrusion below destroys the adjacency that identifies it.
             self.record_boundary_surfaces()
             self.apply_boundary_layers()
+            # DP-7105. After the layer: the patches it rebuilt lost the
+            # controls set on them, and some controls cannot be layered.
+            self.carry_entity_controls_over_layers()
             self.apply_periodic()
             self.tag_physical_groups()
             # Element order decides what is meshed, not only what is written,

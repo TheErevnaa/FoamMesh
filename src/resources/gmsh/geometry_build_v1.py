@@ -189,10 +189,104 @@ def _tag(params):
                else -1)
 
 
+#: DP-7139. The parameters that name entities of the model by tag.
+OPERAND_KEYS = ('objects', 'tools', 'entities', 'profile')
+
+
+def _box_of(gmsh, dim, tag):
+    try:
+        return [float(v) for v in gmsh.model.getBoundingBox(int(dim),
+                                                            int(tag))]
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def operand_boxes(gmsh, params) -> dict:
+    """DP-7139. ``{key: [[dim, tag, box], ...]}`` for every entity a step
+    names, measured on the model the step is made on.
+
+    The step is kept in the session's op log with these, so a batch run that
+    builds it on a model numbered differently (the import made a volume the
+    window's model did not have) finds the entity the person picked by its
+    bounding box instead of acting on whatever holds that number.
+    """
+    out = {}
+    for key in OPERAND_KEYS:
+        items = params.get(key)
+        if not items:
+            continue
+        rows = []
+        for item in items:
+            try:
+                dim, tag = int(item[0]), int(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            rows.append([dim, tag, _box_of(gmsh, dim, tag)])
+        if rows:
+            out[key] = rows
+    return out
+
+
+def _same_box(a, b, tolerance) -> bool:
+    return (a is not None and b is not None and len(a) == len(b) == 6
+            and all(abs(float(x) - float(y)) <= tolerance
+                    for x, y in zip(a, b)))
+
+
+def _model_tolerance(gmsh) -> float:
+    box = _box_of(gmsh, -1, -1) or [0.0] * 6
+    size = max(abs(box[3] - box[0]), abs(box[4] - box[1]),
+               abs(box[5] - box[2]), 0.0)
+    return max(1e-6 * size, 1e-9)
+
+
+def follow_operands(gmsh, params, operands) -> dict:
+    """DP-7139. *params* with each named entity found again by its box.
+
+    An entity whose number still holds the same box is kept. One whose
+    number now holds something else is replaced by the one entity of its
+    dimension with that box. When none (or several) has it, the step is
+    refused by name: acting on the entity that took the number built a
+    different model from the one the person saw (a Boolean of a box and a
+    sphere made on the duct instead).
+    """
+    if not operands:
+        return params
+    tolerance = _model_tolerance(gmsh)
+    params = dict(params)
+    for key, rows in dict(operands).items():
+        if key not in OPERAND_KEYS or not params.get(key):
+            continue
+        found = []
+        for row in rows:
+            dim, tag, box = int(row[0]), int(row[1]), row[2]
+            if box is None or _same_box(_box_of(gmsh, dim, tag), box,
+                                        tolerance):
+                found.append([dim, tag])
+                continue
+            matches = [int(t) for _d, t in gmsh.model.getEntities(dim)
+                       if _same_box(_box_of(gmsh, dim, t), box, tolerance)]
+            if len(matches) != 1:
+                raise BuildError(
+                    'this step was built on %s%d (bounds %s), and the model '
+                    'it is built on now has %s; the step would act on a '
+                    'different entity, so it is not made. Build it again '
+                    'on the Geometry build panel.' % (
+                        'PCSV'[dim], tag,
+                        ', '.join('%.6g' % v for v in box),
+                        'no entity with those bounds' if not matches else
+                        '%d entities with those bounds' % len(matches)))
+            found.append([dim, matches[0]])
+        params[key] = found
+    return params
+
+
 def apply(gmsh, kind: str, params: dict) -> dict:
     """Run one operation on the kernel in ``params['kernel']`` (default
     OpenCASCADE).  An operation the kernel lacks is refused with the reason."""
     params = dict(params or {})
+    # DP-7139: the entities the step names are found again by their boxes.
+    params = follow_operands(gmsh, params, params.pop('operands', None))
     kernel = str(params.pop('kernel', None) or 'occ')
     if kind not in _HANDLERS and kind not in _GEO_HANDLERS:
         raise BuildError('unknown geometry operation %r' % kind)

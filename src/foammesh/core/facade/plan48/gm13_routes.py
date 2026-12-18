@@ -529,6 +529,11 @@ def _facade_patch(session, command, values: dict):
         _normalize_patch = FoamMeshFacade._normalize_patch
         _validate_configuration_patch = staticmethod(
             FoamMeshFacade._validate_configuration_patch)
+        # DP-7141: a feature-angle patch carries the angles that follow it
+        # here too, exactly as configuration.patch does.
+        _with_project_angle = staticmethod(FoamMeshFacade._with_project_angle)
+        _follow_project_angle = staticmethod(
+            FoamMeshFacade._follow_project_angle)
 
     patched = dataclasses.replace(
         command, parameters={**(command.parameters or {}), 'patch': values})
@@ -802,9 +807,17 @@ def _quality(session, ctx) -> dict:
     case = _case(session)
     document = summary_module.read(case)
     if document is None:
+        # DP-7080. "Run the quality checks" read as wrong straight after
+        # Run checkMesh. The summary binds fidelity, resolution and checkMesh
+        # into one disposition and is composed by the Qualification summary
+        # task, which runs after the Quality step on the way to Export. A
+        # checkMesh run alone does not compose it; its verdict is under
+        # ``checks``, as the window shows it on the Quality step.
         summary = unavailable(
-            'no quality summary has been composed for this mesh: run the '
-            'quality checks')
+            'no qualification summary has been composed for this mesh: the '
+            'Qualification summary task composes it after the Quality step, '
+            'on the way to Export; a checkMesh run on its own reports under '
+            'checks')
     else:
         summary = measured({
             'disposition': document.get('disposition'),

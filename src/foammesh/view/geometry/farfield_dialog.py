@@ -104,6 +104,12 @@ def lock_text(error) -> str:
     titles = [str(title) for title in (details.get('titles') or ())]
     what = ', '.join(titles) if titles else 'A meshing step'
     verb = 'is' if len(titles) <= 1 else 'are'
+    if details.get('reason') == 'finished':
+        # DP-7085. Proceed locked it; no mesh was made from it.
+        return (f'Not saved: {what} {verb} locked, because '
+                f'{"it was" if len(titles) <= 1 else "they were"} finished '
+                'with Proceed. Unlock the step (press the padlock on its tab) '
+                'to change it; the results after it are discarded.')
     return (f'Not saved: {what} {verb} locked, because the mesh on disk was '
             'made with this outer domain. Unlock the step (press the padlock '
             'on its tab) to change it; the results after it are discarded.')

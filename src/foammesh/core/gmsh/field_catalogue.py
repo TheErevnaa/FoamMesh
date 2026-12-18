@@ -499,10 +499,15 @@ _TYPES = (
          _f('Size', 0.1, 'Size of the first layer.', 'm'),
          _r('SizesList', 'Size of the first layer at each point, one number '
             'per point of PointsList (overwrites Size when given).', 'm'),
-         _f('SizeFar', 1.0, 'Size far from the layer.', 'm'),
+         _f('SizeFar', 1.0, 'Size this field gives far from the wall when '
+            'it is read as a size; the layer it grows stops at Thickness, so '
+            'with a thickness set it seldom changes the layer itself '
+            '(DP-7137).', 'm'),
          _f('Thickness', 0.01, 'Total thickness of the layer.', 'm'),
          _f('Ratio', 1.1, 'Growth ratio between layers.'),
-         _i('NbLayers', 10, 'Number of layers.'),
+         _i('NbLayers', 10, 'Number of layers of the beta law: Gmsh reads '
+            'it only when BetaLaw is 1. Otherwise the number of layers '
+            'follows from Size, Ratio and Thickness (DP-7137).'),
          _b('Quads', False, 'Recombine the layer into quadrangles.'),
          _b('IntersectMetrics', False, 'Intersect the metrics where layers '
             'meet.'),

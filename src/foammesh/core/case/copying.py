@@ -26,7 +26,23 @@ _HISTORY_SIDECAR_ENTRIES = {
     'event_journal.sqlite3-shm',
 }
 
+#: DP-7214. The autosave journal (``autosave/journal.bin``, Plan 35 CR9) holds
+#: the open session's change sets past the last save, and its writer thread
+#: appends to it and compacts it (``journal.bin.tmp``, then a rename) while the
+#: session is open. It belongs to that session, like the event journal: a
+#: duplicate is made from the saved case and starts its own, and copying the
+#: file mid-compaction failed the copy (a ``.tmp`` listed, then renamed away
+#: before it was read: ``shutil.Error`` on the ERE-5 suite). So it is dropped
+#: from a duplicate and carried, like the event journal, only by a move.
+_AUTOSAVE_SIDECAR_ENTRIES = {'autosave'}
+_HISTORY_SIDECAR_ENTRIES = _HISTORY_SIDECAR_ENTRIES | _AUTOSAVE_SIDECAR_ENTRIES
+
 _TRANSIENT_SIDECAR_ENTRIES = _LOCK_SIDECAR_ENTRIES | _HISTORY_SIDECAR_ENTRIES
+
+#: DP-7214. A file a writer is still producing, renamed over its target when
+#: done (the autosave journal's compaction). Never part of a copy: it is not
+#: yet the case's file, and it can vanish between listing and reading.
+_IN_FLIGHT_SUFFIX = '.tmp'
 
 
 def _excluded(carry_history: bool) -> set:
@@ -134,15 +150,23 @@ def _rebase_absolute_paths(source: Path, raw_source, staging: Path,
     return rewritten
 
 
+def _skipped(relative: Path, excluded: set) -> bool:
+    """Whether the copy leaves *relative* out, as ``ignore`` does."""
+    parts = relative.parts
+    if parts[0] in excluded:
+        # A whole excluded directory at the root (DP-7214: ``autosave`` of a
+        # case whose sidecar is the case itself), not only a file there.
+        return True
+    if len(parts) >= 2 and parts[0] == 'foammesh' and parts[1] in excluded:
+        return True
+    return (len(parts) >= 2 and parts[-2] in _AUTOSAVE_SIDECAR_ENTRIES
+            and parts[-1].endswith(_IN_FLIGHT_SUFFIX))
+
+
 def _verify_copy(source: Path, staging: Path, excluded: set):
     source_files = {
-        item.relative_to(source): item for item in source.rglob('*') if item.is_file()
-        and not (
-            (len(item.relative_to(source).parts) == 1 and
-             item.relative_to(source).parts[0] in excluded)
-            or (len(item.relative_to(source).parts) >= 2 and
-                item.relative_to(source).parts[0] == 'foammesh' and
-                item.relative_to(source).parts[1] in excluded))
+        item.relative_to(source): item for item in source.rglob('*')
+        if item.is_file() and not _skipped(item.relative_to(source), excluded)
     }
     copied_files = {item.relative_to(staging): item for item in staging.rglob('*') if item.is_file()}
     if set(source_files) != set(copied_files):
@@ -177,9 +201,13 @@ def copy_case_directory(source: str | Path, destination: str | Path, *,
     excluded = _excluded(carry_history)
 
     def ignore(directory, names):
-        return (excluded.intersection(names)
-                if Path(directory).resolve() == source_path or
-                Path(directory).name == 'foammesh' else set())
+        skipped = (excluded.intersection(names)
+                   if Path(directory).resolve() == source_path or
+                   Path(directory).name == 'foammesh' else set())
+        if Path(directory).name in _AUTOSAVE_SIDECAR_ENTRIES:
+            skipped = skipped | {name for name in names
+                                 if name.endswith(_IN_FLIGHT_SUFFIX)}
+        return skipped
 
     try:
         shutil.copytree(source_path, staging, ignore=ignore, copy_function=shutil.copy2)

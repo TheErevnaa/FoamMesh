@@ -132,9 +132,18 @@ def factor_ranks(ranks: int) -> tuple[int, int, int]:
     return tuple(factors)                                # type: ignore[return-value]
 
 
+def cell_values(text) -> list[str]:
+    """The words of a typed cell split: ``2 2 1``, ``2, 2, 1`` or the
+    OpenFOAM form ``(2 2 1)`` (DP-7087)."""
+    raw = str(text or '')
+    for mark in (',', '(', ')'):
+        raw = raw.replace(mark, ' ')
+    return [item for item in raw.split() if item]
+
+
 def parse_cells(text, ranks: int) -> tuple[int, int, int]:
     """A user's ``n`` vector, or a derived one when they did not state it."""
-    values = [item for item in str(text or '').replace(',', ' ').split() if item]
+    values = cell_values(text)
     if not values:
         return factor_ranks(ranks)
     if len(values) != 3:

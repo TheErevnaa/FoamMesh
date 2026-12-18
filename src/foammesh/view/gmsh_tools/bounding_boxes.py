@@ -71,6 +71,46 @@ def entity_boxes(polydata) -> dict:
     return boxes
 
 
+def mesh_entity_boxes(arrays) -> dict:
+    """DP-7171. The boxes of the entities of a drawn mesh.
+
+    *arrays* is the ``MeshArrays`` of the mesh on screen (the cells carry
+    ``gmshEntityDim`` and ``gmshEntityTag``).  After Generate the viewport
+    shows the mesh, not ``geometry.vtp``, so the boxes are read from it.
+    """
+    if arrays is None:
+        return {}
+    try:
+        count = int(arrays.cell_count)
+        if not count:
+            return {}
+        dims = np.asarray(arrays.column('gmshEntityDim'), dtype=np.int64)
+        tags = np.asarray(arrays.column('gmshEntityTag'), dtype=np.int64)
+        sizes = np.asarray(arrays.sizes(), dtype=np.int64)
+        connect = np.asarray(arrays.connectivity, dtype=np.int64)
+        points = np.asarray(arrays.points, dtype=float)
+    except Exception:                                 # noqa: BLE001
+        return {}
+    if len(dims) != count or len(tags) != count or not len(connect):
+        return {}
+    owner = np.repeat(np.arange(count), sizes)
+    keys = dims * 1_000_000_007 + tags
+    node_keys = keys[owner]
+    order = np.argsort(node_keys, kind='stable')
+    node_keys = node_keys[order]
+    where = points[connect[order]]
+    unique, starts = np.unique(node_keys, return_index=True)
+    low = np.minimum.reduceat(where, starts, axis=0)
+    high = np.maximum.reduceat(where, starts, axis=0)
+    boxes: dict = {}
+    for at, key in enumerate(unique):
+        first = order[starts[at]]
+        dim, tag = int(dims[owner[first]]), int(tags[owner[first]])
+        lo, hi = low[at], high[at]
+        boxes[(dim, tag)] = (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
+    return boxes
+
+
 def union(boxes) -> tuple | None:
     """The box around every box in *boxes*, or ``None`` when there are none."""
     boxes = list(boxes)
@@ -111,9 +151,12 @@ class BoundingBoxLayer:
     drawn so that they follow the model on screen.
     """
 
-    def __init__(self, view_provider, polydata, hidden=lambda: ()):
+    def __init__(self, view_provider, polydata, hidden=lambda: (),
+                 mesh=lambda: None):
         self._view = view_provider
         self._polydata = polydata
+        #: DP-7171: the mesh on screen, when no geometry.vtp is drawn.
+        self._mesh = mesh
         self._hidden = hidden
         self._actor = None
         self._shown = False
@@ -144,7 +187,7 @@ class BoundingBoxLayer:
     def refresh(self) -> int:
         """Redraw for the model on screen; the number of boxes drawn."""
         self._remove()
-        self._boxes = entity_boxes(self._polydata())
+        self._boxes = self._entityBoxes()
         if not self._shown or not self._boxes:
             self._refreshView()
             return 0
@@ -180,9 +223,20 @@ class BoundingBoxLayer:
         self._refreshView()
         return len(self._boxes)
 
+    def _entityBoxes(self) -> dict:
+        """The geometry's boxes, else those of the mesh on screen."""
+        boxes = entity_boxes(self._polydata())
+        if boxes:
+            return boxes
+        try:
+            arrays = self._mesh()
+        except Exception:                             # noqa: BLE001
+            arrays = None
+        return mesh_entity_boxes(arrays)
+
     def visibleBounds(self) -> tuple | None:
         """Alt+Shift+1: the box around what is visible now."""
-        boxes = self._boxes or entity_boxes(self._polydata())
+        boxes = self._boxes or self._entityBoxes()
         return visible_bounds(boxes, self._hidden())
 
     def resetToVisible(self) -> tuple | None:

@@ -228,8 +228,8 @@ def _table() -> dict:
         for transform in ('translational', 'rotational'):
             put(PERIODIC_PREFIX + transform, route, target, Capability(
                 True, note='two markers; the MARKER_PERIODIC line is in '
-                'the export notes and the SU2 configuration is not written '
-                '(Plan 49 SR6)') if su2 else _YES)
+                'the export notes and the SU2 configuration is not written'
+                ) if su2 else _YES)
         # DP-6678. The form of a pair. Conformal: one mesh on both sides
         # (Gmsh's periodic constraint, a cyclic pair). Non-conformal: the two
         # sides meshed apart and coupled at export.
@@ -262,7 +262,7 @@ CAPABILITIES = _table()
 #: A whole route/target that is not offered, whatever the surfaces are.
 ROUTE_REFUSALS = {
     (ROUTE_SNAPPY, TARGET_SU2): Capability(
-        False, 'SU2 is produced on the Gmsh route only (Plan 28)',
+        False, 'SU2 is produced on the Gmsh route only',
         'Choose the Gmsh route for SU2, or export OpenFOAM.'),
 }
 

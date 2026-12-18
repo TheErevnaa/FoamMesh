@@ -95,11 +95,16 @@ def _resource_check() -> dict:
     guide = guide_root / 'docs' / 'user_manual' / 'getting_started.md'
     if not guide.is_file():
         raise RuntimeError('packaged getting-started guide is missing')
+    # DP-7190: Help > User manual opens the manual shipped in docs/manual.
+    manual = guide_root / 'docs' / 'manual' / 'index.html'
+    if not manual.is_file():
+        raise RuntimeError('packaged user manual is missing: docs/manual/index.html')
     manifest = BrandingManifest.load(resource.file('branding/manifest.json'))
     assets = manifest.validate_files()
     return {
         'legal_documents': legal,
         'getting_started': str(guide),
+        'user_manual': str(manual),
         'validated_branding_assets': [path.name for path in assets],
     }
 
@@ -228,6 +233,26 @@ def _local_api_check() -> dict:
     return asyncio.run(exercise())
 
 
+def _wrap_worker_check() -> dict:
+    """DP-7065. The wrap runs as `FoamMesh.exe --wrap-worker`: wrap a small
+    sphere there and read the answer back."""
+    from vtkmodules.vtkFiltersSources import vtkSphereSource
+
+    from foammesh.core.geometry.wrap_process import wrap_apart, worker_command
+
+    sphere = vtkSphereSource()
+    sphere.SetRadius(1.0)
+    sphere.SetThetaResolution(24)
+    sphere.SetPhiResolution(24)
+    sphere.Update()
+    output, report = wrap_apart(sphere.GetOutput(), resolution=32)
+    if output.GetNumberOfCells() <= 0:
+        raise RuntimeError('the wrap child returned an empty surface')
+    return {'command': worker_command('<folder>')[1:],
+            'cells': int(output.GetNumberOfCells()),
+            'watertight': bool(report['diagnostics_after']['watertight'])}
+
+
 def run(report_path: str | Path) -> dict:
     """Execute frozen-package gates and always persist their complete result."""
     destination = Path(report_path).resolve()
@@ -244,6 +269,7 @@ def run(report_path: str | Path) -> dict:
     _check(checks, 'package.resources', _resource_check)
     _check(checks, 'runtime.openfoam_foundation_13', _openfoam_check)
     _check(checks, 'package.local_api', _local_api_check)
+    _check(checks, 'package.wrap_worker', _wrap_worker_check)
 
     failed = [item['check_id'] for item in checks if item['status'] != 'pass']
     document = {

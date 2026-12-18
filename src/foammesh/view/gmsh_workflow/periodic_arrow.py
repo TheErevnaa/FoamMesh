@@ -67,7 +67,114 @@ def scope_centre(token: str):
         return None
 
 
-def describe(row: dict, source_centre=None, target_centre=None) -> dict:
+def scope_normal(token: str):
+    """DP-7131. The mean unit normal of a flat scope, sign-free; else ``None``.
+
+    Area-weighted over the scope's triangles. A curved or folded scope (the
+    normals cancel) gives ``None``: the fold test below is only asked of
+    faces flat enough for a mean normal to mean something.
+    """
+    try:
+        from foammesh.app import app
+        entity = app.selectionService.entity(token) if token else None
+        manager = getattr(app.window, 'geometryManager', None)
+        if entity is None or manager is None:
+            return None
+        total = [0.0, 0.0, 0.0]
+        magnitude = 0.0
+        reference = None
+        for geometry_id in entity.geometry_ids:
+            data = manager.polyData(geometry_id)
+            points = data.GetPoints()
+            for index in range(data.GetNumberOfCells()):
+                cell = data.GetCell(index)
+                ids = [cell.GetPointId(k) for k in range(cell.GetNumberOfPoints())]
+                if len(ids) < 3:
+                    continue
+                p = [points.GetPoint(i) for i in ids]
+                for k in range(1, len(p) - 1):
+                    a = [p[k][j] - p[0][j] for j in range(3)]
+                    b = [p[k + 1][j] - p[0][j] for j in range(3)]
+                    n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                         a[0] * b[1] - a[1] * b[0]]
+                    size = math.sqrt(sum(v * v for v in n))
+                    if size <= 0:
+                        continue
+                    if reference is None:
+                        reference = n
+                    # Sign-free: every triangle is turned towards the first.
+                    if sum(n[j] * reference[j] for j in range(3)) < 0:
+                        n = [-v for v in n]
+                    total = [total[j] + n[j] for j in range(3)]
+                    magnitude += size
+        length = math.sqrt(sum(v * v for v in total))
+        if magnitude <= 0 or length < 0.98 * magnitude:
+            return None
+        return tuple(v / length for v in total)
+    except Exception:
+        return None
+
+
+def model_centre():
+    """DP-7131. The centre of the loaded model's surfaces, or ``None``."""
+    try:
+        from foammesh.app import app
+        manager = getattr(app.window, 'geometryManager', None)
+        bounds = manager.getSurfaceBounds() if manager is not None else None
+        if bounds is None:
+            return None
+        # DP-7196. ``getSurfaceBounds`` returns a ``Bounds``, not a sequence:
+        # iterating it raised, the error was swallowed, and the fold check
+        # never ran in the window (live on 1.1.16, the duct's 180 degree pair).
+        if hasattr(bounds, 'toTuple'):
+            bounds = bounds.toTuple()
+        values = [float(v) for v in bounds]
+        if len(values) != 6:
+            return None
+        if not all(math.isfinite(v) for v in values):
+            return None
+        return tuple((values[2 * i] + values[2 * i + 1]) / 2.0
+                     for i in range(3))
+    except Exception:
+        return None
+
+
+def folds_onto_itself(affine, source_centre, target_centre, source_normal,
+                      target_normal, interior) -> bool:
+    """DP-7131. Whether the transform turns the source to face like the target.
+
+    A periodic transform carries the cells beside the source to the far side
+    of the target. Then the source's inward normal, turned by the transform,
+    points *out* through the target, against the target's inward normal.
+    Turned to point the same way as it, the transform maps the domain onto
+    itself (a half turn about the model's own axis does this), and Gmsh
+    cannot mesh the pair ("Impossible to mesh periodic surface") or OpenFOAM
+    finds every coupled face wrongly oriented. Each normal is turned inward
+    by the side the model's centre lies on; with any input missing, or a
+    centre lying in a face's plane, the answer is ``False``.
+    """
+    if None in (source_centre, target_centre, source_normal, target_normal,
+                interior):
+        return False
+
+    def inward(normal, centre):
+        side = sum((interior[i] - centre[i]) * normal[i] for i in range(3))
+        reach = math.dist(interior, centre)
+        if reach <= 0 or abs(side) < 1e-3 * reach:
+            return None
+        return tuple(v if side > 0 else -v for v in normal)
+
+    source = inward(source_normal, source_centre)
+    target = inward(target_normal, target_centre)
+    if source is None or target is None:
+        return False
+    turned = [sum(float(affine[row * 4 + k]) * source[k] for k in range(3))
+              for row in range(3)]
+    return sum(turned[i] * target[i] for i in range(3)) > 0.5
+
+
+def describe(row: dict, source_centre=None, target_centre=None,
+             source_normal=None, target_normal=None, interior=None) -> dict:
     """What the arrow view shows for one row: points, miss, a sentence.
 
     ``problem`` is set when the row cannot be derived (singular matrix, zero
@@ -94,6 +201,16 @@ def describe(row: dict, source_centre=None, target_centre=None) -> dict:
                 'the transform applied to the origin.')
     elif target_centre is None:
         text = 'The arrow ends where the transform carries the source centre.'
+    elif arrow.miss <= max(pair.match_tolerance, 1e-9) * 1e3 and \
+            folds_onto_itself(pair.affine, source_centre, target_centre,
+                              source_normal, target_normal, interior):
+        # DP-7131. Lands on the target, but turned to face the same way.
+        text = ('The transform carries the source centre onto the target '
+                'but turns it to face the same way as the target, so it maps '
+                'the model onto itself: Gmsh cannot mesh this pair and '
+                'OpenFOAM cannot couple it. Use a transform that takes the '
+                'source across to the target (for two parallel opposite '
+                'faces, the translation between them).')
     elif arrow.miss <= max(pair.match_tolerance, 1e-9) * 1e3:
         text = 'The transform carries the source centre onto the target.'
     else:
@@ -215,13 +332,16 @@ class PeriodicArrowView(QWidget):
         """The sentence under the arrow."""
         return self._note.text()
 
-    def showRow(self, row, source_centre=None, target_centre=None) -> None:
+    def showRow(self, row, source_centre=None, target_centre=None,
+                source_normal=None, target_normal=None,
+                interior=None) -> None:
         if not row:
             self._info = {'problem': ''}
             self._note.setText(self.tr(
                 'Select a pair to see its source to target arrow.'))
         else:
-            self._info = describe(row, source_centre, target_centre)
+            self._info = describe(row, source_centre, target_centre,
+                                  source_normal, target_normal, interior)
             if 'problem' in self._info:
                 self._note.setText(self._info['problem'])
             else:

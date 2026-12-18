@@ -1012,6 +1012,20 @@ class EngineTaskStateStore:
     def is_locked(self, task_id: str) -> bool:
         return task_id in self.locked_tasks()
 
+    def published_locked_tasks(self, graph: EngineWorkflowGraph | None = None
+                               ) -> list[str]:
+        """DP-7085. The locked tasks whose result some run published (the
+        mesh on disk was made from them). A task in :meth:`locked_tasks` and
+        not here is locked only because Proceed finished it."""
+        if not self.publications_path.is_file():
+            return []
+        graph = graph or self.load()
+        return [task_id for task_id, record in
+                self.publications()['publications'].items()
+                if isinstance(record, dict) and record.get('active')
+                and task_id in graph._state
+                and graph.state(task_id) in _PUBLISHED_STATES]
+
     def unlock_scope(self, step_id: str) -> list[str]:
         """The step and every step that has to be done again after it.
 

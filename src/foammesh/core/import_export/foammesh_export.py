@@ -210,7 +210,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
                        provenance: dict | None = None,
                        cell_level: str = 'auto',
                        free_bytes: int | None = None,
-                       chunk_bytes: int = container.DEFAULT_CHUNK_BYTES
+                       chunk_bytes: int = container.DEFAULT_CHUNK_BYTES,
+                       mesh_layout: dict | None = None
                        ) -> FoamMeshExport:
     """Write the exported OpenFOAM case at *case_root* as *destination*.
 
@@ -231,7 +232,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
     document = v2.build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
         route=route, setup=setup, check_mesh=check_mesh, layers=layers,
-        cell_level=cell_level, free_bytes=free_bytes)
+        cell_level=cell_level, free_bytes=free_bytes,
+        mesh_layout=mesh_layout)
     failures = (document.get('validation') or {}).get('failures') or []
     if failures:
         raise FoamMeshExportError(

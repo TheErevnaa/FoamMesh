@@ -536,6 +536,40 @@ def _occ_unit(gmsh):
         return ''
 
 
+def _drawn_dims(meshed) -> list:
+    """The dimensions the viewport's hand-over draws (``handover`` with
+    ``surfaces=True``): a volume mesh with its surfaces, else the top one."""
+    if not meshed:
+        return []
+    if meshed[0] == 3 and 2 in meshed:
+        return [3, 2]
+    return [meshed[0]]
+
+
+def _drawn_counts(gmsh, meshed) -> dict:
+    """DP-7222. Nodes and elements as the Mesh statistics line counts them.
+
+    MEASURED live (1.1.16, ERE-1, lane GA, duct, Generate step by step):
+    the stage table read All 1,494 nodes / 5,519 elements, Partition 1,493 /
+    5,633, Unpartition 1,493 / 5,516, while the Mesh statistics line under
+    the viewport read 1,493 / 5,252 after All, 5,320 after Partition and
+    5,252 after Unpartition. The table summed the point and line elements
+    of every dimension and every node in the model; the line counts the
+    surface and volume elements it draws and their nodes. Both count the
+    drawn mesh now: each element once, the nodes those elements use.
+    """
+    dims = _drawn_dims(meshed)
+    tags: set = set()
+    nodes: set = set()
+    for dim in dims:
+        for _d, entity in gmsh.model.getEntities(dim):
+            _types, etags, enodes = gmsh.model.mesh.getElements(dim, entity)
+            for element_tags, element_nodes in zip(etags, enodes):
+                tags.update(int(t) for t in element_tags)
+                nodes.update(int(n) for n in element_nodes)
+    return {'dims': dims, 'nodes': len(nodes), 'elements': len(tags)}
+
+
 def _collect(gmsh, dims, *, quality: bool):
     node_tags, coords, _ = gmsh.model.mesh.getNodes()
     node_tags = np.asarray(node_tags, dtype=np.int64)
@@ -673,8 +707,10 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
                 for tags in gmsh.model.mesh.getElements(d, t)[1]:
                     count += len(tags)
             elements[str(dim)] = count
+        meshed = _mesh_dims(gmsh)
         return {'entities': entities, 'nodes': nodes, 'elements': elements,
-                'dims_meshed': _mesh_dims(gmsh),
+                'dims_meshed': meshed,
+                'drawn': _drawn_counts(gmsh, meshed),
                 'name': gmsh.model.getCurrent()}
 
     def import_(self, path, healing=False, **_):
@@ -802,23 +838,49 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         return {'method': method, 'nodes': len(old)}
 
     def measure(self, dims=(2, 3), **_):
-        """Element counts by type and min/avg/max of SICN, SIGE and gamma."""
+        """Element counts by type and min/avg/max of SICN, SIGE and gamma.
+
+        DP-7216. MEASURED live (1.1.16 2018eeed, ERE-1, lane FA, duct,
+        Generate step by step: All, then Partition into 2): the stage's
+        Result read "session.measure: Exception: Unknown element 20294"
+        (20326 on another run). Partitioning moves the elements into new
+        partition entities and keeps the parent entities, and Gmsh's
+        element-by-tag cache, which ``getElementQualities`` looks tags up
+        in, still describes the mesh before the partition. The cache is
+        rebuilt first, and an element listed under two entities (a parent
+        and its partition) is counted and graded once.
+        """
         gmsh = self.gmsh
+        # A cache rebuild changes no model: it is not in the script export.
+        rebuild = getattr(self.raw.model.mesh, 'rebuildElementCache', None)
+        if callable(rebuild):
+            rebuild(False)
         counts: dict = {}
         quality: dict = {}
+        seen_types: dict = {}
         for dim in range(4):
             for d, entity in gmsh.model.getEntities(dim):
                 types, tags, _nodes = gmsh.model.mesh.getElements(d, entity)
                 for etype, element_tags in zip(types, tags):
+                    seen = seen_types.setdefault(int(etype), set())
+                    fresh = [int(t) for t in element_tags
+                             if int(t) not in seen]
+                    seen.update(fresh)
                     name = gmsh.model.mesh.getElementProperties(
                         int(etype))[0]
-                    counts[name] = counts.get(name, 0) + len(element_tags)
+                    counts[name] = counts.get(name, 0) + len(fresh)
         for dim in dims:
             pools = {'minSICN': [], 'minSIGE': [], 'gamma': []}
             total = 0
+            graded: set = set()
             for d, entity in gmsh.model.getEntities(int(dim)):
                 for element_tags in gmsh.model.mesh.getElements(d, entity)[1]:
-                    chunk = np.asarray(element_tags, dtype=np.uint64)
+                    fresh = [int(t) for t in element_tags
+                             if int(t) not in graded]
+                    if not fresh:
+                        continue
+                    graded.update(fresh)
+                    chunk = np.asarray(fresh, dtype=np.uint64)
                     total += len(chunk)
                     for key, pool in pools.items():
                         pool.append(np.asarray(
@@ -1201,6 +1263,10 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
         abort = gmsh.option.getNumber('General.AbortOnError')
         last = _gmsh_last_error(gmsh)
         gmsh.option.setNumber('General.AbortOnError', 0)
+        # DP-7139: the entities the step names, by their boxes, measured
+        # before it runs; the request loop logs them with the step.
+        operands = (params.get('operands')
+                    or builder.operand_boxes(gmsh, params))
         try:
             result = builder.apply(gmsh, kind, params)
         except builder.BuildError as error:
@@ -1216,6 +1282,8 @@ class Session(SessionOptionsMixin, SessionReadersMixin, SessionGeometryMixin,
             result['gmsh_error'] = error
         result['entities'] = {str(d): len(gmsh.model.getEntities(d))
                               for d in range(4)}
+        if operands:
+            result['operands'] = operands
         return result
 
     # Plan 41 GN6: the size fields the user made -------------------------- #
@@ -1586,6 +1654,11 @@ def _serve() -> int:
         _op_deadline['when'] = (started + float(timeout)) if timeout else None
         try:
             result = dispatch(session, request)
+            if (op == 'session.build' and isinstance(result, dict)
+                    and result.get('operands')):
+                # DP-7139: the step is logged with the boxes of what it named
+                request.setdefault('kwargs', {})['operands'] = \
+                    result['operands']
             if not request.get('replay') and not _is_read(op):
                 _append_log(request)
             response = {'id': identifier, 'ok': True, 'result': result}

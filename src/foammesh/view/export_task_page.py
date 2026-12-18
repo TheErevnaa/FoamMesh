@@ -16,6 +16,7 @@ export path rather than two that can disagree about what "Export" means.
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from pathlib import Path
@@ -465,6 +466,13 @@ class ExportTaskPage(EngineTaskPage):
             chosen = str((getattr(check, 'payload', None) or {}).get(
                 'program') or '')
         if not chosen:
+            # DP-7071. The reason is said on the page as well as answered:
+            # pressed through the window route, or with the question
+            # cancelled, the button used to do nothing a person could see.
+            missing = self.tr(
+                '{0} was not found on this computer. Choose its program '
+                '({0}.exe) and press Open in {0} again.').format(name)
+            self._say(missing)
             if not ask:
                 raise PreconditionFailedError(
                     f'{name} was not found on this computer; give program, '
@@ -475,6 +483,7 @@ class ExportTaskPage(EngineTaskPage):
             if not chosen:
                 return {'opened': False, 'app': state['app'],
                         'reason': f'no {name} program was chosen'}
+            self._say('')
         # DP-7058. A program that is not there, or not a program, is refused
         # here with case.open_in_flow's reason and code: run through the
         # export, the refusal reached the reader as "<name> was not opened".
@@ -540,6 +549,18 @@ class ExportTaskPage(EngineTaskPage):
             self._say(refusal)
             return False
         parameters = form.operationParameters()
+        if parameters.get('destination'):
+            # DP-7069. The offered <project>/FoamMesh/exports/<model>-vN is
+            # made by the first export written into it.
+            from foammesh.core.case import project as projects
+            case = getattr(getattr(app, 'project', None), 'path', None)
+            try:
+                await asyncio.to_thread(projects.make_exports_folder, case,
+                                        parameters['destination'])
+            except OSError as error:
+                self._say(self.tr('The exports folder could not be made: '
+                                  '{0}').format(error))
+                return False
         replacing = await self._confirmOverwrite(form)
         if replacing is None:
             return False
@@ -590,9 +611,23 @@ class ExportTaskPage(EngineTaskPage):
             QUrl.fromLocalFile(str(folder_of(target)))))
 
     def _formWasEdited(self, *_args) -> None:
+        # DP-7069. Every change of the destination re-asks the footer, which
+        # is not live while the destination is refused.
         if getattr(self, '_writtenTo', ''):
             self._writtenTo = ''
-            self._syncFooter()
+        self._syncFooter()
+
+    def destinationRefusal(self) -> str:
+        """The red line under the destination when it refuses the folder
+        or name the form holds, or ``''``; ``''`` too for a format that
+        rewrites the case and so names no destination."""
+        form = getattr(self, '_form', None)
+        if form is None or form.inCase():
+            return ''
+        if form.projectPath() is not None:
+            return ''
+        return form.validationMessage() or self.tr(
+            'Give the export a name and a folder that exists.')
 
     def _syncFooter(self) -> None:
         window = getattr(app, 'window', None)

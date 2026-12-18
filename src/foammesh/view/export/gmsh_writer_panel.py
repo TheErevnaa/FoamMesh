@@ -303,7 +303,11 @@ class GmshWriterPanel(QWidget):
     def setOption(self, name: str, value) -> None:
         """Set one option the way the control would; the value is checked."""
         self._values[name] = value
-        control = self._controls.get(name)
+        self._showValue(self._controls.get(name), value)
+        self.refresh()
+
+    @staticmethod
+    def _showValue(control, value) -> None:
         if isinstance(control, QCheckBox):
             control.setChecked(bool(float(value)))
         elif isinstance(control, QComboBox):
@@ -312,7 +316,29 @@ class GmshWriterPanel(QWidget):
                 control.setCurrentIndex(index)
         elif isinstance(control, QLineEdit):
             control.setText(str(value))
-        self.refresh()
+
+    def _showStoredValues(self, effective: dict) -> None:
+        """DP-7195. Each control the page has not set shows what the write
+        uses: the stored value, else the catalogue default.
+
+        The controls were drawn once, when the format or the source changed:
+        an Export page built before ``gmsh.options.overrides`` was stored (the
+        walk stores it, then runs Generate, then opens Export) kept showing
+        MshFileVersion 4.1 while the write took the stored 2.2.
+        """
+        for option in writers.writer_options(self.writerId()):
+            name = option.name
+            control = self._controls.get(name)
+            if control is None or name in self._values:
+                continue
+            value = effective.get(name, option.default)
+            control.blockSignals(True)
+            try:
+                self._showValue(control, value)
+            except (TypeError, ValueError):
+                pass
+            finally:
+                control.blockSignals(False)
 
     def restoreDefaults(self) -> None:
         """Put every option of this writer back to its catalogue default.
@@ -326,6 +352,20 @@ class GmshWriterPanel(QWidget):
 
     def options(self) -> dict:
         return dict(self._values)
+
+    def effectiveOptions(self, writer_id=None) -> dict:
+        """DP-7136. What the write uses: the project's stored Gmsh options
+        this writer reads, under what this page sets."""
+        writer_id = writer_id or self.writerId()
+        try:
+            pins = getattr(self, '_pins', None)
+            stored = pins.effective() if pins is not None else {}
+        except Exception:                                    # noqa: BLE001
+            stored = {}
+        values = writers.stored_writer_values(writer_id, stored)
+        if writer_id == self.writerId():
+            values.update(self._values)
+        return values
 
     def exporter(self):
         controller = self._controller_getter()
@@ -355,7 +395,7 @@ class GmshWriterPanel(QWidget):
         own = wid is None or wid == self.writerId()
         return writers.conversions(
             writers.writer(wid or self.writerId()), self._facts,
-            self._values if own else None)
+            self.effectiveOptions() if own else None)
 
     def refresh(self) -> None:
         """Re-ask the session what the mesh is, then what the writer says."""
@@ -369,7 +409,9 @@ class GmshWriterPanel(QWidget):
         self._markUnwritable()
         offered = [item['id'] for item in self._available_conversions()]
         self._convert &= set(offered)
-        reason = writers.refusal(self.writerId(), self._facts, self._values,
+        effective = self.effectiveOptions()
+        self._showStoredValues(effective)                    # DP-7195
+        reason = writers.refusal(self.writerId(), self._facts, effective,
                                  convert=self.convert())
         self._showConversions()
         if not self._facts.nodes and self._facts.entities == 0:
@@ -415,7 +457,8 @@ class GmshWriterPanel(QWidget):
     def _showDrops(self, reason) -> None:
         """What this write leaves out, said before it is written."""
         drops = [] if reason or not self._facts.nodes else writers.stated_drops(
-            writers.writer(self.writerId()), self._facts, self._values)
+            writers.writer(self.writerId()), self._facts,
+            self.effectiveOptions())
         self._drops.setText(
             self.tr('This write leaves out: ') + '; '.join(drops) + '.'
             if drops else '')
@@ -623,7 +666,9 @@ class GmshWriterPanel(QWidget):
 
     def _control(self, option):
         name = option.name
-        current = self._values.get(name, option.default)
+        # DP-7136: a value stored in the Generate step's options list is
+        # where the control starts.
+        current = self.effectiveOptions().get(name, option.default)
         if name == 'Mesh.MshFileVersion':
             box = QComboBox(self._optionsHost)
             for text, number in MSH_VERSIONS:
@@ -696,7 +741,9 @@ class GmshWriterPanel(QWidget):
     def saveOptionsTo(self, path) -> bool:
         """Write the options set for this writer as a Gmsh ``.opt`` file."""
         try:
-            MeshExporter.write_options_file(path, self.writerId(), self._values)
+            # DP-7195: the options the write uses, the stored ones included.
+            MeshExporter.write_options_file(path, self.writerId(),
+                                            self.effectiveOptions())
         except (ExportRefused, catalogue.OptionRefusal, ValueError) as error:
             self._result.setText(str(error))
             return False
@@ -734,8 +781,10 @@ class GmshWriterPanel(QWidget):
         # DP-1457: WSL Gmsh needs an absolute Windows path; a destination
         # typed relative to the working folder is made absolute here.
         destination = str(Path(destination).expanduser().resolve())
+        # DP-7195: the options shown are the options sent -- the stored ones
+        # the page has not changed, under what it set.
         parameters = {'writer': writer_id, 'path': destination,
-                      'options': dict(self._values),
+                      'options': self.effectiveOptions(writer_id),
                       'overwrite': bool(self._overwrite.isChecked())}
         convert = self.convert()
         if convert:
@@ -868,11 +917,14 @@ class UnitPinsBox(QWidget):
         self._scale = QLineEdit(self)
         self._scale.setObjectName('gmshPinScaling')
         self._scale.setAccessibleName(self.tr('Import scaling'))
+        # DP-7167. Held at 1 (DP-631): shown, never editable, and it says so.
         self._scale.setToolTip(self.tr(
-            'Geometry.OCCScaling: a factor applied to the geometry on import'))
+            'Geometry.OCCScaling: held at 1. The unit is chosen when the file '
+            'is imported (File\u00a0→\u00a0Import); a second factor would size the mesh '
+            'apart from the viewport and every size on the Gmsh pages.'))
         unitLabel = QLabel(self.tr('Target unit'), self)
         unitLabel.setBuddy(self._unit)
-        scaleLabel = QLabel(self.tr('Import scaling'), self)
+        scaleLabel = QLabel(self.tr('Import scaling (held at 1)'), self)
         scaleLabel.setBuddy(self._scale)
         form.addRow(unitLabel, self._unit)
         form.addRow(scaleLabel, self._scale)
@@ -954,7 +1006,7 @@ class UnitPinsBox(QWidget):
             edit.blockSignals(True)
             edit.setText(str(row['value']))
             edit.blockSignals(False)
-            edit.setReadOnly(not unlocked)
+            edit.setReadOnly(not unlocked or edit is self._scale)
         state = (unit['state'] if unit['state'] == scale['state']
                  else '%s / %s' % (unit['state'], scale['state']))
         # A sentence on its own line starts with a capital ("Set by FoamMesh").
@@ -988,7 +1040,7 @@ class UnitPinsBox(QWidget):
             mapping = writers.with_unit_pins(
                 self.stored(), unlock=True,
                 unit=rows[0]['value'] if unit is None else unit,
-                scaling=rows[1]['value'] if scaling is None else scaling)
+                scaling=1.0 if scaling is None else scaling)
         except catalogue.OptionRefusal as error:
             self._note.setText(str(error))
             return False

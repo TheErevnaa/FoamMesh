@@ -310,24 +310,7 @@ def _row_nodes(row, index):
             output=True),)
 
     if kind == 'frustum':
-        cx, cy, cz = _triple(row, 'centre')
-        ax, ay, az = _triple(row, 'axis', (0.0, 0.0, 1.0))
-        inside = _number(row, 'sizeInside')
-        outside = _number(row, 'sizeOutside')
-        return (FieldNode(
-            node_id=f'{prefix}/frustum', row=name, kind='Frustum',
-            # The inner radii are zero: the refinement runs from the axis out
-            # to the end radius, and the two ends carry their own radius --
-            # that is what makes it a frustum rather than a tube. The names
-            # are Gmsh 4.15.2's own (Plan 48 GM8); R1_inner and the like are
-            # its deprecated spellings of the same options.
-            numbers=(('X1', cx), ('Y1', cy), ('Z1', cz),
-                     ('X2', cx + ax), ('Y2', cy + ay), ('Z2', cz + az),
-                     ('InnerR1', 0.0), ('OuterR1', _number(row, 'radius')),
-                     ('InnerR2', 0.0), ('OuterR2', _number(row, 'radiusEnd')),
-                     ('InnerV1', inside), ('OuterV1', outside),
-                     ('InnerV2', inside), ('OuterV2', outside)),
-            output=True),)
+        return _frustum_nodes(prefix, name, row)
 
     if kind == 'math_eval':
         return (FieldNode(
@@ -338,6 +321,82 @@ def _row_nodes(row, index):
             output=True),)
 
     raise FieldGraphError(f'unknown size-field type {kind!r}')
+
+
+#: DP-7199. How far the outside pieces of a frustum row reach, in metres:
+#: past any model FoamMesh meshes, so the row answers everywhere.
+FRUSTUM_REACH = 1.0e6
+
+
+def _frustum_nodes(prefix, name, row):
+    """A Frustum row: its inside size in the cone, its outside size elsewhere.
+
+    DP-7199 (DP-7110 did not hold). Gmsh 4.15.2's Frustum field sizes only
+    the shell between its inner and outer radius, 0 <= u <= 1 along the axis,
+    and returns its 1e22 maximum everywhere else -- inside the inner radius
+    too. DP-7110 put the row's radii as the inner radii and 1.1 times them
+    as the outer, so only a band 2 to 5 mm thick was sized and the live duct
+    run on 1.1.16 gave 3,568 cells, the count with no row (a Cylinder of the
+    same size, 6,940). With the inner radii at 0 (before DP-7110) the cone
+    was a ramp to the outside size at its surface (3,647).
+
+    So the row is four Frustum pieces under a Min, the way a Ball or a
+    Cylinder answers with VIn inside and VOut outside:
+
+    * the cone itself, inner radius 0, outer radius the row's, Size inside
+      throughout;
+    * the ring around it over the same length, from the row's radius out;
+    * the two half-spaces past its ends, each a long wide frustum starting a
+      hair inside the end, so no point between two pieces is left at 1e22.
+
+    The last three carry Size outside. Every point lies in a piece, so the
+    row is defined everywhere and holds under either combiner, and a row
+    asking for a coarser inside than outside gets it, as in a Ball.
+    """
+    cx, cy, cz = _triple(row, 'centre')
+    ax, ay, az = _triple(row, 'axis', (0.0, 0.0, 1.0))
+    inside = _number(row, 'sizeInside')
+    outside = _number(row, 'sizeOutside')
+    start, end = _number(row, 'radius'), _number(row, 'radiusEnd')
+    length = (ax * ax + ay * ay + az * az) ** 0.5
+    if length <= 0.0:
+        raise FieldGraphError(
+            f'size field {name!r}: a frustum needs an axis of some length')
+    ux, uy, uz = ax / length, ay / length, az / length
+    reach = FRUSTUM_REACH
+    overlap = 1e-6 * length
+    p1 = (cx, cy, cz)
+    p2 = (cx + ax, cy + ay, cz + az)
+
+    def piece(suffix, first, second, inner, outer, size):
+        return FieldNode(
+            node_id=f'{prefix}/{suffix}', row=name, kind='Frustum',
+            # The names are Gmsh 4.15.2's own (Plan 48 GM8).
+            numbers=(('X1', first[0]), ('Y1', first[1]), ('Z1', first[2]),
+                     ('X2', second[0]), ('Y2', second[1]), ('Z2', second[2]),
+                     ('InnerR1', inner[0]), ('OuterR1', outer[0]),
+                     ('InnerR2', inner[1]), ('OuterR2', outer[1]),
+                     ('InnerV1', size), ('OuterV1', size),
+                     ('InnerV2', size), ('OuterV2', size)))
+
+    before = (cx - reach * ux, cy - reach * uy, cz - reach * uz)
+    after = (p2[0] + reach * ux, p2[1] + reach * uy, p2[2] + reach * uz)
+    p1_in = (cx + overlap * ux, cy + overlap * uy, cz + overlap * uz)
+    p2_in = (p2[0] - overlap * ux, p2[1] - overlap * uy,
+             p2[2] - overlap * uz)
+    pieces = (
+        piece('frustum', p1, p2, (0.0, 0.0), (start, end), inside),
+        piece('frustum_ring', p1, p2, (start, end), (reach, reach), outside),
+        piece('frustum_before', before, p1_in, (0.0, 0.0), (reach, reach),
+              outside),
+        piece('frustum_after', p2_in, after, (0.0, 0.0), (reach, reach),
+              outside),
+    )
+    return pieces + (FieldNode(
+        node_id=f'{prefix}/frustum_min', row=name, kind='Min',
+        input_lists=(('FieldsList',
+                      tuple(item.node_id for item in pieces)),),
+        output=True),)
 
 
 def build_graph(rows) -> FieldGraph:

@@ -314,7 +314,7 @@ class GmshLaunchProfile:
 
 #: The distribution and user the application's OpenFOAM runtime names. Gmsh
 #: runs in the same distribution, so it follows that setting; the
-#: ``FOAMMESH_GMSH_WSL_*`` variables still win for a deliberate override.
+#: ``FOAMMESH_GMSH_WSL_*`` variables apply only where nothing chose (DP-7061).
 _shared_runtime: dict[str, str | None] = {
     'distribution': None, 'user': None, 'python': None, 'kind': None}
 
@@ -373,14 +373,27 @@ def configured_profiles(environment: Mapping[str, str] | None = None
             found = solver_environment.resolve()
             shared = {'distribution': found.distribution, 'user': found.user,
                       'python': found.gmsh_python, 'kind': found.kind}
-    if shared['kind'] == 'native' and not env.get('FOAMMESH_GMSH_WSL_DISTRO'):
+    # DP-7061. A runtime the window chose (its stored or applied runtime,
+    # handed over by `use_runtime`) beats the older FOAMMESH_GMSH_WSL_*
+    # variables. MEASURED on ERE-2: a user-level variable naming a
+    # distribution with no Gmsh took every Gmsh job there while the window
+    # said OpenFOAM13Runtime, which is where checkMesh ran. The variables
+    # still name the runtime where nothing chose one (a worker, the command
+    # line with no solver environment set).
+    chosen = bool(shared['distribution'] or shared['kind'] == 'native')
+    if shared['kind'] == 'native' and (
+            chosen or not env.get('FOAMMESH_GMSH_WSL_DISTRO')):
         return (profile_for(None, None, shared['python'], kind='native',
                             environment=env),)
-    distribution = (env.get('FOAMMESH_GMSH_WSL_DISTRO')
-                    or shared['distribution'] or 'OpenFOAM13Runtime')
-    user = (env.get('FOAMMESH_GMSH_WSL_USER')
-            or shared['user'] or 'foamuser')
-    if os.name != 'nt' and not env.get('FOAMMESH_GMSH_WSL_DISTRO'):
+    if chosen:
+        distribution = shared['distribution']
+        user = shared['user'] or 'foamuser'
+    else:
+        distribution = (env.get('FOAMMESH_GMSH_WSL_DISTRO')
+                        or 'OpenFOAM13Runtime')
+        user = env.get('FOAMMESH_GMSH_WSL_USER') or 'foamuser'
+    if os.name != 'nt' and not chosen and not env.get(
+            'FOAMMESH_GMSH_WSL_DISTRO'):
         # No WSL to launch: report no profile rather than inventing a native
         # one that would re-create the host-PATH precedence defect.
         return ()

@@ -170,7 +170,7 @@ class _ActivationWatch(QObject):
             pass
 
 
-def _diskFacts(location, written):
+def _diskFacts(location, written, creatable=None):
     """What the disk says about a destination, as `_applyValidation` reads it.
 
     Plan 45 W3. May block -- a share that does not answer, a WSL distro that
@@ -185,6 +185,14 @@ def _diskFacts(location, written):
             return False
 
     isFolder = ask(Path(location).is_dir)
+    if (not isFolder and creatable is not None
+            and Path(location) == Path(creatable)
+            and not ask(Path(location).exists)):
+        # DP-7069. The folder the host offers and makes when it writes
+        # (Export's <project>/FoamMesh/exports/<model>-vN) is not there
+        # until the first export; it is a place to write, not a refusal.
+        return {'locationIsFolder': True, 'exists': False,
+                'isFile': False, 'isFolder': False}
     exists = isFolder and ask(written.exists)
     return {
         'locationIsFolder': isFolder,
@@ -325,6 +333,7 @@ class NewProjectWidget(QWidget):
         #: to be replaced. Off unless a host with an overwrite control turns
         #: it on; the host confirms and the export checks what it replaces.
         self._overwriteAllowed = False
+        self._creatableLocation = None
 
         # DP-202. R43 folded the folder name into the line above, and
         # left the label it came out of on the form, hidden. Every
@@ -511,6 +520,13 @@ class NewProjectWidget(QWidget):
         # behind the dialog that is asking; it reads `projectPath()` itself.
         self._validate()
 
+    def setCreatableLocation(self, location) -> None:
+        """*location* may not exist yet: the host makes it when it writes
+        (DP-7069). ``None`` takes the permission back."""
+        self._creatableLocation = (str(Path(location)) if location
+                                   else None)
+        self._updateProjectPath()
+
     def setOverwriteAllowed(self, allowed: bool) -> None:
         """Accept an existing destination of the right kind (DP-680).
 
@@ -570,7 +586,8 @@ class NewProjectWidget(QWidget):
         self._diskCheckAgain = False
 
         def work():
-            facts = _diskFacts(inputs['location'], inputs['written'])
+            facts = _diskFacts(inputs['location'], inputs['written'],
+                               inputs.get('creatable'))
             try:
                 relay.answered.emit((ref, token, inputs, facts))
             except RuntimeError:
@@ -689,11 +706,13 @@ class NewProjectWidget(QWidget):
         return {'name': bool(folderName),
                 'location': location, 'path': path, 'written': written,
                 'overwriteAllowed': self._overwriteAllowed,
-                'isFile': self._destinationIsFile}
+                'isFile': self._destinationIsFile,
+                'creatable': getattr(self, '_creatableLocation', None)}
 
     def _validate(self):
         inputs = self._validationInputs()
-        facts = (_diskFacts(inputs['location'], inputs['written'])
+        facts = (_diskFacts(inputs['location'], inputs['written'],
+                            inputs.get('creatable'))
                  if inputs['name'] else None)
         self._applyValidation(inputs, facts)
 

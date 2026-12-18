@@ -58,10 +58,7 @@ class MeshSizePage(FieldGroupPage):
         # `mesh.physics_preset` (`mesh/physicsPreset`): the box opens on the
         # case's value and writes it when it is changed. Apply preset still
         # does the filling.
-        stored = self._storedPhysicsPreset()
-        index = self._presetBox.findData('' if stored == 'none' else stored)
-        if index >= 0:
-            self._presetBox.setCurrentIndex(index)
+        self._syncPresetBox()
         self._presetBox.currentIndexChanged.connect(self._storePhysicsPreset)
         self._presetApply = QPushButton(self.tr('Apply preset'), row)
         self._presetApply.setObjectName('physicsPresetApply')
@@ -92,6 +89,25 @@ class MeshSizePage(FieldGroupPage):
         elide_combos(self._form)
 
     PRESET_FIELD = 'mesh.physics_preset'
+
+    def _syncPresetBox(self) -> None:
+        """Show the case's stored physics preset in the box.
+
+        DP-7072. Two pages carry this row: the sizing step's and the Mesh
+        settings sheet's. A preset chosen on one is stored in the case, but
+        the other read the case only when it was built, so the sheet went
+        on saying None after the sizing step's Apply preset had filled six
+        fields (MEASURED on ERE-2, 1.1.15, lane E). Every reload reads it
+        again. Setting the box writes nothing back: ``_storePhysicsPreset``
+        finds the value already stored.
+        """
+        box = getattr(self, '_presetBox', None)
+        if box is None:
+            return
+        stored = self._storedPhysicsPreset()
+        index = box.findData('' if stored == 'none' else stored)
+        if index >= 0 and index != box.currentIndex():
+            box.setCurrentIndex(index)
 
     def _storedPhysicsPreset(self) -> str:
         try:
@@ -230,6 +246,7 @@ class MeshSizePage(FieldGroupPage):
                 self._storedPreset(), tuple(self.typedSizes().values()))
             if shown == CUSTOM:
                 editor.set_value(CUSTOM)
+        self._syncPresetBox()
         self._refreshReadout()
 
     def _on_changed(self, field_id: str, value) -> None:

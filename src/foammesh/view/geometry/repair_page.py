@@ -141,6 +141,38 @@ def _errorDetail(error) -> str:
 
 
 
+def wrapRefusalText(error) -> str:
+    """DP-7093. What a refused wrap says, in words and with its numbers.
+
+    The facade's refusal carries the wrap's own code (``deviation_exceeded``,
+    ``leak_detected``, ``preview_stale``) and its measurements; a code is not
+    an answer to a person who pressed Build coarse preview.
+    """
+    details = getattr(error, 'details', None) or {}
+    code = str(details.get('error') or '')
+    if code == 'deviation_exceeded':
+        try:
+            return (
+                'The wrap cannot stay within the requested deviation: it '
+                'moves the surface by up to {0}, and {1} is permitted. '
+                'Allow a larger maximum deviation, or wrap on a finer grid '
+                '(a larger base resolution or a smaller smallest feature).'
+            ).format(_sizeText(float(details['measured']), 'm'),
+                     _sizeText(float(details['permitted']), 'm'))
+        except (KeyError, TypeError, ValueError):
+            return ('The wrap cannot stay within the requested deviation. '
+                    'Allow a larger maximum deviation, or wrap on a finer '
+                    'grid.')
+    if code == 'leak_detected':
+        return ('The wrap is not watertight: the geometry leaks at the gaps '
+                'it could not close. Allow a larger maximum gap, or wrap on '
+                'a finer grid.')
+    if code == 'preview_stale':
+        return ('The geometry changed since the preview was built. Build '
+                'the coarse preview again.')
+    return _errorDetail(error)
+
+
 def _sizeText(size, unit) -> str:
     """A finding's characteristic size; a length in the project display unit.
 
@@ -1422,8 +1454,50 @@ class GeometryRepairPage(StepPage):
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
             detail = (getattr(error, 'details', None) or {}).get(
                 'error', str(error))
-            return str(detail)
+            return self._plainProceedRefusal(str(detail))
         return None
+
+    def _plainProceedRefusal(self, detail: str) -> str:
+        """DP-7095. The refusal of the as-is decision, in words.
+
+        The facade names its request field (``ack_reason``) and speaks of
+        using the geometry as-is; after a wrap the person chose neither. Say
+        what is blocked and what to do.
+        """
+        if 'ack_reason' not in detail:
+            return detail
+        if getattr(self, '_justWrapped', False):
+            return self.tr(
+                'The wrapped surface is still not ready for meshing: the '
+                'readiness check reports it as blocked. Open Details… for '
+                'what it found, then wrap again with a larger maximum gap '
+                '(wider than the opening it has to close) or a finer base '
+                'resolution.')
+        return self.tr(
+            'The geometry is still not ready for meshing: the readiness '
+            'check reports it as blocked. Repair or wrap it, or use it as '
+            'it is on the Use as-is tab with a written reason.')
+
+    def asIsFailureText(self, failure) -> str:
+        """DP-7198. The whole sentence for an as-is step that was refused.
+
+        The footer used to append "Record a decision on the "Use as-is"
+        tab." to whatever came back. After a wrap that is the advice DP-7095
+        took out, and the reason already ended in a full stop, so the line
+        read "...base resolution.. Record a decision on the 'Use as-is'
+        tab." The reason is now said once, with one full stop, and the
+        Use as-is pointer only where the person did not wrap and the reason
+        does not already give it.
+        """
+        reason = str(failure or '').strip().rstrip('.').rstrip()
+        if getattr(self, '_justWrapped', False):
+            return f'{reason}.' if reason else self.tr(
+                'The wrapped surface is still not ready for meshing.')
+        if 'Use as-is' in reason:
+            return f'{reason}.'
+        return self.tr(
+            'The geometry was not prepared: {0}. Record a decision on the '
+            '"Use as-is" tab.').format(reason or self.tr('no reason given'))
 
     async def runInBatchMode(self):
         return self.isNextStepAvailable()
@@ -2218,6 +2292,7 @@ class GeometryRepairPage(StepPage):
     async def _applyRepairPlan(self):
         """Preview, write the plan as a new revision, and move on (DP-301)."""
         self.clearRefusal()
+        self._justWrapped = False
         preview = await self._previewRepairCore()
         if not preview:
             return
@@ -2291,8 +2366,16 @@ class GeometryRepairPage(StepPage):
             await modal(messages.warning,
                         self._widget, self.tr('Wrap controls'), str(error))
             return None
-        preview = (await self._runPreparation(
-            'geometry.wrap.preview', {'geometry_id': geometry_id, **parameters})).payload
+        try:
+            preview = (await self._runPreparation(
+                'geometry.wrap.preview',
+                {'geometry_id': geometry_id, **parameters})).payload
+        except (FacadeError, OSError, RuntimeError, ValueError) as error:
+            # DP-7093. A refused wrap says so, where the press was.
+            text = wrapRefusalText(error)
+            self._wrapPreview.setText(text)
+            self.showProceedRefusal(text)
+            return None
         self._wrapPreview.setText(self._wrapPreviewText(preview))
         return preview
 
@@ -2333,9 +2416,13 @@ class GeometryRepairPage(StepPage):
                                         **self._wrapParameters()})
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
             self.showProceedRefusal(self.tr(
-                'The wrap was not written: {0}').format(_errorDetail(error)))
+                'The wrap was not written: {0}').format(
+                    wrapRefusalText(error)))
             return
         self.refresh()
+        # The proceed slot is asynchronous: the flag has to outlive the emit
+        # and is cleared by the next repair or as-is press.
+        self._justWrapped = True
         self.proceedRequested.emit()
 
     def _wrapAcceptanceSummary(self, preview):
@@ -2396,6 +2483,7 @@ class GeometryRepairPage(StepPage):
             QMessageBox.StandardButton.Cancel, then=answered)
 
     def _recordAsIs(self):
+        self._justWrapped = False
         # DP-126. Defence in depth for the disabled button: the facade
         # refuses this outright (DP-125), and asking for a justification it
         # will throw away is worse than saying so here.

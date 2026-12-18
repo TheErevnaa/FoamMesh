@@ -116,7 +116,8 @@ class GmshRunReadout:
         # DP-567. Only a pair that did not take effect is a warning; the
         # applied ones are notes, read by `run_notes`.
         pairs = self.interface_pair_lines(run, applied=False)
-        for value in (list(run.get('warnings') or ())
+        for value in (self.run_failure(run)
+                      + list(run.get('warnings') or ())
                       + list(run.get('runner_warnings') or ())):
             text = str(value).strip()
             # Plan 40 UXB7 (DP-1352). The thread note is information about
@@ -134,6 +135,29 @@ class GmshRunReadout:
             texts = [text for text in texts
                      if not text.startswith('interface pair ')] + pairs
         return str(run.get('run_id') or ''), tuple(texts)
+
+    @staticmethod
+    def run_failure(run: dict) -> list:
+        """DP-7107. Why the last run made no mesh, first in its line.
+
+        A failed run's own error, and a refused publication's reason, were
+        not among the warnings this read-out lists, so a run that ended
+        with no mesh showed only its warnings (lane S1: Cell shape
+        Hexahedral on the duct said "hexahedra are made by subdividing ..."
+        and nothing about why there was no mesh).
+        """
+        found = []
+        if str(run.get('status') or '') not in ('succeeded', ''):
+            error = str(run.get('error') or '').strip()
+            if error:
+                found.append('the run failed: ' + error)
+        publication = run.get('publication')
+        if isinstance(publication, dict) and publication.get(
+                'status') == 'failed':
+            reason = str(publication.get('reason') or '').strip()
+            if reason and not any(reason in text for text in found):
+                found.append(reason)
+        return found
 
     def run_notes(self) -> tuple[str, ...]:
         """What the last run did that is worth saying and is not a problem.

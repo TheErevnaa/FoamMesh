@@ -65,7 +65,7 @@ KEYS = (
     ('F3', 'Mesh volumes', (GENERATE, 'generate3d')),
     ('Escape', 'Cancel selection',
      'taken: Escape leaves focus mode and closes an open editor; '
-     'while a Generate run is going it aborts the run (Plan 41 I-06)'),
+     'while a Generate run is going it aborts the run'),
     ('e', 'Accept selection in geometry creation mode',
      'typed: Enter accepts a pick here'),
     ('g', 'Go to geometry module', 'typed: the rows are the modules'),

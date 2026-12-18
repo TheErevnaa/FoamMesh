@@ -583,6 +583,12 @@ class GmshGeometryBuildPanel(QWidget):
             return self.tr('geometry %d') % step.geometry
         if getattr(step, 'loop', None) is not None:
             return self.tr('loop %d') % step.loop
+        if getattr(step, 'op_id', '') == 'parameter':
+            # DP-7177 / DP-7208: a parameter makes no entity; the status
+            # line and the list of commands both name it as set.
+            return self.tr('%s set') % (
+                getattr(step, 'parameter', '')
+                or (getattr(step, 'values', None) or {}).get('name', ''))
         return self.tr('nothing new')
 
     def _stepLine(self, step) -> str:
@@ -991,6 +997,7 @@ class GmshGeometryBuildPanel(QWidget):
         loop = getattr(step, 'loop', None)
         if loop is not None:
             self._lastLoop = loop
+        # DP-7208. One wording: the status line is the list's line.
         self._say(self.tr('%s: %s.') % (step.title, created))
         self.built.emit(step)
         if self._entityPanel is not None and step.op_id != 'parameter':

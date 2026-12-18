@@ -4,9 +4,9 @@ from __future__ import annotations
 from PySide6.QtWidgets import QPushButton
 
 from foammesh.core.gmsh.execution import (
-    canonical_patch_names, grade_layer_selection,
+    canonical_patch_names, grade_layer_selection, high_order_prism_refusal,
     layer_selection_refusal, measured_faces, prepared_regions,
-    regions_by_patch, sources_that_span_volumes,
+    regions_by_patch, section_refusal, sources_that_span_volumes,
 )
 from foammesh.view.workflow_controls.task_page import EngineTaskPage
 from foammesh.view.facade_client import query
@@ -243,6 +243,27 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             self.preparedRevision(), enabled, tuple(patches or ()),
             patch_mode)
 
+    #: DP-7086. The stored mesh dimension the section pre-flight reads.
+    DIMENSION_FIELD = 'gmsh.dimensionality.mode'
+
+    def dimensionOnFile(self) -> str:
+        try:
+            values = self._client.field_values((self.DIMENSION_FIELD,))
+        except Exception:                        # noqa: BLE001 - advisory only
+            return ''
+        value = values.get(self.DIMENSION_FIELD)
+        return str(getattr(value, 'value', value) or '').split('.')[-1]
+
+    def sectionRefusal(self, mode=None) -> str:
+        """DP-7086. The refusal a two-dimensional or axisymmetric run on a
+        solid gets, in the runner's words, or ``''``. *mode* is the dimension
+        on screen; ``None`` reads the stored one."""
+        mode = self.dimensionOnFile() if mode is None else mode
+        if str(getattr(mode, 'value', mode) or '').split('.')[-1] not in (
+                'two_d', 'axisymmetric'):
+            return ''
+        return section_refusal(self.preparedRevision(), mode)
+
     def runAllRefusal(self) -> str:
         """DP-123. The pre-flight, asked of the button that starts the run.
 
@@ -252,4 +273,30 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         would be written from. The Compute page narrows it to the switch on
         screen, which is the one term it can change.
         """
-        return self.assemblyLayerRefusal()
+        return (self.sectionRefusal() or self.highOrderRefusal()
+                or self.assemblyLayerRefusal())
+
+    #: DP-7217. The Generate page's Element order field.
+    ELEMENT_ORDER_FIELD = 'gmsh.compute.element_order'
+
+    def highOrderRefusal(self, *, order=None, enabled=None, mode=None) -> str:
+        """DP-7217. An order above 2 with boundary layers on, refused.
+
+        Gmsh 4.15.2 aborts raising a layer's prisms above order 2
+        (:func:`~foammesh.core.gmsh.execution.high_order_prism_refusal`, the
+        same sentence the job writer refuses with). Each term is read from
+        storage unless the page holding its control passes what is on screen.
+        """
+        if order is None or enabled is None:
+            try:
+                values = self._client.field_values(
+                    (self.ELEMENT_ORDER_FIELD, self.LAYER_GATE_FIELDS[0]))
+            except Exception:                    # noqa: BLE001 - advisory only
+                values = {}
+            if order is None:
+                order = values.get(self.ELEMENT_ORDER_FIELD)
+            if enabled is None:
+                enabled = bool(values.get(self.LAYER_GATE_FIELDS[0]))
+        if mode is None:
+            mode = self.dimensionOnFile()
+        return high_order_prism_refusal(order, enabled, mode)

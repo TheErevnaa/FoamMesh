@@ -171,6 +171,9 @@ class GmshSession:
         self.hello: dict = {}
         self.generation = 0
         self._fatal = None
+        # DP-7209. The last plain lines the process printed, read when it
+        # dies: Gmsh names an element it cannot raise just before aborting.
+        self._tail: list[str] = []
 
     # -- launch -------------------------------------------------------- #
 
@@ -218,6 +221,7 @@ class GmshSession:
             self._ready = None
             self._ended = None
             self._cancelled = False
+            self._tail = []
             self.generation += 1
             flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             self._process = subprocess.Popen(
@@ -229,9 +233,10 @@ class GmshSession:
                 target=self._pump, args=(self._process, generation),
                 name='gmsh-session', daemon=True)
             self._reader.start()
-            threading.Thread(
+            self._stderr_reader = threading.Thread(
                 target=self._drain_stderr, args=(self._process,),
-                daemon=True).start()
+                daemon=True)
+            self._stderr_reader.start()
             deadline = time.monotonic() + self.start_timeout
             with self._state:
                 while self._ready is None and self._ended is None:
@@ -260,6 +265,7 @@ class GmshSession:
                 try:
                     message = json.loads(text)
                 except ValueError:
+                    self._remember(text)
                     self._emit({'event': 'log', 'lines': [text]})
                     continue
                 if message.get('event') == 'ready':
@@ -279,6 +285,13 @@ class GmshSession:
             code = process.wait()
             reason = _exit_reason(code, getattr(self, '_fatal', None),
                                   self._cancelled)
+            if code not in (0, None) and not self._cancelled:
+                drain = getattr(self, '_stderr_reader', None)
+                if drain is not None and drain is not threading.current_thread():
+                    drain.join(timeout=2.0)     # its last lines name the cause
+                from .execution import high_order_crash_reason
+                reason = high_order_crash_reason(
+                    '\n'.join(getattr(self, '_tail', ()))) or reason
             with self._state:
                 if generation == self.generation:
                     self._ended = (reason, code)
@@ -289,7 +302,15 @@ class GmshSession:
         for raw in iter(process.stderr.readline, b''):
             text = raw.decode('utf-8', 'replace').rstrip()
             if text:
+                self._remember(text)
                 self._emit({'event': 'log', 'lines': [text], 'stream': 'err'})
+
+    def _remember(self, text: str) -> None:
+        tail = getattr(self, '_tail', None)
+        if tail is None:
+            tail = self._tail = []
+        tail.append(text)
+        del tail[:-40]
 
     def _emit(self, event: dict) -> None:
         if self.on_event is not None:

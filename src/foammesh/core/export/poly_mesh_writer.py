@@ -736,6 +736,8 @@ def _align_cyclic_face_starts(faces, face_sizes, owners, patch_ids, mesh):
                     - master_centre)))
             remaining.remove(slave_row)
             matched.append((int(master_row), int(slave_row), master_points))
+        _refuse_folded_cyclic(pair_id, interface, matched, faces, face_sizes,
+                              mesh)
         source_faces = faces.copy()
         source_sizes = face_sizes.copy()
         source_owners = owners.copy()
@@ -763,6 +765,54 @@ def _align_cyclic_face_starts(faces, face_sizes, owners, patch_ids, mesh):
             faces[destination_row, :slave_size] = slave_nodes[ordering]
             face_sizes[destination_row] = source_sizes[source_row]
             owners[destination_row] = source_owners[source_row]
+
+
+def _face_normal(points):
+    """The area vector of a polygon given in its winding order."""
+    centre = points.mean(axis=0)
+    total = np.zeros(3)
+    for index in range(len(points)):
+        total += np.cross(points[index] - centre,
+                          points[(index + 1) % len(points)] - centre)
+    return total
+
+
+def _refuse_folded_cyclic(pair_id, interface, matched, faces, face_sizes,
+                          mesh):
+    """DP-7131. Refuse a cyclic transform that folds the domain onto itself.
+
+    A cyclic pair's transform must carry the master side onto the slave side
+    *and* carry the cells beside the master to the far side of the slave,
+    where the coupled neighbours are. Then the master's outward normal, moved
+    by the transform, points against the slave's outward normal. MEASURED in
+    the Plan 59 r3 manual round (lane Z4, duct.step): a 180 degree rotation
+    about the duct's own axis lands the y = 0 wall on the y = 0.15 wall, so
+    the pair meshed and was published -- and checkMesh then found 268 open
+    cells and "268 faces are incorrectly oriented", because that half turn
+    maps the duct onto itself and every moved master face points the same way
+    as its slave face. The boundary rows here are the cells' own rows, so
+    their normals point out of the domain and the test is exact.
+    """
+    if not matched:
+        return
+    folded = 0
+    for master_row, slave_row, master_points in matched:
+        slave_nodes = faces[slave_row, :int(face_sizes[slave_row])]
+        moved = _face_normal(np.asarray(master_points, dtype=float))
+        own = _face_normal(mesh.points[slave_nodes])
+        if float(np.dot(moved, own)) > 0.0:
+            folded += 1
+    if folded * 2 <= len(matched):
+        return
+    transform = str(interface.get('transform') or '')
+    raise PolyMeshWriteError(
+        f'cyclic pair {pair_id!r}: its {transform or "transform"} carries '
+        f'the master side onto the slave side but turns it to face the same '
+        f'way ({folded} of {len(matched)} faces), so it maps the domain onto '
+        'itself instead of onto the copy beyond the slave side, and OpenFOAM '
+        'would read every coupled face as wrongly oriented. Choose a '
+        'transform that takes the master side across to the slave side '
+        '(for two parallel opposite walls, the translation between them).')
 
 
 def _transform_points(points, interface):

@@ -16,6 +16,7 @@ longer drawn. This outline reads their rows and hands every press to them.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QGroupBox, QHBoxLayout, QHeaderView, QMenu, QPushButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout,
@@ -61,10 +62,17 @@ def _text(value) -> str:
 class RefinementOutline(QGroupBox):
     """The tree, the chooser and the two row buttons."""
 
-    def __init__(self, panels: dict, parent=None):
+    #: DP-7148. The colour a row that refines nothing is drawn in: the one
+    #: a table row that needs its scope uses (``ChildControlPanel.refresh``).
+    UNBOUND_COLOUR = '#ff5f56'
+
+    def __init__(self, panels: dict, parent=None, *, unbound=None):
         super().__init__('', parent)
         #: ``{kind: ChildControlPanel}`` for the four collections.
         self._panels = dict(panels)
+        #: DP-7148. ``() -> {(kind, key)}``: the groups no geometry row is
+        #: bound to, read by the page (it holds the configuration).
+        self._unbound = unbound or (lambda: frozenset())
         self.setObjectName('refinementOutline')
         self.setAccessibleName(self.tr('Refinement'))
         self.setTitle(self.tr('Refinement'))
@@ -127,6 +135,13 @@ class RefinementOutline(QGroupBox):
 
         for panel in self._panels.values():
             panel.childrenChanged.connect(self._rowsChanged)
+            # DP-7147. A row written anywhere else (the local API, the
+            # sizing card, another window) reaches the tables when the step
+            # re-reads them; the outline is drawn from the tables, so it
+            # redraws then too. Before, it kept the rows of its last write.
+            rows_read = getattr(panel, 'rowsRead', None)
+            if rows_read is not None:
+                rows_read.connect(self._rowsChanged)
         self.refresh()
 
     # -- what is shown ------------------------------------------------------- #
@@ -174,6 +189,20 @@ class RefinementOutline(QGroupBox):
         item.setToolTip(1, detail)
         item.setData(0, KIND_ROLE, kind)
         item.setData(0, KEY_ROLE, row.get('__key__'))
+        if kind in (SURFACE, VOLUME) and (
+                kind, str(row.get('__key__'))) in self._unbound():
+            # DP-7148 (lane L2b F-L2b-1). The row read as set and refined
+            # nothing; the page's own line about it sat below the fold.
+            # The mark takes the detail's place: the column is as narrow as
+            # 200 px (DP-2813) and the levels do nothing until it is bound.
+            what = self.tr('surface') if kind == SURFACE else self.tr('volume')
+            item.setText(1, self.tr('refines nothing'))
+            item.setToolTip(1, self.tr(
+                '%s. This group is bound to no %s, so it is not written to '
+                'the mesher and refines nothing. Edit the row and choose the '
+                '%s it refines.') % (detail, what, what))
+            for column in (0, 1):
+                item.setForeground(column, QBrush(QColor(self.UNBOUND_COLOUR)))
         return item
 
     def refresh(self) -> None:

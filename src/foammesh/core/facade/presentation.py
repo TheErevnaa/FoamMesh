@@ -87,8 +87,9 @@ PRESENTATION_SUMMARIES = {
     'presentation.surface_opacity': (
         'The viewport rail Surface opacity tool: opacity in [0, 1] moves its '
         'slider (the Gmsh route keeps its own value, default 0.3, and the '
-        'snappy route its own, default 1); send nothing to read it. Answers '
-        'opacity and route.'),
+        'snappy route its own, default 1; in Boundary mesh mode it sets the '
+        'boundary mesh, opaque until moved); send nothing to read it. Answers '
+        'opacity, route and surfaces (model or mesh).'),
     'presentation.elements': (
         'The Display popover Elements group: Show, the ticks and numbers '
         '(options), Colour by, Label type, Node style, Light the edges '

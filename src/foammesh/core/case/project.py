@@ -198,6 +198,20 @@ def exports_folder(case: str | Path | None) -> Path | None:
     return versions_folder(project) / EXPORTS_SUBFOLDER / version.stem
 
 
+def make_exports_folder(case: str | Path | None,
+                        destination: str | Path) -> bool:
+    """Make the exports folder of *case* when *destination* is to be written
+    in it and it is not there yet (DP-7069); whether it was made. Kept here,
+    not in the window, so no view writes the file system (AF8 gate)."""
+    folder = exports_folder(case)
+    if folder is None or Path(destination).parent != folder:
+        return False
+    if folder.is_dir():
+        return False
+    folder.mkdir(parents=True, exist_ok=True)
+    return True
+
+
 def make_version_folder(destination: str | Path) -> Path:
     """Create the empty version folder *destination* (and its parents).
 

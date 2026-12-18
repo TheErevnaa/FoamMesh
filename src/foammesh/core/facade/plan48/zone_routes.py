@@ -105,7 +105,7 @@ OPERATIONS = (
                 'around it, the surface on both sides (sliding). Returns '
                 'geometry_id, surfaces, kind, rotating_part and '
                 'surface_issues (what is still unresolved or not buildable '
-                'on the configured route). DP-7040: an mrf or sliding zone '
+                'on the configured route). An mrf or sliding zone '
                 'of a cylinder also adds a rotating part to the set-up data '
                 '(name, centre, axis, zone radius and height, tied to the '
                 'solid), which the hand-off to FoamFlow / SU2Flow carries; '

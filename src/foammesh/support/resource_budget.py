@@ -1152,6 +1152,9 @@ class JobObject:
     ``KILL_ON_JOB_CLOSE`` means the worker dies with this handle -- so with
     the GUI process, even when that process is killed and never runs its
     cleanup.
+
+    DP-7065: a *memory_limit_bytes* of 0 sets no cap, only the kill on close
+    (the wrap child, whose grid is already bounded by its own estimate).
     """
 
     def __init__(self, memory_limit_bytes: int):
@@ -1178,8 +1181,9 @@ class JobObject:
                                  'CreateJobObjectW failed')
         info = _job_structures()()
         info.BasicLimitInformation.LimitFlags = (
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-        info.ProcessMemoryLimit = self.limit
+            (JOB_OBJECT_LIMIT_PROCESS_MEMORY if self.limit > 0 else 0)
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        info.ProcessMemoryLimit = max(self.limit, 0)
         if not self._kernel32.SetInformationJobObject(
                 self._handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ctypes.byref(info), ctypes.sizeof(info)):

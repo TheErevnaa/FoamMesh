@@ -301,7 +301,9 @@ class SurfaceOpacityPanel(QWidget):
         return self._slider.value() / 100.0
 
     def syncFromRoute(self):
-        shown = round(actor_info.routeSurfaceOpacity() * 100)
+        # DP-7077. The value for the surfaces on screen: the boundary mesh's
+        # in Boundary mesh mode, the route's model surfaces otherwise.
+        shown = round(actor_info.toolSurfaceOpacity() * 100)
         self._slider.blockSignals(True)
         self._slider.setValue(shown)
         self._slider.blockSignals(False)
@@ -309,8 +311,11 @@ class SurfaceOpacityPanel(QWidget):
 
     def _moved(self, value):
         self._label.setText(f'{value}%')
-        actor_info.setRouteSurfaceOpacity(value / 100.0)
-        keepSurfaceOpacity()
+        if actor_info.surfaceTarget() == 'mesh':
+            actor_info.setMeshSurfaceOpacity(value / 100.0)
+        else:
+            actor_info.setRouteSurfaceOpacity(value / 100.0)
+            keepSurfaceOpacity()
         self.opacityChanged.emit(value / 100.0)
 
 
@@ -1506,18 +1511,22 @@ class RenderingTool(QObject):
         """The Surface opacity the rail tool shows (the open route's)."""
         panel = self._surfaceOpacityPanel()
         return (panel.opacity() if panel is not None
-                else actor_info.routeSurfaceOpacity())
+                else actor_info.toolSurfaceOpacity())
 
     def setSurfaceOpacity(self, value: float) -> float:
         """Move the rail tool's slider, as a person does; what it shows."""
         panel = self._surfaceOpacityPanel()
         if panel is None:
-            return actor_info.setRouteSurfaceOpacity(value)
+            return actor_info.setToolSurfaceOpacity(value)
         panel.slider().setValue(round(float(value) * 100))
         return panel.opacity()
 
     def surfaceOpacityRoute(self):
         return actor_info.surfaceRoute()
+
+    def surfaceOpacityTarget(self) -> str:
+        """DP-7077. Which surfaces the tool sets: ``model`` or ``mesh``."""
+        return actor_info.surfaceTarget()
 
     def _surfaceOpacityPanel(self):
         button = getattr(self, '_surfaceOpacityButton', None)

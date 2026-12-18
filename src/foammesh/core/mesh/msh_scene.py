@@ -40,7 +40,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .census import MSH_HIGHER_ORDER_VOLUME_TYPES
+from .census import (
+    MSH_HIGHER_ORDER_VOLUME_TYPES, MSH_SURFACE_TYPES, MSH_VOLUME_TYPES,
+)
 
 
 class MshSceneError(ValueError):
@@ -66,6 +68,38 @@ SURFACE_TYPES = {
 #: ``build_canonical`` keeps the same table for the same reason (Plan 30 F-36,
 #: widened past order 2 by Plan 31 FC-D).
 QUADRATIC_VOLUME_TYPES = MSH_HIGHER_ORDER_VOLUME_TYPES
+
+#: DP-7100. The VTK linear cell each element family is drawn as.
+_FAMILY_VTK = {
+    'tetrahedron': 10, 'hexahedron': 12, 'prism': 13, 'pyramid': 14,
+    'triangle': 5, 'quadrilateral': 9,
+}
+
+
+def _corner_table(table: dict) -> dict:
+    """MSH type -> (VTK linear type, corner count) for every order-2 entry.
+
+    DP-7100. Gmsh numbers a higher-order element's corner nodes first, in
+    the order of the linear element of the same family, so the first N nodes
+    of a type-11 tetrahedron *are* a type-4 tetrahedron. An order-2 run used
+    to be refused here ("this viewport draws first-order meshes") while the
+    banner called it accepted: the window showed and counted nothing. It is
+    drawn from its corners now; the cells and their count are exact, the
+    curved mid-side shape is what the picture leaves out.
+    """
+    return {code: (_FAMILY_VTK[family], _CORNERS[family])
+            for code, (family, _nodes, order) in table.items()
+            if order == 2}
+
+
+_CORNERS = {'tetrahedron': 4, 'hexahedron': 8, 'prism': 6, 'pyramid': 5,
+            'triangle': 3, 'quadrilateral': 4}
+#: DP-7100. Second-order types drawn from their corner nodes.
+SECOND_ORDER_VOLUME_TYPES = _corner_table(MSH_VOLUME_TYPES)
+SECOND_ORDER_SURFACE_TYPES = _corner_table(MSH_SURFACE_TYPES)
+#: Every volume and surface type this viewport draws.
+DRAWN_VOLUME_TYPES = {**VOLUME_TYPES, **SECOND_ORDER_VOLUME_TYPES}
+DRAWN_SURFACE_TYPES = {**SURFACE_TYPES, **SECOND_ORDER_SURFACE_TYPES}
 
 #: Physical-group dimensions.
 _SURFACE_DIMENSION = 2
@@ -123,8 +157,8 @@ def _collect(document):
     higher_orders: set[int] = set()
 
     for element_type, physical, nodes in document.elements:
-        if element_type in VOLUME_TYPES:
-            vtk_type, size = VOLUME_TYPES[element_type]
+        if element_type in DRAWN_VOLUME_TYPES:
+            vtk_type, size = DRAWN_VOLUME_TYPES[element_type]
             try:
                 row = [lookup[node] for node in nodes[:size]]
             except KeyError as error:
@@ -133,8 +167,8 @@ def _collect(document):
             volume.setdefault(vtk_type, []).append(row)
             volume_types.append(vtk_type)
             volume_tags.append(int(physical))
-        elif element_type in SURFACE_TYPES:
-            vtk_type, size = SURFACE_TYPES[element_type]
+        elif element_type in DRAWN_SURFACE_TYPES:
+            vtk_type, size = DRAWN_SURFACE_TYPES[element_type]
             try:
                 row = [lookup[node] for node in nodes[:size]]
             except KeyError as error:
@@ -143,6 +177,7 @@ def _collect(document):
             surfaces.setdefault(int(physical), {}).setdefault(
                 vtk_type, []).append(row)
         elif element_type in QUADRATIC_VOLUME_TYPES:
+            # Order 3 and above: no corner table here, so named in the refusal.
             quadratic += 1
             higher_orders.add(QUADRATIC_VOLUME_TYPES[element_type])
 
@@ -249,7 +284,8 @@ def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
     """Read a native Gmsh ``.msh`` into datasets the viewport can draw.
 
     Raises :class:`MshSceneError` with the actual reason on a file that cannot
-    be drawn -- a version this parser does not implement, a second-order mesh,
+    be drawn -- a version this parser does not implement, a mesh above order 2
+    (DP-7100: order 2 is drawn from its corner nodes),
     a surface mesh with no volume. A viewport that shows nothing and says
     nothing is the defect this replaces (R95/R156), so every refusal here
     carries a sentence a user can act on.
@@ -361,9 +397,9 @@ def _volume_zones(points, document, tags):
     lookup = document.node_index
     per_tag: dict[int, dict[int, list]] = {}
     for element_type, physical, nodes in document.elements:
-        if element_type not in VOLUME_TYPES:
+        if element_type not in DRAWN_VOLUME_TYPES:
             continue
-        vtk_type, size = VOLUME_TYPES[element_type]
+        vtk_type, size = DRAWN_VOLUME_TYPES[element_type]
         per_tag.setdefault(int(physical), {}).setdefault(vtk_type, []).append(
             [lookup[node] for node in nodes[:size]])
 

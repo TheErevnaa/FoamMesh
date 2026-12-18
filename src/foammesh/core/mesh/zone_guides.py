@@ -222,6 +222,67 @@ _BOX = (tuple(f'box_min.{axis}' for axis in AXES),
         tuple(f'box_max.{axis}' for axis in AXES))
 
 
+def _tube(values, end_radius_key=None) -> Guide:
+    """DP-7114. A cylinder or a frustum from the numbers its row sends Gmsh.
+
+    A cylinder's axis is its half-length (``field_graph``: XAxis...), so it
+    runs from centre - axis to centre + axis; a frustum runs from the centre
+    to centre + axis, its radius at the start and ``radius_end`` at the end.
+    """
+    centre = _centre(values)
+    axis = [float(values[f'axis.{a}']) for a in AXES]
+    frame = _frame_of(axis)
+    radius = float(values.get('radius') or 0)
+    if frame is None or radius <= 0:
+        return Guide()
+    _u, v, w = frame
+    if end_radius_key is None:
+        start = _along(centre, axis, -1.0)
+        end, radii = _along(centre, axis, 1.0), (radius, radius)
+    else:
+        start, end = centre, _along(centre, axis, 1.0)
+        radii = (radius, max(float(values.get(end_radius_key) or 0), 0.0))
+    segments = [(start, end)]
+    for at, size in zip((start, end), radii):
+        if size > 0:
+            segments += _circle(at, v, w, size)
+    for direction in (v, w):
+        for side in (-1.0, 1.0):
+            segments.append((_along(start, direction, side * radii[0]),
+                             _along(end, direction, side * radii[1])))
+    handles = [Handle(f'centre.{name}', f'Centre {name.upper()}',
+                      _along(centre, unit, -radius), unit,
+                      _centre_rates(unit))
+               for name, unit in zip(AXES, (_unit(i) for i in range(3)))]
+    handles.append(Handle('radius', 'Radius', _along(start, v, radii[0]), v,
+                          {'radius': 1.0},
+                          low=-radius * (1 - HANDLE_GAP)))
+    return Guide(tuple(segments), tuple(handles))
+
+
+#: DP-7114. The size-field types that are a place of their own (lane Z1-2:
+#: the patterns drew their zone and these drew nothing).
+SHAPE_KINDS = frozenset({'box', 'ball', 'cylinder', 'frustum'})
+
+
+def shape(kind: str, values: dict) -> Guide:
+    """The guide of a Box, Ball, Cylinder or Frustum size-field row."""
+    values = {key: 0.0 if value in (None, '') else value
+              for key, value in values.items()}
+    try:
+        if kind == 'box':
+            return box(values, *_BOX)
+        if kind == 'ball':
+            return _point(values, None)
+        if kind == 'cylinder':
+            return _tube(values)
+        if kind == 'frustum':
+            return _tube(values, 'radius_end')
+    except (KeyError, TypeError, ValueError):
+        return Guide()
+    return Guide()
+
+
 def pattern(kind: str, values: dict, bounds=None) -> Guide:
     """The guide of one size pattern from the numbers its form holds.
 

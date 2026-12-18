@@ -49,6 +49,10 @@ def _subprocess_role(arguments):
         # as a crash.
         from foammesh.core.geometry.diagnostics import _intersect_worker
         return _run_role(lambda: _intersect_worker.main(arguments[1:]), 1)
+    if arguments[0] == '--wrap-worker':
+        # DP-7065: the surface wrap's VTK pipeline, out of the window's GIL.
+        from foammesh.core.geometry import _wrap_worker
+        return _run_role(lambda: _wrap_worker.main(arguments[1:]), 1)
     return None
 
 

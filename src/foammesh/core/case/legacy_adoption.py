@@ -587,7 +587,7 @@ def _adopt_gmsh_run(case_path: Path, run_path: Path) -> list:
         findings['stale_evidence'] = True
         reasons.append(
             'exit_code was never recorded by the build that wrote this run '
-            '(fault DP-12), so the manifest cannot say whether a process '
+            '(a fault of older builds), so the manifest cannot say whether a process '
             'exited at all; it is left null rather than inferred from status, '
             'and the run must be repeated to obtain that evidence')
     if not findings['artifact_rows_recorded'] and artifacts:

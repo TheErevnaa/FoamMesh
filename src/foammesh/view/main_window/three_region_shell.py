@@ -609,6 +609,7 @@ class PageColumn(QScrollArea):
     def _followPage(self, *_args) -> None:
         page = self._stack.currentWidget()
         wanted = 0 if page is None else page.minimumSizeHint().height()
+        wanted = max(wanted, self._heightForWidth(page))
         capped = max(wanted, self.viewport().height())
         # DP-534. The shown page's own floor, not the widest page's.
         width = 0 if page is None else max(0, page.minimumSizeHint().width())
@@ -626,6 +627,34 @@ class PageColumn(QScrollArea):
         if wanted_width != self._wantedWidth:
             self._wantedWidth = wanted_width
             self.wantedWidthChanged.emit(wanted_width)
+
+    def _heightForWidth(self, page) -> int:
+        """DP-7079. The height a page with no scroller of its own needs at
+        the column's width.
+
+        A page of wrapped rows (Preparation, with the Gmsh Import and healing
+        section open) needs more height at a column's width than its
+        ``minimumSizeHint`` says, because a wrapped label's minimum is one
+        line. MEASURED: 1,155 px at 410 px wide against a hint of 693 px, so
+        the stack was held at the 760 px viewport and the layout squeezed the
+        healing rows over one another (tick boxes drawn as broken marks,
+        Expert settings cut). Only a page that scrolls through this column is
+        asked: a page with its own ``QScrollArea`` reports the height of its
+        whole content here, which is the two-bar fault the cap above exists
+        to prevent.
+        """
+        if page is None or not page.hasHeightForWidth():
+            return 0
+        if page.findChildren(QScrollArea):
+            return 0
+        width = self.viewport().width()
+        needed = page.heightForWidth(width)
+        if needed > self.viewport().height():
+            # The column will draw its bar, which takes its width from the
+            # page; ask again at the width the page will then have.
+            needed = page.heightForWidth(
+                max(1, width - self.verticalScrollBar().sizeHint().width()))
+        return max(0, needed)
 
     def _keepLeftEdge(self, value: int) -> None:
         if value:

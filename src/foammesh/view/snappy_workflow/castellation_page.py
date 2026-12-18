@@ -8,6 +8,7 @@ here, which is the same editor the Gmsh size fields and curve controls use.
 """
 from __future__ import annotations
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel
 
 from foammesh.view.facade_client import submit
@@ -270,10 +271,24 @@ class SnappyCastellationPage(SnappyTaskPage):
         for panel in (self.surface_panel, self.volume_panel, self.band_panel,
                       self.volume_band_panel):
             panel.setVisible(False)
+        #: DP-7148. ``{(kind, key)}`` of the groups bound to nothing, as
+        #: ``sync_unbound_groups`` last read them; the outline marks them.
+        self._unboundRows = frozenset()
         self.outline = RefinementOutline({
             SURFACE_ROW: self.surface_panel, VOLUME_ROW: self.volume_panel,
             FEATURE_BAND: self.band_panel, VOLUME_BAND: self.volume_band_panel,
-        }, self)
+        }, self, unbound=lambda: self._unboundRows)
+        # DP-7148. The Refinement step re-reads the tables without this
+        # page's own refresh; whether a group is bound is read again then,
+        # once for the lot (it reads the configuration).
+        # A timer of the page's own (not ``QTimer.singleShot``, whose queued
+        # call would hold the page after it is closed: DP-6407).
+        self._unboundSync = QTimer(self)
+        self._unboundSync.setSingleShot(True)
+        self._unboundSync.setInterval(0)
+        self._unboundSync.timeout.connect(self.sync_unbound_groups)
+        for panel in (self.surface_panel, self.volume_panel):
+            panel.rowsRead.connect(self._unboundSync.start)
         layout.insertWidget(0, self.outline)
 
         # DP-490. A group bound to no geometry is saved, listed with its
@@ -359,23 +374,30 @@ class SnappyCastellationPage(SnappyTaskPage):
         except Exception:                                    # noqa: BLE001
             configuration = {}
         names = []
+        unbound = set()
         for panel_name, kind in (('surface_panel', SURFACE),
                                  ('volume_panel', VOLUME)):
             panel = getattr(self, panel_name, None)
             if panel is None:
                 continue
             bound = bound_groups(configuration, kind)
-            names.extend(
-                str(row.get('group_name') or row.get('__key__'))
-                for row in panel.rows()
-                if str(row.get('__key__')) not in bound)
+            for row in panel.rows():
+                if str(row.get('__key__')) in bound:
+                    continue
+                names.append(str(row.get('group_name') or row.get('__key__')))
+                unbound.add((kind, str(row.get('__key__'))))
+        self._unboundRows = frozenset(unbound)
         return names
 
     def sync_unbound_groups(self) -> None:
         label = getattr(self, 'unbound_label', None)
         if label is None:
             return
+        before = getattr(self, '_unboundRows', frozenset())
         names = self.unbound_groups()
+        outline = getattr(self, 'outline', None)
+        if outline is not None and self._unboundRows != before:
+            outline.refresh()        # DP-7148: the rows carry the mark
         label.setText(self.tr(
             'Refines nothing yet, so it is not written to the mesher: %s. '
             'Edit the row and choose the geometry it refines.')

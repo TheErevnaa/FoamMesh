@@ -30,6 +30,13 @@ class RecombinationStage:
         """
         algorithms = self.intent.get('algorithms') or {}
         if not algorithms.get('recombine'):
+            # DP-7210. With the global switch off, a Recombine surface row
+            # still recombines its surfaces, and its Angle is read only by
+            # the recombiner chosen here (the simple one). The choice was
+            # never set on this path, so Gmsh kept its default (blossom) and
+            # Angle 10, 45 and 180 gave one mesh, Simple chosen or not.
+            if self.entity_recombine_angles():
+                self.set_recombiner(algorithms)
             return
         gmsh = self.gmsh
         self.set_number('Mesh.RecombineAll', 1,
@@ -42,25 +49,20 @@ class RecombinationStage:
         # raising, while 9 was clamped to 0 in silence. So anything outside
         # the qualified four is refused here with its reason rather than
         # handed to Gmsh to see what happens.
-        recombiner = int(algorithms.get('recombinationCode', 1) or 0)
-        if recombiner not in TESTED_RECOMBINERS:
-            self.warnings.append(
-                f'recombination algorithm {recombiner} was asked for and is '
-                'not one this product has qualified; Gmsh takes the value and '
-                'measured meshes came back empty, so blossom was used instead')
-            self.ledger.record('gmsh/algorithms/recombinationAlgorithm',
-                               recombiner, 1, applied=False,
-                               note='qualified values are '
-                                    + ', '.join(str(item) for item
-                                                in sorted(TESTED_RECOMBINERS)))
-            recombiner = 1
-        self.set_number('Mesh.RecombinationAlgorithm', recombiner,
-                        control='gmsh/algorithms/recombinationAlgorithm')
+        recombiner = self.set_recombiner(algorithms)
         surfaces = [int(tag) for _dim, tag in gmsh.model.getEntities(2)]
+        angles = self.entity_recombine_angles()
         touched = 0
         for tag in surfaces:
             try:
-                gmsh.model.mesh.setRecombine(2, tag)
+                # DP-7106. A Recombine surface row keeps its own angle: this
+                # pass marked every surface with Gmsh's default 45 degrees
+                # after the row had set its angle, so the row's Angle never
+                # reached the mesher.
+                if tag in angles:
+                    gmsh.model.mesh.setRecombine(2, tag, angles[tag])
+                else:
+                    gmsh.model.mesh.setRecombine(2, tag)
                 touched += 1
             except Exception as error:
                 self.warnings.append(
@@ -75,3 +77,41 @@ class RecombinationStage:
         self.statistics['recombination'] = {
             'surfaces': len(surfaces), 'recombined': touched,
             'algorithm': recombiner}
+
+    def set_recombiner(self, algorithms) -> int:
+        """Set ``Mesh.RecombinationAlgorithm`` to the qualified choice."""
+        recombiner = int(algorithms.get('recombinationCode', 1) or 0)
+        if recombiner not in TESTED_RECOMBINERS:
+            self.warnings.append(
+                f'recombination algorithm {recombiner} was asked for and is '
+                'not one this product has qualified; Gmsh takes the value and '
+                'measured meshes came back empty, so blossom was used instead')
+            self.ledger.record('gmsh/algorithms/recombinationAlgorithm',
+                               recombiner, 1, applied=False,
+                               note='qualified values are '
+                                    + ', '.join(str(item) for item
+                                                in sorted(TESTED_RECOMBINERS)))
+            recombiner = 1
+        self.set_number('Mesh.RecombinationAlgorithm', recombiner,
+                        control='gmsh/algorithms/recombinationAlgorithm')
+        return recombiner
+
+    def entity_recombine_angles(self) -> dict:
+        """DP-7106. ``{surface: angle}`` of the enabled Recombine surface rows,
+        on the faces they act on now (a patch the boundary layer rebuilt is
+        followed onto its rebuilt face, as DP-7105 does)."""
+        replaced = getattr(self, 'layer_replacements', None) or {}
+        rebuilt = set(getattr(self, 'layer_rebuilt_faces', None) or ())
+        angles = {}
+        for op in self.intent.get('entityControls') or ():
+            if (not op.get('enabled', True) or op.get('kind') != 'recombine'
+                    or int(op.get('dim', 2)) != 2):
+                continue
+            params = {name: value for name, value in op.get('params') or ()}
+            angle = float(params.get('angle', 45.0))
+            for tag in op.get('tags') or ():
+                tag = int(tag)
+                faces = [t for t in replaced.get(tag, ()) if t in rebuilt]
+                for face in faces or [tag]:
+                    angles[int(face)] = angle
+        return angles

@@ -496,6 +496,9 @@ class LayersStage:
                                                      skipped_boxes, columns)
                              if skipped else {})
         rebuilt = list(rebuilt_loops)
+        # DP-7105. The faces rebuilt in place of the un-layered patches, so
+        # the entity controls set on those patches can follow them.
+        self.layer_rebuilt_faces = {int(tag) for tag in rebuilt_loops}
         if outer_shell:
             # DP-127. The layer is inside, on bodies the kept shell encloses.
             # The exterior is that shell, whole, and each body's layer tops

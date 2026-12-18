@@ -164,6 +164,7 @@ class PatternTools(QWidget):
         fitLabel = QLabel(self.tr('Fit to'), self)
         self.fitRow = FitRow(panel.client(), self)
         fitLabel.setBuddy(self.fitRow.combo)
+        self._fitLabel = fitLabel
         grid.addWidget(fitLabel, 1, 0)
         grid.addWidget(self.fitRow, 1, 1)
         grid.setColumnStretch(1, 1)
@@ -207,11 +208,20 @@ class PatternTools(QWidget):
 
     def drawZone(self) -> None:
         """The pattern in the viewport, with its sides to pull."""
+        from foammesh.core.mesh import zone_guides
+
         kind = self._panel.patternKind()
-        if not kind or not self.isVisible():
+        shape = self._panel.zoneKind() if not kind else ''
+        if not (kind or shape) or not self.isVisible():
             self.zone.follow(False)
             return
-        from foammesh.core.mesh import zone_guides
+        if shape:
+            # DP-7114. A Box, Ball, Cylinder or Frustum row draws its place
+            # too, with the same handles to pull.
+            self.zone.follow(
+                True, lambda values: zone_guides.shape(shape, values),
+                self._panel.formValues())
+            return
         from foammesh.view.workflow_controls.effective_values import (
             model_bounds)
         bounds = model_bounds()
@@ -231,10 +241,20 @@ class PatternTools(QWidget):
     def followRow(self) -> None:
         """Show what the form's row holds (called on opening and on change)."""
         kind = self._panel.patternKind()
-        shown = bool(kind)
+        # DP-7114. A shape row keeps this (empty) host on screen so its zone
+        # is drawn and closed with the form; the pattern tools stay hidden.
+        shown = bool(kind or self._panel.zoneKind())
         changed = shown == self.isHidden()
         self.setVisible(shown)
-        if shown:
+        for widget in (self._fitLabel, self.fitRow, self.formulaToggle):
+            widget.setVisible(bool(kind))
+        if not kind:
+            for widget in (self.growth, self._growthLabel, self.formula,
+                           self.copyButton):
+                widget.setVisible(False)
+        elif self.formulaToggle.isChecked():
+            self._formulaShown(True)
+        if kind:
             held = {round(value, 9) for value in self._panel.growths()}
             index = self.growth.count() - 1
             if len(held) == 1:
@@ -301,6 +321,15 @@ class SizeFieldPanel(ChildControlPanel):
         editor = self.editor('field_type')
         kind = str(_plain(editor.value()) if editor is not None else '')
         return kind if kind in size_patterns.PATTERN_KINDS else ''
+
+    def zoneKind(self) -> str:
+        """DP-7114. The shape the form's row is (box, ball, cylinder,
+        frustum), or ``''``."""
+        from foammesh.core.mesh.zone_guides import SHAPE_KINDS
+
+        editor = self.editor('field_type')
+        kind = str(_plain(editor.value()) if editor is not None else '')
+        return kind if kind in SHAPE_KINDS else ''
 
     def formValues(self) -> dict:
         return {key: _plain(editor.value())

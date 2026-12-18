@@ -1056,7 +1056,8 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                             check_mesh: dict | None = None,
                             layers: dict | None = None,
                             cell_level: str = 'auto',
-                            free_bytes: int | None = None) -> dict:
+                            free_bytes: int | None = None,
+                            mesh_layout: dict | None = None) -> dict:
     """The version 2 manifest of the exported OpenFOAM case at *case_root*.
 
     The version 1 document of the same case (:func:`handoff
@@ -1068,7 +1069,7 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     case_root = Path(case_root)
     document = v1.build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
-        route=route)
+        route=route, mesh_layout=mesh_layout)
     matrix = _mesh_frame(source_case)
     if setup is None and db is not None:
         setup = setup_from_project(db, matrix)

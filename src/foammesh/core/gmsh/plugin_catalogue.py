@@ -631,6 +631,10 @@ def run_on_controller(controller, name: str, values: dict | None = None, *,
             'Analyse mesh quality, Mesh volume) or pick a view of the '
             'session as the input view.' % entry.title)
     with controller._lock:
+        # DP-7169: the accepted run's mesh, when the session holds none.
+        load = getattr(controller, 'load_accepted_mesh_if_empty', None)
+        if callable(load):
+            load()
         session = controller.session
         if session is None or not session.alive:
             raise actions.ActionRefusal(

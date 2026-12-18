@@ -26,7 +26,8 @@ FIELD_KINDS = {
     'box': ('Box',),
     'ball': ('Ball',),
     'cylinder': ('Cylinder',),
-    'frustum': ('Frustum',),
+    # DP-7199. Four Frustum pieces under a Min: see field_graph.
+    'frustum': ('Frustum', 'Min'),
     'math_eval': ('MathEval',),
     # Plan 30 WP12. A Restrict clips another field to a list of entities, so
     # the row becomes a Constant carrying the inside size and a Restrict

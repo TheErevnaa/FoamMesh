@@ -124,6 +124,120 @@ def assembly_layer_refusal(volumes: int) -> str:
             'is for as well.')
 
 
+#: The section modes: Gmsh meshes a face and extrudes it one cell thick.
+PLANAR_MODES = ('two_d', 'axisymmetric')
+
+
+#: DP-7217. The highest order Gmsh 4.15.2 can raise a prism to.
+PRISM_HIGHEST_ORDER = 2
+
+
+def high_order_prism_refusal(order, layers_enabled, mode='three_d') -> str:
+    """The refusal a 3D run above order 2 with boundary layers gets, or ``''``.
+
+    DP-7217. MEASURED on ERE-1 (Gmsh 4.15.2, OpenFOAM13Runtime): sphere.step
+    at 0.15 m, order 3, layers on (the default) ended with SIGABRT inside
+    ``gmsh.model.mesh.generate(3)``, after "Done meshing order 3": "Error :
+    FaceClosureFull not implemented for prisms of order 3", then "terminate
+    called". The same job with layers off wrote its order-3 mesh. Plain Gmsh
+    gives the same answer with no FoamMesh call at all: a box swept into
+    prisms aborts at orders 3, 4 and 5 (and 10: "No MSH type found for P10
+    prism"), and meshes at order 2; hexahedra mesh at 3 and 4; and
+    ``setOrder(3)`` after a first-order mesh writes the prisms but
+    ``getElementQualities`` on them then raises the same error. The layer is
+    what grows the prisms, so the run is refused before it starts rather than
+    crashed. A section grows no layer, so it is not refused.
+    """
+    try:
+        order = int(float(getattr(order, 'value', order) or 1))
+    except (TypeError, ValueError):
+        return ''
+    mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
+    if order <= PRISM_HIGHEST_ORDER or not layers_enabled or (
+            mode in PLANAR_MODES):
+        return ''
+    return (f'element order {order} cannot be made with boundary layers on: '
+            'the layer is built of prisms, and Gmsh 4.15.2 stops with a crash '
+            f'when it raises a prism above order {PRISM_HIGHEST_ORDER}, so the '
+            'run would write no mesh. Turn boundary layers off for this order, '
+            'or choose order 1 or 2.')
+
+
+#: DP-7209. What Gmsh 4.15.2 prints just before it aborts on an element it
+#: cannot raise to the asked-for order. MEASURED on ERE-1 (OpenFOAM13Runtime):
+#: prisms abort at orders 3, 4 and 5 with the first and at order 10 with the
+#: second; pyramids and hexahedra at orders 3 and 4 do not abort.
+_HIGH_ORDER_ABORTS = (
+    re.compile(r'not implemented for (?P<kind>[a-z]+) of order (?P<order>\d+)'),
+    re.compile(r'No MSH type found for P(?P<order>\d+) (?P<kind>[a-z]+)'),
+)
+
+
+def high_order_crash_reason(log_text) -> str:
+    """DP-7209. Why the run died, when Gmsh said it cannot raise an element.
+
+    DP-7217 refuses the one case known before the run (order above 2 with
+    boundary layers). Prisms from any other source -- a swept or extruded
+    structure, a transfinite volume with five faces, a built model -- are
+    only known once Gmsh has made them, and Gmsh then aborts (SIGABRT, no
+    result file). Its log says why in one line; this turns that line into
+    the reason the run result, the status line and the last-run note give,
+    in place of "Gmsh itself crashed" and its thread-count advice, which do
+    not apply: the same job crashes at one thread too.
+    """
+    text = str(log_text or '')
+    for pattern in _HIGH_ORDER_ABORTS:
+        found = pattern.search(text)
+        if found is None:
+            continue
+        kind = found.group('kind').lower()
+        if not kind.endswith('s'):
+            kind += 's'
+        order = int(found.group('order'))
+        return (f'Gmsh cannot raise {kind} to order {order}; use order 2 or '
+                f'1. Gmsh 4.15.2 stopped with a crash ("{found.group(0)}") '
+                'and wrote no mesh. The mesh holds '
+                f'{kind}, from boundary layers or a swept or structured '
+                'volume, and Gmsh raises those only to order 2.')
+    return ''
+
+
+def planar_solid_refusal(mode: str, volumes: int) -> str:
+    """Word for word what the runner's import says when a section job is
+    given a solid (``stages/geometry.py`` ``settle_import``), said before the
+    run starts.
+
+    DP-7086. wedge.step meshed in two dimensions: the runner refused it after
+    WSL had started and the geometry had been imported, and the Generate page
+    said nothing beforehand. The prepared revision already counted the
+    volumes, so the refusal is made here, from the same words.
+    """
+    count = int(volumes)
+    noun = 'volume' if count == 1 else 'volumes'
+    return (f'the job asked for a {mode} mesh and the import '
+            f'produced {count:,} {noun}. This '
+            'route meshes a planar section and extrudes it into '
+            'exactly one cell of '
+            'thickness, so a solid cannot be its input: supply the '
+            'section face, or mesh in three dimensions. A section built in the '
+            'geometry builder over an imported solid is replayed from '
+            'that solid: build the section first, then set the mesh '
+            'mode to two-dimensional or axisymmetric.')
+
+
+def section_refusal(prepared_geometry, mode) -> str:
+    """The refusal a section job (*mode* ``two_d`` / ``axisymmetric``) on
+    *prepared_geometry* gets, or ``''``. An uncounted revision refuses
+    nothing: the runner still checks."""
+    mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
+    if mode not in PLANAR_MODES:
+        return ''
+    volumes, counted_by = prepared_volume_count(prepared_geometry)
+    if counted_by == 'unknown' or volumes <= 0:
+        return ''
+    return planar_solid_refusal(mode, volumes)
+
+
 def holed_volume_layer_refusal(volumes: int, name: str = '') -> str:
     """A selection over several volumes, one of which has a hole.
 
@@ -1553,6 +1667,22 @@ def check_job(db, intent, prepared_geometry, geometry,
     # DP-6084: the case path lets the gate read the geometry store, which
     # says which typed solid each body a region interface names is.
     surface_intent_gate(db, intent, prepared_geometry, geometry, case_path)
+
+    # DP-7086. A section job given a solid is refused by the runner's import,
+    # after WSL has started; the prepared revision counted the volumes.
+    refusal = section_refusal(
+        prepared_geometry,
+        getattr(getattr(intent, 'dimensionality', None), 'mode', None))
+    if refusal:
+        raise ExecutionError(refusal)
+
+    # DP-7217. Gmsh itself aborts raising a layer's prisms above order 2.
+    refusal = high_order_prism_refusal(
+        getattr(getattr(intent, 'export', None), 'element_order', 1),
+        bool(getattr(getattr(intent, 'layers', None), 'enabled', False)),
+        getattr(getattr(intent, 'dimensionality', None), 'mode', None))
+    if refusal:
+        raise ExecutionError(refusal)
 
     # DP-52/DP-53. The runner refuses this, and it refuses it after WSL has
     # booted and the geometry has been imported -- MEASURED at 71 s on

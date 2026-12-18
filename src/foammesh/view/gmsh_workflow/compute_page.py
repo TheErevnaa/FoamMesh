@@ -189,7 +189,16 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         'gmsh.compute.quality_type', 'gmsh.compute.allowed_fraction',
         'gmsh.compute.allowed_count', 'gmsh.compute.min_quality',
         'gmsh.boundary_layers.enabled',
+        # DP-7086. A section grows no layer, and a solid is refused.
+        'gmsh.dimensionality.mode',
+        # DP-7187. An order above 2 is meshed and then shown nowhere.
+        'gmsh.compute.element_order',
     )
+
+    #: DP-7187. The highest element order FoamMesh reads back: the viewport
+    #: draws order 2 from its corner nodes (DP-7100) and the census counts it;
+    #: order 3 and above stay in the native .msh, unread.
+    HIGHEST_SHOWN_ORDER = 2
 
     #: Plan 40 UXD9 (#54). The gate judges the mesh after it is made, so its
     #: limits are edited on Quality, which is where the verdict is read. The
@@ -291,7 +300,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         from .plugins_panel import GmshPluginsPanel
 
         self._plugins = GmshPluginsPanel(
-            lambda: getattr(self, '_generateController', None),
+            self.pluginController,
             self.entityViewport, self, client=self._client)
         self._plugins.meshEdited.connect(self.refreshStatistics)
         # Plan 48 DK: a section of the Gmsh tool dock while a window with the
@@ -312,6 +321,22 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         self._pluginsHeader.toggled.connect(self._plugins.setVisible)
         layout.addWidget(self._pluginsHeader)
         layout.addWidget(self._plugins)
+
+    def pluginController(self):
+        """DP-7194. The open case's controller for the Plugins panel.
+
+        MEASURED live (1.1.16 5dae1f4f, ERE-1, lane RF5): Plugins > Mesh
+        volume after Generate & Proceed answered "there is no mesh yet;
+        generate one first" when another case had been open earlier in the
+        window, and 0.012 in a fresh window. The panel read the controller
+        this page last held, which was the earlier case's. It now asks for
+        the open case's (WALK-2), which reads the accepted run's mesh
+        (DP-7169); ``None`` only when no case is open.
+        """
+        try:
+            return self.generateController()
+        except Exception:                        # noqa: BLE001 - no case
+            return None
 
     def mountDisplayTier(self, layout) -> None:
         """Gmsh's Visibility window and display options.
@@ -492,6 +517,17 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             link.refreshValue()
         if not hasattr(self, '_gateNote'):
             return
+        # DP-7194. A second case in the window: the Stage table is the
+        # earlier case's record and goes with its controller.
+        panel = getattr(self, '_generatePanel', None)
+        held = getattr(panel, '_controller', None)
+        try:
+            case_path = self._client.case_path
+        except Exception:                        # noqa: BLE001 - no case
+            case_path = None
+        if held is not None and case_path is not None and not _same_case(
+                held, case_path):
+            panel.followCase(residentGenerateController(self._client))
         for field_id in self.GATE_FIELDS:
             editor = self._editors.get(field_id)
             if editor is not None:
@@ -530,6 +566,10 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         values = self.gateValues()
         if not bool(values.get('gmsh.boundary_layers.enabled')):
             return False
+        if self._planar(values):
+            # DP-7086. A section is extruded one cell thick and grows no
+            # layer (plan_derivation drops it), so the gate condemns none.
+            return False
         measure = str(getattr(values.get('gmsh.compute.quality_type'), 'value',
                               values.get('gmsh.compute.quality_type') or '')
                       ).split('.')[-1].lower()
@@ -561,7 +601,61 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             lines.append(refusal)
         if self.gateCondemnsLayers():
             lines.append(self.gateNoteText())
+        order_note = self.orderNoteText()
+        if order_note:
+            lines.append(order_note)
         return lines
+
+    def elementOrder(self) -> int:
+        """The element order as it stands on screen, else as stored."""
+        raw = self.gateValues().get(self.ELEMENT_ORDER_FIELD)
+        try:
+            return int(float(getattr(raw, 'value', raw) or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def orderNoteText(self) -> str:
+        """DP-7187. What a run above order 2 will and will not give.
+
+        MEASURED in the manual round (lane G4, sphere.step at 0.15 m): order
+        3 meshed in the same 22 s as order 2, and the window said only
+        "Meshed with Gmsh ... no mesh for this run" with no count, because
+        the census and the viewport read first- and second-order elements
+        and no export takes either order above 1. The field offers Gmsh's
+        own range (1 to 10, DP-3006), so the page says so before the run.
+        """
+        order = self.elementOrder()
+        if order <= self.HIGHEST_SHOWN_ORDER:
+            return ''
+        if self.highOrderRefusalOnScreen():
+            # DP-7217. With layers on, Gmsh makes no mesh at this order: the
+            # run is refused, and this line says why beside the field.
+            return self.tr(
+                'Element order %d with boundary layers on: Gmsh 4.15.2 crashes '
+                'raising the layer prisms above order 2 and writes no mesh, '
+                'so this run is refused. Turn layers off on Layers, or choose '
+                'order 1 or 2.') % order
+        return self.tr(
+            'Element order %d: Gmsh makes this mesh and keeps it in its native '
+            '.msh, but FoamMesh draws and counts first- and second-order '
+            'meshes only and exports order 1 only, so this run will show no '
+            'mesh and no cell count. Choose order 1 for OpenFOAM or SU2, or '
+            'order 2 to see a curved mesh.') % order
+
+    @staticmethod
+    def _planar(values) -> bool:
+        mode = values.get('gmsh.dimensionality.mode')
+        return str(getattr(mode, 'value', mode) or '').split('.')[-1] in (
+            'two_d', 'axisymmetric')
+
+    def highOrderRefusalOnScreen(self) -> str:
+        """DP-7217. The high-order refusal with this page's order, layer
+        switch and dimension as they stand on screen."""
+        values = self.gateValues()
+        return self.highOrderRefusal(
+            order=self.elementOrder(),
+            enabled=bool(values.get('gmsh.boundary_layers.enabled')),
+            mode=values.get('gmsh.dimensionality.mode') or '')
 
     def assemblyRefusal(self) -> str:
         """The run-start pre-flight, read with this page's layer switch.
@@ -569,9 +663,20 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         DP-115. The patch selection is read from storage -- it is authored on
         Boundary Layers -- while the switch is taken from the editor here,
         which is the one term of the condition this page can change.
+
+        DP-7086. The mesh dimension is on this page too: a section mode on a
+        solid is refused here, in the runner's words, before the run.
         """
+        values = self.gateValues()
+        section = self.sectionRefusal(
+            values.get('gmsh.dimensionality.mode') or '')
+        if section:
+            return section
+        high_order = self.highOrderRefusalOnScreen()
+        if high_order:
+            return high_order
         return self.assemblyLayerRefusal(enabled=bool(
-            self.gateValues().get('gmsh.boundary_layers.enabled')))
+            values.get('gmsh.boundary_layers.enabled')))
 
     def runAllRefusal(self) -> str:
         """DP-123. Graded with this page's switch, not only with storage."""
@@ -592,16 +697,89 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         """The one line the folded note shows."""
         if refusal:
             return refusal.split('. ')[0].rstrip('.') + '.'
-        if lines:
+        if self.gateCondemnsLayers():
             return self.tr('Layers are on and the sicn gate allows no cell '
                            'below it: the run will likely be refused.')
         return ''
+
+    def gateLines(self) -> list:
+        """DP-7193. The note above the run, without the element-order line.
+
+        MEASURED live (1.1.16 5dae1f4f, lane RF5, sphere.step at 0.15 m,
+        order 3 with layers on and the default sicn gate): the order line
+        sat folded under the layer summary, so nothing on screen said what
+        order 3 gives. The order line is said beside the field instead
+        (``orderNote``); ``noteLines`` still lists it for the local API.
+        """
+        order_note = self.orderNoteText()
+        return [line for line in self.noteLines() if line != order_note]
+
+    def orderNoteSummary(self) -> str:
+        if self.highOrderRefusalOnScreen():
+            # DP-7217. Refused, not merely unshown.
+            return self.tr('Order %d with layers on: Gmsh crashes; the run '
+                           'is refused.') % self.elementOrder()
+        return self.tr('Order %d: shown, counted and exported nowhere; the '
+                       'native .msh only.') % self.elementOrder()
+
+    def orderNote(self):
+        """DP-7193. The note under the Element order row, made on demand.
+
+        It is put in the same form as the field, on the row after it, so it
+        is read where the order is set. A rebuilt form makes a new one.
+        """
+        editor = self._editors.get(self.ELEMENT_ORDER_FIELD)
+        form = getattr(editor, '_form', None)
+        row_widget = getattr(editor, '_row_widget', None)
+        note = getattr(self, '_orderNote', None)
+        if note is not None:
+            try:
+                if (note.property('foammeshOrderEditor') == id(editor)
+                        and form is not None
+                        and form.indexOf(note) >= 0):
+                    return note
+                note.hide()
+                note.deleteLater()
+            except RuntimeError:                  # deleted with its form
+                pass
+            self._orderNote = None
+        if editor is None or form is None or row_widget is None:
+            return None
+        row, _role = form.getWidgetPosition(row_widget)
+        if row < 0:
+            return None
+        from foammesh.view.widgets.folded_note import FoldedNote
+        note = FoldedNote(row_widget.parentWidget())
+        note.setObjectName('gmshElementOrderNote')
+        note.setWordWrap(True)
+        note.setProperty('foammeshStatus', 'warning')
+        note.setProperty('foammeshOrderEditor', id(editor))
+        note.setVisible(False)
+        # A lone widget spans both columns of the form.
+        form.insertRow(row + 1, note)
+        self._orderNote = note
+        return note
+
+    def updateOrderNote(self) -> None:
+        text = self.orderNoteText()
+        note = self.orderNote() if text else getattr(self, '_orderNote', None)
+        if note is None:
+            return
+        try:
+            note.setText(text)
+            note.setSummary(self.orderNoteSummary() if text else '')
+            note.setToolTip(text)
+            note.setAccessibleName(text)
+            note.setVisible(bool(text))
+        except RuntimeError:
+            self._orderNote = None
 
     def updateGateNote(self) -> None:
         # DP-115. A refusal is not a warning: when one is in the note the
         # note says so, and the run button carries the same sentence.
         refusal = self.assemblyRefusal()
-        lines = self.noteLines()
+        lines = self.gateLines()
+        self.updateOrderNote()
         self._gateNote.setText('\n'.join(lines))
         self._gateNote.setSummary(self.gateNoteSummary(refusal, lines))
         self._gateNote.setVisible(bool(lines))
@@ -638,7 +816,15 @@ class ComputePageApi:
             lines = page.noteLines()
             refusal = page.assemblyRefusal()
             note = page._gateNote                       # noqa: SLF001
+            order = getattr(page, '_orderNote', None)
+            try:
+                order_shown = order is not None and not order.isHidden()
+            except RuntimeError:
+                order_shown = False
             return {'lines': lines, 'refusal': refusal,
+                    # DP-7193. Said beside the Element order field.
+                    'order_note': page.orderNoteText(),
+                    'order_note_shown': order_shown,
                     'condemns_layers': page.gateCondemnsLayers(),
                     'text': note.text(), 'shown': not note.isHidden(),
                     'severity': 'error' if refusal else 'warning'}

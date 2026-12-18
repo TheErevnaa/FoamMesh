@@ -212,8 +212,8 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
                             }),
         OperationDescriptor('case.open', 'Open a case', 'case', ImpactClass.READ,
                             summary='Attach a persistent session to an existing case. '
-                                    'path may be a .foammesh version file (Plan 54 '
-                                    'Addendum A): it is opened into its working '
+                                    'path may be a .foammesh version file: '
+                                    'it is opened into its working '
                                     'folder, packed again at case.close and refused '
                                     'with the reason when another FoamMesh has it '
                                     'open.'),
@@ -520,7 +520,7 @@ def _workflow_operations() -> list[OperationDescriptor]:
                             ImpactClass.READ),
         OperationDescriptor('mesh.engine.select', 'Change mesher', 'case',
                             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
-                            summary='Change mesher… (Plan 54): choose the '
+                            summary='Change mesher…: choose the '
                                     'mesher of the case, engine_id snappy '
                                     'or gmsh. dry_run answers the preview '
                                     'and change {new_version, project, '
@@ -953,7 +953,7 @@ FOAMMESH_EXPORT_SUMMARY = (
     'manifest of regions, patches, surfaces, relations, zones and mesh '
     'details. No second file is written. It is what the Export page\'s '
     'Open in FoamFlow / Open in SU2Flow runs first (case.open_in_flow); the '
-    'project file is not an export format (DP-7039). The file is left as it '
+    'project file is not an export format. The file is left as it '
     'was when the final check of the exported mesh fails.')
 
 #: DP-7039 (user, 2026-12-15). The Export page's Open in FoamFlow / SU2Flow.

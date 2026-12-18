@@ -915,7 +915,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
             'Multiplies the vertices you typed by hand: blockMesh builds '
             'every vertex times Scale, in metres, so vertices typed in '
             'millimetres take 0.001. Held at 1 for the one block around the '
-            'geometry and for a bounding Hex6 (Plan 37 #9): their vertices '
+            'geometry and for a bounding Hex6: their vertices '
             'are already in metres — the geometry is put in metres when it '
             'is imported — so any other value moved and resized the block '
             'off the geometry. There a stored value other than 1 is kept so '
@@ -1293,9 +1293,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'geometry.items/{id}/intent_issue': {'title': 'Role issue', 'read_only': True,
         'documentation': 'Why the surface role is unresolved. Computed.'},
     'geometry.items/{id}/non_conformal': {'title': 'Non-conformal (retired)', 'read_only': True,
-        'documentation': 'Retired by Plan 49 SR8: derived from surface_role. Write surface_role regionInterfaceNonConformal instead.'},
+        'documentation': 'Retired: derived from surface_role. Write surface_role regionInterfaceNonConformal instead.'},
     'geometry.items/{id}/inter_region': {'title': 'Between regions (retired)', 'read_only': True,
-        'documentation': 'Retired by Plan 49 SR8: derived from surface_role. Write surface_role and the regions (geometry.surface_intent.edit) instead.'},
+        'documentation': 'Retired: derived from surface_role. Write surface_role and the regions (geometry.surface_intent.edit) instead.'},
     'base_grid.vertices/{id}/x': {
         'documentation': (
             'X coordinate of this background vertex, before the '
@@ -1527,7 +1527,14 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Hard ceiling on total cell count across all processors.',
     },
     'meshing.castellation.max_local_cells': {
-        'documentation': 'Ceiling on cells per processor during refinement.',
+        # DP-7140. Plan 59 r3 (lane L1b): 300, 600 and 10,000,000 gave the
+        # same 3,188 cells; OpenFOAM 13 reads it only to decide when a
+        # parallel run rebalances (snappyRefineDriver.C:148), never to stop.
+        'documentation': (
+            'Cells per processor above which a parallel run rebalances the '
+            'mesh between processors during refinement. It does not cap or '
+            'stop refinement, and a serial run does not use it; the total '
+            'is limited by Max global cells.'),
     },
     'meshing.castellation.cells_between_levels': {
         'documentation': 'Buffer cells inserted between adjacent refinement levels.',
@@ -2022,9 +2029,18 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'it.',
     },
     'gmsh.periodic_pairs.controls/{id}/match_tolerance': {
-        'documentation': 'How far apart two points may be after the '
-                         'transform and still be matched as one periodic '
-                         'pair.',
+        # DP-7132. The box did not say whose matching it sets: the manual
+        # round compared it with the tolerance in Gmsh's own periodic
+        # messages, which this value does not change.
+        'documentation': 'How far apart, in metres, two face centres may be '
+                         'after the transform and still be matched when the '
+                         'pair is published: FoamMesh checks the cyclic '
+                         'patches with it and writes it as their '
+                         'matchTolerance. It does not set the tolerance Gmsh '
+                         'matches the periodic nodes with while meshing; '
+                         'that one follows Import tolerance on the Describe '
+                         'geometry step (never tighter than 1e-6 of the '
+                         'model size).',
     },
     # DP-6678. The form of a periodic pair, one field on both pair tables.
     'gmsh.periodic_pairs.controls/{id}/form': {

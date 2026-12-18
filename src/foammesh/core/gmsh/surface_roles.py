@@ -609,7 +609,7 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
                 'interface' + ('s ' if len(coupled) > 1 else ' ')
                 + ', '.join(repr(relation['name']) for relation in coupled)
                 + ' would reach it as plain markers with the volumes on '
-                  'either side merged and no coupling (DP-5765). Export '
+                  'either side merged and no coupling. Export '
                   'OpenFOAM for a multi-region case, or make the surfaces '
                   'external boundaries.')
         # MEASURED (SR5 live probe): Gmsh writes an embedded sheet's group to

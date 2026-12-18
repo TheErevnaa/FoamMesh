@@ -181,6 +181,8 @@ class NativeFieldsPanel(QWidget):
     """Edits ``gmsh.nativeFields.rows``; adoptable by a task page."""
 
     dirtyChanged = Signal(bool)
+    #: DP-7092/L7: the page reloads this panel when it refreshes.
+    reloadOnRefresh = True
     previewReady = Signal(object, str)
     #: (result, error, field name): one field sampled for the viewport.
     visualizeReady = Signal(object, str, str)
@@ -237,7 +239,7 @@ class NativeFieldsPanel(QWidget):
         add.addWidget(self._type)
         self._add = QPushButton(self.tr('Add field'), self)
         self._add.setObjectName('gmshNativeFieldAdd')
-        self._add.clicked.connect(lambda _c=False: self.add_row())
+        self._add.clicked.connect(lambda _c=False: self._add_pressed())
         add.addWidget(self._add)
         self._remove = QPushButton(self.tr('Remove'), self)
         self._remove.setObjectName('gmshNativeFieldRemove')
@@ -359,6 +361,7 @@ class NativeFieldsPanel(QWidget):
         """Every type, in the build's order (Q3). A type that will not run
         now (anisotropic without BAMG / MMG3D) is greyed with the reason."""
         self._type.blockSignals(True)
+        chosen = self._type.currentData()
         self._type.clear()
         first = -1
         for index, (kind, usable, note) in enumerate(
@@ -373,6 +376,10 @@ class NativeFieldsPanel(QWidget):
                                    Qt.ItemDataRole.ToolTipRole)
         if first >= 0:
             self._type.setCurrentIndex(first)
+        # A reload keeps the type the person had picked, when it still runs.
+        kept = self._type.findData(chosen) if chosen else -1
+        if kept >= 0 and item_enabled(self._type, kept) is not False:
+            self._type.setCurrentIndex(kept)
         self._type.blockSignals(False)
 
     def visible_type_names(self) -> tuple:
@@ -396,6 +403,18 @@ class NativeFieldsPanel(QWidget):
         self.dirtyChanged.emit(True)
         self._fill_table()
         self._check()
+
+    def _add_pressed(self) -> None:
+        """Lane L7: a refused type says why in the panel.
+
+        A type that cannot run with the chosen algorithms was refused with an
+        exception the button swallowed: the table stayed empty and nothing
+        said why.
+        """
+        try:
+            self.add_row()
+        except catalogue.FieldRefusal as error:
+            self._show_problem(str(error))
 
     def add_row(self, gmsh_type: str | None = None) -> dict:
         gmsh_type = gmsh_type or self._type.currentData()

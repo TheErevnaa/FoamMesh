@@ -108,6 +108,14 @@ class MeshExporter:
         factor = writers.metres_per_unit(stored)
         return float(factor) if factor else 1.0
 
+    def stored_options(self, writer_id: str) -> dict:
+        """DP-7136. The project's stored Gmsh options *writer_id* reads."""
+        try:
+            stored = dict(self._overrides() or {}) if self._overrides else {}
+        except Exception:                                    # noqa: BLE001
+            stored = {}
+        return writers.stored_writer_values(writer_id, stored)
+
     # -- the mesh in hand ------------------------------------------------ #
 
     def session(self):
@@ -163,6 +171,9 @@ class MeshExporter:
             item = writers.writer(writer_id)
         except KeyError as error:
             raise ExportRefused(str(error)) from error
+        # DP-7136: the project's stored options this writer reads come first;
+        # what the Export page (or the call) sets wins over them.
+        options = {**self.stored_options(writer_id), **dict(options or {})}
         facts = self.facts()
         chosen = ((convert,) if isinstance(convert, str)
                   else tuple(convert or ()))

@@ -344,8 +344,14 @@ class DesktopPresentationRenderer:
 
     @staticmethod
     def _surfaceOpacityRead(tool) -> dict:
-        return {'opacity': tool.surfaceOpacity(),
+        read = {'opacity': tool.surfaceOpacity(),
                 'route': tool.surfaceOpacityRoute()}
+        target = getattr(tool, 'surfaceOpacityTarget', None)
+        if callable(target):
+            # DP-7077. In Boundary mesh mode the tool sets the boundary
+            # patches (``mesh``); otherwise the model's surfaces.
+            read['surfaces'] = target()
+        return read
 
     def _readSurfaceOpacity(self, state, tool):
         state.surface_opacity = self._surfaceOpacityRead(tool)
@@ -995,6 +1001,14 @@ class DesktopPresentationRenderer:
         if not asked['enabled']:
             if cut.isSectionActive():
                 panel._clearClicked()          # the panel's Clear
+            else:
+                # DP-7165. No plane was cutting, so Clear was not pressed
+                # and DP-7078's fold never ran: the panel stood open, every
+                # plane unticked, in the manual round's pictures (lane L3,
+                # ex-region-closure). Section off puts it away all the same.
+                fold = getattr(self.window(), 'closeSectionPanel', None)
+                if callable(fold):
+                    fold()
             self._tool.setInspectionActive('section', cut.isSectionActive())
             return self._answer(section={'enabled': cut.isSectionActive()})
         if not cut.isSectionActive():

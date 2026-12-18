@@ -25,7 +25,7 @@ run on a worker thread.
 import threading
 import weakref
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QFormLayout, QGridLayout,
                                QHBoxLayout, QLabel, QPushButton, QRadioButton,
                                QSizePolicy, QWidget)
@@ -93,6 +93,11 @@ class ProjectRouteRows(QObject):
 
     #: engine_id, target_solver
     routeChanged = Signal(str, str)
+
+    #: DP-7083. How long a mesher's status line waits for its probe. The
+    #: OpenFOAM identity probe allows a cold WSL start 180 s and the Gmsh
+    #: session 60 s; past both, the line says so instead of waiting on.
+    PROBE_LIMIT_SECONDS = 200.0
 
     def __init__(self, form: QFormLayout, row: int = 0, route=None, *,
                  probe=None, meshers=None, meshersReason: str = '',
@@ -346,23 +351,32 @@ class ProjectRouteRows(QObject):
         ref = weakref.ref(self)
         probe = self._probe
 
-        def work():
-            reports = {}
-            for mesher in meshers:
-                try:
-                    reports[mesher] = dict(probe(mesher, target, refresh))
-                except Exception as error:  # noqa: BLE001 - a status line
-                    reports[mesher] = {
-                        'engine_id': mesher, 'available': False,
-                        'reason': str(error) or type(error).__name__,
-                        'status': 'ready'}
+        # DP-7083. One worker probed every mesher and answered once, so a
+        # probe that never returned (MEASURED on ERE-2: a second case in one
+        # window, 15 min) left both rows at "Looking for the runtime..." and
+        # no time limit ended it. Each mesher is asked on its own now and
+        # answers as soon as it knows; one that has not answered in
+        # PROBE_LIMIT_SECONDS is said to be not found, with that reason, and
+        # Re-probe asks again. A late answer to the same question still
+        # replaces the line.
+        def work(mesher):
             try:
-                relay.answered.emit((ref, token, reports))
+                report = dict(probe(mesher, target, refresh))
+            except Exception as error:  # noqa: BLE001 - a status line
+                report = {'engine_id': mesher, 'available': False,
+                          'reason': str(error) or type(error).__name__,
+                          'status': 'ready'}
+            try:
+                relay.answered.emit((ref, token, {mesher: report}))
             except RuntimeError:
                 pass
 
-        threading.Thread(target=work, name='ProjectRouteRows probe',
-                         daemon=True).start()
+        for mesher in meshers:
+            threading.Thread(target=work, args=(mesher,),
+                             name=f'ProjectRouteRows probe {mesher}',
+                             daemon=True).start()
+        QTimer.singleShot(int(self.PROBE_LIMIT_SECONDS * 1000),
+                          lambda: self._probeTimedOut(token))
 
     def reprobe(self, engine_id=None) -> None:
         """The Re-probe button of *engine_id*: look for its runtime again."""
@@ -372,6 +386,21 @@ class ProjectRouteRows(QObject):
         """Show *report* as the status of *engine_id* (the probe's answer)."""
         self._reports[engine_id] = dict(report or {})
         self._sync()
+
+    def _probeTimedOut(self, token):
+        if token != self._probeToken:
+            return
+        late = [mesher for mesher, report in self._reports.items()
+                if (report or {}).get('status') == 'pending']
+        for mesher in late:
+            self._reports[mesher] = {
+                'engine_id': mesher, 'available': False, 'status': 'ready',
+                'timed_out': True,
+                'reason': self.tr(
+                    'the runtime did not answer within {0:g} s; press '
+                    'Re-probe to ask again').format(self.PROBE_LIMIT_SECONDS)}
+        if late:
+            self._sync()
 
     def _probeAnswered(self, token, reports):
         if token != self._probeToken:

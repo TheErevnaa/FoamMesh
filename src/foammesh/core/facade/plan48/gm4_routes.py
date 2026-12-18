@@ -391,6 +391,10 @@ async def _write(session, command) -> OperationResult:
     try:
         outcome = await asyncio.to_thread(work)
     except ExportRefused as error:
+        unloaded = _run_mesh_not_loaded(session, str(error))
+        if unloaded:
+            raise PreconditionFailedError(
+                unloaded['message'], details=unloaded['details']) from error
         raise PreconditionFailedError(str(error)) from error
     except writers.catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from error
@@ -400,6 +404,32 @@ async def _write(session, command) -> OperationResult:
         DomainOperations._record_export_intent(session, 'native', destination)
     payload['qualification'] = qualification
     return _result(session, command, payload)
+
+
+def _run_mesh_not_loaded(session, reason: str) -> dict | None:
+    """DP-7136. A write refused for "no mesh" while the accepted run has one.
+
+    The guided Generate runs in its own process; its mesh reaches the
+    resident Gmsh session only when it is loaded (the Export page does that
+    when its source is the accepted run; ``gmsh.export.load_run_mesh`` does
+    it for a caller). A write before that was refused "there is no mesh to
+    write: generate one first" beside a Generate step showing 4,712 cells.
+    """
+    if not reason.startswith('there is no mesh to write'):
+        return None
+    from foammesh.core.gmsh import run_mesh as rm
+    try:
+        run = rm.accepted_mesh(Path(session.case_path))
+    except Exception:                                        # noqa: BLE001
+        return None
+    return {
+        'message': (
+            f'the mesh of the accepted run {run.run_id} is not open in the '
+            'Gmsh session yet, so there is nothing to write; load it first '
+            '(the Export page does this when its source is the accepted run) '
+            'and write again'),
+        'details': {'error': 'run_mesh_not_loaded', 'run_id': run.run_id,
+                    'operation': 'gmsh.export.load_run_mesh'}}
 
 
 def handlers() -> dict:

@@ -449,7 +449,8 @@ def refuse_locked_edit(session, data) -> None:
     geometry_task = _item_lock_task(engine_id, 'geometry', locked)
     if surfaces and geometry_task not in (None, _UNMATCHED):
         hits.setdefault(geometry_task, []).extend(surfaces)
-    _raise_locked(engine_id, descriptor, hits)
+    _raise_locked(engine_id, descriptor, hits,
+                  getattr(locked, 'published', None))
 
 
 def refuse_locked_items(session, root: str, *, operation: str = '') -> None:
@@ -468,7 +469,8 @@ def refuse_locked_items(session, root: str, *, operation: str = '') -> None:
     if task_id in (None, _UNMATCHED):
         return
     _raise_locked(engine_id, descriptor,
-                  {task_id: [f'{root} ({operation})' if operation else root]})
+                  {task_id: [f'{root} ({operation})' if operation else root]},
+                  getattr(locked, 'published', None))
 
 
 def item_lock_task(session, root: str) -> str | None:
@@ -512,22 +514,55 @@ def _locked_tasks_of(session):
     if not (store.publications_path.is_file()
             or store.completion_path.is_file()):
         return None
-    locked = set(store.locked_tasks())
+    locked = _LockedTasks(store.locked_tasks())
     if not locked:
         return None
+    try:
+        locked.published = frozenset(store.published_locked_tasks())
+    except Exception:                                   # noqa: BLE001
+        locked.published = frozenset(locked)
     return engine_id, descriptor, locked
 
 
-def _raise_locked(engine_id, descriptor, hits: dict) -> None:
+class _LockedTasks(set):
+    """The locked task ids, and (DP-7085) which of them a run published.
+
+    A set, so every caller that only asks "is it locked" is unchanged."""
+
+    published: frozenset = frozenset()
+
+
+def locked_reason(tasks, published) -> str:
+    """DP-7085. ``mesh`` when a run published one of *tasks* (the mesh on
+    disk was made from them), ``finished`` when Proceed alone locked them."""
+    return 'mesh' if any(task in published for task in tasks) else 'finished'
+
+
+def locked_message(titles, reason: str) -> str:
+    """The refusal for an edit to locked steps, saying why they are locked.
+
+    DP-7085. Proceed locks a step it finishes (Plan 43 LY9) before any mesh
+    exists; the refusal said "the mesh on disk was made from these
+    settings" on a case that had never been meshed."""
+    what = f'{", ".join(titles)} {"is" if len(titles) == 1 else "are"} locked'
+    if reason == 'finished':
+        return (f'{what}: {"it was" if len(titles) == 1 else "they were"} '
+                'finished with Proceed. Unlock the step (discarding the '
+                'results after it) to change these settings.')
+    return (f'{what}: the mesh on disk was made from these settings. Unlock '
+            'the step (discarding the results after it) to change them.')
+
+
+def _raise_locked(engine_id, descriptor, hits: dict, published=None) -> None:
     if not hits:
         return
     tasks = [task.task_id for task in descriptor.ordered_tasks() if task.task_id in hits]
     titles = [descriptor.task(task_id).title for task_id in tasks]
+    reason = locked_reason(tasks, tasks if published is None else published)
     raise TaskLockedError(
-        f'{", ".join(titles)} {"is" if len(titles) == 1 else "are"} locked: '
-        'the mesh on disk was made from these settings. Unlock the step '
-        '(discarding the results after it) to change them.',
+        locked_message(titles, reason),
         details={'tasks': tasks, 'titles': titles, 'engine_id': engine_id,
+                 'reason': reason,
                  'paths': sorted({item for values in hits.values() for item in values}),
                  'unlock_operation': 'mesh.workflow.unlock'})
 
@@ -1409,11 +1444,52 @@ class FoamMeshFacade:
                 changed[field_id] = {'before': current, 'after': value}
         return changed
 
+    @staticmethod
+    def _with_project_angle(session: CaseSession, patch):
+        """DP-7141. A patch of the project feature angle carries what follows it.
+
+        Plan 59 r3 (lane L1b): ``mesh.feature_angle`` set through the API was
+        stored alone, so the resolve angle, the layer angles and every
+        refinement group's included angle kept 150 and the Refinement page
+        still showed 150 until the box was edited in the window, which writes
+        them all (``walls_default.apply_project_angle``). The derived fields
+        the patch does not name are added here, from the same
+        ``feature_angle.project_patch`` the window uses; a value the patch
+        names itself is kept.
+        """
+        if not isinstance(patch, dict) or 'mesh.feature_angle' not in patch:
+            return patch
+        from foammesh.core.facade import feature_angle as angles
+        try:
+            derived = angles.project_patch(session.configuration(),
+                                           patch['mesh.feature_angle'])
+        except (TypeError, ValueError):
+            return patch
+        return {**{key: value for key, value in derived.items()
+                   if key in FIELD_STORAGE}, **patch}
+
+    @staticmethod
+    def _follow_project_angle(data, changed: dict) -> None:
+        """DP-7141. Every surface refinement group takes the included angle
+        of the new project angle, as the window's Included angle box writes."""
+        from foammesh.core.facade import feature_angle as angles
+        included = angles.included_angle(
+            changed['mesh.feature_angle']['after'])
+        path = 'castellation/refinementSurfaces'
+        try:
+            keys = list(dict(data.getElements(path)))
+        except Exception:                                   # noqa: BLE001
+            return
+        for key in keys:
+            data.setValue(f'{path}/{key}/includedAngle', included,
+                          'includedAngle')
+
     def _patch(self, session: CaseSession, command: Command) -> OperationResult:
         session.require_writable()
         patch = command.parameters.get('patch')
         session.field_claims.assert_available(
             patch if isinstance(patch, dict) else (), actor_id=command.actor.id)
+        patch = self._with_project_angle(session, patch)
         changed = self._normalize_patch(session, patch, read_only_check=True)
         if not changed:
             return OperationResult('accepted', command.operation, session.revisions,
@@ -1422,6 +1498,8 @@ class FoamMeshFacade:
         try:
             for field_id, diff in changed.items():
                 data.setValue(FIELD_STORAGE[field_id], diff['after'], field_id)
+            if 'mesh.feature_angle' in changed:
+                self._follow_project_angle(data, changed)
         except Exception as error:
             raise ValidationFailedError('patch did not satisfy field validation', details={
                 'error': str(error),
@@ -1738,6 +1816,10 @@ class FoamMeshFacade:
             # a row bound before the rule can still be renamed or unbound.
             if 'castellationGroup' in (normalized or {}):
                 FoamMeshFacade._validate_surface_group_binding(data, row_path)
+            # DP-7146. A span group may only be bound to an imported body.
+            if {'castellationGroup', 'shape'} & set(normalized or {}):
+                FoamMeshFacade._validate_span_volume(
+                    data, volume_path=row_path)
             # Plan 49 SR3 (DP-5833). A periodic side may not become a region
             # interface, a baffle or an internal face while its pair names it.
             if {'surfaceRole', 'cfdType'} & set(normalized or {}):
@@ -1759,6 +1841,10 @@ class FoamMeshFacade:
                                             normalized)
         if collection_id == 'meshing.castellation.volume_bands':
             FoamMeshFacade._validate_volume_band(data, row_path, normalized)
+            return
+        if (collection_id == 'meshing.castellation.volume_refinements'
+                and 'mode' in (normalized or {})):
+            FoamMeshFacade._validate_span_volume(data, group_path=row_path)
             return
         if collection_id != 'meshing.castellation.surface_refinements':
             return
@@ -2012,6 +2098,75 @@ class FoamMeshFacade:
     #: face, has no such writer.
     _SURFACE_GROUP_SHAPES = ('triSurfaceMesh', '', None,
                              'hex', 'sphere', 'cylinder')
+
+    #: The volume refinement modes Foundation 13 measures across a
+    #: triangulated surface (``refinementRegions.C``).
+    _SPAN_MODES = ('insideSpan', 'outsideSpan')
+    #: The drawn shapes a span group cannot use: searchable primitives. The
+    #: open ones (plane, disk, plate) are written as surface refinements
+    #: whatever the mode, so they are not refused here.
+    _SPAN_REFUSED_SHAPES = ('hex', 'hex6', 'sphere', 'cylinder')
+
+    @staticmethod
+    def _validate_span_volume(data, *, volume_path: str = '',
+                              group_path: str = '') -> None:
+        """Refuse a span mode on a group bound to a drawn box, sphere or cylinder.
+
+        DP-7146 (Plan 59 r3 lane L2b, F-L2b-2). Every such edit was accepted,
+        and the dictionary writer then refused it at the next run -- Base
+        grid's Generate grid & Proceed, a step that has nothing to do with
+        refinement -- every time. Checked on the row edit that makes the
+        pair: the group's mode (``group_path``) or the volume's binding or
+        shape (``volume_path``).
+        """
+        def read(path):
+            try:
+                value = data.getValue(path)
+            except Exception:  # noqa: BLE001 - the row has no such field
+                return None
+            return getattr(value, 'value', value)
+
+        def check(volume_row: str, group_row: str) -> None:
+            if read(f'{volume_row}/gType') != 'volume':
+                return
+            shape = str(read(f'{volume_row}/shape') or '')
+            if shape not in FoamMeshFacade._SPAN_REFUSED_SHAPES:
+                return
+            mode = str(read(f'{group_row}/mode') or '')
+            if mode not in FoamMeshFacade._SPAN_MODES:
+                return
+            volume = str(read(f'{volume_row}/name') or volume_row)
+            group = str(read(f'{group_row}/groupName') or group_row)
+            kind = {'hex': 'box', 'hex6': 'box'}.get(shape, shape)
+            raise ValidationFailedError(
+                f'Volume refinement group {group} is in {mode} mode, which '
+                f'measures the span across a triangulated surface, and '
+                f'volume {volume} is a drawn {kind}: snappyHexMesh stops on '
+                f'that pair ("is not a triSurface as required by refinement '
+                f'modes insideSpan and outsideSpan"). Use mode inside, '
+                f'outside or distance for a drawn {kind}, or bind the group '
+                f'to an imported body.',
+                details={'collection': 'meshing.castellation.volume_refinements',
+                         'field': 'mode', 'error': 'span_on_primitive_volume',
+                         'mode': mode, 'shape': shape, 'volume': volume,
+                         'group': group})
+
+        if volume_path:
+            group_id = read(f'{volume_path}/castellationGroup')
+            if group_id in (None, ''):
+                return
+            check(volume_path,
+                  f'castellation/refinementVolumes/{group_id}')
+            return
+        group_id = group_path.rsplit('/', 1)[-1]
+        try:
+            volumes = list(data.getKeys('geometry'))
+        except Exception:  # noqa: BLE001 - a case with no geometry yet
+            return
+        for key in volumes:
+            row = f'geometry/{key}'
+            if str(read(f'{row}/castellationGroup')) == str(group_id):
+                check(row, group_path)
 
     @staticmethod
     def _validate_surface_group_binding(data, row_path: str) -> None:

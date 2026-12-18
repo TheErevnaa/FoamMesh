@@ -19,7 +19,7 @@ The dimension limits are Gmsh 4.15.2's own (read from the docstrings of the
 installed API on 2026-10-10), not ours: a row outside them is refused here,
 with the reason, before any run.  Nothing depends on the target solver.
 
-The rows are one JSON list stored as text (``gmsh.entityControls.rows``), like
+The rows are one JSON list stored as text (``gmsh.entity_controls.rows``), like
 the size fields: the set of kinds is Gmsh's.  The host validates a row and
 derives it into the job's ``entityControls`` list; ``resources/gmsh/
 entity_controls_v1.py`` applies it, in the runner and in the resident session.
@@ -32,7 +32,11 @@ import importlib.util
 import sys
 from dataclasses import dataclass
 
-FIELD_ID = 'gmsh.entityControls.rows'
+#: DP-7212. The facade's id for the stored rows. It was
+#: ``gmsh.entityControls.rows``, an id the registry never had (it derives
+#: ``gmsh.entity_controls.rows`` from the storage path), so the window's
+#: table read nothing and every save of it was refused as an unknown field.
+FIELD_ID = 'gmsh.entity_controls.rows'
 CALCULATION_VERSION = 'gmsh-entity-controls-v1'
 
 #: ``Mesh.Algorithm`` values Gmsh accepts for one surface, with Gmsh's names.
@@ -96,10 +100,24 @@ KINDS = {k.id: k for k in (
                 'receives them.', low=1))),
     Kind('recombine', 'Recombine surface', 'mesh.setRecombine', (2,),
          'Recombine the triangles of these surfaces into quadrangles; other '
-         'surfaces keep their triangles.',
+         'surfaces keep their triangles. Which quadrangles you get is set '
+         'by the Recombination algorithm on the Sizing step (Expert '
+         'settings), not by the Angle.',
+         # DP-7210 / DP-7213. MEASURED on ERE-5, plain Gmsh 4.15.2 Python:
+         # setRecombine(2, tag, angle) at 1, 10, 45, 90 and 180 degrees gave
+         # the same triangle and quadrangle counts and node numbering on the
+         # duct (every face, 0.04
+         # and 0.015 m) and on a sheared parallelogram, with recombiners 0
+         # (simple), 1 and 2 and surface algorithms 1, 5 and 6. So the help
+         # makes no claim the angle changes a mesh.
          (Param('angle', 'float', 45.0,
-                'Threshold angle of the simple recombination algorithm, '
-                'degrees.', low=0.0, high=180.0),)),
+                'The angle Gmsh is given with this row (setRecombine), in '
+                'degrees. Measured with Gmsh 4.15.2, it changed no mesh: 1 '
+                'to 180 degrees gave the same quadrangles with every '
+                'recombination and surface algorithm tried. To change the '
+                'quadrangles, change the Recombination algorithm on the '
+                'Sizing step (Expert settings, shown while Quadrilateral '
+                'surface cells is on); this row uses that choice.', low=0.0, high=180.0),)),
     Kind('algorithm', 'Surface algorithm', 'mesh.setAlgorithm', (2,),
          'Mesh these surfaces with their own 2D algorithm instead of the '
          'global one.',

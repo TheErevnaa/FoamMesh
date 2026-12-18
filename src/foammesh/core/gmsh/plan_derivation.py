@@ -228,13 +228,15 @@ ELEMENT_ORDER_REFUSALS: dict[tuple[str, int], str] = {
         'OpenFOAM 13 reads first-order MSH 2.2 and nothing else — gmshToFoam '
         'and the direct polyMesh publisher both do — so no polyMesh was '
         'published from this cubic mesh. The mesh was made at order 3 as '
-        'asked and the native MSH is kept and counted.'),
+        'asked and the native MSH is kept in the run folder; FoamMesh does '
+        'not draw or count an order-3 mesh.'),
     ('su2', 3): (
         "FoamMesh's own SU2 reader and census hold the linear VTK type codes "
         'only — 10, 12, 13 and 14 — so a cubic SU2 file is one this '
         'application would write and then be unable either to open or to '
         'count. So no SU2 file was written: the mesh was made at order 3 as '
-        'asked and the native MSH is kept and counted.'),
+        'asked and the native MSH is kept in the run folder; FoamMesh does '
+        'not draw or count an order-3 mesh.'),
 }
 #: The order every route accepts, and therefore what an unknown target clamps
 #: to.
@@ -422,7 +424,8 @@ def _order_refusal(exporter: str, order: int) -> str:
     name = 'OpenFOAM 13' if exporter == 'openfoam' else 'SU2'
     return (f'{name} takes first-order elements only, so nothing was written '
             f'from this order-{order} mesh. The mesh was made at order '
-            f'{order} as asked and the native MSH is kept and counted.')
+            f'{order} as asked and the native MSH is kept in the run folder; '
+            f'FoamMesh does not draw or count an order-{order} mesh.')
 
 
 def export_refusals(target_solver, order: int,

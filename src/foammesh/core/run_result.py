@@ -546,6 +546,18 @@ class RunResultHandle:
     #: records it), so the line can name the run by when it ran rather than
     #: by its id. Empty when the record does not say.
     finished_at: str = ''
+    #: DP-7130. What the automatic check after publication said, when it
+    #: found the mesh not runnable. ``accepted`` is the Gmsh element gate's
+    #: verdict; a checkMesh that then refused the published polyMesh is a
+    #: second, separate verdict, and the line above the picture used to keep
+    #: only the first ("accepted" over a mesh checkMesh had called NOT
+    #: runnable). Empty when no check ran or the check passed.
+    check_note: str = ''
+    #: DP-7133. Why a run that left no mesh left none, in the run's own words
+    #: (its payload ``reason``). The line above the picture and the status
+    #: strip said only "no mesh for this run", while the reason was in a run
+    #: line the console cut off. Empty for a run that built a mesh.
+    reason: str = ''
 
     # -- producing side ---------------------------------------------------- #
 
@@ -583,6 +595,15 @@ class RunResultHandle:
         built = (bool(payload.get('quality_verdict'))
                  or bool(payload.get('built')))
         verdict = _verdict_for(str(status), built)
+        gate = payload.get('quality_verdict')
+        if (verdict == REFUSED and isinstance(gate, dict)
+                and gate.get('accepted') is True):
+            # DP-7220. A run whose gate passed and that failed after it (a
+            # publication or a census refusal) was not refused on quality:
+            # the line said "candidate, refused on quality" while the Mesh
+            # quality strip said "pass". It is a candidate that did not
+            # finish, and its reason says why.
+            verdict = CANDIDATE
         run_path = payload.get('run_path') or (
             case / 'foammesh' / 'runs' / run_id if run_id else '')
         # DP-133. Read before the branches below and given to every one of
@@ -596,7 +617,13 @@ class RunResultHandle:
             return cls(run_id=run_id, engine=engine_id, verdict=verdict,
                 finished_at=finished_at,
                        cell_count=_cell_count(payload),
-                       surface_path=surface)
+                       surface_path=surface,
+                       reason=_failure_reason(payload))
+        # DP-7196. A run that built a mesh and still ended failed says why:
+        # a refused publication (a folded periodic pair, DP-7131) left the
+        # run line reading only "candidate" over the cells.
+        reason = (_failure_reason(payload)
+                  if str(status).strip().lower() == 'failed' else '')
         if engine_id != 'gmsh':
             # snappyHexMesh meshes the case in place: its candidate *is* the
             # root mesh, refused or not, because it has already overwritten
@@ -635,7 +662,9 @@ class RunResultHandle:
                     Path(published) / 'constant' / 'polyMesh'),
                 cell_count=_cell_count(payload),
                 case_root=str(published), artifact_format=POLY_MESH,
-                content_id=_content_id(payload), surface_path=surface)
+                content_id=_content_id(payload), surface_path=surface,
+                reason=reason,
+                check_note=_check_note(payload))
 
         artifact = payload.get('artifact_path') or (
             str(Path(run_path) / 'mesh.msh') if run_path else '')
@@ -651,7 +680,8 @@ class RunResultHandle:
                 fingerprint=str(payload.get('artifact_fingerprint') or ''),
                 cell_count=_cell_count(payload), case_root='',
                 artifact_format=GMSH_MSH, content_id=_content_id(payload),
-                surface_path=surface, section=_meshes_a_section(run_path))
+                surface_path=surface, section=_meshes_a_section(run_path),
+                reason=reason)
         # No native file to read -- but a step may have staged a polyMesh
         # inside the run directory. That is a labelled derivative *under the
         # run*, not a publication.
@@ -664,7 +694,8 @@ class RunResultHandle:
                 fingerprint=str(payload.get('artifact_fingerprint') or ''),
                 cell_count=_cell_count(payload), case_root=str(staged),
                 artifact_format=POLY_MESH, artifact_role=DERIVATIVE,
-                content_id=_content_id(payload), surface_path=surface)
+                content_id=_content_id(payload), surface_path=surface,
+                reason=reason)
         return cls(
             run_id=run_id, engine=engine_id, verdict=verdict,
                 finished_at=finished_at,
@@ -673,7 +704,8 @@ class RunResultHandle:
             cell_count=_cell_count(payload), case_root='',
             artifact_format=GMSH_MSH if artifact else '',
             content_id=_content_id(payload), surface_path=surface,
-            section=_meshes_a_section(run_path) if artifact else False)
+            section=_meshes_a_section(run_path) if artifact else False,
+            reason=reason)
 
     # -- what the viewport asks it ----------------------------------------- #
 
@@ -751,6 +783,10 @@ class RunResultHandle:
         from foammesh.core.naming import EXACT_NAMES
         engine = EXACT_NAMES.get(str(self.engine).lower(), self.engine)
         name = f'Meshed with {engine}' if engine else 'Meshed in FoamMesh'
+        if self.verdict == NOTHING:
+            # DP-7104. A run that made no mesh did not mesh: "Meshed with
+            # Gmsh at 00:39 · no mesh for this run" said both.
+            name = f'{engine} run' if engine else 'FoamMesh run'
         when = _when_text(self.finished_at)
         return f'{name} {when}' if when else name
 
@@ -764,7 +800,14 @@ class RunResultHandle:
         else:
             parts = [name or 'run', disposition]
         if not self.produced_a_mesh:
+            if self.reason:
+                parts.append(first_sentence(self.reason))
             return ' · '.join(parts)
+        if self.check_note:
+            parts.append(self.check_note)
+        if self.reason:
+            # DP-7196. Built, then refused for a reason that is not quality.
+            parts.append(first_sentence(self.reason))
         if self.cell_count:
             parts.append(f'{self.cell_count:,} cells')
         if self.drawable and self.artifact_format in _FORMAT_LABEL:
@@ -775,6 +818,43 @@ class RunResultHandle:
             # thing F-37 was.
             parts.append('not drawn: this run left no artifact to read')
         return ' · '.join(parts)
+
+
+def _failure_reason(payload: dict) -> str:
+    """DP-7133. The reason a run gave for leaving no mesh, or ``''``."""
+    for key in ('reason', 'error'):
+        text = str(payload.get(key) or '').strip()
+        if text:
+            return text
+    return ''
+
+
+#: DP-7133. How long the reason may run on the one-line header.
+_REASON_CHARS = 240
+
+
+def first_sentence(text: str) -> str:
+    """The first sentence of *text*, cut at a word if it runs past the line."""
+    text = ' '.join(str(text or '').split())
+    match = re.search(r'(?<=[.!?])\s', text)
+    if match:
+        text = text[:match.start()]
+    if len(text) > _REASON_CHARS:
+        text = text[:_REASON_CHARS].rsplit(' ', 1)[0] + ' …'
+    return text
+
+
+def _check_note(payload: dict) -> str:
+    """DP-7130. ``'checkMesh: not runnable'`` when the run's own check says so."""
+    check = payload.get('check_mesh')
+    if not isinstance(check, dict) or not check.get('ran'):
+        return ''
+    if (check.get('mesh_ok') is not False
+            and str(check.get('severity') or '') != 'blocking'):
+        return ''
+    if check.get('check') == 'quality.su2_readiness':
+        return 'SU2 readiness check: not ready'
+    return 'checkMesh: not runnable'
 
 
 def _published_case_root(payload: dict, case: Path) -> str:

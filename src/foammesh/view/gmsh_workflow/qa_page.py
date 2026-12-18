@@ -25,6 +25,9 @@ class GmshQaPage(QualityPage):
     engine_id = 'gmsh'
     task_id_default = 'gmsh.qa'
     run_all_task_id = 'gmsh.compute'
+    #: DP-7201. The gate's limits are `gmsh.compute` fields edited here, so a
+    #: run of the mesh saves what this page holds first (`_feeding_pages`).
+    SAVED_BEFORE_RUNS_OF = ('gmsh.compute',)
     #: The scalar gate limits; ``extra_limits`` is the table below them.
     extra_field_ids = tuple(
         field_id for field_id in GmshComputePage.GATE_EDITED_ON_QUALITY

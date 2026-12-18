@@ -169,6 +169,9 @@ SUPPLEMENTAL_TO_OPERATION: dict[str, str] = {
     # keyboard-shortcut list. Neither changes the case.
     '_historyAction': CLIENT_SHELL,
     '_shortcutsAction': CLIENT_SHELL,
+    # DP-7190: Help > User manual opens the manual shipped in docs/manual in
+    # the browser, as Help > Tutorials does; it changes no case.
+    '_userManualAction': CLIENT_SHELL,
     # Plan 44 MF9: the top-level View row that presses the shared Minimise
     # console action; it changes no case.
     'consoleMinimiseMirror': CLIENT_SHELL,

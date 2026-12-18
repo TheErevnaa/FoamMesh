@@ -121,6 +121,49 @@ def _runner_log_tail(layout, limit: int = 400) -> str:
     return ' '.join(text.replace('\x00', '').split())[-limit:]
 
 
+def high_order_crash_reason(log_text) -> str:
+    """DP-7209 (:func:`foammesh.core.gmsh.execution.high_order_crash_reason`)."""
+    from foammesh.core.gmsh.execution import high_order_crash_reason as reason
+    return reason(log_text)
+
+
+def native_census_refusal(census) -> str:
+    """Why a run that published no polyMesh has no mesh, or ``''``.
+
+    DP-7220. Volume elements above order 2 are a volume mesh this application
+    does not read, not a surface mesh: MEASURED live (1.1.16, ERE-1, lane GA)
+    an order-3 sphere with 650 tetrahedra that passed the quality gate was
+    failed here as "the mesh has no volume elements of any order; Gmsh
+    produced a surface mesh", and the viewport line read "candidate, refused
+    on quality". Such a run is kept, as an order-2 one is.
+    """
+    if census.read_error:
+        return census.read_error
+    if census.has_cells or census.unread_volume_count:
+        return ''
+    return ('the mesh has no volume elements of any order; Gmsh produced a '
+            'surface mesh, which usually means the CAD imported without '
+            'solids')
+
+
+def gmsh_run_crash_reason(layout, returncode, *, threads: int = 0) -> str:
+    """The reason a failed Gmsh run gives on its result and status line.
+
+    DP-7209. An element Gmsh said it cannot raise to this order, ahead of the
+    generic signal message (:func:`runner_crash_reason`) and its thread
+    advice, which does not apply to it.
+    """
+    return (high_order_crash_reason(_runner_log_text(layout))
+            or runner_crash_reason(returncode, threads=threads))
+
+
+def _runner_log_text(layout) -> str:
+    try:
+        return layout.log.read_text(encoding='utf-8', errors='replace')
+    except (OSError, AttributeError):
+        return ''
+
+
 class TaskLockedError(FacadeError):
     """Plan 37 UF5: the edit would change a task that holds a published result."""
     code = 'task_locked'
@@ -285,6 +328,9 @@ def retry_at_one_thread(layout, job, payload, *, attempt: int = 0) -> str:
     intent = job.get('intent')
     if not isinstance(intent, dict):
         return ''
+    if high_order_crash_reason(_runner_log_text(layout)):
+        # DP-7209. Measured: the same abort at one thread; no retry helps.
+        return ''
     parallel = dict(intent.get('parallel') or {})
     try:
         threads = int(parallel.get('threads', 1) or 1)
@@ -326,6 +372,10 @@ def _read_runner_result(layout) -> dict:
     away, so it is quoted here rather than left for the user to find.
     """
     if not layout.result.is_file():
+        # DP-7209. An element Gmsh cannot raise is named, not quoted raw.
+        high_order = high_order_crash_reason(_runner_log_text(layout))
+        if high_order:
+            return {'status': 'failed', 'error': high_order}
         said = _runner_log_tail(layout)
         return {'status': 'failed',
                 'error': (f'the Gmsh runner produced no result file. The '
@@ -1966,6 +2016,7 @@ class DomainOperations:
         """
         from foammesh.core.engine.registry import (
             compatible_engines, configured_engine_id, engine_incompatibility,
+            solver_display_name,
         )
         from foammesh.core.facade.facade import (
             _invalidation_for, _publish_verdict_staleness,
@@ -2003,6 +2054,25 @@ class DomainOperations:
                     'with mesh.engine.select',
                     details={'error': 'route_set_at_creation',
                              'engine_id': previous_engine})
+        elif self._holds_geometry(session):
+            # DP-7063. A case that holds geometry keeps its mesher here, so a
+            # target that mesher cannot serve (SU2 on snappyHexMesh) left a
+            # route that cannot exist: the sheet read "Target: SU2 · Mesher:
+            # snappyHexMesh" and nothing in the window said so. Refused, with
+            # the way out: change the mesher first.
+            stranding = engine_incompatibility(previous_engine, token)
+            if stranding:
+                raise PreconditionFailedError(
+                    f'{stranding}. Change the mesher to one that serves '
+                    f'{solver_display_name(token)} first (Change mesher…), '
+                    'then choose the target',
+                    details={'error': 'route_incompatible',
+                             'engine_id': previous_engine,
+                             'target_solver': token,
+                             'reason': stranding,
+                             'compatible_engines': list(
+                                 compatible_engines(token)),
+                             'actions': ['mesh.engine.select']})
         data = session.state.checkout()
         data.setValue('mesh/targetSolver', TargetSolver(token))
         if wanted_engine:
@@ -3353,7 +3423,12 @@ class DomainOperations:
             if store.is_locked(task_id):
                 if transition == 'accept':
                     return 'accepted', store.snapshot()
-                return 'locked', store.descriptor.task(task_id).title
+                # DP-7085. Say whether a mesh was made from it, or only
+                # Proceed finished it.
+                return 'locked', (
+                    store.descriptor.task(task_id).title,
+                    'mesh' if task_id in store.published_locked_tasks()
+                    else 'finished')
             try:
                 return 'applied', store.apply(task_id, transition)
             except (TaskStateError, ValueError, KeyError) as error:
@@ -3388,12 +3463,15 @@ class DomainOperations:
                     'locked': True, 'engine_id': engine_id,
                     'workflow_reset_notice': value.get('workflow_reset_notice')})
             if outcome == 'locked':
+                title, reason = value
+                why = ('it was finished with Proceed' if reason == 'finished'
+                       else 'the mesh on disk was made from its settings')
                 raise TaskLockedError(
-                    f'{value} is locked: the mesh on disk was made from its '
-                    'settings. Unlock it (discarding the results after it) '
-                    'before changing it.',
-                    details={'tasks': [task_id], 'titles': [value],
+                    f'{title} is locked: {why}. Unlock it (discarding the '
+                    'results after it) before changing it.',
+                    details={'tasks': [task_id], 'titles': [title],
                              'engine_id': engine_id, 'transition': transition,
+                             'reason': reason,
                              'unlock_operation': 'mesh.workflow.unlock'})
             if outcome == 'invalid':
                 raise ValidationFailedError(str(value)) from value
@@ -4165,8 +4243,10 @@ class DomainOperations:
             # from a refusal here -- both arrive as a missing result file --
             # and it is already in the payload, recorded on the manifest two
             # statements above.
-            crashed = runner_crash_reason(
-                (payload.get('job') or {}).get('returncode'),
+            # DP-7209. An element Gmsh cannot raise to this order is said as
+            # that, ahead of the generic crash and its thread advice.
+            crashed = gmsh_run_crash_reason(
+                layout, (payload.get('job') or {}).get('returncode'),
                 # DP-56. The remedy depends on how many threads this attempt
                 # had, and after a retry that is one -- so the message must
                 # read the job as it now stands, not as it was written.
@@ -4334,7 +4414,21 @@ class DomainOperations:
                 payload['publication'] = publication
             except ValidationFailedError as error:
                 if target != 'unselected':
-                    raise
+                    # DP-7196. A refusal to publish is this run's end, said
+                    # in the one shape a failed run reports: raised, the
+                    # command failed with no run id and no reason, and the
+                    # window read it as a refusal before any run started --
+                    # no run line, nothing on the strip (live on 1.1.16: the
+                    # duct's folded 180 degree periodic pair, DP-7131). The
+                    # publication failure is already on the manifest.
+                    payload['publication'] = {
+                        'status': 'failed', 'reason': str(error),
+                        'artifact': str(record.layout.mesh)}
+                    payload.update(failure_payload(
+                        task='gmsh.publish', reason=str(error),
+                        log=str(record.layout.log), built=True))
+                    return OperationResult('failed', command.operation,
+                                           session.revisions, payload=payload)
                 payload['publication'] = {
                     'status': 'failed', 'artifact': str(record.layout.mesh),
                     'reason': (
@@ -4365,11 +4459,8 @@ class DomainOperations:
                 from dataclasses import replace as _replace
                 census = _replace(census, dimension=2)
             payload['element_census'] = census.to_dict()
-            if not census.has_cells:
-                reason = census.read_error or (
-                    'the mesh has no volume elements of any order; Gmsh '
-                    'produced a surface mesh, which usually means the CAD '
-                    'imported without solids')
+            reason = native_census_refusal(census)
+            if reason:
                 RunBuilder.record_publication_failure(record, reason)
                 payload.update(failure_payload(
                     task='gmsh.publish', reason=reason, log=str(record.layout.log),
@@ -4520,6 +4611,19 @@ class DomainOperations:
         """
         target = str(export_settings.get('targetSolver') or 'unselected')
         order = int(export_settings.get('elementOrder') or 1)
+        if order > 1 and target == 'su2':
+            # DP-7100. The SU2 target's own exporter is what declined it.
+            from foammesh.core.gmsh.plan_derivation import export_refusals
+            reasons = export_refusals('su2', order)
+            if reasons:
+                return reasons[0]
+        if order > 2:
+            # DP-7220. Not "second order", and not counted or drawn.
+            return (f'the mesh is order {order} and constant/polyMesh is a '
+                    'first-order format, so the run kept its native MSH '
+                    'instead, in its run folder (foammesh/runs/<run>/'
+                    'mesh.msh); FoamMesh does not draw or count an order '
+                    f'{order} mesh, but it is saved with the run')
         if order > 1:
             return ('the mesh is second order and constant/polyMesh is a '
                     'first-order format, so the run kept its native MSH '
@@ -7072,6 +7176,30 @@ runTimeModifiable true;
                     'the element order to 1 for an OpenFOAM mesh')
         return ''
 
+    @staticmethod
+    def _su2_order_refusal(session: CaseSession) -> str:
+        """DP-7100. The SU2 exporter's own reason, when the order declines it.
+
+        A Gmsh run at element order 2 for an SU2 target writes the native MSH
+        and no ``mesh.su2`` by design (``derive_export``); the readiness check
+        and the export then said only that no accepted run had recorded a
+        ``mesh.su2``, as if nothing had been meshed.
+        """
+        try:
+            order = int(session.state.db.getValue('gmsh/output/elementOrder')
+                        or 1)
+        except Exception:                                    # noqa: BLE001
+            return ''
+        if order <= 1:
+            return ''
+        from foammesh.core.gmsh.plan_derivation import export_refusals
+        reasons = export_refusals('su2', order)
+        if not reasons:
+            return ''
+        return (f'the Gmsh mesh is at element order {order}, so no mesh.su2 '
+                f'was written. {reasons[0]} Set the element order to 1 on the '
+                'Generate step and run again for an SU2 mesh')
+
     #: Which mesh each single-file export is written from, and the reader
     #: on ``ImportExportService`` that finds it. Plan 31 DP-15.
     #: DP-6473. ``vtk`` and ``gmsh`` are written from the accepted run's
@@ -7138,6 +7266,12 @@ runTimeModifiable true;
         artifact = getattr(ImportExportService, reader)(session.case_path)
         if artifact is not None:
             return Path(artifact.get('path') or '')
+        order_refusal = (cls._su2_order_refusal(session) if entry_id == 'su2'
+                         else '')
+        if order_refusal:
+            raise PreconditionFailedError(order_refusal, details={
+                'case_path': str(session.case_path), 'entry_id': entry_id,
+                'error': NO_MESH_TO_EXPORT})
         raise PreconditionFailedError(
             f'the case has no mesh the {entry_id} export can read: no '
             f'polyMesh in constant/, and no accepted Gmsh run has recorded a '
@@ -7146,8 +7280,8 @@ runTimeModifiable true;
                      'poly_mesh': str(poly_mesh), 'entry_id': entry_id,
                      'error': NO_MESH_TO_EXPORT})
 
-    @staticmethod
-    def _require_readiness_mesh(session: CaseSession) -> Path:
+    @classmethod
+    def _require_readiness_mesh(cls, session: CaseSession) -> Path:
         """The mesh the SU2 readiness check will read, or a refusal naming both.
 
         Plan 31 DP-19. An SU2 project has no ``constant/polyMesh`` by design,
@@ -7163,6 +7297,11 @@ runTimeModifiable true;
         native = native_mesh_path(session.case_path)
         if native is not None:
             return native
+        order_refusal = cls._su2_order_refusal(session)
+        if order_refusal:
+            raise PreconditionFailedError(order_refusal, details={
+                'case_path': str(session.case_path),
+                'poly_mesh': str(poly_mesh)})
         raise PreconditionFailedError(
             'the case has no mesh the SU2 readiness check can read: no '
             'polyMesh in constant/, and no accepted Gmsh run has recorded a '
@@ -10136,6 +10275,9 @@ runTimeModifiable true;
         except ValueError as error:
             raise ValidationFailedError(
                 'unknown meshing stage', details={'stage': stage}) from error
+        if getattr(definition, 'utility', None) in {
+                'surfaceFeatures', 'snappyHexMesh'}:
+            self._require_prepared_geometry(session)
         if definition.stage in getattr(engine, 'in_process_stages', ()):
             # DP-6134. `gmsh-publish` names no program: Gmsh publishes inside
             # this process, from the run's own mesh.msh. Probing it as an
@@ -11282,6 +11424,61 @@ runTimeModifiable true;
         quiesce = getattr(jobs, 'quiesce_readers', None)
         return quiesce() if quiesce is not None else contextlib.nullcontext()
 
+    @staticmethod
+    def _holds_faces(poly_mesh: Path) -> bool:
+        """Whether *poly_mesh* holds a written ``faces`` file (or ``faces.gz``)."""
+        return any((Path(poly_mesh) / name).is_file()
+                   for name in ('faces', 'faces.gz'))
+
+    @staticmethod
+    def _park_root_mesh(root_mesh: Path, parked: Path) -> None:
+        """Move what ``constant/polyMesh`` holds into *parked*, entry by entry.
+
+        DP-7070. MEASURED on ERE-5 (Windows, parallel snappy Refine &
+        Proceed): renaming the folder itself failed with ``[WinError 5]``
+        after the full retry, while every file in it could be renamed and
+        opened at that moment, and the folder rename went through seconds
+        later. That is how Windows answers a folder rename while a file
+        inside it is open, even when the file was opened with
+        ``FILE_SHARE_DELETE`` (as the WSL file server and scanners open
+        them): the file can move, its folder cannot. So the entries are
+        moved, and the empty folder is removed if it can be (it stays, for
+        reconstructPar to write into, if not). ``reconstructPar`` decides on
+        the root's ``faces`` (DP-70 above), which is gone either way.
+        """
+        from foammesh.support.utils import rename_retrying
+        parked.mkdir(parents=True, exist_ok=True)
+        moved = []
+        try:
+            for entry in sorted(Path(root_mesh).iterdir()):
+                rename_retrying(entry, parked / entry.name)
+                moved.append(entry.name)
+        except BaseException:
+            for name in moved:
+                rename_retrying(parked / name, Path(root_mesh) / name)
+            raise
+        # The empty folder goes too when Windows lets it; when a holder
+        # still pins it, it stays, and reconstructPar writes into it.
+        try:
+            Path(root_mesh).rmdir()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _unpark_root_mesh(parked: Path, root_mesh: Path) -> None:
+        """Put back what :meth:`_park_root_mesh` moved, over a failed gather."""
+        from foammesh.support.utils import rename_retrying, rmtree
+        root_mesh = Path(root_mesh)
+        root_mesh.mkdir(parents=True, exist_ok=True)
+        for entry in sorted(root_mesh.iterdir()):
+            if entry.is_dir():
+                rmtree(entry)
+            else:
+                entry.unlink()
+        for entry in sorted(Path(parked).iterdir()):
+            rename_retrying(entry, root_mesh / entry.name)
+        rmtree(parked, ignore_errors=True)
+
     async def _ensure_reconstructed(self, session: CaseSession,
                                     command: Command) -> dict | None:
         """Rebuild the case-root mesh from the processor cases, if it is stale.
@@ -11293,7 +11490,7 @@ runTimeModifiable true;
         """
         if not self._gather_pending(session.case_path):
             return None
-        from foammesh.support.utils import rename_retrying, rmtree
+        from foammesh.support.utils import rmtree
         case_path = session.case_path
         root_mesh = case_path / 'constant' / 'polyMesh'
         parked = case_path / self.PARKED_ROOT_MESH
@@ -11318,13 +11515,21 @@ runTimeModifiable true;
         # rather than left where it decides on it. Parked, not deleted: if the
         # gather does not produce a mesh to replace it, it goes back.
         self._align_gather_ranks(session)
+        # DP-7070. The project file's background mesh pack (A1), started
+        # when the stage before changed the mesh, reads every file of
+        # constant/polyMesh into the .foammesh file. MEASURED on ERE-5: the
+        # watchdog's stacks at the refusal showed it writing the zip while
+        # the gather tried to park the folder. It is waited out first, off
+        # the GUI thread, as Save, Close and Export wait for it.
+        from foammesh.core.case import project_files
+        await asyncio.to_thread(project_files.wait_for_pack, case_path)
         # DP-1441. A viewer read of the stage before is waited out: it holds
         # the mesh files open, and Windows refuses the rename under it.
         async with self._readers_quiet(session):
             if parked.exists():
                 rmtree(parked)
             if root_mesh.is_dir():
-                rename_retrying(root_mesh, parked)
+                self._park_root_mesh(root_mesh, parked)
         try:
             execution = await self._run_openfoam_utility(
                 session, command, 'reconstructPar',
@@ -11337,7 +11542,7 @@ runTimeModifiable true;
             # And then say so out loud. A gather that returns 0 having done
             # nothing is what DP-70 was, and reading the two counts back is
             # the cheapest thing that can tell the difference.
-            if not root_mesh.is_dir():
+            if not self._holds_faces(root_mesh):
                 raise PreconditionFailedError(
                     'the gather reported success and left no mesh in the '
                     'case root', details={'error': 'reconstruct_incomplete'})
@@ -11353,12 +11558,10 @@ runTimeModifiable true;
                              'processor_cells': decomposed})
         except BaseException:
             if parked.is_dir():
-                if root_mesh.is_dir():
-                    rmtree(root_mesh)
-                rename_retrying(parked, root_mesh)
+                self._unpark_root_mesh(parked, root_mesh)
             raise
         if parked.exists():
-            rmtree(parked)
+            rmtree(parked, ignore_errors=True)
         marker = case_path / self.PENDING_GATHER
         try:
             pending = json.loads(marker.read_text(encoding='utf-8'))
@@ -15267,6 +15470,33 @@ runTimeModifiable true;
     def _describe_bounds(bounds) -> str:
         return ('x [{:g}, {:g}] y [{:g}, {:g}] z [{:g}, {:g}] m'
                 .format(*bounds))
+
+    #: DP-7084. Said when a snappy stage is asked for on geometry that never
+    #: went through Preparation: the step to open and what to press there.
+    NOT_PREPARED_TEXT = (
+        'The geometry has not been prepared yet, so this step cannot run. '
+        'Open step 2 Preparation and choose Use as-is and proceed (or repair '
+        'the surfaces there), then run this step again.')
+
+    @classmethod
+    def _require_prepared_geometry(cls, session: CaseSession) -> None:
+        """Refuse a snappy stage before anything runs when Preparation was
+        never done (DP-7084).
+
+        The staged surfaces and their manifest are what Preparation writes.
+        Without them the stage used to start -- runtime probes, the seed
+        gate, the feature extraction -- and stop inside the run with "prepared
+        surface manifest is missing". The code stays the preflight's own, so
+        a client that knew that refusal still recognises it.
+        """
+        manifest = (session.case_path / 'constant' / 'triSurface'
+                    / '.foammesh-surfaces.json')
+        if not manifest.is_file():
+            raise PreconditionFailedError(
+                cls.NOT_PREPARED_TEXT,
+                details={'error': 'prepared_surface_manifest_missing',
+                         'step': 'preparation',
+                         'actions': ['geometry.preparation.decide']})
 
     @staticmethod
     def _preflight_snappy_inputs(session: CaseSession, utility: str) -> None:

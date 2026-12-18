@@ -282,10 +282,68 @@ def setRouteSurfaceOpacity(value, route=None) -> float:
     return _surfaceOpacity[route]
 
 
+# -- DP-7077: the Surface opacity of the boundary mesh ------------------------ #
+#
+# The route value above is the model's surfaces. Boundary mesh mode hides the
+# model and shows the mesh's boundary patches, so the rail tool moved a value
+# nothing on screen was drawn with: "Surface opacity has no effect in Boundary
+# mesh mode". While that mode is shown the tool sets the boundary patches'
+# own value instead. It starts opaque on both routes (a mesh is drawn solid
+# until the user fades it), lasts the session, and multiplies the patch's own
+# opacity just as the route value multiplies a model part's.
+MESH_SURFACE_OPACITY_DEFAULT = 1.0
+_meshSurfaceOpacity = MESH_SURFACE_OPACITY_DEFAULT
+#: What the rail tool sets: ``'model'`` (the route's value) or ``'mesh'``.
+SURFACE_TARGETS = ('model', 'mesh')
+_surfaceTarget = 'model'
+
+
+def meshSurfaceOpacity() -> float:
+    return _meshSurfaceOpacity
+
+
+def setMeshSurfaceOpacity(value) -> float:
+    global _meshSurfaceOpacity
+    _meshSurfaceOpacity = _clampOpacity(value)
+    _surfaceOpacityChanged()
+    return _meshSurfaceOpacity
+
+
+def surfaceTarget() -> str:
+    return _surfaceTarget
+
+
+def setSurfaceTarget(target) -> None:
+    """Which surfaces the rail tool sets: the model's or the boundary mesh's."""
+    global _surfaceTarget
+    if target not in SURFACE_TARGETS:
+        raise ValueError(f'unknown surface target {target!r}')
+    if target == _surfaceTarget:
+        return
+    _surfaceTarget = target
+    surfaceOpacityNotifier().changed.emit()
+
+
+def toolSurfaceOpacity() -> float:
+    """The value the rail tool shows: the one for the surfaces on screen."""
+    if _surfaceTarget == 'mesh':
+        return _meshSurfaceOpacity
+    return routeSurfaceOpacity()
+
+
+def setToolSurfaceOpacity(value) -> float:
+    """Move the rail tool: the boundary mesh's value or the route's."""
+    if _surfaceTarget == 'mesh':
+        return setMeshSurfaceOpacity(value)
+    return setRouteSurfaceOpacity(value)
+
+
 def resetSurfaceOpacity() -> None:
     """Back to the defaults and no route (tests, a closed case)."""
-    global _surfaceRoute
+    global _surfaceRoute, _meshSurfaceOpacity, _surfaceTarget
     _surfaceOpacity.update(SURFACE_OPACITY_DEFAULTS)
+    _meshSurfaceOpacity = MESH_SURFACE_OPACITY_DEFAULT
+    _surfaceTarget = 'model'
     _surfaceRoute = None
     _translucentSources.clear()
     _translucentNames.clear()
@@ -760,6 +818,8 @@ class ActorInfo(QObject):
     #: Plan 48 OP. Whether the route-wide Surface opacity multiplies this
     #: actor's own opacity (the model's surfaces do; markers and the mesh do not).
     ROUTE_OPACITY = False
+    #: DP-7077. Whether the boundary mesh's Surface opacity multiplies it.
+    MESH_SURFACE_OPACITY = False
 
     def opacity(self) -> float:
         """DP-6555. The part's own opacity (the Parts list's, the API's)."""
@@ -779,6 +839,8 @@ class ActorInfo(QObject):
             active = activeSurfaceOpacity()
             if active is not None:
                 return own * active
+        if self.MESH_SURFACE_OPACITY:
+            return own * _meshSurfaceOpacity
         return own
 
     def setOpacity(self, opacity):
@@ -792,7 +854,8 @@ class ActorInfo(QObject):
 
     def applyRouteOpacity(self):
         """The route's Surface opacity changed: draw with it again."""
-        if not self.ROUTE_OPACITY or self._properties is None:
+        if (not (self.ROUTE_OPACITY or self.MESH_SURFACE_OPACITY)
+                or self._properties is None):
             return
         shown = self.effectiveOpacity()
         if not getattr(self, '_skinned', False):
@@ -2441,6 +2504,8 @@ class BoundaryActor(ActorInfo):
     #: filter, which stays wired to the cut for a later re-cut here).
     _boundaryInProcess = False
     _boundaryEdges = None
+    #: DP-7077. The rail's Surface opacity reaches the boundary patches.
+    MESH_SURFACE_OPACITY = True
 
     def __init__(self, dataSet, id_, name):
         super().__init__(dataSet, id_, name, ActorType.BOUNDARY)
