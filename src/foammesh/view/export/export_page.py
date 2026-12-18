@@ -280,9 +280,24 @@ class ExportPage(StepPage):
                     (str(payload[key]) for key in ('error', 'message', 'reason')
                      if str(payload.get(key) or '').strip()),
                     self.tr('the export operation failed and gave no reason')))
+            # DP-7224. Every export also writes the FoamMesh file into the
+            # project file; the console says whether it did, and why not.
+            alongside = self.lastPayload.get('foammesh_file')
+            if isinstance(alongside, dict):
+                if alongside.get('written'):
+                    console.append(self.tr(
+                        'The FoamMesh file was updated: {0}').format(
+                            alongside.get('path') or ''))
+                else:
+                    console.appendError(self.tr(
+                        'The FoamMesh file was not written: {0}').format(
+                            alongside.get('reason') or ''))
             if operation == 'case.open_in_flow':
                 progress.finish(self.tr('Saved and opened in {0}').format(
                     self.lastPayload.get('app_name') or 'FoamFlow'))
+            elif isinstance(alongside, dict) and not alongside.get('written'):
+                progress.finish(self.tr(
+                    'Export completed; the FoamMesh file was not written'))
             else:
                 progress.finish(self.tr('Export completed'))
             # R104/R162. The one moment at which the Export task is finished,

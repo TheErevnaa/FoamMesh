@@ -1395,10 +1395,22 @@ class DomainOperations:
         'mesh.canonical.export.openfoam',
     })
 
+    #: DP-7224 (user, 2026-12-18). The exports that also write the FoamMesh
+    #: file: whatever the Export page writes, the case's project file gets
+    #: the hand-off FoamFlow and SU2Flow read in the same press, so a project
+    #: that was exported for anything opens in them without a second step.
+    _EXPORTS_WITH_FOAMMESH_FILE = frozenset({
+        'case.export.authored', 'case.export.native', 'case.export.vtk',
+        'case.export.cgns', 'case.export.gmsh', 'case.export.su2',
+        'case.export.med', 'case.export.unv', 'case.export.fluent',
+    })
+
     def register_all(self, register) -> None:
         for operation, handler in self.handlers().items():
             if operation in self._GEOMETRY_REWRITES:
                 handler = self._refusing_on_locked_geometry(operation, handler)
+            if operation in self._EXPORTS_WITH_FOAMMESH_FILE:
+                handler = self._writing_foammesh_file_too(operation, handler)
             if operation in self._PROVENANCE_EXPORTS:
                 handler = self._recording_export_provenance(operation, handler)
             if operation in stage_history.GEOMETRY_STEPS:
@@ -1445,6 +1457,77 @@ class DomainOperations:
                     return later()
                 return end(session, result, started)
         return kept
+
+    def _writing_foammesh_file_too(self, operation: str, handler):
+        """DP-7224. After an export that succeeded, the same press writes the
+        FoamMesh file (``case.export.foammesh``) into the case's project
+        file. The export the person asked for stands whatever happens here:
+        when the FoamMesh file cannot be written, the answer's
+        ``foammesh_file`` says why (``written: false`` and ``reason``)."""
+        from dataclasses import is_dataclass, replace
+        from functools import wraps
+
+        @wraps(handler)
+        async def exported(session, command, *args, **kwargs):
+            result = handler(session, command, *args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            if getattr(result, 'status', '') != 'accepted':
+                return result
+            written = await self._foammesh_file_after_export(
+                session, command, operation)
+            payload = dict(getattr(result, 'payload', None) or {})
+            payload['foammesh_file'] = written
+            if is_dataclass(result):
+                return replace(result, payload=payload)
+            result.payload = payload
+            return result
+        return exported
+
+    async def _foammesh_file_after_export(self, session: CaseSession,
+                                          command: Command,
+                                          operation: str) -> dict:
+        from dataclasses import replace
+        from foammesh.core.case import project_files
+        held = project_files.session_for(session.case_path)
+        if held is None:
+            return {'written': False, 'error': 'no_project_file',
+                    'reason': 'the case has no project file yet; save the '
+                              'case, then export again to write the '
+                              'FoamMesh file'}
+        given = dict(command.parameters or {})
+        parameters = {key: given[key] for key in ('on_line', 'on_progress')
+                      if given.get(key) is not None}
+        if operation == 'case.export.authored':
+            # The hand-off carries the mesh the case folder got: the same
+            # extrusion and regions.
+            parameters.update({key: given[key] for key in
+                               ('boundaries', 'options') if key in given})
+        progress = parameters.get('on_progress')
+        if callable(progress):
+            progress('Writing the FoamMesh file')
+        try:
+            answer = await self._export_foammesh(session, replace(
+                command, operation='case.export.foammesh',
+                parameters=parameters))
+        except FacadeError as error:
+            details = getattr(error, 'details', None) or {}
+            logger.info('the FoamMesh file was not written after %s: %s',
+                        operation, error)
+            return {'written': False,
+                    'error': str(details.get('error') or 'refused'),
+                    'reason': str(error)}
+        payload = dict(getattr(answer, 'payload', None) or {})
+        path = str(payload.get('destination') or payload.get('path')
+                   or held.path)
+        try:
+            from foammesh.core.jobs import export_provenance
+            export_provenance.record(session.case_path, path,
+                                     operation='case.export.foammesh')
+        except (OSError, ValueError):
+            logger.warning('export provenance not recorded for %s', path,
+                           exc_info=True)
+        return {'written': True, 'path': path}
 
     @staticmethod
     def _recording_export_provenance(operation: str, handler):
