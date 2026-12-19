@@ -94,6 +94,7 @@ from foammesh.view.geometry.geometry_manager import GeometryManager
 from widgets.themed_icon import load_themed_icon
 from foammesh.view.widget_factory import compose, make
 from foammesh.view.theming.fonts import warm_application_font
+from foammesh.view.theming.host_tab import host_rect_logical, hosted_in_tab
 from .recent_files_menu import RecentFilesMenu
 from .navigation_view import NavigationView
 from .step_ribbon import StepRibbon
@@ -706,14 +707,43 @@ class MainWindow(QMainWindow):
         # is where the status bar lives, ended up under the taskbar. The status
         # bar is the only progress surface a task-page run has and the only
         # place its Cancel button lives, so losing it is not cosmetic.
-        geometry = app.settings.getLastMainWindowGeometry()
-        screen = (QGuiApplication.screenAt(geometry.center())
-                  or app.qApplication.primaryScreen())
-        fit = getFit(geometry, screen.availableGeometry())
-        self.setGeometry(fit)
+        self.setGeometry(MainWindow.startGeometry())
         # DP-6586. After the geometry, before the first show.
         self._installWindowChrome()
         self._finishConstruction()
+
+    #: The window's size when there is no saved geometry to use.
+    DEFAULT_GEOMETRY = (200, 100, 1280, 770)
+
+    @staticmethod
+    def startGeometry():
+        """Where the window opens.
+
+        Standalone: the saved geometry, fitted to the screen it is on.
+        Erevnaa tab handover (2026-12-19): hosted by Erevnaa.AI in a tab, the
+        saved geometry is not restored (the tab places the window); the
+        window opens on the tab's rectangle, else at the default size, at
+        normal size (never minimised or maximised)."""
+        if hosted_in_tab():
+            geometry = host_rect_logical()
+            if geometry is not None:
+                return geometry
+            geometry = QRect(*MainWindow.DEFAULT_GEOMETRY)
+        else:
+            geometry = app.settings.getLastMainWindowGeometry()
+        screen = (QGuiApplication.screenAt(geometry.center())
+                  or app.qApplication.primaryScreen())
+        return getFit(geometry, screen.availableGeometry())
+
+    @staticmethod
+    def rememberGeometry(geometry) -> bool:
+        """Save *geometry* for the next start; False when it is not saved.
+        Erevnaa tab handover (2026-12-19): hosted by Erevnaa.AI in a tab, the
+        tab's geometry is never saved over the standalone window's."""
+        if hosted_in_tab():
+            return False
+        app.settings.updateLastMainWindowGeometry(geometry)
+        return True
 
     def _constructionTurn(self) -> None:
         """Plan 45 start-up: serve the event queue between two stages.
@@ -5347,7 +5377,7 @@ class MainWindow(QMainWindow):
             return
         self._teardownDone = True
 
-        app.settings.updateLastMainWindowGeometry(self.geometry())
+        MainWindow.rememberGeometry(self.geometry())
         # Hidden panes report no width; put them back before the split is read.
         self._ui.regionCBandController.leave_focus()
         for unsubscribe in getattr(self, '_bandUnsubscribes', ()):

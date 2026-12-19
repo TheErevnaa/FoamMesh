@@ -379,6 +379,10 @@ CHECK_REPORTS = {
     NATIVE_CHECK: Path('foammesh') / 'quality' / 'latest.json',
     SU2_READINESS_CHECK: (
         Path('foammesh') / 'quality' / 'su2-readiness-check.json'),
+    # DP-7225. The check an export ran on the case's mesh, kept for the
+    # next export of the same mesh (``foammesh_records.keep_export_check``).
+    'foammesh-export': (
+        Path('foammesh') / 'quality' / 'foammesh-export-check.json'),
 }
 
 #: Which check each QA operation writes. Read from here rather than derived

@@ -35,6 +35,8 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPalette, QWindow
 from PySide6.QtWidgets import QApplication, QMenu
 
+from foammesh.view.theming.host_tab import hosted_in_tab
+
 logger = logging.getLogger(__name__)
 
 try:                                                     # pragma: no cover - always present with PySide6
@@ -286,6 +288,9 @@ class GenericChrome:
         restore.triggered.connect(lambda: self._bar.trigger('maximize'))
         minimise = menu.addAction('Minimise')
         minimise.triggered.connect(lambda: self._bar.trigger('minimize'))
+        # Erevnaa tab handover (2026-12-19): no minimise while hosted by
+        # Erevnaa.AI in a tab.
+        minimise.setVisible(not hosted_in_tab())
         maximise = menu.addAction('Maximise')
         maximise.setEnabled(not restore.isEnabled())
         maximise.triggered.connect(lambda: self._bar.trigger('maximize'))

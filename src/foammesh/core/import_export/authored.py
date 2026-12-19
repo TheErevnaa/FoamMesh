@@ -66,6 +66,13 @@ class _WrittenCase:
     #: DP-7074. The manifest's ``meshLayout``: the run's cores and method,
     #: and that the export holds the joined mesh only.
     mesh_layout: dict | None = None
+    #: DP-7225. The fingerprint of the case's own mesh when the export holds
+    #: that mesh unchanged in shape: one region, copied (not split, joined,
+    #: extruded or coupled), only rewritten as text, given its cell zones
+    #: and its empty patches dropped. checkMesh measures the same figures on
+    #: both, so the case's stored report describes the exported mesh. Empty
+    #: when any step changed the mesh.
+    kept_from: str = ''
 
 
 @dataclass(frozen=True)
@@ -964,6 +971,19 @@ class AuthoredExportService:
                 else file_system.processorPath(processorNo, False))
         return _mesh_at(root, self.OUTPUT_TIME)
 
+    def _sourceFingerprint(self, file_system) -> str:
+        """DP-7225. The fingerprint of the serial mesh the export copies,
+        or ``''`` when it cannot be read."""
+        from foammesh.core.case.model import fingerprint_poly_mesh
+        source = self._meshSourcePath(file_system)
+        if source is None:
+            return ''
+        try:
+            return fingerprint_poly_mesh(
+                source / Directory.POLY_MESH_DIRECTORY_NAME).digest
+        except (OSError, ValueError):
+            return ''
+
     async def _stageMesh(self, file_system, parallel):
         """Copy the finished mesh into ``OUTPUT_TIME`` for the export steps.
 
@@ -1394,7 +1414,8 @@ class AuthoredExportService:
             expansion = records.layer_expansion(written.db, engine)
             progress('Checking the exported mesh')
             check_mesh = await self._checkExported(
-                session, staging, on_line=on_line)
+                session, staging, on_line=on_line,
+                kept_from=written.kept_from)
             progress('Writing the FoamMesh file')
             packed = await asyncio.to_thread(
                 self._packFoamMesh, staging, destination,
@@ -1464,8 +1485,8 @@ class AuthoredExportService:
             layers=layers or None, layer_record=layer_record,
             provenance=provenance, mesh_layout=mesh_layout)
 
-    async def _checkExported(self, session, case_root, *, on_line=None
-                             ) -> dict:
+    async def _checkExported(self, session, case_root, *, on_line=None,
+                             kept_from: str = '') -> dict:
         """The checkMesh summary of the exported case at *case_root*.
 
         Q-M10 (R13). The case's stored report is reused when the exported
@@ -1483,7 +1504,8 @@ class AuthoredExportService:
         exported = await asyncio.to_thread(
             records.exported_fingerprints, case_root)
         reused, why = await asyncio.to_thread(
-            records.reusable_check, session.case_path, exported)
+            records.reusable_check, session.case_path, exported,
+            kept_from=kept_from)
         if reused is not None:
             return reused
         if self._capabilities is None:
@@ -1529,7 +1551,15 @@ class AuthoredExportService:
                     {}, source=records.NOT_RUN, fingerprints=exported,
                     reason=f'checkMesh gave no output on region {name} '
                            f'({job.error or job.status.value}); {why}')
-            results[name] = parse_checkmesh(output).to_dict()
+            parsed = parse_checkmesh(output)
+            results[name] = parsed.to_dict()
+            if kept_from and len(regions) == 1:
+                # DP-7225. Kept against the case's own mesh, so the next
+                # export of the same mesh reuses it.
+                await asyncio.to_thread(
+                    records.keep_export_check, session.case_path, parsed,
+                    kept_from=kept_from, command=tuple(launch.argv),
+                    log_path=log_path)
         return records.check_summary(
             results, source=records.MEASURED, fingerprints=exported,
             checked_at=checked_at, reason=why)
@@ -1660,6 +1690,15 @@ class AuthoredExportService:
         else:
             progress('Copying Files')
             await self._stageMesh(file_system, parallel)
+        # DP-7225. Which mesh a one-region serial export was copied from,
+        # so the final check can be the case's own when nothing below
+        # changes the mesh's shape.
+        kept_from = ''
+        if (len(regions) == 1 and not parallel.isParallelOn()
+                and options is None and not couplings and not zone_splits
+                and not jump_splits):
+            kept_from = await asyncio.to_thread(
+                self._sourceFingerprint, file_system)
 
         # DP-6564. What this export puts at the destination is removed if a
         # step after it fails (createZones, createNonConformalCouples,
@@ -1837,5 +1876,6 @@ class AuthoredExportService:
         return _WrittenCase(
             handoff=handoff, couplings=couplings, db=db,
             coverage=tuple(coverage), mesh_layout=mesh_layout,
+            kept_from=kept_from if not coverage else '',
             layout=export_layout_details(
                 parallel.source, parallel.run_id, parallel.np(), False))

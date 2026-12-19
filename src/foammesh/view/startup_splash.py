@@ -114,7 +114,17 @@ class StartupSplash(QWidget):
         self._version = f'Version {properties.version}'
         self.setFixedSize(WIDTH, HEIGHT)
         screen = QGuiApplication.primaryScreen()
-        if screen is not None:
+        # Erevnaa tab handover (2026-12-19): hosted by Erevnaa.AI in a tab,
+        # the splash is centred on the tab before it is first shown.
+        try:
+            from foammesh.view.theming.host_tab import host_rect_logical
+            tab = host_rect_logical()
+        except Exception:                                   # noqa: BLE001
+            tab = None
+        if tab is not None:
+            self.move(tab.x() + (tab.width() - WIDTH) // 2,
+                      tab.y() + (tab.height() - HEIGHT) // 2)
+        elif screen is not None:
             area = screen.availableGeometry()
             self.move(area.x() + (area.width() - WIDTH) // 2,
                       area.y() + (area.height() - HEIGHT) // 2)

@@ -54,6 +54,8 @@ from __future__ import annotations
 import logging
 import sys
 
+from foammesh.view.theming.host_tab import hosted_in_tab
+
 logger = logging.getLogger(__name__)
 
 # --- messages ---------------------------------------------------------------
@@ -101,7 +103,8 @@ AUTOHIDE_GAP = 2
 
 _HANDLED = frozenset((
     WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_NCMOUSELEAVE))
+    WM_NCLBUTTONUP, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_NCMOUSELEAVE,
+    WM_SYSCOMMAND))
 
 
 # --- pure logic (tested on every platform's logic, Windows only at run) ----
@@ -436,6 +439,8 @@ class WindowsChrome:
                 return True, self._hit(msg)
             if kind == WM_NCCALCSIZE:
                 return self._calc_size(msg)
+            if kind == WM_SYSCOMMAND:
+                return self._sys_command(msg)
             return self._nc_mouse(kind, msg)
         except Exception:                                # noqa: BLE001
             logger.debug('window chrome: native event not handled', exc_info=True)
@@ -569,6 +574,14 @@ class WindowsChrome:
             fallback_frame=frame_thickness(self._hwnd), autohide_edges=edges)
         rect.left, rect.top, rect.right, rect.bottom = left, top, right, bottom
         return True, 0
+
+    def _sys_command(self, msg):
+        """Erevnaa tab handover (2026-12-19): hosted by Erevnaa.AI in a tab,
+        a minimise (system menu, keyboard) does nothing; every other system
+        command goes on as before."""
+        if (int(msg.wParam) & 0xFFF0) == SC_MINIMIZE and hosted_in_tab():
+            return True, 0
+        return None
 
     def _nc_mouse(self, kind: int, msg):
         hit = int(msg.wParam)
@@ -766,7 +779,8 @@ class WindowsChrome:
         enable(SC_RESTORE, not normal)
         enable(SC_MOVE, normal)
         enable(SC_SIZE, normal)
-        enable(SC_MINIMIZE, not minimized)
+        # Erevnaa tab handover (2026-12-19): no minimise while hosted.
+        enable(SC_MINIMIZE, not minimized and not hosted_in_tab())
         enable(SC_MAXIMIZE, not maximized)
         enable(SC_CLOSE, True)
         api.SetMenuDefaultItem(menu, SC_CLOSE, False)

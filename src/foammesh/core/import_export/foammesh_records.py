@@ -179,37 +179,85 @@ def stored_extra_check_warnings(source_case) -> list[str]:
         for item in plain['extra']]
 
 
-def reusable_check(source_case, exported: dict[str, str]):
+#: DP-7225. The slot of the check an export ran on a mesh it kept unchanged
+#: in shape, beside the Quality step's own (``checkmesh_service.report_path``).
+EXPORT_CHECK = 'foammesh-export'
+
+
+def reusable_check(source_case, exported: dict[str, str], *,
+                   kept_from: str = ''):
     """The case's stored checkMesh report, when it checked the exported mesh.
 
     Q-M10: the summary must describe the exported mesh. The stored report
     is reused only for a one-region export whose polyMesh fingerprint equals
     the one the report was made against and the case's own mesh still has
     (the report is not stale). Returns ``(summary or None, why not)``.
+
+    DP-7225. *kept_from* is the fingerprint of the case mesh a one-region
+    export copied and changed only in form (``_WrittenCase.kept_from``):
+    rewritten as text, its cell zones written, its empty patches dropped.
+    checkMesh measures the same figures on both, so a report made against
+    that mesh is reused too: the Quality step's, else the one an earlier
+    export of the same mesh ran (:func:`keep_export_check`). MEASURED on a
+    1.6 million cell snappy case: the export's own checkMesh took 33 s, and
+    the Quality step had checked that very mesh seconds after it was made.
     """
     from foammesh.core.quality.checkmesh_service import MeshCheckService
 
     if source_case is None:
         return None, 'the case has no stored checkMesh report'
-    try:
-        report = MeshCheckService.load_report(source_case)
-    except (OSError, ValueError) as error:
-        return None, f'the stored checkMesh report could not be read: {error}'
-    if report is None:
-        return None, 'the case has no stored checkMesh report'
-    if report.stale:
-        return None, ('the stored checkMesh report is about an earlier mesh '
-                      'than the case holds')
     if len(exported) != 1:
         return None, ('the export splits the mesh into regions, which the '
                       'stored report did not check one by one')
     (name, digest), = exported.items()
-    if not digest or digest != report.mesh_fingerprint:
-        return None, ('the exported mesh is not byte for byte the mesh the '
-                      'stored report checked')
-    return check_summary({name: report.result.to_dict()}, source=REUSED,
-                         fingerprints=exported,
-                         checked_at=report.checked_at), ''
+    why = 'the case has no stored checkMesh report'
+    for check in ((None, EXPORT_CHECK) if kept_from else (None,)):
+        try:
+            report = (MeshCheckService.load_report(source_case)
+                      if check is None else
+                      MeshCheckService.load_report(source_case, check))
+        except (OSError, ValueError) as error:
+            why = f'the stored checkMesh report could not be read: {error}'
+            continue
+        if report is None:
+            continue
+        if report.stale:
+            why = ('the stored checkMesh report is about an earlier mesh '
+                   'than the case holds')
+            continue
+        if digest and digest == report.mesh_fingerprint:
+            pass
+        elif kept_from and kept_from == report.mesh_fingerprint:
+            pass
+        else:
+            why = ('the exported mesh is not byte for byte the mesh the '
+                   'stored report checked')
+            continue
+        return check_summary({name: report.result.to_dict()}, source=REUSED,
+                             fingerprints=exported,
+                             checked_at=report.checked_at), ''
+    return None, why
+
+
+def keep_export_check(source_case, result, *, kept_from: str, command=(),
+                      log_path=None) -> None:
+    """DP-7225. Keep the checkMesh *result* an export measured on a mesh it
+    kept unchanged in shape, against the case mesh it came from, so the
+    next export of that mesh reuses it. Never stops an export."""
+    import logging
+    from foammesh.core.quality.checkmesh_service import MeshCheckService
+
+    try:
+        target, report = MeshCheckService.persist_result(
+            source_case, result, command=tuple(command or ()),
+            log_path=Path(log_path) if log_path else Path(source_case),
+            check=EXPORT_CHECK)
+        if report.mesh_fingerprint != kept_from:
+            # The case's mesh moved while the export ran: not about it.
+            Path(target).unlink(missing_ok=True)
+    except Exception:                                    # noqa: BLE001
+        logging.getLogger(__name__).debug(
+            'the export check was not kept', exc_info=True)
 
 
 # --------------------------------------------------------------------------- #

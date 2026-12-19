@@ -13,7 +13,9 @@ right the row holds:
   (:meth:`TitleBar.setControls`) and, right beside them, the CPU and RAM meters
   (:meth:`TitleBar.setMeters`). In a narrow window the meters lose their bars,
   then the controls shorten, and the name is elided last (Plan 57; :func:`fit`);
-* minimise, maximise/restore and close, 46 x 32 px each as on Windows 11.
+* minimise, maximise/restore and close, 46 x 32 px each as on Windows 11
+  (maximise/restore alone while hosted by Erevnaa.AI in a tab; Erevnaa tab
+  handover, 2026-12-19, :mod:`foammesh.view.theming.host_tab`).
 
 The bar does not decide how the platform frame works; the window frame code
 does. It answers two questions for that code -- what is under a point
@@ -47,10 +49,14 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenuBar, QSizePolicy,
     QWidget)
 
+from foammesh.view.theming.host_tab import hosted_in_tab
 from foammesh.view.theming.metrics import GAP_SECTION
 
 #: The order of the window buttons, left to right.
 BUTTONS = ('minimize', 'maximize', 'close')
+#: The buttons not drawn while hosted by Erevnaa.AI in a tab (Erevnaa tab
+#: handover, 2026-12-19).
+HOSTED_HIDDEN = ('minimize', 'close')
 #: The states a button is drawn in.
 STATES = ('normal', 'hover', 'pressed')
 
@@ -406,6 +412,11 @@ class TitleBar(QWidget):
             button.setObjectName(names[kind])
             button.clicked.connect(lambda _checked=False, k=kind: self.trigger(k))
             self._buttons[kind] = button
+        #: Erevnaa tab handover (2026-12-19): hosted by Erevnaa.AI in a tab,
+        #: the bar shows maximise/restore only. The tab has its own close,
+        #: and minimise means nothing inside a tab, so neither is drawn and
+        #: a minimise asked of the bar (system menu) does nothing.
+        self._hosted = hosted_in_tab()
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -423,6 +434,8 @@ class TitleBar(QWidget):
         self._meters: QWidget | None = None
         for kind in BUTTONS:
             layout.addWidget(self._buttons[kind])
+            if self._hosted and kind in HOSTED_HIDDEN:
+                self._buttons[kind].setHidden(True)
 
         self._fit_menubar()
         menubar.installEventFilter(self)
@@ -477,7 +490,8 @@ class TitleBar(QWidget):
         self._button(button)
         window = self._window
         if button == 'minimize':
-            window.showMinimized()
+            if not self._hosted:
+                window.showMinimized()
         elif button == 'maximize':
             self.toggle_maximized()
         else:
@@ -520,6 +534,16 @@ class TitleBar(QWidget):
 
     def title(self) -> str:
         return self._title.text()
+
+    def hosted(self) -> bool:
+        """True when the bar was built hosted by Erevnaa.AI in a tab."""
+        return self._hosted
+
+    def shown_buttons(self) -> tuple[str, ...]:
+        """The window buttons the bar draws, left to right."""
+        buttons = getattr(self, '_buttons', {})
+        return tuple(kind for kind in BUTTONS
+                     if kind in buttons and not buttons[kind].isHidden())
 
     def elided_title(self) -> str:
         return self._title.elidedText()
@@ -588,7 +612,8 @@ class TitleBar(QWidget):
                  for widget in (getattr(self, '_controls', None),
                                 getattr(self, '_meters', None))]
         room = (self.width() - ICON_CELL_WIDTH - self.menubar.width()
-                - 2 * GAP_SECTION - TRAILING_GAP - len(BUTTONS) * BUTTON_WIDTH)
+                - 2 * GAP_SECTION - TRAILING_GAP
+                - len(self.shown_buttons()) * BUTTON_WIDTH)
         fit(room, self._title.fullWidth(), *shown)
 
     def _fit_menubar(self) -> None:
