@@ -13,6 +13,11 @@
   own minimise and close), minimise does nothing, and the window opens on
   the tab without restoring or saving its own window position. Started on
   its own, FoamMesh is unchanged.
+- **Changing the mesher twice.** When FoamMesh runs inside an app that
+  redirects its local application data folder, changing the mesher a
+  second time made a version that pointed at the previous version's stored
+  geometry, and the next mesh run stopped with "the stored copy … is
+  missing". Each version now points at its own copy of the geometry.
 
 ## 1.1.17 — 2026-12-18
 
