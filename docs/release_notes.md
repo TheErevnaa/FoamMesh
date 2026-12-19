@@ -1,5 +1,19 @@
 # FoamMesh Release Notes
 
+## 1.1.18 — 2026-12-19
+
+- **Faster exports.** Updating the FoamMesh file no longer repeats work.
+  Its final mesh check reuses the check already made on the same mesh, and
+  when the FoamMesh file already holds the current mesh and setup it is not
+  written again. On a 491,000-cell mesh an export took about 40 s more in
+  1.1.17; the first export now takes about 19 s and later exports of the
+  same mesh only as long as the format itself.
+- **Inside a host application's tab.** When FoamMesh is opened in an
+  Erevnaa.AI tab, its title bar shows only maximise/restore (the tab has its
+  own minimise and close), minimise does nothing, and the window opens on
+  the tab without restoring or saving its own window position. Started on
+  its own, FoamMesh is unchanged.
+
 ## 1.1.17 — 2026-12-18
 
 - **Every export updates the FoamMesh file.** Exporting the mesh in any
