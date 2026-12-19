@@ -116,6 +116,57 @@ def _path_spellings(path: Path, raw: str | Path) -> list:
     return spellings
 
 
+def _other_spellings(text: str, source: Path, destination: Path) -> list:
+    """DP-7227. The source folder as *text* spells it, where that is none
+    of the spellings the copy was given: (before, after) pairs.
+
+    MEASURED (1.1.18 release pass, 2026-12-19): run inside a packaged
+    Windows app, FoamMesh's ``AppData\\Local`` is redirected, and the open
+    case's path came back as ``...\\Packages\\<app>\\LocalCache\\Local\\
+    FoamMesh\\work\\...`` while its geometry manifest spelt the same folder
+    ``...\\AppData\\Local\\FoamMesh\\work\\...``. Nothing matched, so the
+    third version of a case kept naming the second one's stored files, and
+    Gmsh refused the run: "the stored copy of duct is missing".
+
+    Every absolute path in *text* that ends in the source folder's name is
+    taken for the source when it is the same folder on disk, however it is
+    spelt, and is rewritten to the destination in the same separators."""
+    name = source.name
+    if not name or name not in text:
+        return []
+    pairs, seen = [], set()
+    for separator, escaped in (('\\\\', True), ('\\', False), ('/', False)):
+        anchor = separator + name
+        start = 0
+        while True:
+            at = text.find(anchor, start)
+            if at < 0:
+                break
+            start = at + len(anchor)
+            end = at + len(anchor)
+            if end < len(text) and text[end] not in '\\/"\'':
+                continue    # a longer name that starts with this one
+            head = max(text.rfind('"', 0, at), text.rfind("'", 0, at))
+            spelt = text[head + 1:end]
+            if spelt in seen or not spelt:
+                continue
+            seen.add(spelt)
+            plain = spelt.replace('\\\\', '\\') if escaped else spelt
+            try:
+                same = os.path.samefile(plain, source)
+            except OSError:
+                same = False
+            if not same:
+                continue
+            after = str(destination)
+            if separator == '/':
+                after = after.replace('\\', '/')
+            elif escaped:
+                after = after.replace('\\', '\\\\')
+            pairs.append((spelt, after))
+    return pairs
+
+
 def _rebase_absolute_paths(source: Path, raw_source, staging: Path,
                            destination: Path, raw_destination):
     """Point the copy's sidecars at the copy instead of at the original.
@@ -141,7 +192,8 @@ def _rebase_absolute_paths(source: Path, raw_source, staging: Path,
         except (UnicodeDecodeError, OSError):
             continue
         updated = text
-        for before, after in replacements:
+        for before, after in (replacements
+                              + _other_spellings(text, source, destination)):
             if before != after:
                 updated = updated.replace(before, after)
         if updated != text:
