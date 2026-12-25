@@ -7678,7 +7678,10 @@ class MainWindow(QMainWindow):
             path = str(payload['version']['path'])
             coming = case_coming.refusal(self, path)
             if coming is None:
-                spawn(self._openProject(path), what='Opening the new version')
+                # DP-9029. Nobody is there to answer "Save changed": what the
+                # new version was made from is saved in this one.
+                spawn(MainWindow._openCaseFile(self, path, saveChanges=True),
+                      what='Opening the new version')
             else:
                 # DP-8566. Another case was opened while the version was
                 # made: the answer says so, and so does the status line.
@@ -12621,8 +12624,11 @@ class MainWindow(QMainWindow):
         await MainWindow._openCaseFile(self, file)
 
     @_brings_a_case(kind=case_coming.OPENING)
-    async def _openCaseFile(self, file, *, ask=True):
+    async def _openCaseFile(self, file, *, ask=True, saveChanges=None):
         """Close the open case and open *file*.
+
+        With *saveChanges* the question whether to save the open case is
+        answered already, as for ``_closeProject``.
 
         With ``ask`` False (the local API, DP-6988) a case that does not open
         raises ``ValueError`` with the sentence the box would show, and no
@@ -12661,7 +12667,8 @@ class MainWindow(QMainWindow):
             except Exception as error:  # noqa: BLE001 - said, or raised again
                 await MainWindow._caseDidNotOpen(self, path, error, ask=ask)
                 return
-        if not await self._closeProject():
+        if not await (self._closeProject() if saveChanges is None
+                      else self._closeProject(saveChanges=saveChanges)):
             await MainWindow._letUnopenedGo(self, path)
             asked_open.refused(self.tr('The open case was not closed.'))
             if not ask:
