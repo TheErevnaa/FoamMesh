@@ -1523,8 +1523,14 @@ class FoamMeshFacade:
     #: two million triangles: the save waited 55 s for this check.
     ONLY_CHECKS = frozenset({'geometry.readiness'})
 
+    #: DP-9027. Buttons that send commands of their own and wait for them:
+    #: in the queue they waited for what stood behind them. "Show model"
+    #: prepares an imported part first (DP-8343), and never answered.
+    SENDS_ITS_OWN = frozenset({'gmsh.entities.show_model'})
+
     def bypasses_queue(self, operation: str) -> bool:
-        return self.operation_kind(operation) is OperationKind.QUERY
+        return (operation in self.SENDS_ITS_OWN
+                or self.operation_kind(operation) is OperationKind.QUERY)
 
     #: DP-6579. Empty unless an optional extension is installed (``__init__``
     #: gives each facade its own lists).
