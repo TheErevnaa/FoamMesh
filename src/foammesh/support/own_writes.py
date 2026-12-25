@@ -37,4 +37,7 @@ def is_own(path: str | Path) -> bool:
 
 
 def _key(path) -> str:
-    return os.path.normcase(os.path.abspath(path))
+    # DP-9019. By the real folder: inside a program that redirects its local
+    # application data, and through a junction, one file has two names, and
+    # FoamMesh's own write was called a change made outside.
+    return os.path.normcase(os.path.realpath(path))
