@@ -8,6 +8,7 @@ import math
 import platform
 import threading
 import time
+import weakref
 from typing import Optional
 
 # noinspection PyUnresolvedReferences
@@ -20,6 +21,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QStackedLayout,
     QVBoxLayout, QWidget)
+import numpy as np
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from vtkmodules.util.misc import calldata_type
 from vtkmodules.vtkCommonCore import VTK_STRING, vtkCommand, vtkStringArray
@@ -34,21 +36,27 @@ from vtkmodules.vtkRenderingCore import (
     vtkRenderer)
 
 from foammesh.support import disposal, heartbeat, lifecycle, safe_mode
+from foammesh.support.tasks import spawn
 from foammesh.support.vtk_threads import isRenderingHold
-from foammesh.rendering.pick_alone import pick_prop
+from foammesh.rendering.pick_alone import model_in_reach, pick_prop
 from foammesh.rendering.culled_pick import past_culled_faces
 
-from foammesh.rendering import hover_readout, label_pass, label_style, measure
 from foammesh.rendering import (
-    gl_health, gpu_profile, interaction_lod, render_style)
+    click_turn, hover_readout, label_pass, label_sight, label_style, measure)
+from foammesh.rendering.axis_ticks import (
+    AXIS_NUMBERS, axesOnScreen, crossingNumbers, cubeAxisLabels, cubeAxisTicks,
+    depthsOnScreen,
+    titlesThatFit)
+from foammesh.rendering import (
+    gl_health, gpu_profile, interaction_lod, joined_parts, render_style)
 from foammesh.view.theming.metrics import apply_prose_measure
 from foammesh.view.theming.vtk_theme import (
-    WATERMARK_OPACITY_DARK, apply_triad_theme, apply_vtk_theme,
-    watermark_opacity)
-from foammesh.core.quantities import format_group
+    WATERMARK_OPACITY_DARK, apply_scalar_bar_theme, apply_triad_theme,
+    apply_vtk_theme, watermark_opacity)
+from foammesh.core import display_unit
 from app_properties import meshAppProperties
 from foammesh.core.branding import watermark_geometry
-from foammesh.view.display_control.overlay_layout import OverlayLayout, Slot, apply_to_scalar_bar
+from foammesh.view.display_control.overlay_layout import OverlayLayout, Slot, fit_scalar_bar, more_line, scalar_bar_extent
 
 
 logger = logging.getLogger(__name__)
@@ -306,6 +314,51 @@ def _takesPicker(resolver) -> bool:
         return False
 
 
+def _castPick(renderer, x, y, locators, among=None):
+    """The ray cast of a pick, *among* these props only when they are given."""
+    def newPicker():
+        made = vtkCellPicker()
+        made.SetTolerance(0.0005)
+        for locator in locators:
+            made.AddLocator(locator)
+        if among is not None:
+            made.PickFromListOn()
+            for prop in among:
+                made.AddPickList(prop)
+        return made
+
+    picker = newPicker()
+    if not picker.Pick(float(x), float(y), 0.0, renderer):
+        return None
+    # Plan 50 IP1 (DP-6223). A ray cast knows nothing of face culling: a
+    # base-grid wall turned to the camera is not drawn, and the click is
+    # on what is drawn behind it.
+    return past_culled_faces(picker, x, y, renderer, newPicker)
+
+
+def _depthOf(renderer, picker) -> tuple:
+    """How far from the camera a pick is, and one pixel's size there."""
+    camera = renderer.GetActiveCamera()
+    depth = float(np.dot(
+        np.array(picker.GetPickPosition()) - camera.GetPosition(),
+        camera.GetDirectionOfProjection()))
+    height = (2 * camera.GetParallelScale()
+              if camera.GetParallelProjection() else 2 * abs(depth)
+              * math.tan(math.radians(camera.GetViewAngle()) / 2))
+    return depth, height / max(1, renderer.GetSize()[1])
+
+
+def _nearerOfModel(renderer, x, y, picker):
+    """*picker*, or the pick of the Gmsh model where that is nearer or the
+    only one (DP-8671)."""
+    with model_in_reach(renderer) as model:
+        found = _castPick(renderer, x, y, [], model) if model else None
+    if found is None or picker is None:
+        return found or picker
+    depth, pixel = _depthOf(renderer, picker)
+    return found if _depthOf(renderer, found)[0] < depth - pixel else picker
+
+
 def _adoptPickLocator(future, data):
     """The worker's locator pointed at the scene's own *data*, or ``None``.
     The cache entry holding it must hold the copy it was built on as well.
@@ -390,28 +443,6 @@ LABEL_CHAR_WIDTH = 0.8
 LABEL_GAP = 8
 
 
-def cubeAxisTicks(lo: float, hi: float) -> list[float]:
-    """Roughly the values `vtkCubeAxesActor` labels along one axis.
-
-    A 1-2-5 step giving at most six intervals, which is what the actor's own
-    tick adjustment lands on for the ranges a mesh has. Only the count and
-    the widest label matter here, so near enough is enough.
-    """
-    span = float(hi) - float(lo)
-    if not math.isfinite(span) or span <= 0:
-        return [float(lo)]
-    magnitude = 10 ** math.floor(math.log10(span / 6))
-    step = next(factor * magnitude for factor in (1, 2, 2.5, 5, 10, 20)
-                if span / (factor * magnitude) <= 6)
-    first = math.ceil(float(lo) / step - 1e-9) * step
-    ticks = []
-    value = first
-    while value <= float(hi) + step * 1e-9:
-        ticks.append(0.0 if abs(value) < step * 1e-9 else value)
-        value += step
-    return ticks or [float(lo)]
-
-
 def styleOriginLabels(actor, tokens) -> None:
     """DP-2721. The origin triad's captions at ``ORIGIN_LABEL_PX``, unscaled,
     plain, each in its axis's colour once a theme is known."""
@@ -432,25 +463,6 @@ def styleOriginLabels(actor, tokens) -> None:
         text.ShadowOff()
         if colours is not None:
             text.SetColor(*colours[index])
-
-
-def cubeAxisLabels(lo: float, hi: float) -> list[str]:
-    """Roughly the strings `vtkCubeAxesActor` draws along one axis.
-
-    The actor ignores the label format for the text it draws: it scales a
-    range below 10^-1.5 or above 10^3 by a power of a thousand, puts the
-    "(x10^-3)" on the title, and prints each tick with only the decimals the
-    step needs -- "-30" for a 60 mm pipe, "0.20" for a 200 mm one.
-    """
-    ticks = cubeAxisTicks(lo, hi)
-    largest = max(abs(float(lo)), abs(float(hi)))
-    exponent = 0
-    if largest > 0 and not 10 ** -1.5 <= largest <= 1e3:
-        exponent = 3 * math.floor(math.log10(largest) / 3)
-    scaled = [value / 10 ** exponent for value in ticks]
-    step = abs(scaled[1] - scaled[0]) if len(scaled) > 1 else 1.0
-    decimals = max(0, -math.floor(math.log10(step) + 1e-9)) if step > 0 else 0
-    return [f'{value:.{decimals}f}' for value in scaled]
 
 
 def cubeAxisLabelsFit(pixels: float, lo: float, hi: float,
@@ -480,6 +492,9 @@ def _blankAxisLabels():
 #: DP-1180. An axis shorter than this on screen is seen end-on: it has no
 #: room for even its two end values, and its title says how long it is.
 END_LABEL_MIN_PIXELS = 40
+#: DP-8192. An axis of which less than this share is seen has no title: 1 is
+#: an axis across the view, 0 one that points at the eye.
+END_ON = 0.4
 
 
 def cubeAxisTitle(axis: str, lo: float, hi: float, mode: str) -> str:
@@ -488,20 +503,21 @@ def cubeAxisTitle(axis: str, lo: float, hi: float, mode: str) -> str:
     DP-1180. An axis whose tick labels did not fit used to lose every
     number it had, so a 1 m pipe seen at a normal size said nothing about
     how thick it was, and a 1 m cube in a docked pane said nothing at all.
-    The span is now always in the title, in the one unit ladder the rest
-    of the window measures with (``foammesh.core.quantities``); an axis
-    whose ticks do not fit (``mode == 'ends'``) carries its two end values
-    there instead of dropping them.
+    The span is now always in the title, in the project's unit (DP-8121:
+    it said mm beside ticks in metres); an axis whose ticks do not fit
+    (``mode == 'ends'``) carries its two end values there instead of
+    dropping them.
     """
     lo, hi = float(lo), float(hi)
     if not (math.isfinite(lo) and math.isfinite(hi)) or hi < lo:
         return axis
     span = hi - lo
     if span <= 0:
-        return f'{axis}  {format_group([lo])}' if lo else axis
-    title = f'{axis}  {format_group([span])}'
+        return f'{axis}  {display_unit.format_length(lo)}' if lo else axis
+    title = f'{axis}  {display_unit.format_length(span)}'
     if mode == 'ends':
-        title += f':  {format_group([lo, hi], " to ")}'
+        title += (f':  {display_unit.format_length(lo, unit=False)}'
+                  f' to {display_unit.format_length(hi)}')
     return title
 
 
@@ -519,6 +535,8 @@ def fitCubeAxesLabels(actor, renderer, policy: dict) -> dict:
     current camera, so it has to run again whenever the camera moves --
     the rendering widget runs it at the start of every render.
     """
+    if label_pass.capturing():
+        return {}                       # the tiles of a picture move the camera
     bounds = actor.GetBounds()
     modes = {}
     origin = (bounds[0], bounds[2], bounds[4])
@@ -528,6 +546,12 @@ def fitCubeAxesLabels(actor, renderer, policy: dict) -> dict:
         renderer.WorldToDisplay()
         return renderer.GetDisplayPoint()
 
+    # DP-8121. The ticks count the project's unit, which the title names: they
+    # were bare metres. No power of ten is taken out of them.
+    actor.SetLabelScaling(False, 0, 0, 0)
+    # DP-8192. Text farther off than 0.8 of the far end of the view was not
+    # drawn: zoomed out all of it went at once, half the numbers a step before.
+    actor.SetEnableDistanceLOD(False)
     start = display(origin)
     for index, axis in enumerate('XYZ'):
         end = list(origin)
@@ -535,9 +559,13 @@ def fitCubeAxesLabels(actor, renderer, policy: dict) -> dict:
         tip = display(end)
         pixels = math.hypot(tip[0] - start[0], tip[1] - start[1])
         lo, hi = bounds[2 * index], bounds[2 * index + 1]
+        shown = tuple(float(f'{display_unit.to_display(value):.12g}')
+                      for value in (lo, hi))
+        if tuple(getattr(actor, f'Get{axis}AxisRange')()) != shown:
+            getattr(actor, f'Set{axis}AxisRange')(*shown)
         if not policy.get('labels') or pixels < END_LABEL_MIN_PIXELS:
             mode = 'span'
-        elif cubeAxisLabelsFit(pixels, lo, hi, policy['screen_size']):
+        elif cubeAxisLabelsFit(pixels, *shown, policy['screen_size']):
             mode = 'ticks'
         else:
             mode = 'ends'
@@ -550,11 +578,242 @@ def fitCubeAxesLabels(actor, renderer, policy: dict) -> dict:
         if blank != (mode != 'ticks'):
             actor.SetAxisLabels(index, None if mode == 'ticks'
                                 else _blankAxisLabels())
-        title = cubeAxisTitle(axis, lo, hi, mode)
+            # DP-8138. The actor makes its labels anew only when a range has
+            # moved: without this it kept the numbers that no longer fit, one
+            # over the other. The next render puts the range back.
+            first, last = shown
+            getattr(actor, f'Set{axis}AxisRange')(
+                first, last + max(1e-9 * (last - first), math.ulp(last)))
+        modes[axis] = mode
+    _partNumbers(actor, renderer, modes, policy)
+    _reachTheTexts(actor, renderer, policy['screen_size'])
+    return modes
+
+
+def _reachTheTexts(actor, renderer, size: float) -> None:
+    """DP-8192. Take the texts of the axes box into the camera's range.
+
+    The range is fitted to the bodies. The texts keep their size in pixels,
+    so the farther the view goes out, the farther they stand from the body in
+    lengths of the model: 2 steps out they were cut off by the near and the
+    far plane, 3 steps out none was left. The range is only made wider: what
+    else is in it (a handle, the grid of the far field) stays.
+    """
+    camera = renderer.GetActiveCamera()
+    height = max(1, renderer.GetSize()[1])
+    longest = max(len(getattr(actor, f'Get{axis}Title')() or '')
+                  for axis in 'XYZ')
+    # MEASURED over 56 views: numbers, gap and title once are not enough, the
+    # actor puts the title up to twice as far out in depth.
+    pixels = 2.2 * (6.5 + 0.52 * max(longest, 8)) * size
+    bounds = np.array(actor.GetBounds()).reshape(3, 2)
+    corners = np.array(np.meshgrid(*bounds)).reshape(3, -1).T
+    depths = (corners - camera.GetPosition()) @ np.array(
+        camera.GetDirectionOfProjection())
+    if not np.all(np.isfinite(depths)):
+        return
+    nearest, deepest = float(depths.min()), float(depths.max())
+    if camera.GetParallelProjection():
+        reach = pixels * 2.0 * camera.GetParallelScale() / height
+        nearest, deepest = nearest - reach, deepest + reach
+    else:
+        reach = pixels * 2.0 * math.tan(
+            math.radians(camera.GetViewAngle()) / 2.0) / height
+        nearest, deepest = nearest * (1.0 - reach), deepest * (1.0 + reach)
+    nearest = max(nearest, deepest * 1e-3)
+    near, far = camera.GetClippingRange()
+    if deepest > 0 and (nearest < near or deepest > far):
+        camera.SetClippingRange(min(near, nearest), max(far, deepest))
+
+
+def _reachTheParts(renderer) -> None:
+    """DP-8789. Take what was added or shown since the camera last moved into
+    its range.
+
+    VTK fits the range when the camera moves, not when a part comes: one that
+    lay in front of the others was cut off whole until the next move.
+
+    DP-8839. When such a part goes, the range it found is given back: with a
+    wide one too little depth is left to tell a face from the lines on it,
+    and small cells were black with their own outline.
+    """
+    bounds = renderer.ComputeVisiblePropBounds()
+    if not np.isfinite(bounds).all() or bounds[0] > bounds[1]:
+        return
+    camera = renderer.GetActiveCamera()
+    if renderer.__dict__.get('_reached') == (bounds, camera.GetMTime()):
+        return
+    corners = np.array(np.meshgrid(
+        bounds[:2], bounds[2:4], bounds[4:6])).reshape(3, -1).T
+    depths = (corners - camera.GetPosition()) @ np.array(
+        camera.GetDirectionOfProjection())
+    found = near, far = camera.GetClippingRange()
+    fitted, widened = renderer.__dict__.get('_widened') or (None, None)
+    if found == widened:
+        near, far = fitted
+    renderer._widened = None
+    if depths.max() > 0 and (depths.min() < near or depths.max() > far):
+        renderer.ResetCameraClippingRange(bounds)
+        nearer, farther = camera.GetClippingRange()
+        camera.SetClippingRange(min(near, nearer), max(far, farther))
+        renderer._widened = (near, far), camera.GetClippingRange()
+    elif found == widened:
+        camera.SetClippingRange(near, far)
+    renderer._reached = (bounds, camera.GetMTime())
+
+
+def _reachTheMeasure(layer, event) -> None:
+    """DP-8515. Draw the measurement whole, whatever the camera is fitted to.
+
+    The range of the camera is that of the parts on screen. A distance taken on
+    a part that left the picture since lay outside it, and only the bar still
+    had its length. The range is widened while this layer draws, no longer.
+    """
+    held = layer.__dict__.pop('_fittedRange', None)
+    camera = layer.GetActiveCamera()
+    if event == 'EndEvent':
+        if held is not None:
+            camera.SetClippingRange(*held)
+        return
+    bounds = layer.ComputeVisiblePropBounds()
+    if bounds[0] > bounds[1]:
+        return
+    corners = np.array(np.meshgrid(
+        bounds[:2], bounds[2:4], bounds[4:6])).reshape(3, -1).T
+    depths = (corners - camera.GetPosition()) @ np.array(
+        camera.GetDirectionOfProjection())
+    nearest, deepest = float(depths.min()), float(depths.max())
+    if not np.isfinite(depths).all() or deepest <= 0:
+        return
+    near, far = layer.__dict__['_fittedRange'] = camera.GetClippingRange()
+    deepest = max(far, deepest * 1.01)
+    camera.SetClippingRange(
+        min(near, max(nearest * 0.99, deepest * 1e-3)), deepest)
+
+
+def _partNumbers(actor, renderer, modes: dict, policy: dict) -> None:
+    """DP-8138. Leave out the numbers of one axis that lie over another's.
+
+    ``vtkCubeAxesActor`` cannot leave out one number: given labels of its own,
+    an axis counts from its end instead of from its first tick. So an axis
+    that gives one up has its numbers made invisible, and a helper box, as
+    long as from its first tick to its last, writes the others in their place.
+    DP-8192: then each axis gets the fullest title that has room.
+    """
+    width, height = renderer.GetSize()
+    camera = renderer.GetActiveCamera()
+    projection = camera.GetCompositeProjectionTransformMatrix(
+        renderer.GetTiledAspectRatio(), -1, 1)
+    matrix = np.array([[projection.GetElement(row, column)
+                        for column in range(4)] for row in range(4)])
+
+    def project(points):
+        clip = np.column_stack([points, np.ones(len(points))]) @ matrix.T
+        ndc = clip[:, :3] / clip[:, 3:]
+        return (np.column_stack([(ndc[:, 0] + 1) * 0.5 * width,
+                                 (1 - ndc[:, 1]) * 0.5 * height]),
+                depthsOnScreen(renderer, points))
+
+    bounds = np.array(actor.GetBounds()).reshape(3, 2)
+    ranges = [tuple(float(f'{display_unit.to_display(value):.12g}')
+                    for value in pair) for pair in bounds]
+    onScreen = axesOnScreen(project, bounds, ranges, height)
+    axes = {index: axis for index, axis in onScreen.items()
+            if modes['XYZ'[index]] == 'ticks'}
+    ends_said = {index for index in range(3) if modes['XYZ'[index]] == 'ends'}
+    left_out = crossingNumbers(axes, policy['screen_size'])
+    trimmed = {}
+    for index, axis in axes.items():
+        (lo, hi), (low, high) = ranges[index], bounds[index]
+        ends = [axis.ticks[at][0] for at in (0, -1)]
+        box = bounds.copy()
+        box[index] = [low + (end - lo) / (hi - lo) * (high - low)
+                      for end in ends]
+        # Seldom the shorter box would have this axis on another edge.
+        same = ends[1] > ends[0] and axesOnScreen(
+            project, box, ranges, height).get(index)
+        if same and same.first == axis.first:
+            trimmed[index] = box, ends
+    if any(numbers and index not in trimmed
+           for index, numbers in left_out.items()):
+        left_out = crossingNumbers(axes, policy['screen_size'], trimmed)
+        for index, numbers in left_out.items():
+            if numbers and index not in trimmed:       # its ends, then
+                ends_said.add(index)
+                numbers.update(range(len(axes[index].ticks)))
+    # The text of an axis is flattened with it, down to a smear.
+    towards = np.array(camera.GetDirectionOfProjection() if
+                       camera.GetParallelProjection() else
+                       bounds.mean(axis=1) - camera.GetPosition())
+    across = np.sqrt(np.clip(
+        1 - (towards / (np.linalg.norm(towards) or 1.0)) ** 2, 0, 1))
+    titles = {}
+    for index, axis in enumerate('XYZ'):
+        span = cubeAxisTitle(axis, *bounds[index], 'span')
+        titles[index] = [span, axis] if index not in ends_said else [
+            cubeAxisTitle(axis, *bounds[index], 'ends'), span, axis]
+        if across[index] < END_ON:
+            titles[index] = [' ']
+    chosen = titlesThatFit(
+        onScreen, policy['screen_size'], titles, left_out, trimmed)
+    actor.__dict__['left_out'] = left_out             # for a drawing
+    for index, axis in enumerate('XYZ'):
+        title = chosen.get(index, titles[index][0])
         if getattr(actor, f'Get{axis}Title')() != title:
             getattr(actor, f'Set{axis}Title')(title)
-        modes[axis] = mode
-    return modes
+    helpers = actor.__dict__.setdefault('numbers', {})
+    for index, axis in enumerate('XYZ'):
+        numbers = left_out.get(index)
+        shown = 0.0 if numbers else 1.0
+        style = actor.GetLabelTextProperty(index)
+        if style.GetOpacity() != shown:
+            style.SetOpacity(shown)
+        if numbers and index in trimmed:
+            helper = helpers.get(index)
+            if helper is None:
+                helper = helpers[index] = _numbersHelper(actor, index)
+                renderer.AddActor(helper)
+            box, ends = trimmed[index]
+            texts = ['' if at in numbers else text for at, (_v, text, _m)
+                     in enumerate(axes[index].ticks)]
+            drawn = (*box.ravel(), *ends, *texts, policy['screen_size'],
+                     *style.GetColor())
+            if helper.__dict__.get('drawn') != drawn:
+                helper.__dict__['drawn'] = drawn
+                labels = vtkStringArray()
+                for text in texts:
+                    labels.InsertNextValue(text)
+                helper.SetBounds(*box.ravel())
+                helper.SetAxisLabels(index, labels)
+                helper.SetScreenSize(policy['screen_size'])
+                helper.GetLabelTextProperty(index).SetColor(style.GetColor())
+                # A range that has moved makes the labels anew, as above.
+                first, last = ends
+                if getattr(helper, f'Get{axis}AxisRange')() == (first, last):
+                    last += max(1e-9 * (last - first), math.ulp(last))
+                getattr(helper, f'Set{axis}AxisRange')(first, last)
+        if index in helpers:
+            helpers[index].SetVisibility(bool(numbers and index in trimmed))
+
+
+def _numbersHelper(actor, index: int):
+    """A box of which only the numbers of axis *index* are seen."""
+    helper = vtkCubeAxesActor()
+    helper.SetObjectName(AXIS_NUMBERS)
+    helper.SetCamera(actor.GetCamera())
+    helper.SetFlyMode(actor.GetFlyMode())
+    helper.SetLabelScaling(False, 0, 0, 0)
+    helper.SetEnableDistanceLOD(False)                          # DP-8192
+    helper.PickableOff()
+    helper.UseBoundsOff()
+    for place, axis in enumerate('XYZ'):
+        getattr(helper, f'Set{axis}Title')(' ')
+        getattr(helper, f'Set{axis}AxisVisibility')(place == index)
+        getattr(helper, f'Set{axis}AxisLabelVisibility')(place == index)
+        getattr(helper, f'Set{axis}AxisTickVisibility')(False)
+        getattr(helper, f'Set{axis}AxisMinorTickVisibility')(False)
+        getattr(helper, f'Get{axis}AxesLinesProperty')().SetOpacity(0)
+    return helper
 
 
 def visibleBoundsWithout(renderer, excluded) -> Optional[tuple]:
@@ -573,7 +832,11 @@ def visibleBoundsWithout(renderer, excluded) -> Optional[tuple]:
             continue
         if not prop.GetVisibility() or not prop.GetUseBounds():
             continue
-        bounds = prop.GetBounds()
+        # DP-8193. A handle (the cutting plane and its arrow) is not the model.
+        if prop.IsA('vtkWidgetRepresentation'):
+            continue
+        # Nor is what a cut leaves of a body: it measured 250 mm of 300.
+        bounds = _uncutBounds(prop) or prop.GetBounds()
         if bounds is None or len(bounds) != 6:
             continue
         if not all(math.isfinite(value) for value in bounds):
@@ -587,6 +850,16 @@ def visibleBoundsWithout(renderer, excluded) -> Optional[tuple]:
                 found[2 * i] = min(found[2 * i], bounds[2 * i])
                 found[2 * i + 1] = max(found[2 * i + 1], bounds[2 * i + 1])
     return tuple(found) if found is not None else None
+
+
+def _uncutBounds(prop) -> Optional[tuple]:
+    """DP-8193. Where the body of *prop* lies without the cut it is shown
+    with, as its owner noted it (`uncut`: the bounds, or what gives them);
+    None for a prop without a note, or one that is moved from its place."""
+    uncut = getattr(prop, '__dict__', {}).get('uncut')
+    if uncut is None or not prop.GetIsIdentity():
+        return None
+    return uncut() if callable(uncut) else uncut
 
 
 def refreshCubeAxesBounds(actor, renderer) -> bool:
@@ -652,6 +925,10 @@ class RenderWindowInteractor(QVTKRenderWindowInteractor):
         self.onDrawn = None
 
         super().__init__(parent=parent, **kw)
+        # DP-8583. They end with the widget: a paint still waiting drew a
+        # viewport that was gone.
+        self._delayTimer.setParent(self)
+        self._suppressTimer.setParent(self)
 
     def Finalize(self):
         window = self._RenderWindow
@@ -750,6 +1027,9 @@ class MouseHandler(QObject):
         x, y = self._style.GetInteractor().GetEventPosition()
 
         handled = self._leftButtonReleased(x, y)
+        # DP-8029. A press that something else took must not be read as a
+        # click at the place of the press before it.
+        self._pressPos = None
 
         # The style does not run its own handler if observer is registered
         if not handled:
@@ -871,37 +1151,35 @@ class HoldCover(QWidget):
         return self._top, self._bottom
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        if self._frame is not None:
-            # DP-2880. The picture stays; only a pill says it is updating.
-            painter.drawImage(self.rect(), self._frame)
+        with QPainter(self) as painter:
+            if self._frame is not None:
+                # DP-2880. The picture stays; only a pill says it is updating.
+                painter.drawImage(self.rect(), self._frame)
+                if self._text:
+                    self._paintPill(painter)
+                return
+            if self._radial is not None:
+                # The very pixels the VTK background shows: the same texture.
+                painter.drawImage(self.rect(), self._radialImage())
+            else:
+                gradient = QLinearGradient(0, 0, 0, self.height())
+                gradient.setColorAt(0.0, self._top)
+                gradient.setColorAt(1.0, self._bottom)
+                painter.fillRect(self.rect(), gradient)
             if self._text:
-                self._paintPill(painter)
-            painter.end()
-            return
-        if self._radial is not None:
-            # The very pixels the VTK background shows: the same texture.
-            painter.drawImage(self.rect(), self._radialImage())
-        else:
-            gradient = QLinearGradient(0, 0, 0, self.height())
-            gradient.setColorAt(0.0, self._top)
-            gradient.setColorAt(1.0, self._bottom)
-            painter.fillRect(self.rect(), gradient)
-        if self._text:
-            middle = QColor(self._top)
-            middle = QColor(
-                (middle.red() + self._bottom.red()) // 2,
-                (middle.green() + self._bottom.green()) // 2,
-                (middle.blue() + self._bottom.blue()) // 2)
-            # Whichever of black and white reads against the middle of the
-            # gradient, so the line is legible in both themes.
-            luminance = (0.299 * middle.red() + 0.587 * middle.green()
-                         + 0.114 * middle.blue())
-            painter.setPen(QColor(0, 0, 0, 170) if luminance > 140
-                           else QColor(255, 255, 255, 200))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                             self._text)
-        painter.end()
+                middle = QColor(self._top)
+                middle = QColor(
+                    (middle.red() + self._bottom.red()) // 2,
+                    (middle.green() + self._bottom.green()) // 2,
+                    (middle.blue() + self._bottom.blue()) // 2)
+                # Whichever of black and white reads against the middle of the
+                # gradient, so the line is legible in both themes.
+                luminance = (0.299 * middle.red() + 0.587 * middle.green()
+                             + 0.114 * middle.blue())
+                painter.setPen(QColor(0, 0, 0, 170) if luminance > 140
+                               else QColor(255, 255, 255, 200))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                                 self._text)
 
     def _paintPill(self, painter):
         """The text in a small rounded pill at the top centre of the view."""
@@ -991,6 +1269,77 @@ def _currentOperation():
         return None
 
 
+def _leaveOutClearParts(view) -> None:
+    """DP-8462. Off for the length of a frame only: a clear part is still one
+    that is shown to all who ask (picking, Fit, the Parts list)."""
+    _bringBackClearParts(view)
+    known = view.__dict__
+    if not known.get('_depthPeeling') or known.get('_peelingDropped'):
+        return
+    # A drag changes no opacity: the parts found before it are used.
+    if not known.get('_peelsMoving') or '_clearParts' not in known:
+        view._clearParts = render_style.clearParts(view._renderer)
+    view._leftOut = [part for part in view._clearParts if part.GetVisibility()]
+    for part in view._leftOut:
+        part.SetVisibility(False)
+
+
+def _putMeshLinesLast(view) -> None:
+    """DP-8642. Looked at again when a part came, went or changed its kind."""
+    props = view._renderer.GetViewProps()
+    turn = render_style.linesTurn
+    stamp = (props.GetMTime(), turn)
+    if view.__dict__.get('_linesOrdered') == stamp:
+        return
+    render_style.meshLinesLast(view._renderer)
+    if view.__dict__.get('_sceneStamp') == stamp[0]:
+        view._sceneStamp = props.GetMTime()         # still the same scene
+    view._linesOrdered = (props.GetMTime(), turn)
+
+
+def _joinSmallParts(view) -> None:
+    """DP-8505. Hundreds of small parts are one draw call for this frame.
+
+    For the length of a frame only, as above. A pick draws the parts
+    themselves: it has to tell them apart.
+    """
+    joined = view.__dict__.get('_joinedParts')
+    if joined is None or view._renderer.GetSelector() is not None:
+        return
+    props = view._renderer.GetViewProps()
+    stamp = props.GetMTime()
+    try:
+        joined.begin()
+        if view.__dict__.get('_sceneStamp') == stamp:
+            view._sceneStamp = props.GetMTime()     # still the same scene
+    except Exception:                                       # noqa: BLE001
+        joined.clear()
+        logger.debug('Joining the small parts failed', exc_info=True)
+
+
+def _showSmallParts(view) -> None:
+    joined = view.__dict__.get('_joinedParts')
+    if joined is not None:
+        joined.end()
+
+
+def _bringBackClearParts(view) -> None:
+    for part in view.__dict__.pop('_leftOut', ()):
+        part.SetVisibility(True)
+
+
+def _movingShare(view) -> float:
+    """DP-8438. What a drag would take of the time of the frame drawn now.
+
+    Whether a drag needs reduced copies is judged by the frames before it; one
+    at rest has every see-through layer and takes up to twice as long.
+    """
+    drawn = view.__dict__.get
+    full = drawn('_depthPeeling') and not drawn('_peelingDropped') \
+        and not drawn('_peelsMoving')
+    return 0.5 if full else 1.0
+
+
 def _applyQuality(view, name: str) -> bool:
     """Apply preset ``name`` to ``view``'s renderer and window as drawn now."""
     chosen = render_style.quality(name)
@@ -1056,6 +1405,13 @@ class RenderingWidget(QWidget):
     #: Something about how the scene is drawn the user should know (depth
     #: peeling dropped for a large scene, a weak OpenGL); '' clears it.
     renderNote = Signal(str)
+    #: DP-8105. The model of the Gmsh session was drawn (True) or taken down.
+    #: It is no part of the case's scene, so the parts list never counts it.
+    gmshModelDrawn = Signal(bool)
+    #: DP-8742. A view of Gmsh was put on the screen (True) or taken off it.
+    gmshResultsChanged = Signal(bool)
+    #: DP-8677. Another scale came beside the model, or one went; the key.
+    legendsChanged = Signal(str)
 
     def __init__(self, parent: QWidget = None):
         super().__init__(parent)
@@ -1113,6 +1469,7 @@ class RenderingWidget(QWidget):
         self._labelGroupShown = {'worst': True, 'caption': True}
         self._labelBase = {}
         self._cubeAxesActor: Optional[vtkCubeAxesActor] = None
+        display_unit.subscribe(self._cubeAxesUnitChanged)
         self._themeTokens = None
         # DP-701. The gradient ends the user picked, which a theme pass must
         # not paint over; see `_keepUserBackground`.
@@ -1181,6 +1538,7 @@ class RenderingWidget(QWidget):
         self._hoverInfo = None
         self._hoverVolume = None
         self._readoutText = ''
+        self._readoutScene = ()
         self._hoverTimer = QTimer(self)
         self._hoverTimer.setInterval(HOVER_DWELL_TIME)
         self._hoverTimer.setSingleShot(True)
@@ -1188,11 +1546,13 @@ class RenderingWidget(QWidget):
 
         self._renderer = vtkRenderer()
         self._widget.GetRenderWindow().AddRenderer(self._renderer)
+        label_sight.hide_behind_camera(self._renderer)
 
         # 2026-10-01. Reduced copies of the large parts, made off the GUI
         # thread and drawn only while the camera is dragged (interaction_lod).
         self._interactionDetail = interaction_lod.InteractionDetail(
             self._renderer)
+        self._joinedParts = joined_parts.JoinedParts(self._renderer)
         self._interactionDetailBuilding = False
         self._interactionDetailTried = False
         #: Plan 39 VI3. A camera drag is between its start and end events.
@@ -1340,31 +1700,101 @@ class RenderingWidget(QWidget):
 
         @contextlib.contextmanager
         def centred():
+            # DP-8438: with every layer, also when taken during a drag.
+            moving = self.__dict__.get('_peelsMoving', False)
+            self._setPeelsMoving(False)
+            try:
+                with placed():
+                    yield
+            finally:
+                self._setPeelsMoving(moving)
+
+        @contextlib.contextmanager
+        def placed():
             camera = self._renderer.GetActiveCamera()
             if camera is None:
                 yield
                 return
             was = tuple(camera.GetWindowCenter())
             camera.SetWindowCenter(0.0, 0.0)
-            # The triad sits in the clear area's corner on screen; a saved
-            # picture is of the whole window, so it goes to the window's own
-            # corner for the length of the capture, as the window centre does.
-            marker = self._originAxes
-            viewport = None
-            if marker is not None and self._cornerPixels > 0:
-                viewport = _quietly(marker.GetViewport)
-                viewport = None if viewport is None else tuple(viewport)
-                if viewport is not None:
-                    _quietly(marker.SetViewport, 0.0, 0.0,
-                             self._cornerPixels / max(self.width(), 1),
-                             self._cornerPixels / max(self.height(), 1))
+            # DP-8661. The panels that take room from the view are not in the
+            # picture: the triad, the logo, the scales and the labels have the
+            # whole window, as the model does; but for what is painted over it
+            # (`withOverlay`, DP-8715).
+            insets, self._clearInsets = self.clearInsets(), (0, 0, 0, 0)
+            self._wholePicture = True
+            self._layoutCorner()
+            self._placeLegends()
             try:
                 yield
             finally:
+                self._wholePicture = False
+                self._clearInsets = insets
                 camera.SetWindowCenter(*was)
-                if viewport is not None:
-                    _quietly(marker.SetViewport, *viewport)
+                self._layoutCorner()
+                self._placeLegends()
         return centred()
+
+    def withOverlay(self, painted=()):
+        """For the length of a picture that is painted over at *painted*
+        (``QRect``s of the view): what is drawn stays clear of them."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def kept():
+            self._paintedOver = tuple(painted)
+            try:
+                yield
+            finally:
+                self._paintedOver = None
+        return kept()
+
+    def _placeLegends(self) -> dict:
+        """Place the scales alone; where each stands (y down)."""
+        layout = self.__dict__.get('_overlayLayout')
+        if layout is None or not self._legends:
+            return {}
+        rects = {key: rect for key, rect in layout.rects(
+            self.width(), self.height()).items() if key in self._legends}
+        for key, rect in rects.items():
+            layout.apply(key, rect)
+        return rects
+
+    def pictureLayout(self):
+        """``(bounds, taken, free)`` while a picture of the whole window is
+        taken, else None: the window and what stands in it beside the model
+        (the triad, the logo, the scales), in its own pixels, y down. *free*:
+        a caption may go where this one model leaves room; not in a film,
+        where it would jump about as the model turns."""
+        if not self.__dict__.get('_wholePicture', False):
+            return None
+        width, height = self._renderer.GetSize()
+        taken = []
+        marker, logo = self._originAxes, self._logoRepresentation
+        if marker is not None and marker.GetEnabled():
+            x0, y0, x1, y1 = marker.GetViewport()
+            taken.append((x0 * width, (1 - y1) * height,
+                          x1 * width, (1 - y0) * height))
+        if logo is not None and logo.GetVisibility():
+            (x, y), (wide, high) = (logo.GetPosition()[:2],
+                                    logo.GetPosition2()[:2])
+            taken.append((x * width, (1 - y - high) * height,
+                          (x + wide) * width, (1 - y) * height))
+        across = width / max(self.width(), 1)
+        for one in self.__dict__.get('_paintedOver') or ():
+            if one.width() * one.height() * 2 > self.width() * self.height():
+                continue        # a sheet over all of it leaves no room at all
+            taken.append((one.x() * across, one.y() * across,
+                          (one.x() + one.width()) * across,
+                          (one.y() + one.height()) * across))
+        for key, rect in self._overlayLayout.rects(
+                self.width(), self.height()).items():
+            bar = self._legends.get(key)
+            if bar is not None and bar.GetVisibility():
+                taken.append((rect.x * across, rect.y * across,
+                              rect.right * across, rect.bottom * across))
+        return ((0.0, 0.0, float(width), float(height)), taken,
+                not self.__dict__.get('_frameOfFilm', False))
 
     def clearRect(self):
         """Plan 44 MF7. The clear area in the view's pixels (a ``QRect``, y
@@ -1455,10 +1885,12 @@ class RenderingWidget(QWidget):
         # Cube axes keep the sphere fit: their ticks and labels are drawn
         # outside the mesh, and a tight screen-space fit of the mesh alone
         # would crop them off the edge of the viewport.
+        bounds = self._visibleBounds()
+        around = () if bounds is None else (bounds,)            # DP-8599
         if cubeAxesOn or not hasattr(self._renderer, 'ResetCameraScreenSpace'):
-            self._renderer.ResetCamera()
+            self._renderer.ResetCamera(*around)
         else:
-            self._renderer.ResetCameraScreenSpace()
+            self._renderer.ResetCameraScreenSpace(*around)
 
         # Plan 44 MF7: the model is sized to the clear area, not the view.
         self._fitToClearArea()
@@ -1541,6 +1973,11 @@ class RenderingWidget(QWidget):
 
     def _renderWindowStarted(self, _caller=None, _event=None):
         self._frameStart = time.perf_counter()
+        _leaveOutClearParts(self)
+        _putMeshLinesLast(self)
+        _joinSmallParts(self)
+        # DP-8632. Of what is drawn: a few joined parts, not all of them.
+        _reachTheParts(self._renderer)
         self._startGpuTimer()
 
     # -- closing round 2026-10-12 (VI14): a frame is timed, not waited for --- #
@@ -1576,6 +2013,7 @@ class RenderingWidget(QWidget):
                 return            # the GPU is far behind; do not queue more
             timer = vtkOpenGLRenderTimer()
             timer.Start()
+            timer.share = _movingShare(self)
             self._gpuTimers.append(timer)
         except Exception:                                   # noqa: BLE001
             self._gpuTimerSupported = False
@@ -1632,7 +2070,8 @@ class RenderingWidget(QWidget):
                     pending.append(timer)
                     continue
                 if timer.Ready():
-                    seconds = float(timer.GetElapsedSeconds())
+                    seconds = float(timer.GetElapsedSeconds()) \
+                        * getattr(timer, 'share', 1.0)
                     timer.ReleaseGraphicsResources()
                     if seconds > 0.0 and math.isfinite(seconds):
                         self._gpuSeconds.append(seconds)
@@ -1682,7 +2121,7 @@ class RenderingWidget(QWidget):
         wait = getattr(self.renderWindow(), 'WaitForCompletion', None)
         if wait is not None:
             wait()
-        return time.perf_counter() - start
+        return (time.perf_counter() - start) * _movingShare(self)
 
     def _noteFrame(self) -> None:
         """Plan 39 VI3. Tell the interaction detail how long this frame took.
@@ -1708,8 +2147,12 @@ class RenderingWidget(QWidget):
             logger.debug('Noting a frame time failed', exc_info=True)
 
     def _renderWindowEnded(self, _caller=None, _event=None):
-        self._stopGpuTimer()
-        self._noteFrame()
+        try:
+            _bringBackClearParts(self)
+            self._stopGpuTimer()
+            self._noteFrame()
+        finally:
+            _showSmallParts(self)
         if self._inRender or self._suspended is not None or self._disposed:
             return
         window = self.renderWindow()
@@ -1811,6 +2254,8 @@ class RenderingWidget(QWidget):
         if not operation:
             self._scheduleGlErrorCheck()
         self._scheduleInteractionDetail()
+        if self._readoutText:
+            self._dropStaleReadout()
         return True
 
     def _renderOperation(self):
@@ -2094,6 +2539,7 @@ class RenderingWidget(QWidget):
         self._gpuTimerPoll.stop()
         _quietly(self._dropGpuTimers)
         _quietly(self._interactionDetail.clear)
+        _quietly(self._joinedParts.clear)
         widget = self._widget
         # Plan 35 CR8. The interactor widget's guard is a bound method of
         # this view: a cycle the collector would otherwise have to break.
@@ -2148,6 +2594,14 @@ class RenderingWidget(QWidget):
     def setPickResolver(self, resolver) -> None:
         self._pickResolver = resolver
 
+    #: DP-7633. ``preferred(actor) -> [actors, ...]``: the groups of actors
+    #: that win over a picked one whose faces they share (a wall over the
+    #: cell zone that ends on it), the first group before the next.
+    _pickPreferred = None
+
+    def setPickPreferred(self, preferred) -> None:
+        self._pickPreferred = preferred
+
     #: DP-2713 / DP-2749. A mapper input with at least this many cells gets
     #: a cell locator, kept until the data changes. MEASURED (dev build,
     #: 2026-10-20): a linear ray cast costs 6 ms at 79 k faces, 76 ms at
@@ -2174,25 +2628,22 @@ class RenderingWidget(QWidget):
         skipped = list(getattr(self, '_pickSkipped', None) or ())
         among = (_pickableBesides(getattr(self, '_renderer', None), skipped)
                  if skipped else None)
-
-        def newPicker():
-            made = vtkCellPicker()
-            made.SetTolerance(0.0005)
-            for locator in locators:
-                made.AddLocator(locator)
-            if among is not None:
-                made.PickFromListOn()
-                for prop in among:
-                    made.AddPickList(prop)
-            return made
-
-        picker = newPicker()
-        if not picker.Pick(float(x), float(y), 0.0, self._renderer):
-            return None
-        # Plan 50 IP1 (DP-6223). A ray cast knows nothing of face culling: a
-        # base-grid wall turned to the camera is not drawn, and the click is
-        # on what is drawn behind it.
-        return past_culled_faces(picker, x, y, self._renderer, newPicker)
+        picker = _castPick(self._renderer, x, y, locators, among)
+        preferred = getattr(self, '_pickPreferred', None)
+        if picker is None or preferred is None:
+            return picker
+        # DP-7633. Of two actors with the same faces the ray keeps either, and
+        # near an edge it takes one a pixel or so off: ask again among those
+        # that are meant by a click there.
+        depth, pixel = _depthOf(self._renderer, picker)
+        for actors in preferred(picker.GetActor()):
+            group = [actor for actor in actors if actor not in skipped]
+            again = (_castPick(self._renderer, x, y, locators, group)
+                     if group else None)
+            if (again is not None and _depthOf(self._renderer, again)[0]
+                    <= depth + pixel):
+                return again
+        return picker
 
     def _pickLocators(self) -> list:
         """The locators of the big meshes in the scene.
@@ -2296,6 +2747,10 @@ class RenderingWidget(QWidget):
         # it off before clearing so the following On() call actually
         # re-registers the watermark instead of returning as already enabled.
         self._logoWidget.Off()
+        # DP-8673. A scale goes with the case it was read from: it was gone
+        # from the picture and still listed, with its place kept free.
+        for key in list(self._legends):
+            self.removeLegend(key)
         self._renderer.RemoveAllViewProps()
         layer = self.__dict__.get('_measureLayer')
         if layer is not None:
@@ -2379,7 +2834,9 @@ class RenderingWidget(QWidget):
             return None
         return {'start': [float(v) for v in state.points[0]],
                 'end': [float(v) for v in state.points[1]],
-                'distance': float(state.distance())}
+                'distance': float(state.distance()),
+                **({'resolution': state.resolution()}
+                   if state.resolution() else {})}
 
     def setViewPreset(self, preset: str):
         """Set one of the six axis views or a stable isometric view."""
@@ -2403,9 +2860,13 @@ class RenderingWidget(QWidget):
             raise ValueError('screenshot scale must be 1, 2 or 4')
         if isRenderingHold() or self._suspended is not None:
             return False
-        with self._pictureLegends(includes):
-            rgb = self._captureArray(int(scale),
-                                     hide=self._hiddenFor(includes))
+        self._frameOfFilm = int(scale) == 1       # the size films are taken at
+        try:
+            with self._pictureLegends(includes):
+                rgb = self._captureArray(int(scale),
+                                         hide=self._hiddenFor(includes))
+        finally:
+            self._frameOfFilm = False
         if rgb is None:
             return False
         label_pass.write_array(rgb, path, 'PNG')
@@ -2416,11 +2877,15 @@ class RenderingWidget(QWidget):
         """Write the viewport as PNG, JPEG, SVG, PDF, EPS or PS (Plan 42 SG10).
 
         One writer for both engines.  Returns the path written (the suffix is
-        set to the format) or None while the view cannot draw.
+        set to the format) or None while the view cannot draw.  ``savedNote``
+        then says what the format could not hold. Inside
+        ``label_pass.deferred_writes`` the file is written later (DP-8740).
         """
         from pathlib import Path
 
         from foammesh.core.gmsh import session_display as sd
+
+        self.savedNote = ''
 
         fmt = str(fmt).upper()
         if fmt == 'JPG':
@@ -2432,12 +2897,27 @@ class RenderingWidget(QWidget):
         window = self._widget.GetRenderWindow()
         if not self._guardedRender(window.Render, 'save image'):
             return None
+        notes = []
         with self._withoutTriad(includes), self._centredForCapture(), \
                 self._pictureLegends(includes):
-            return sd.export_view(
+            if fmt in sd.VECTOR_FORMATS:
+                # DP-8137. A drawing is read from the props, and the letters
+                # of a triad are placed by a render: without one they stayed
+                # where the triad is on the screen. It is not shown.
+                shown = window.GetSwapBuffers()
+                window.SetSwapBuffers(0)
+                try:
+                    if not self._guardedRender(window.Render, 'save image'):
+                        return None
+                finally:
+                    window.SetSwapBuffers(shown)
+            written = sd.export_view(
                 window, Path(path), fmt, scale=int(scale),
                 hide=self._hiddenFor(includes), font=self._labelStyle.font,
-                transparent=bool((includes or {}).get('transparent')))
+                transparent=bool((includes or {}).get('transparent')),
+                notes=notes)
+        self.savedNote = ' '.join(notes)
+        return written
 
     # -- a capture as an image in memory (VI15, I3) -------------------------- #
 
@@ -2464,6 +2944,8 @@ class RenderingWidget(QWidget):
     @staticmethod
     def _announce(signal, value) -> None:
         """Emit, unless the widget is a bare stand-in without its QObject."""
+        if signal is None:
+            return
         try:
             signal.emit(value)
         except RuntimeError:
@@ -2493,6 +2975,7 @@ class RenderingWidget(QWidget):
                 key = text.__this__
                 base = self._labelBase.setdefault(key, text.GetFontSize())
                 label_style.apply(text, self._labelStyle, base)
+        self._placeLegends()
         self.refresh()
 
     def registerLabelGroup(self, group: str, prop) -> None:
@@ -2534,7 +3017,9 @@ class RenderingWidget(QWidget):
             return []
         hidden = []
         if includes.get('legend') is False:
-            hidden += list(self._legends.values())
+            for bar in self._legends.values():
+                hidden += [prop for prop in (
+                    bar, getattr(bar, 'moreLine', None)) if prop is not None]
         for group in ('worst', 'caption'):
             if includes.get(group) is False:
                 hidden += list(self._labelGroups.get(group, []))
@@ -2566,6 +3051,8 @@ class RenderingWidget(QWidget):
 
         @contextlib.contextmanager
         def shown():
+            # Its words may have changed since it was placed (DP-8592).
+            self._placeLegends()
             for bar in bars:
                 bar.SetVisibility(True)
             try:
@@ -2605,7 +3092,8 @@ class RenderingWidget(QWidget):
         pixel, which needs no alpha buffer in the window. ``legends=False``
         takes the scalar bars out of the picture.
         """
-        import numpy as np
+        import contextlib
+
         import numpy as np
         from PySide6.QtGui import QImage
 
@@ -2624,9 +3112,17 @@ class RenderingWidget(QWidget):
         gradient = renderer.GetGradientBackground()
         textured = renderer.GetTexturedBackground()
         low, high = renderer.GetBackground(), renderer.GetBackground2()
+
+        def drawn():
+            # Painted over, the picture shows the legend of the screen.
+            with (contextlib.nullcontext()
+                  if self.__dict__.get('_paintedOver') is not None
+                  else self._pictureLegends(includes)):
+                return self._captureArray(scale, hide=omit)
+
         try:
             if not transparent:
-                rgb = self._captureArray(scale, hide=omit)
+                rgb = drawn()
                 alpha = None
             else:
                 # The logo is a picture of its own: it is not the model.
@@ -2637,9 +3133,9 @@ class RenderingWidget(QWidget):
                 renderer.GradientBackgroundOff()
                 renderer.TexturedBackgroundOff()
                 renderer.SetBackground(0.0, 0.0, 0.0)
-                black = self._captureArray(scale, hide=omit)
+                black = drawn()
                 renderer.SetBackground(1.0, 1.0, 1.0)
-                white = self._captureArray(scale, hide=omit)
+                white = drawn()
                 if black is None or white is None:
                     return None
                 coverage = 1.0 - (white.astype(np.float32)
@@ -2683,6 +3179,15 @@ class RenderingWidget(QWidget):
         """
         if self._applyPeeling(bool(enabled)):
             self.refresh()
+
+    def _setPeelsMoving(self, moving: bool) -> None:
+        """DP-8438. A drag peels only the layers that cover much of the window;
+        the picture it ends with, and a saved one, has every layer."""
+        if bool(moving) == self.__dict__.get('_peelsMoving', False):
+            return
+        self._peelsMoving = bool(moving)
+        if self._depthPeeling and not self._peelingDropped:
+            render_style.applyPeels(self._renderer, self._renderQuality, moving)
 
     def _applyPeeling(self, enabled: bool) -> bool:
         """Set the translucency state; True if the drawing changed.
@@ -2908,6 +3413,7 @@ class RenderingWidget(QWidget):
         copies stand in now.
         """
         self._interactionInFlight = True
+        self._setPeelsMoving(True)
         self._hoverTimer.stop()
         if not self.__dict__.get('_handleDragHeld'):
             self._handleDragHeld = True
@@ -2931,6 +3437,7 @@ class RenderingWidget(QWidget):
     def endHandleDrag(self) -> None:
         """The handle was let go: the full parts are drawn again."""
         self._interactionInFlight = False
+        self._setPeelsMoving(False)
         if self.__dict__.get('_handleDragHeld'):
             self._handleDragHeld = False
             from foammesh.rendering.actor_info import hold_cut_installs
@@ -2942,6 +3449,7 @@ class RenderingWidget(QWidget):
     def _cameraInteractionEnded(self, obj, event):
         """Full detail back before the frame the style draws at release."""
         self._interactionInFlight = False
+        self._setPeelsMoving(False)
         self._interactionDetailTried = False
         if self._interactionDetail.end():
             self.detailReduced.emit(False)
@@ -3025,6 +3533,50 @@ class RenderingWidget(QWidget):
             self._pushView(before)
         self._historyBounds = bounds
 
+    def frameNewModel(self, before) -> bool:
+        """DP-8105. Bring a model just drawn into view, where it is not.
+
+        *before* is what :meth:`getBounds` said before it was drawn. A model
+        in a place of its own was drawn out of sight; one that lies in what
+        was on screen, or in full in the view, leaves the camera alone.
+        True when the camera was moved.
+        """
+        now = self._visibleBounds()
+        if now is None:
+            return False
+        shown = (before is not None and len(before) == 6
+                 and before[0] <= before[1])
+        if not shown:
+            self.frameScene()
+            return True
+        slack = 1e-3 * max(now[2 * i + 1] - now[2 * i] for i in range(3))
+        if (all(now[2 * i] >= before[2 * i] - slack
+                and now[2 * i + 1] <= before[2 * i + 1] + slack
+                for i in range(3))
+                or self._boundsInView(now)):
+            return False
+        self.fitCameraFromUser()
+        return True
+
+    def _boundsInView(self, bounds) -> bool:
+        """Whether every corner of *bounds* is inside the picture."""
+        renderer = self._renderer
+        camera = renderer.GetActiveCamera()
+        eye, ahead = camera.GetPosition(), camera.GetDirectionOfProjection()
+        for x in bounds[0:2]:
+            for y in bounds[2:4]:
+                for z in bounds[4:6]:
+                    if (not camera.GetParallelProjection()
+                            and sum((c - e) * d for c, e, d in zip(
+                                (x, y, z), eye, ahead)) <= 0.0):
+                        return False
+                    renderer.SetWorldPoint(x, y, z, 1.0)
+                    renderer.WorldToView()
+                    across, up = renderer.GetViewPoint()[:2]
+                    if max(abs(across), abs(up)) > 1.0:
+                        return False
+        return True
+
     def clearViewHistory(self):
         """Forget Back and Forward, e.g. when the model on screen changed."""
         if not self._viewHistory and not self._viewFuture:
@@ -3034,6 +3586,12 @@ class RenderingWidget(QWidget):
         self.historyChanged.emit()
 
     def _visibleBounds(self):
+        """The bounds of what is shown, as they are without a section: the
+        sheet of the plane is not the model, nor is what the cut leaves of
+        it (DP-8599)."""
+        props = getattr(self._renderer, 'GetViewProps', lambda: None)()
+        if props is not None:
+            return visibleBoundsWithout(self._renderer, None)
         compute = getattr(self._renderer, 'ComputeVisiblePropBounds', None)
         if compute is None:
             return None
@@ -3170,7 +3728,7 @@ class RenderingWidget(QWidget):
         Unit mistakes are the most common silent error in a meshing workflow
         and cost a whole run to discover. A persistent number is cheap.
         """
-        bounds = self.getBounds()
+        bounds = self._visibleBounds()
         if bounds is None:
             return 0.0
         spans = [bounds[1] - bounds[0], bounds[3] - bounds[2],
@@ -3267,6 +3825,8 @@ class RenderingWidget(QWidget):
         if self._originTriad is not None:
             apply_vtk_theme(self._renderer, tokens, origin_axes=self._originTriad)
             styleOriginLabels(self._originTriad, tokens)
+        for bar in getattr(self, '_legends', {}).values():   # DP-8679
+            apply_scalar_bar_theme(bar, tokens)
         self._keepUserBackground()
         self.refresh()
 
@@ -3472,7 +4032,8 @@ class RenderingWidget(QWidget):
         addObserver = getattr(self._renderer, 'AddObserver', None)
         if addObserver is not None:
             self._cubeAxesObserver = addObserver(
-                'StartEvent', lambda *_args: self._fitCubeAxesLabels())
+                'StartEvent', lambda *_args: self._fitCubeAxesLabels(),
+                -1.0)       # after the handles, which fit the range anew
         if self._themeTokens is not None:
             apply_vtk_theme(self._renderer, self._themeTokens, cube_axes=self._cubeAxesActor,
                             origin_axes=self._originAxesActor, logo=self._logoRepresentation)
@@ -3524,6 +4085,14 @@ class RenderingWidget(QWidget):
             # to measure; the viewport-wide policy stands.
             pass
 
+    def _cubeAxesUnitChanged(self):
+        """DP-8121. The axes box says its lengths in the new unit, and so
+        does a measurement on the model (DP-8515)."""
+        if not self._disposed and self._measureState.points:
+            self._showMeasure()
+        if self._cubeAxesActor is not None and not self._disposed:
+            self._widget.Render()
+
     def _hideCubeAxes(self):
         observer = getattr(self, '_cubeAxesObserver', None)
         if observer is not None:
@@ -3531,6 +4100,9 @@ class RenderingWidget(QWidget):
             self._cubeAxesObserver = None
         if self._cubeAxesActor is not None:
             self._renderer.RemoveActor(self._cubeAxesActor)
+            for helper in getattr(self._cubeAxesActor, '__dict__', {}).get(
+                    'numbers', {}).values():
+                self._renderer.RemoveActor(helper)
             self._cubeAxesActor = None
 
     # -- the corner: one triad, one cube, always on (VI15, I5, I10) --------- #
@@ -3661,6 +4233,16 @@ class RenderingWidget(QWidget):
     def cornerPixels(self) -> int:
         return self._cornerPixels
 
+    def cornerBox(self) -> QRect | None:
+        """DP-8669. Where the axis cross stands, in this view's pixels (y
+        down); None while it is not shown."""
+        if self._cornerPixels <= 0 or not self.isCornerTriadShown():
+            return None
+        x0, y0, x1, y1 = self._originAxes.GetViewport()
+        width, height = self.width(), self.height()
+        return QRect(round(x0 * width), round((1 - y1) * height),
+                     round((x1 - x0) * width), round((y1 - y0) * height))
+
     def cornerFaceAt(self, x, y) -> str | None:
         """The view preset of the cube face under a display point, or None.
 
@@ -3772,8 +4354,8 @@ class RenderingWidget(QWidget):
                 'span': self._sceneSpan()}
 
     def _sceneSpan(self) -> float:
-        bounds = self._renderer.ComputeVisiblePropBounds()
-        if bounds is None or bounds[0] > bounds[1]:
+        bounds = self._visibleBounds()
+        if bounds is None:
             return 0.0
         return float(max(bounds[1] - bounds[0], bounds[3] - bounds[2],
                          bounds[5] - bounds[4]))
@@ -3782,7 +4364,7 @@ class RenderingWidget(QWidget):
         """Arms of 40 % of the model's smallest non-zero side, on every fit."""
         if self._originTriad is None:
             return
-        arm = origin_arm_length(self._renderer.ComputeVisiblePropBounds())
+        arm = origin_arm_length(self._visibleBounds())
         self._originTriad.SetTotalLength(arm, arm, arm)
 
     # -- one layout for the overlays (VI15, I4) ------------------------------ #
@@ -3806,13 +4388,23 @@ class RenderingWidget(QWidget):
         else:
             self._pictureOnlyLegends.add(key)
         self._renderer.AddActor2D(bar)
+        self._renderer.AddActor2D(
+            getattr(bar, 'moreLine', None) or more_line(bar))
         self._applyLegendStandard(bar)
-        self._styleLabels(bar)
+
+        def wanted():
+            # DP-8592. The room its texts need, at their own size.
+            self._styleLabels(bar)
+            return sum(scalar_bar_extent(
+                bar, self._labelDpi(), size[0], size[1])), size[1]
+
         self._overlayLayout.register(
-            key, Slot.BOTTOM_LEFT, size,
-            lambda rect, bar=bar: apply_to_scalar_bar(
-                bar, rect, max(self.width(), 1), max(self.height(), 1)))
+            key, Slot.BOTTOM_LEFT, wanted,
+            lambda rect: fit_scalar_bar(
+                bar, rect, max(self.width(), 1), max(self.height(), 1),
+                self._labelDpi(), size[0]))
         self.arrangeOverlays()
+        self._announce(getattr(self, 'legendsChanged', None), key)
 
     def setLegendOnScreen(self, key: str, onScreen: bool) -> None:
         """Plan 44 FX3 (L2). Whether legend *key* may show on the screen.
@@ -3828,6 +4420,10 @@ class RenderingWidget(QWidget):
             self._pictureOnlyLegends.add(key)
         self._applyLegendStandard(bar)
 
+    def _labelDpi(self) -> int:
+        window = self.renderWindow()
+        return int(window.GetDPI()) if window is not None else 72
+
     def _styleLabels(self, prop) -> None:
         for text in label_pass.text_properties(prop):
             base = self._labelBase.setdefault(text.__this__, text.GetFontSize())
@@ -3838,8 +4434,77 @@ class RenderingWidget(QWidget):
         self._pictureOnlyLegends.discard(key)
         if bar is not None:
             _quietly(self._renderer.RemoveActor2D, bar)
+            _quietly(self._renderer.RemoveActor2D,
+                     getattr(bar, 'moreLine', None))
         self._overlayLayout.unregister(key)
         self.arrangeOverlays()
+        if bar is not None:
+            self._announce(getattr(self, 'legendsChanged', None), key)
+
+    def setOverlayKeepOut(self, provider) -> None:
+        """DP-8832. ``provider()`` -> ``[(x0, y0, x1, y1)]`` in this view's
+        pixels, y down: what stands over the picture on the screen."""
+        self._overlayKeepOut = provider
+
+    def keepOutBoxes(self) -> list:
+        """What a label on the model keeps off: the tools, cards and scales
+        over the view, and the sides that a panel covers; in a picture only
+        what is in it. ``(x0, y0, x1, y1)`` in the pixels drawn, y up."""
+        wide, high = self._renderer.GetSize()
+        picture = self.pictureLayout()
+        if picture is not None:
+            rects, dots = picture[1], 1.0
+        else:
+            provider = self.__dict__.get('_overlayKeepOut')
+            rects = list(provider() if provider is not None
+                         else self.legendBoxes())
+            dots = wide / max(self.width(), 1)
+            left, top, right, bottom = self.clearInsets()
+            w, h = self.width(), self.height()
+            rects += [rect for size, rect in (
+                (left, (0, 0, left, h)), (top, (0, 0, w, top)),
+                (right, (w - right, 0, w, h)),
+                (bottom, (0, h - bottom, w, h))) if size > 0]
+        return [(x0 * dots, high - y1 * dots, x1 * dots, high - y0 * dots)
+                for x0, y0, x1, y1 in rects]
+
+    def _placeMeasureLabel(self) -> None:
+        """DP-8832. The distance written at the line keeps off what stands
+        over the view."""
+        layer = self.__dict__.get('_measureLayer')
+        label = self.__dict__.get('_measureLabel')
+        if label is None or layer is None or not layer.HasViewProp(label):
+            return
+        if label_pass.capturing():
+            # As far aside as on the screen, in the dots of the picture.
+            across, dx, dy = self._measureAside
+            more = layer.GetSize()[0] / max(across, 1)
+            label.SetDisplayOffset(round(dx * more), round(dy * more))
+            return
+        from foammesh.rendering.worst_labels import _measure
+        layer.SetWorldPoint(*label.GetPosition(), 1.0)
+        layer.WorldToDisplay()
+        x, y, _z = layer.GetDisplayPoint()
+        wide, high = _measure(label, layer)
+        dx, dy = label_style.step_aside(
+            (x, y, x + wide, y + high), self.keepOutBoxes(), layer.GetSize())
+        self._measureAside = (layer.GetSize()[0], dx, dy)
+        label.SetDisplayOffset(round(dx), round(dy))
+
+    def legendBoxes(self) -> list:
+        """Where the scales that are drawn stand: ``(x0, y0, x1, y1)``, y
+        down."""
+        return [(rect.x, rect.y, rect.right, rect.bottom)
+                for key, rect in self._overlayLayout.rects(
+                    self.width(), self.height()).items()
+                if key in self._legends and self._legends[key].GetVisibility()]
+
+    def legendTitles(self) -> list:
+        """The names of the scales beside the model, whether *Show legend* is
+        on or not. One kept for the pictures stands for a scale of its own."""
+        return [' '.join(str(bar.GetTitle() or '').split())
+                for key, bar in self._legends.items()
+                if key not in self._pictureOnlyLegends and bar.GetTitle()]
 
     def _applyLegendStandard(self, bar) -> None:
         """Plan 43 LY12. *Show legend* off hides the scales, not the keys."""
@@ -3927,6 +4592,8 @@ class RenderingWidget(QWidget):
 
     def setMeasureActive(self, on: bool) -> None:
         """Clicks measure instead of picking a part while this is on."""
+        if on:
+            click_turn.take(self, self._stopMeasuring)
         self._measureState.setActive(on)
         button = self._presetBar.measureButton()
         if button.isChecked() != bool(on):
@@ -3934,6 +4601,10 @@ class RenderingWidget(QWidget):
             button.setChecked(bool(on))
             button.blockSignals(False)
         self._showMeasure()
+
+    def _stopMeasuring(self) -> None:
+        if self._measureState.active:
+            self.setMeasureActive(False)
 
     def clearMeasure(self) -> None:
         self._measureState.clear()
@@ -3956,19 +4627,49 @@ class RenderingWidget(QWidget):
         like a tool that does not work. The readout now says the click
         missed and what to do instead.
         """
-        picker = self._cellPick(x, y)
+        picker = _nearerOfModel(
+            getattr(self, '_renderer', None), x, y, self._cellPick(x, y))
         if picker is None:
             self._measureState.miss()
             self._showMeasure()
             return False
+        data, cell = picker.GetDataSet(), int(picker.GetCellId())
+        picked = None
         try:
-            info = measure.describe_cell(picker.GetDataSet(),
-                                         int(picker.GetCellId()))
+            info = measure.describe_cell(data, cell)
+            picked = measure.one_cell(data, cell)
         except Exception:                                   # noqa: BLE001
             info = {}
-        self._measureState.click(picker.GetPickPosition(), info)
+        self._measureState.click(picker.GetPickPosition(), info, picked)
         self._showMeasure()
+        self._refineMeasure()
         return True
+
+    #: DP-7494. ``async source(points) -> points | None``: what the points
+    #: shown are in the mesh, in full precision.
+    _measureSource = None
+
+    def setMeasureSource(self, source) -> None:
+        self._measureSource = source
+
+    def _refineMeasure(self) -> None:
+        """Read the clicks again from the mesh where the screen's points
+        are too coarse; the readout says so until they are read."""
+        state, source = self._measureState, self._measureSource
+        coarse, turn = state.coarse(), state.turn
+        if source is None or not coarse:
+            return
+
+        async def read():
+            for at in coarse:
+                exact = await source(measure.cell_points(state.cells[at], 0))
+                if state.turn != turn:
+                    return                      # another click, or Clear
+                if exact is not None:
+                    state.refine(at, exact)
+            self._showMeasure()
+
+        spawn(read(), what='Measuring')
 
     def _showMeasure(self) -> None:
         """Draw the line between the two points, labelled, and the readout."""
@@ -4007,6 +4708,7 @@ class RenderingWidget(QWidget):
             label.SetPickable(False)
             layer.AddActor(label)
             self._measureActors += [actor, label]
+            self._measureLabel = label
         self._measureReadout.show_lines(state.lines() if state.active else [])
         self.arrangeOverlays()
         self.refresh()
@@ -4058,6 +4760,11 @@ class RenderingWidget(QWidget):
             layer.SetLayer(1)
             layer.InteractiveOff()
             layer.SetActiveCamera(self._renderer.GetActiveCamera())
+            layer.AddObserver('StartEvent', _reachTheMeasure)
+            place = weakref.WeakMethod(self._placeMeasureLabel)
+            layer.AddObserver('StartEvent',
+                              lambda _o, _e: (place() or (lambda: None))())
+            layer.AddObserver('EndEvent', _reachTheMeasure)
             self._measureLayer = layer
         self._attachMeasureLayer(self.renderWindow())
         return layer
@@ -4075,7 +4782,8 @@ class RenderingWidget(QWidget):
 
     def _copyView(self) -> None:
         from foammesh.view.main_window.view_capture import copyView
-        copyView(self)
+        from foammesh.support.being_drawn import when_drawn
+        when_drawn(lambda: copyView(self))
 
     def _saveViewAs(self) -> None:
         from foammesh.view.main_window.view_capture import saveViewAs
@@ -4233,6 +4941,30 @@ class RenderingWidget(QWidget):
         return {'at': [round(local.x()), round(local.y())],
                 'size': [width, height]}
 
+    def _hoverScene(self) -> tuple:
+        """What the card was read from: the eye, and the parts shown."""
+        camera = self._renderer.GetActiveCamera()
+        props = self._renderer.GetViewProps()
+        props.InitTraversal()
+        shown = [props.GetNextProp() for _ in range(props.GetNumberOfItems())]
+        return (camera.GetPosition(), camera.GetFocalPoint(),
+                camera.GetViewUp(), camera.GetViewAngle(),
+                camera.GetParallelScale(),
+                tuple((id(prop), prop.GetMTime()) for prop in shown
+                      if prop.IsA('vtkActor') and prop.GetVisibility()
+                      # DP-8462: each frame touches one that is wholly clear
+                      and prop.GetProperty().GetOpacity() > 0.0))
+
+    def _dropStaleReadout(self) -> None:
+        """DP-7644. The picture under the pointer changed without the
+        pointer moving (another step, another view, a part hidden): the card
+        and the name say what was there before."""
+        if (self._readoutText
+                and self._hoverScene() != self._readoutScene):
+            self._hoveredName = ''
+            self._clearReadout()
+            self.actorHovered.emit('')
+
     def _clearReadout(self) -> None:
         if self._readoutText:
             self._readoutText = ''
@@ -4281,10 +5013,12 @@ class RenderingWidget(QWidget):
         text = '\n'.join(lines)
         dpr = self.devicePixelRatioF() or 1.0
         self._readoutText = text
+        self._readoutScene = self._hoverScene()
         self.hoverReadout.emit(text, int(x / dpr), int(self.height() - y / dpr))
 
     def _cameraInteractionStarted(self, obj, event):
         self._interactionInFlight = True
+        self._setPeelsMoving(True)
         self._hoverTimer.stop()
         self._clearReadout()
         # The first drag after a programmatic framing is exactly the view a
@@ -4293,9 +5027,23 @@ class RenderingWidget(QWidget):
             self.rememberView()
         self._cameraMovedByUser = True
 
+    #: DP-8082. Asked at a click: True while a pick of something finer than a
+    #: part takes it, so the part under it is not selected as well.
+    _clickOwner = None
+
+    def setClickOwner(self, owner) -> None:
+        self._clickOwner = owner
+
+    def dropClickOwner(self, owner) -> None:
+        """Forget *owner*, unless another took its place."""
+        if self._clickOwner == owner:
+            self._clickOwner = None
+
     def _mouseClicked(self, x, y, controlKeyPressed, shiftKeyPressed=False):
         if self._measureState.active:
             self.measureAt(x, y)
+            return
+        if self._clickOwner is not None and self._clickOwner():
             return
         self.actorPicked.emit(self.pickActor(x, y), controlKeyPressed,
                               shiftKeyPressed)

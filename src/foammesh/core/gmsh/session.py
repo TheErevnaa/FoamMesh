@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable
 
 from foammesh.core.gmsh.launch_profiles import GmshLaunchProfile
+from foammesh.support.error_words import without_class
 from foammesh.support.loop_executor import waits_on_child_process
 
 SESSION_LOG_NAME = 'session.log.jsonl'
@@ -100,10 +101,22 @@ class GmshConsole:
 class GmshSessionError(RuntimeError):
     """An operation was refused by Gmsh; the session itself is alive."""
 
-    def __init__(self, op: str, message: str, log=()):
-        super().__init__(f'{op}: {message}')
+    def __init__(self, op: str, message: str, log=(), printed=(),
+                 left=None):
+        # DP-8112. A refusal of ours is a sentence of its own: neither its
+        # class nor the operation says more to a person. Gmsh's own words
+        # keep the operation they came from.
+        said = without_class(message)
+        ours = said != str(message).strip() and not str(
+            message).startswith('Exception: ')
+        super().__init__(said if ours else f'{op}: {said}')
         self.op = op
         self.log = tuple(log)
+        #: What the script printed before it was refused (DP-8151).
+        self.printed = tuple(printed)
+        #: DP-8589. The entities by dimension of a model the operation had
+        #: changed when it failed; ``None`` when the model is as it was.
+        self.left = left
 
 
 class GmshSessionCrashed(RuntimeError):
@@ -143,6 +156,9 @@ def read_op_log(case_path: str | Path) -> list[dict]:
 
 class GmshSession:
     """One resident Gmsh process and its op log."""
+
+    #: DP-8922. How many calls so far may have changed the mesh or the model.
+    edits = 0
 
     def __init__(self, profile: GmshLaunchProfile, case_path: str | Path, *,
                  on_event: Callable[[dict], None] | None = None,
@@ -199,6 +215,11 @@ class GmshSession:
         process = self._process
         return (process is not None and process.poll() is None
                 and self._ended is None)
+
+    #: DP-8981. When the mesh last became another one, and the operations that
+    #: only name parts of it.
+    meshed_at: float | None = None
+    _NAMES = ('PhysicalGroup', 'PhysicalGroups', 'PhysicalName', 'EntityName')
 
     @property
     def busy(self) -> bool:
@@ -289,9 +310,13 @@ class GmshSession:
                 drain = getattr(self, '_stderr_reader', None)
                 if drain is not None and drain is not threading.current_thread():
                     drain.join(timeout=2.0)     # its last lines name the cause
-                from .execution import high_order_crash_reason
-                reason = high_order_crash_reason(
-                    '\n'.join(getattr(self, '_tail', ()))) or reason
+                from .execution import session_crash_reason
+                from foammesh.core.run_result import packing_crash
+                reason = (session_crash_reason(
+                    '\n'.join(getattr(self, '_tail', ())))
+                    or packing_crash(getattr(self, '_meshing', ''),
+                                     139 if code == 11 else code)
+                    or reason)
             with self._state:
                 if generation == self.generation:
                     self._ended = (reason, code)
@@ -311,6 +336,8 @@ class GmshSession:
             tail = self._tail = []
         tail.append(text)
         del tail[:-40]
+        if 'Meshing ' in text:
+            self._meshing = text        # DP-8916: what it was at
 
     def _emit(self, event: dict) -> None:
         if self.on_event is not None:
@@ -324,10 +351,25 @@ class GmshSession:
     def call(self, op: str, *args, timeout: float | None = None, **kwargs):
         """Run one operation; return its result."""
         response = self._send(op, list(args), kwargs, timeout)
+        printed = response.get('printed') or ()
         if not response.get('ok'):
             raise GmshSessionError(op, response.get('error', 'failed'),
-                                   response.get('log') or ())
-        return response.get('result')
+                                   response.get('log') or (), printed,
+                                   response.get('left'))
+        result = response.get('result')
+        if printed and isinstance(result, dict):
+            result['printed'] = list(printed)        # DP-8151
+        return result
+
+    def call_if_free(self, op: str, *args):
+        """DP-8548. :meth:`call`, or ``None`` at once while another call of
+        this session is under way: for the window's thread."""
+        if not self._call_lock.acquire(blocking=False):
+            return None
+        try:
+            return self.call(op, *args)
+        finally:
+            self._call_lock.release()
 
     def _send(self, op, args, kwargs, timeout, *, replay=False,
               again=None) -> dict:
@@ -349,6 +391,7 @@ class GmshSession:
                 # DP-5738: logged, marked as made again (see read_op_log)
                 request['again'] = again
             self._current_op = op
+            self._meshing = ''
             started = time.monotonic()
             self._sink('started', op, args=args)
             try:
@@ -367,6 +410,10 @@ class GmshSession:
                     self._state.wait(0.25)
                 response = self._responses.pop(identifier, None)
             self._current_op = ''
+            if response is not None and response.get('changed'):
+                self.edits += 1
+                if not replay and not op.endswith(self._NAMES):
+                    self.meshed_at = time.time()            # DP-8981
             if response is None:
                 reason, code = self._ended or ('the Gmsh session ended', None)
                 self._sink('crashed', op, reason=reason,
@@ -468,6 +515,7 @@ class GmshSession:
 
     def export_file(self, host_path: str | Path, options: dict | None = None,
                     *, kind: str = 'mesh', outputs=(),
+                    metres_per_unit: float = 1.0,
                     timeout: float | None = None) -> dict:
         """Write the model to *host_path* with the given Gmsh options (GN15).
 
@@ -479,7 +527,8 @@ class GmshSession:
             'session.export', self.runtime_path(host_path),
             options=dict(options or {}), kind=kind,
             outputs=[self.runtime_path(item) for item in outputs],
-            timeout=timeout)
+            timeout=timeout, **({} if metres_per_unit == 1.0 else
+                                {'metres_per_unit': metres_per_unit}))
         root = Path(host_path).parent
         for item in result.get('files', ()):
             item['host_path'] = str(root / Path(item['path']).name)
@@ -511,11 +560,19 @@ class GmshSession:
         while process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         if process.poll() is None:
-            self.kill()
+            self.kill(process)
 
-    def kill(self) -> None:
-        """End the session without asking, in the runtime and on the host."""
-        pid = self.hello.get('pid')
+    def kill(self, process=None) -> None:
+        """End the session without asking, in the runtime and on the host.
+
+        DP-8466. Only the process there is now, or *process* while it is that
+        one: the call into the runtime takes a while, and a model being put
+        back has a new process by then.
+        """
+        now = self._process
+        if process is None:
+            process = now
+        pid = self.hello.get('pid') if process is now else None
         if pid:
             try:
                 subprocess.run(
@@ -526,26 +583,63 @@ class GmshSession:
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except (OSError, subprocess.SubprocessError):
                 pass
-        self._hard_kill()
+        self._hard_kill(process)
 
-    def _hard_kill(self) -> None:
-        process = self._process
+    def _hard_kill(self, process=None) -> None:
+        if process is None:
+            process = self._process
         if process is not None and process.poll() is None:
             try:
                 process.kill()
             except OSError:
                 pass
 
+    #: DP-8042. Why :meth:`rebuild` did not bring the model back, or ``''``.
+    #: What the session holds then is not the model.
+    lost = ''
+    #: DP-8451. Options a step had changed when the session ended in it, as
+    #: they were before: the log holds the change and not the way back.
+    owed_options: dict = {}
+
+    #: DP-8452. What :attr:`lost` says when the person stopped the rebuild.
+    GIVEN_UP = 'cancelled'
+    _given_up = False
+
     def rebuild(self) -> dict:
         """Start a fresh process and replay the op log; return the state."""
+        self._given_up = False
+        try:
+            answer = self._rebuild()
+        except Exception as error:
+            self.lost = self.GIVEN_UP if self._given_up else (
+                str(error) or type(error).__name__)
+            raise
+        self.lost = ''
+        return answer
+
+    def stop_rebuild(self) -> None:
+        """End a :meth:`rebuild` under way; the session is then lost."""
+        self._given_up = True
+        self.cancel()
+
+    def _rebuild(self) -> dict:
         with self._call_lock:
             self.kill()
             thread = self._reader
             if thread is not None:
                 thread.join(timeout=5)
-            self.start()
+            if not self._given_up:
+                self.start()
+            if self._given_up:          # while there was no process to end
+                self.kill()
+                raise GmshSessionCrashed('putting the model back was '
+                                         'cancelled')
             replayed = self.call('session.replay',
                                  self.runtime_path(self.log_path))
+            owed, self.owed_options = self.owed_options, {}
+            for name, value in owed.items():
+                if value is not None:
+                    self.call('option.setNumber', name, float(value))
             # Plan 50 IP18 (DP-6323): whether the last generate's mesh was
             # put back from its snapshot, or the whole log was run, and why.
             return {'replayed': replayed.get('replayed', 0),
@@ -630,9 +724,9 @@ def _exit_reason(code, fatal, cancelled) -> str:
     if code == EXIT_MEMORY:
         return ('an operation passed the memory limit and the session was '
                 'ended')
-    if code in (-9, 137):
+    if code in (-9, 9, 137):                    # 9: as wsl.exe gives it
         return 'the Gmsh session was killed'
-    if code in (-11, 139):
+    if code in (-11, 11, 139):
         return 'the Gmsh session crashed (segmentation fault)'
     return f'the Gmsh session ended with exit code {code}'
 
@@ -708,14 +802,15 @@ def start_idle_session(profile: GmshLaunchProfile, *,
     project, ``IDLE_SESSION_SECONDS`` pass or the application exits.
     """
     import atexit
-    import tempfile
+
+    from foammesh.support import temp_folders
 
     with _hello_lock:
         existing = _idle.get(profile.fingerprint)
     if existing is not None and existing.alive:
         return existing
-    scratch = Path(tempfile.gettempdir()) / f'foammesh-gmsh-idle-{os.getpid()}'
-    session = GmshSession(profile, scratch, start_timeout=start_timeout)
+    # DP-7664: in this program's own temporary folder, which goes with it.
+    session = GmshSession(profile, temp_folders.named('gmsh-idle'), start_timeout=start_timeout)
     session.start()
     with _hello_lock:
         _idle[profile.fingerprint] = session

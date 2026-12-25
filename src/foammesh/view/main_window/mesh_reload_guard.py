@@ -36,6 +36,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from foammesh.core.mesh.mesh_preview import pieces_left_over
+
 #: Kept in step with ``DomainOperations.PENDING_GATHER``: whether the root or
 #: the processor cases are the newer mesh is decided by this marker.
 PENDING_GATHER = 'foammesh/pending-gather.json'
@@ -78,6 +80,7 @@ def case_files(root, time) -> tuple | None:
         for name in processors:
             rows.append((name, _listing(root / name / 'constant' / 'polyMesh')))
         rows.append(('pending-gather', _stat(root / PENDING_GATHER)))
+        rows.append(('left-over', pieces_left_over(root)))      # DP-8737
         return tuple(rows)
     except Exception:                                  # noqa: BLE001
         return None
@@ -92,6 +95,27 @@ def native_files(path) -> tuple | None:
         return ('file', _stat(path))
     except Exception:                                  # noqa: BLE001
         return None
+
+
+def source_gone(root, native) -> bool:
+    """Whether the mesh on screen is no longer on disk (DP-7630).
+
+    *native* is the file it was drawn from, or ``None`` for the case at
+    *root*: its ``constant``, a region of it, a time or a processor folder.
+    What cannot be read is not called gone.
+    """
+    try:
+        if native is not None:
+            return not Path(native).exists()
+        root = Path(root)
+        for pattern in ('*/polyMesh', 'constant/*/polyMesh',
+                        'processor*/*/polyMesh'):
+            for folder in root.glob(pattern):
+                if any(folder.iterdir()):
+                    return False
+        return True
+    except Exception:                                  # noqa: BLE001
+        return False
 
 
 def seeds_key(seeds) -> tuple:

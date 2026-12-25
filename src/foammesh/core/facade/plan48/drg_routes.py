@@ -82,20 +82,22 @@ OPERATIONS = (
         parameters_schema=_schema(
             action={'type': 'string', 'enum': ['read', 'undo_last']})),
     OperationDescriptor(
-        'geometry.construct.read', 'Construct geometry window', 'case',
+        'geometry.construct.read', 'Build solid window', 'case',
         ImpactClass.READ,
-        summary='The Construct window (Construct… on the Geometry page) '
+        summary='The Build solid window (Build solid… on the Geometry page) '
                 'as shown: the shapes with their Object and Tool ticks, '
                 'the operation and its form, the Keep and Remove choices, '
-                'the Result list and the status line. '
+                'the Result list and the status line. Lengths in values '
+                'are in metres, whatever unit the window shows. '
                 'open=true opens the window, as that button does.',
         parameters_schema=_schema(open=_BOOL)),
     OperationDescriptor(
-        'geometry.construct.apply', 'Apply a Construct operation', 'case',
+        'geometry.construct.apply', 'Apply a Build solid operation', 'case',
         ImpactClass.READ,
         summary='Choose the operation (a Boolean, Primitive or Transform id '
                 'of geometry.construct.read operations), tick objects and '
-                'tools (only those named), fill values and Keep, then press '
+                'tools (only those named), fill values (lengths in metres) '
+                'and Keep, then press '
                 'Apply and wait for it. Returns the new Result line '
                 '(result) as the window lists it; a refusal is the status '
                 'line the window shows.',
@@ -174,7 +176,7 @@ async def _settle(window, done, timeout: float) -> dict:
             return state
         if time.monotonic() > end:
             raise PreconditionFailedError(
-                'the Construct window did not finish in time',
+                'the Build solid window did not finish in time',
                 details={'status': state.get('status')})
         await asyncio.sleep(0.05)
 

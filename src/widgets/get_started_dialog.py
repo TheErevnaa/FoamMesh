@@ -6,7 +6,8 @@ One box to begin in: the cases to open on the left, a new case on the right.
 The right side is the New case sheet itself (``NewProjectDialog`` in create
 mode), with its fields and keys. The left side lists the version files of the
 project folder chosen on the right and, under them, the cases opened lately,
-none twice. The folder is read on a worker thread, so a slow or network folder
+none twice; above them any untitled case that a FoamMesh which ended left
+behind. The folders are read on worker threads, so a slow or network folder
 never holds the window.
 
 It asks and the window does: every way on is a signal.
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 PATH_ROLE = Qt.ItemDataRole.UserRole
 #: The folder is read this long after the last key typed in its box.
 FOLDER_DELAY_MS = 250
+#: Marks the answer about the untitled cases; the others count up from 1.
+UNTITLED = 0
 LIST_WIDTH = 300
 
 
@@ -80,8 +83,12 @@ class GetStartedDialog(NewProjectDialog):
     exampleRequested = Signal(str)
 
     def __init__(self, parent, path=None, recents=(), route=None,
-                 routeOptions=None, examples=()):
+                 routeOptions=None, examples=(), untitled=None):
         self._recents = list(recents)
+        #: Reads the untitled cases left behind (``scratch.untitled_cases``).
+        self._untitledCases = untitled
+        self._untitled = []
+        self._readingUntitled = False
         self._inFolder = []
         self._folder = None
         self._token = 0
@@ -108,6 +115,7 @@ class GetStartedDialog(NewProjectDialog):
         self._timer.timeout.connect(self.readFolder)
         self._widget.pathChanged.connect(lambda _path: self._folderChanged())
         self._showCases()
+        self.readUntitled()
         self.readFolder()
         self.resize(self.sizeHint().width(), max(self.sizeHint().height(), 400))
 
@@ -187,14 +195,18 @@ class GetStartedDialog(NewProjectDialog):
 
     def cases(self) -> list[dict]:
         """The rows as listed: ``{group, name, path, when}``; *group* is
-        ``in_this_folder`` or ``recent``."""
-        recent = projects.recent_cases(self._recents, self._inFolder)
-        return ([{'group': 'in_this_folder', **row} for row in self._inFolder]
+        ``untitled``, ``in_this_folder`` or ``recent``."""
+        recent = projects.recent_cases(self._recents,
+                                       self._inFolder + self._untitled)
+        return ([{'group': 'untitled', **row} for row in self._untitled]
+                + [{'group': 'in_this_folder', **row}
+                   for row in self._inFolder]
                 + [{'group': 'recent', **row} for row in recent])
 
     def _showCases(self):
         self._cases.clear()
-        titles = {'in_this_folder': self.tr('In this folder'),
+        titles = {'untitled': self.tr('Untitled, not saved yet'),
+                  'in_this_folder': self.tr('In this folder'),
                   'recent': self.tr('Recent')}
         groups = {}
         for row in self.cases():
@@ -245,7 +257,17 @@ class GetStartedDialog(NewProjectDialog):
 
     def reading(self) -> bool:
         """Whether the list still waits for the folder on the right."""
-        return self._reading or self.folder() != self._folder
+        return (self._reading or self._readingUntitled
+                or self.folder() != self._folder
+                or self._widget.askingShare())
+
+    def typedFolder(self) -> str:
+        """The text of the folder box, which no answer of a share changes."""
+        return self._widget._ui.projectLocation.text()
+
+    def lookingForFolder(self) -> bool:
+        """Whether Create waits for a share to answer about the folder."""
+        return self._widget.askingShare()
 
     def _folderChanged(self):
         if self.folder() != self._folder:
@@ -256,13 +278,24 @@ class GetStartedDialog(NewProjectDialog):
         self._folder = folder = self.folder()
         self._token += 1
         self._reading = True
+        self._ask(self._token,
+                  lambda: projects.cases_in(folder) if folder else [])
+
+    def readUntitled(self):
+        """DP-7471. Ask a worker of their own for the untitled cases that
+        are still there: they do not wait for a slow project folder."""
+        if self._untitledCases is not None:
+            self._readingUntitled = True
+            self._ask(UNTITLED, self._untitledCases)
+
+    def _ask(self, token, read):
         if not _relays:
             _relays.append(_FolderRelay())
-        answer = (weakref.ref(self), self._token)
+        answer = (weakref.ref(self), token)
 
         def work():
             try:
-                rows = projects.cases_in(folder) if folder else []
+                rows = read()
             except Exception:  # noqa: BLE001 - a list, never a reason to stop
                 logger.debug('the folder was not read', exc_info=True)
                 rows = []
@@ -272,6 +305,12 @@ class GetStartedDialog(NewProjectDialog):
                          daemon=True).start()
 
     def _folderAnswered(self, token, rows):
+        if token == UNTITLED:
+            self._readingUntitled = False
+            if rows != self._untitled:
+                self._untitled = rows
+                self._showCases()
+            return
         if token != self._token:
             return
         self._reading = False

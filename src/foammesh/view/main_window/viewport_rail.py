@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy,
     QToolButton, QVBoxLayout, QWidget)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.main_window.tool_edges import (
     RIGHT, ToolEdge, centred_span, make_pin_button,
     set_pin_look, style_tool_tile)
@@ -139,11 +140,11 @@ class _PopoverGrip(QWidget):
         event.accept()
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        pen = QPen(self.palette().color(QPalette.ColorRole.Mid))
-        painter.setPen(pen)
-        for step in (4, 8, 12):
-            painter.drawLine(0, self.height() - step - 1, step, self.height() - 1)
+        with QPainter(self) as painter:
+            pen = QPen(self.palette().color(QPalette.ColorRole.Mid))
+            painter.setPen(pen)
+            for step in (4, 8, 12):
+                painter.drawLine(0, self.height() - step - 1, step, self.height() - 1)
 
 
 class Popover(QFrame):
@@ -258,6 +259,12 @@ class Popover(QFrame):
 
     def isPinned(self) -> bool:
         return self._pin.isChecked()
+
+    def isHeld(self) -> bool:
+        """DP-8837. The content waits for a click in the view, so a click
+        there does not close the popover."""
+        held = getattr(self._content, 'waitsForPick', None)
+        return callable(held) and bool(held())
 
     def setPinned(self, pinned: bool):
         self._pin.setChecked(bool(pinned))
@@ -533,11 +540,14 @@ class ViewportRail(QObject):
 
     def _revealedRect(self) -> QRect:
         """The rail is as tall as its tools and centred on the clear area's
-        horizontal axis (Plan 44 MF13 / U3), never the full height."""
-        view = self._view
-        room = max(0, view.height() - 2 * RAIL_MARGIN)
-        height = min(max(self._bar.sizeHint().height(), 0), room)
-        low, high = RAIL_MARGIN, max(RAIL_MARGIN, view.height() - RAIL_MARGIN)
+        horizontal axis (Plan 44 MF13 / U3), never the full height.
+
+        DP-7637. It ends above the bottom panel, which lay over its lowest
+        tools in a small window; ``reflow`` folds what does not fit there."""
+        view, clear = self._view, self.clearRect()
+        height = min(max(self._bar.sizeHint().height(), 0), self._room())
+        low = self._ceiling()
+        high = max(low, clear.top() + clear.height() - RAIL_MARGIN)
         top = centred_span(height, self._clearCentreY(), low, high)
         return QRect(view.width() - self._bar.width() - RAIL_MARGIN, top,
                      self._bar.width(), height)
@@ -576,12 +586,40 @@ class ViewportRail(QObject):
                 pass
         return QRect(0, 0, self._view.width(), self._view.height())
 
+    #: The place of the bar along the top of the view, which the rail stands
+    #: under where the two meet; ``ViewportToolEdges`` gives it.
+    topBarRect = None
+
+    def _ceiling(self) -> int:
+        """The highest the rail may begin.
+
+        DP-7919. In a window that is narrow and low the top bar reaches the
+        right edge and the rail reaches the top: it lay over half of the pin
+        of that bar."""
+        low = self.clearRect().top() + RAIL_MARGIN
+        bar = self.topBarRect() if callable(self.topBarRect) else None
+        if (bar is not None
+                and bar.right() >= self._view.width() - self._barExtent()):
+            low = max(low, bar.y() + bar.height() + RAIL_MARGIN)
+        return low
+
+    def _room(self) -> int:
+        """The height the rail has to fit in."""
+        clear = self.clearRect()
+        return max(0, clear.top() + clear.height() - RAIL_MARGIN
+                   - self._ceiling())
+
     def _clearCentreY(self) -> float:
         rect = self.clearRect()
         return rect.top() + rect.height() / 2.0
 
+    def recentre(self) -> None:
+        """Fold and place the rail again for the room there is now."""
+        self._recentre()
+
     def _recentre(self) -> None:
         if isValid(self._bar):
+            self.reflow()
             self._place()
             self.arrange()
 
@@ -760,7 +798,7 @@ class ViewportRail(QObject):
         if getattr(self, '_reassertQueued', False):
             return
         self._reassertQueued = True
-        QTimer.singleShot(0, self._reassertButtonSizes)
+        QTimer.singleShot(0, self, weak_slot(self._reassertButtonSizes))
 
     def _buttonSize(self) -> QSize:
         if self._preferences.get('labels'):
@@ -972,6 +1010,11 @@ class ViewportRail(QObject):
                 continue
             size = popover.wantedSize(
                 QSize(room.width(), floor - top + POPOVER_MARGIN))
+            under = self._underTopBar(top, right - size.width())
+            if under != top:
+                top = under
+                size = popover.wantedSize(
+                    QSize(room.width(), floor - top + POPOVER_MARGIN))
             popover.setGeometry(right - size.width(), top,
                                 size.width(), size.height())
             popover.raise_()
@@ -989,6 +1032,11 @@ class ViewportRail(QObject):
                 low = max(POPOVER_MARGIN, clear.top() + POPOVER_MARGIN)
                 size = popover.wantedSize(
                     QSize(room.width() - shift, floor - low + POPOVER_MARGIN))
+                under = self._underTopBar(low, right - shift - size.width())
+                if under != low:
+                    low = under
+                    size = popover.wantedSize(QSize(
+                        room.width() - shift, floor - low + POPOVER_MARGIN))
                 anchor = self._anchorOf(tool)
                 # Level with its button, clamped inside the clear rectangle.
                 high = floor - size.height() - POPOVER_MARGIN
@@ -996,6 +1044,15 @@ class ViewportRail(QObject):
                 popover.setGeometry(right - shift - size.width(), y,
                                     size.width(), size.height())
                 popover.raise_()
+
+    def _underTopBar(self, top: int, left: int) -> int:
+        """DP-8836. Where a popover that begins at *left* may start: *top*, or
+        below the top bar where the bar reaches it. The one raised last lay
+        over the other: the title of the popover, or the end of the bar."""
+        bar = self.topBarRect() if callable(self.topBarRect) else None
+        if bar is None or bar.isEmpty() or bar.right() < left:
+            return top
+        return max(top, bar.y() + bar.height() + POPOVER_MARGIN)
 
     def _popoverResized(self) -> None:
         """Plan 45 P12: an open popover's content changed its size hint."""
@@ -1035,8 +1092,8 @@ class ViewportRail(QObject):
                 self._item(self._tools[k]).setVisible(k not in self._off)
             if room is None:
                 # The rail is as tall as its tools, so what it has to fit in
-                # is the view, not its own (shrunk) height.
-                room = max(0, self._view.height() - 2 * RAIL_MARGIN)
+                # is the clear area, not its own (shrunk) height.
+                room = self._room()
             extra = bool(self._extraCount())
             hidden: list[str] = []
             if room > 0 and keys:
@@ -1339,7 +1396,7 @@ class ViewportRail(QObject):
         if self._onOpener(target, point):
             return
         popover = self._tools[self._transient].popover
-        if popover is None or not popover.isVisible():
+        if popover is None or not popover.isVisible() or popover.isHeld():
             return
         # A combo box's list or a colour dialog is a window of its own: a
         # press in it is still the popover's business.

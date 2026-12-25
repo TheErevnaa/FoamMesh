@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from foammesh.core.quality import worst_values as wv
+from foammesh.rendering.label_sight import Sight
 
 FONT_SIZE = 13
 #: Small, Normal, Large, Extra large (Plan 43 section 5).
@@ -185,24 +188,111 @@ def _measure(actor, renderer) -> tuple:
     text property without a GL context (``vtkTextActor.GetBoundingBox`` needs
     a live render window and crashes without one)."""
     try:
-        import vtkmodules.vtkRenderingFreeType  # noqa: F401  (registers it)
-        from vtkmodules.vtkRenderingCore import vtkTextRenderer
+        from foammesh.rendering.label_style import text_size
         dpi = 72
         try:
             dpi = int(renderer.GetRenderWindow().GetDPI()) or 72
         except Exception:                                     # noqa: BLE001
             pass
-        box = [0, 0, 0, 0]
-        text = actor.GetInput() or ''
-        if not text:
-            return (0.0, 0.0)
-        if not vtkTextRenderer.GetInstance().GetBoundingBox(
-                actor.GetTextProperty(), text, box, dpi):
-            return (0.0, 0.0)
-        return (float(max(box[1] - box[0] + 1, 0)),
-                float(max(box[3] - box[2] + 1, 0)))
+        wide, high = text_size(actor.GetTextProperty(),
+                               actor.GetInput() or '', dpi)
+        return float(wide), float(high)
     except Exception:                                         # noqa: BLE001
         return (0.0, 0.0)
+
+
+def model_box(renderer):
+    """The box round the model as the camera sees it (y up), or None."""
+    bounds = renderer.ComputeVisiblePropBounds()
+    if bounds is None or bounds[0] > bounds[1]:
+        return None
+    at = []
+    for corner in range(8):
+        renderer.SetWorldPoint(bounds[corner & 1], bounds[2 + (corner >> 1 & 1)],
+                               bounds[4 + (corner >> 2)], 1.0)
+        renderer.WorldToDisplay()
+        at.append(renderer.GetDisplayPoint()[:2])
+    xs, ys = zip(*at)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def freest_place(size, bounds, taken, model=None, first=None) -> tuple:
+    """Where along the edges of *bounds* a box of *size* covers least: first
+    of all none of the *taken* boxes, then least of the *model* (DP-8661).
+
+    ``(left, bottom)``; all is in display pixels, y up. *first* is the place
+    to prefer among equals; then the foot, from the left.
+    """
+    wide, high = size
+    x0, y0, x1, y1 = bounds
+    right, top = max(x1 - wide, x0), max(y1 - high, y0)
+
+    def shared(box, other) -> float:
+        return (max(0.0, min(box[2], other[2]) - max(box[0], other[0]))
+                * max(0.0, min(box[3], other[3]) - max(box[1], other[1])))
+
+    steps = [part / 24.0 for part in range(25)]
+    places = [first] if first is not None else []
+    places += [(x0 + part * (right - x0), y) for y in (y0, top)
+               for part in steps]
+    places += [(x, y0 + part * (top - y0)) for x in (x0, right)
+               for part in steps]
+
+    def cost(place):
+        x, y = place
+        near = (x - 4.0, y - 4.0, x + wide + 4.0, y + high + 4.0)
+        box = (x, y, x + wide, y + high)
+        return (sum(shared(near, other) for other in taken),
+                shared(box, model) if model is not None else 0.0)
+
+    return min(places, key=cost)              # the first of the equals
+
+
+def _over(box, others, gap=0.0) -> bool:
+    """Whether *box* comes nearer than *gap* to one of the *others*."""
+    return any(box[0] < b[2] + gap and b[0] < box[2] + gap
+               and box[1] < b[3] + gap and b[1] < box[3] + gap
+               for b in others)
+
+
+def lowest_free(size, bounds, taken, first):
+    """DP-8854. Where a box of *size* stands free of the *taken* boxes: the
+    lowest place inside *bounds*, and there the one nearest to *first*, or
+    None. ``(left, bottom)``, display pixels, y up."""
+    wide, high = size
+    x0, y0, x1, y1 = bounds
+    xs = [first[0], x0, x1 - wide]
+    ys = [first[1], y0]
+    for box in taken:
+        xs += [box[2] + 6.0, box[0] - 6.0 - wide]
+        ys.append(box[3] + 6.0)
+    # The very foot only where nothing above it is free.
+    for y in sorted({y for y in ys if y0 <= y <= y1 - high},
+                    key=lambda y: (y == y0, y)):
+        for x in sorted({x for x in xs if x0 <= x <= x1 - wide},
+                        key=lambda x: abs(x - first[0])):
+            if not _over((x, y, x + wide, y + high), taken, 4.0):
+                return x, y
+    return None
+
+
+def broken_to(line: str, room: float, width, joints=(' · ', ' ')) -> list:
+    """*line* in parts no wider than *room* by *width*: broken between two
+    figures, and inside one only where that alone is too wide (DP-8567)."""
+    joint, rest = joints[0], joints[1:]
+    parts, current = [], ''
+    for part in line.split(joint):
+        trial = current + joint + part if current else part
+        if not current or width(trial) <= room:
+            current = trial
+            continue
+        parts.append(current)
+        current = part
+    parts.append(current)
+    if not rest:
+        return parts
+    return [one for part in parts for one in (
+        [part] if width(part) <= room else broken_to(part, room, width, rest))]
 
 
 def _text_actor(text, colour, size, *, bold=False, name='', mono=False):
@@ -230,6 +320,16 @@ class WorstLabelLayer:
         self._view = view
         self._targets: list = []
         self._selected = None
+        #: DP-8773. The section in force (``ModelCut``, ``WholeCellCut``) or
+        #: None; the :class:`~foammesh.rendering.highlight_cut.MarkedCell` of
+        #: each value, by the value; and where each stands, None for one the
+        #: section took away.
+        self._cut = None
+        self._marks: list = []
+        self._selected_mark = None
+        self._places: list = []
+        #: The texts of the values that are not in the picture.
+        self._behind: list = []
         self._caption: tuple = ()
         self._scale = 1.0
         self._labels: list = []        # [(value actor, suffix actor | None)]
@@ -248,15 +348,19 @@ class WorstLabelLayer:
         #: bar, the legend...), which the tags and the caption keep off.
         self._keep_out = None
         self._outline = None           # the beyond-limit edge actor
+        self._beyond_grid = None       # and the cells it is of, whole
         #: DP-2770. Groups ('worst', 'caption') held off for one capture.
         self._suppressed: set = set()
 
     # -- state ---------------------------------------------------------- #
 
     def set_targets(self, targets) -> None:
-        """``[(world xyz, text[, suffix]), ...]``, worst first."""
+        """``[(world xyz, text[, suffix[, marked cell]]), ...]``, worst
+        first. A section leaves one without a marked cell alone."""
+        targets = list(targets or ())
+        self._marks = [item[3] if len(item) > 3 else None for item in targets]
         out = []
-        for item in targets or ():
+        for item in targets:
             suffix = str(item[2]) if len(item) > 2 and item[2] else ''
             out.append((tuple(float(c) for c in item[0]), str(item[1]),
                         suffix))
@@ -264,10 +368,53 @@ class WorstLabelLayer:
         self._rebuild()
 
     def set_selected(self, target) -> None:
-        """The cell selected in the Mesh quality tab: ``(xyz, text)`` or None."""
+        """The cell selected in the Mesh quality tab: ``(xyz, text[, marked
+        cell])`` or None."""
+        self._selected_mark = (target[2] if target is not None
+                               and len(target) > 2 else None)
         self._selected = None if target is None else (
             tuple(float(c) for c in target[0]), str(target[1]), '')
         self._rebuild()
+
+    # -- the section (DP-8773) ------------------------------------------ #
+
+    def cutBy(self, cut) -> None:
+        """Leave what the section leaves of the marked cells, now and from
+        now on; None shows them all again. The caller draws the view."""
+        self._cut = cut
+        self._find_places()
+        self._cut_outline()
+
+    def previewCut(self, planes) -> None:
+        """A dragged plane clips `cutProps` in the renderer; the label of a
+        cell that is all in the half taken away goes too."""
+        self._places = [
+            point if mark is None or mark.seenBeside(planes) else None
+            for (point, _t, _s), mark in zip(self._all(), self._all_marks())]
+
+    def cutProps(self) -> list:
+        return [] if self._outline is None else [self._outline]
+
+    def faces(self) -> int:
+        return (0 if self._outline is None else
+                self._outline.GetMapper().GetInput().GetNumberOfCells())
+
+    def _all_marks(self) -> list:
+        return self._marks + ([self._selected_mark]
+                              if self._selected is not None else [])
+
+    def _find_places(self) -> None:
+        self._places = [
+            point if mark is None or self._cut is None
+            else mark.left(self._cut, point)
+            for (point, _t, _s), mark in zip(self._all(), self._all_marks())]
+
+    def _cut_outline(self) -> None:
+        if self._outline is not None:
+            from foammesh.rendering.highlight_cut import edges_left
+
+            self._outline.GetMapper().SetInputData(
+                edges_left(self._beyond_grid, self._cut))
 
     def set_caption(self, lines) -> None:
         self._caption = tuple(lines or ())
@@ -311,8 +458,9 @@ class WorstLabelLayer:
         for group in ('worst', 'caption'):
             on = self.group_shown(group)
             for prop in self.group_props(group):
-                if bool(prop.GetVisibility()) != on:
-                    prop.SetVisibility(on)
+                shown = on and not any(prop is one for one in self._behind)
+                if bool(prop.GetVisibility()) != shown:
+                    prop.SetVisibility(shown)
 
     def suppressed(self, groups):
         """Hold *groups* off for the length of a ``with`` block (a snapshot
@@ -358,9 +506,11 @@ class WorstLabelLayer:
 
     def keep_out_boxes(self, height) -> list:
         """The keep-out rectangles in display coordinates (y up)."""
-        provider = self._keep_out
+        picture = self._picture()
+        provider = self._keep_out if picture is None else lambda: picture[1]
         if provider is None:
             return []
+        k = self._dots() if picture is None else 1.0
         try:
             rects = list(provider() or ())
         except Exception:                                     # noqa: BLE001
@@ -368,7 +518,7 @@ class WorstLabelLayer:
         out = []
         for rect in rects:
             try:
-                x0, y0, x1, y1 = (float(v) for v in rect)
+                x0, y0, x1, y1 = (float(v) * k for v in rect)
             except (TypeError, ValueError):
                 continue
             if x1 > x0 and y1 > y0:
@@ -384,7 +534,8 @@ class WorstLabelLayer:
             self._refresh()
             return
         from vtkmodules.vtkCommonCore import vtkIdList
-        from vtkmodules.vtkFiltersCore import vtkExtractCells, vtkExtractEdges
+        from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
+        from vtkmodules.vtkFiltersCore import vtkExtractCells
         from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
         ids = vtkIdList()
         ids.SetNumberOfIds(len(cell_ids))
@@ -393,10 +544,10 @@ class WorstLabelLayer:
         extract = vtkExtractCells()
         extract.SetInputData(dataset)
         extract.SetCellList(ids)
-        edges = vtkExtractEdges()
-        edges.SetInputConnection(extract.GetOutputPort())
+        extract.Update()
+        self._beyond_grid = vtkUnstructuredGrid()
+        self._beyond_grid.ShallowCopy(extract.GetOutput())
         mapper = vtkPolyDataMapper()
-        mapper.SetInputConnection(edges.GetOutputPort())
         mapper.ScalarVisibilityOff()
         mapper.SetResolveCoincidentTopologyToPolygonOffset()
         actor = vtkActor()
@@ -407,8 +558,9 @@ class WorstLabelLayer:
         prop.SetColor(*outline_colour())
         prop.LightingOff()
         actor.PickableOff()
-        self._view.addActor(actor)
         self._outline = actor
+        self._cut_outline()
+        self._view.addActor(actor)
         self._refresh()
 
     def refresh_theme(self) -> None:
@@ -429,7 +581,7 @@ class WorstLabelLayer:
                 self._view.removeActor(self._outline)
             except Exception:                                 # noqa: BLE001
                 pass
-            self._outline = None
+            self._outline = self._beyond_grid = None
 
     def clear(self) -> None:
         self._drop_outline()
@@ -438,7 +590,8 @@ class WorstLabelLayer:
 
     def label_texts(self) -> list:
         """What is written on the model now (worst first, then the tag)."""
-        return [text for _p, text, _s in self._all() if self._enabled]
+        return [text for (_p, text, _s), place in zip(
+            self._all(), self._places) if self._enabled and place is not None]
 
     def caption_lines(self) -> tuple:
         return self._caption if self._caption_enabled else ()
@@ -477,8 +630,23 @@ class WorstLabelLayer:
         except Exception:                                     # noqa: BLE001
             return None
 
+    def _picture(self):
+        """``(bounds, taken, free)`` while a picture of the whole window is taken:
+        the panels over the view, and the room they leave, are not in it."""
+        getter = getattr(self._view, 'pictureLayout', None)
+        return getter() if callable(getter) else None
+
+    def _dots(self) -> float:
+        """The pixels drawn for one of the view's: more than one on a scaled
+        display (DP-8832)."""
+        try:
+            return self._renderer().GetSize()[0] / float(self._view.width())
+        except Exception:                                     # noqa: BLE001
+            return 1.0
+
     def _bounds(self, width, height):
-        rect = self._clear
+        picture = self._picture()
+        rect = self._clear if picture is None else picture[0]
         if rect is None:
             try:
                 rect = self._view.clearRect()
@@ -486,7 +654,12 @@ class WorstLabelLayer:
                 rect = None
         if rect is None:
             return (0.0, 0.0, float(width), float(height))
-        x0, y0, x1, y1 = (float(v) for v in rect)
+        k = self._dots() if picture is None else 1.0
+        if isinstance(rect, (tuple, list)):
+            x0, y0, x1, y1 = (float(v) * k for v in rect)
+        else:                                       # a ``QRect`` of the view
+            x0, y0 = rect.x() * k, rect.y() * k
+            x1, y1 = x0 + rect.width() * k, y0 + rect.height() * k
         x0, x1 = max(x0, 0.0), min(x1, float(width))
         lo, hi = max(height - y1, 0.0), min(height - y0, float(height))
         return (x0, lo, max(x1, x0), max(hi, lo))
@@ -514,6 +687,7 @@ class WorstLabelLayer:
 
     def _rebuild(self) -> None:
         self._remove_actors()
+        self._find_places()
         renderer = self._renderer()
         shown = self._all() if self._enabled else []
         want_caption = bool(self._caption and self._caption_enabled)
@@ -673,7 +847,20 @@ class WorstLabelLayer:
         selected_index = len(self._targets) if self._selected else -1
         font = FONT_SIZE * self._scale
         anchors, sizes, self._metrics = [], [], []
-        for (point, _label, _s), (value, tail) in zip(shown, self._labels):
+        # DP-8748: a value behind the camera is not in the picture, and
+        # DP-8773: nor is one of a cell the section took away.
+        sight = Sight(renderer)
+        shown = [(place, *one[1:]) for one, place in zip(shown, self._places)]
+        ahead = [point is not None and bool(
+            sight.ahead(sight.away(np.array(point, dtype=float))))
+                 for point, _label, _s in shown]
+        labels = [pair for pair, seen in zip(self._labels, ahead) if seen]
+        self._behind = [text for pair, seen in zip(self._labels, ahead)
+                        if not seen for text in pair if text is not None]
+        if ahead and selected_index >= 0:
+            selected_index = len(labels) - 1 if ahead[-1] else -1
+        shown = [one for one, seen in zip(shown, ahead) if seen]
+        for (point, _label, _s), (value, tail) in zip(shown, labels):
             renderer.SetWorldPoint(point[0], point[1], point[2], 1.0)
             renderer.WorldToDisplay()
             x, y, _z = renderer.GetDisplayPoint()
@@ -686,15 +873,29 @@ class WorstLabelLayer:
             inner = vw + ((6.0 + tw) if tail is not None else 0.0)
             sizes.append((inner + 2 * _PAD_X, hh + 2 * _PAD_Y + 2.0))
             self._metrics.append((vw, tw, hh))
-        blocked = self.keep_out_boxes(height)
+        blocked = covered = self.keep_out_boxes(height)
+        # DP-8851. The caption keeps its place and the labels keep off it; in
+        # a picture that is free to choose it goes where the labels leave room.
+        picture = self._picture()
+        captioned = picture is None or not picture[2]
+        if captioned:
+            self._layout_caption(renderer, bounds, covered)
+            if self._caption_box is not None:
+                blocked = [*covered, self._caption_box]
         self._boxes = self._place(anchors, sizes, bounds, selected_index,
                                   blocked)
-        if shown:
+        if (picture is None and self._caption_box is not None
+                and (self._caption_narrow or self._crowded(blocked))):
+            # DP-8854. Little room for both: the labels go first.
+            self._boxes = self._place(anchors, sizes, bounds, selected_index,
+                                      covered)
+            self._layout_caption(renderer, bounds, [*covered, *self._boxes])
+        if ahead:
             for key in _SHAPE_KEYS:
                 self._shapes[key].reset()
             k = self._scale
             for n, ((ax, ay), box, (value, tail), (vw, _tw, _h)) in enumerate(
-                    zip(anchors, self._boxes, self._labels, self._metrics)):
+                    zip(anchors, self._boxes, labels, self._metrics)):
                 outline = rounded_rect(*box, 3.0 * k, steps=3)
                 self._shapes['fill'].add(outline)
                 if n == selected_index:
@@ -714,12 +915,24 @@ class WorstLabelLayer:
                                      box[1] + _PAD_Y + 2.0)
             for key in _SHAPE_KEYS:
                 self._shapes[key].done()
-        self._layout_caption(renderer, bounds, blocked)
+        if not captioned:
+            self._layout_caption(renderer, bounds, covered)
         self._apply_groups()
 
+    def _crowded(self, blocked) -> bool:
+        """Whether a label found no place of its own."""
+        if any(_over(box, blocked) for box in self._boxes):
+            return True
+        if len(self._boxes) < 2:
+            return False
+        x0, y0, x1, y1 = np.array(self._boxes, dtype=float).T
+        over = ((x0[:, None] < x1) & (x0 < x1[:, None])
+                & (y0[:, None] < y1) & (y0 < y1[:, None]))
+        return int(over.sum()) > len(self._boxes)       # each lies on itself
+
     def _wrapped(self, renderer, room) -> list:
-        """The caption lines, each source line broken at ' · ' so none is
-        wider than *room* pixels (a single segment is never cut)."""
+        """The caption lines, each source line broken so none is wider
+        than *room* pixels (a single word is never cut)."""
         k = self._scale
         csize = max(int(round(11.5 * k)), 6)
         probe = _text_actor('', (1, 1, 1), csize)
@@ -731,23 +944,16 @@ class WorstLabelLayer:
 
         out = []
         for n, line in enumerate(self._caption):
-            current = ''
-            for part in str(line).split(' · '):
-                trial = part if not current else current + ' · ' + part
-                if current and width(trial) > room:
-                    out.append((current, n))
-                    current = part
-                else:
-                    current = trial
-            out.append((current, n))
+            out += [(part, n) for part in broken_to(str(line), room, width)]
         return out
 
-    def _sync_caption(self, renderer, bounds) -> None:
-        if not (self._caption and self._caption_enabled):
-            return
+    def _caption_room(self, bounds) -> float:
+        return max(bounds[2] - bounds[0] - _CAPTION_LEFT
+                   - 18.0 * self._scale - 4.0, 40.0)
+
+    def _sync_caption(self, wanted) -> None:
+        """One actor for each of the lines *wanted* (`_wrapped`)."""
         k = self._scale
-        room = max(bounds[2] - bounds[0] - _CAPTION_LEFT - 18.0 * k - 4.0, 40.0)
-        wanted = self._wrapped(renderer, room)
         have = [(a.GetInput(), a._fm_line) for a in self._caption_actors]
         if have == wanted:
             return
@@ -772,50 +978,104 @@ class WorstLabelLayer:
             self._texts.append(actor)
             self._caption_actors.append(actor)
 
-    def _layout_caption(self, renderer, bounds, blocked=()) -> None:
-        self._caption_box = None
-        self._sync_caption(renderer, bounds)
-        if not self._caption_actors:
-            return
-        x0, y0, x1, y1 = bounds
+    def _caption_size(self, renderer, lines) -> tuple:
+        """``(wide, high, line height, [height of each text])``."""
         k = self._scale
-        padx, pady = 9.0 * k, 5.0 * k
+        probe = _text_actor('', (1, 1, 1), max(int(round(11.5 * k)), 6))
         measured = []
-        for actor in self._caption_actors:
-            w, h = _measure(actor, renderer)
+        for text, _source in lines:
+            probe.SetInput(text)
+            w, h = _measure(probe, renderer)
             if w <= 0:
-                w, h = 0.6 * 11.5 * k * max(len(actor.GetInput()), 1), 11.5 * k
+                w, h = 0.6 * 11.5 * k * max(len(text), 1), 11.5 * k
             measured.append((w, h))
-        width = max(w for w, _h in measured)
         line_h = max(h for _w, h in measured) * 1.45
-        box_w = width + 2 * padx
-        box_h = line_h * len(measured) + 2 * pady
+        return (max(w for w, _h in measured) + 2 * 9.0 * k,
+                line_h * len(measured) + 2 * 5.0 * k,
+                line_h, [h for _w, h in measured])
+
+    @staticmethod
+    def _caption_place(size, bounds, blocked):
+        """The caption's own place above the lower left corner, over whatever
+        covers that (Plan 45 V10: the bottom bar at 1280x800 hid its second
+        line); else the lowest free one (DP-8854), or None."""
+        wide, high = size
+        x0, y0, x1, y1 = bounds
         left = x0 + _CAPTION_LEFT
-        if left + box_w > x1 - 2.0:
-            left = max(x1 - 2.0 - box_w, x0 + 2.0)
-        bottom = y0 + _CAPTION_ABOVE
-        # Plan 45 V10. The caption stands above whatever covers its place
-        # (the bottom bar at 1280x800 hid its second line).
+        if left + wide > x1 - 2.0:
+            left = max(x1 - 2.0 - wide, x0 + 2.0)
+        first = bottom = y0 + _CAPTION_ABOVE
         for _turn in range(len(blocked) + 1):
             hits = [b for b in blocked
-                    if b[0] < left + box_w and left < b[2]
-                    and b[1] < bottom + box_h and bottom < b[3]]
+                    if b[0] < left + wide and left < b[2]
+                    and b[1] < bottom + high and bottom < b[3]]
             if not hits:
+                if left + wide <= x1 and bottom + high <= y1:
+                    return left, bottom
                 break
             bottom = max(b[3] for b in hits) + 4.0
-        if bottom + box_h > y1:
-            bottom = max(y1 - box_h, y0)
+        return lowest_free(size, (x0 + 2.0, y0 + 2.0, x1 - 2.0, y1 - 2.0),
+                           blocked, (left, first))
+
+    def _caption_spot(self, renderer, bounds, blocked):
+        """``(lines, size, place)`` where the caption can be read, wrapped
+        narrower where there is no room for it; None where there is none."""
+        lines = self._wrapped(renderer, self._caption_room(bounds))
+        size = whole = self._caption_size(renderer, lines)
+        for part in (1.0, 0.75, 0.55, 0.4, 0.3):
+            if part < 1.0:
+                narrow = self._wrapped(
+                    renderer, whole[0] * part - 18.0 * self._scale)
+                if narrow == lines:
+                    continue
+                lines = narrow
+                size = self._caption_size(renderer, lines)
+            place = self._caption_place(size[:2], bounds, blocked)
+            if place is not None:
+                return lines, size, place
+        return None
+
+    #: Whether the caption is wrapped for want of room.
+    _caption_narrow = False
+
+    def _layout_caption(self, renderer, bounds, blocked=()) -> None:
+        self._caption_box = None
+        if not (self._caption and self._caption_enabled):
+            return
+        k = self._scale
+        padx, pady = 9.0 * k, 5.0 * k
+        for key in ('capfill', 'capframe'):
+            self._shapes[key].reset()
+        picture = self._picture()
+        if picture is None:
+            spot = self._caption_spot(renderer, bounds, blocked)
+            if spot is None:
+                self._sync_caption([])
+                for key in ('capfill', 'capframe'):
+                    self._shapes[key].done()
+                return
+            lines, size, (left, bottom) = spot
+            self._caption_narrow = lines != self._wrapped(
+                renderer, self._caption_room(bounds))
+        else:
+            lines = self._wrapped(renderer, self._caption_room(bounds))
+            size = self._caption_size(renderer, lines)
+            x0, y0, x1, y1 = bounds
+            free = picture[2]
+            left, bottom = freest_place(
+                size[:2], (x0 + 6.0, y0 + 6.0, x1 - 6.0, y1 - 6.0),
+                [*blocked, *(self._boxes if free else ())],
+                model_box(renderer) if free else None)
+        box_w, box_h, line_h, heights = size
+        self._sync_caption(lines)
         box = (left, bottom, left + box_w, bottom + box_h)
         self._caption_box = box
         pts = rounded_rect(*box, _CAPTION_RADIUS, steps=3)
-        for key in ('capfill', 'capframe'):
-            self._shapes[key].reset()
         self._shapes['capfill'].add(pts)
         self._shapes['capframe'].add(pts, closed=True)
         for key in ('capfill', 'capframe'):
             self._shapes[key].done()
         top = box[3] - pady
-        for n, (actor, (_w, h)) in enumerate(zip(self._caption_actors,
-                                                 measured)):
+        for n, (actor, h) in enumerate(zip(self._caption_actors, heights)):
             actor.SetPosition(left + padx,
                               top - line_h * (n + 1) + (line_h - h) / 2.0)

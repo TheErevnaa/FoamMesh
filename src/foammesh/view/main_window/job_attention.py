@@ -76,7 +76,8 @@ class JobAttention:
         self.flashes += 1
         self._backend.flash()
         if self._notify_enabled():
-            label = name or 'The run'
+            from foammesh.view.widgets.job_progress import job_display_name
+            label = job_display_name(name) if name else 'The run'
             self._backend.notify('FoamMesh', f'{label} {verb}.')
 
     def on_activated(self):
@@ -239,4 +240,6 @@ def install_job_attention(window, events, menu, *, settings, backend=None):
 
     attention.action = action
     attention.unsubscribe = unsubscribe
+    # DP-7966. A window that goes without its close event leaves as well.
+    window.destroyed.connect(lambda *_args: unsubscribe())
     return attention

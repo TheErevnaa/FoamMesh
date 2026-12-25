@@ -10,9 +10,16 @@ from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QLineEdit
 
 
+class _FilterBox(QLineEdit):
+
+    def forgetCase(self) -> None:
+        """DP-8168. The words hid rows of the page in the next project."""
+        self.clear()
+
+
 def make_filter_box(parent=None) -> QLineEdit:
     """The one-line filter, empty, with a clear button."""
-    box = QLineEdit(parent)
+    box = _FilterBox(parent)
     box.setObjectName('pageFilter')
     box.setClearButtonEnabled(True)
     box.setPlaceholderText(

@@ -82,6 +82,8 @@ import time
 from pathlib import Path
 
 from foammesh.support.deferred_log import DeferredHandler
+from foammesh.support.utils import (
+    WINDOW_RETRY_SECONDS, replace_retrying)
 
 LOG_DIRECTORY_NAME = 'logs'
 FAULT_LOG = 'faulthandler.log'
@@ -174,7 +176,7 @@ def _write_session() -> None:
         path = _session_path(directory)
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(record, indent=1), encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path, seconds=WINDOW_RETRY_SECONDS)
     except OSError:
         pass
 
@@ -424,7 +426,7 @@ def _rotate_fault_log(directory: Path) -> Path | None:
         target = directory / ROTATED_FAULT_PATTERN.format(
             pid=f'{pid}-{int(time.time())}')
     try:
-        os.replace(current, target)
+        replace_retrying(current, target, seconds=WINDOW_RETRY_SECONDS)
     except OSError:
         return None
     _prune_fault_logs(directory)
@@ -496,6 +498,18 @@ class _RootLogHandler(logging.handlers.RotatingFileHandler):
         super().__init__(*args, **kwargs)
         self._retry_at = 0.0
 
+    @classmethod
+    def in_place_of(cls, handler):
+        """DP-7405. This handler on the file of a plain rotating *handler*,
+        which loses every record while another window holds that file."""
+        own = cls(handler.baseFilename, maxBytes=handler.maxBytes,
+                  backupCount=handler.backupCount, encoding=handler.encoding)
+        own.set_name(handler.get_name())
+        own.setFormatter(handler.formatter)
+        own.setLevel(handler.level)
+        handler.close()
+        return own
+
     def shouldRollover(self, record):
         if time.monotonic() < self._retry_at:
             return False
@@ -524,8 +538,9 @@ def attach_root_log(directory=None, level: int = logging.INFO):
             if isinstance(existing, logging.handlers.RotatingFileHandler):
                 # The packaged build's runtime hook writes on the logging
                 # thread; hand the file to a thread of its own.
-                deferred = DeferredHandler(existing)
                 root.removeHandler(existing)
+                deferred = DeferredHandler(_RootLogHandler.in_place_of(
+                    existing))
                 root.addHandler(deferred)
                 _state['root_handler'] = deferred
                 return deferred

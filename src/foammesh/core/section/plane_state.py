@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from foammesh.core import display_unit as project_unit
 from foammesh.core.quantities import unit_for
 
 __all__ = ['PlaneState', 'local_basis', 'rotated_normal', 'display_unit',
@@ -234,8 +235,11 @@ def display_unit(extent):
 
     Chosen by the model, not by the offset: an offset read in metres at one
     end of the slider and in millimetres near zero is one number in two
-    units.
+    units. DP-7891: the project's unit in a project, as every other length
+    on screen.
     """
+    if project_unit.is_settled():
+        return 1.0 / project_unit.metres_per_unit(), project_unit.current()
     return unit_for(extent if extent else 1.0)
 
 

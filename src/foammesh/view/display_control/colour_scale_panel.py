@@ -73,67 +73,70 @@ class ScaleRow(QAbstractButton):
         return QSize(180, ROW_HEIGHT)
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if not self.isEnabled():
-            painter.setOpacity(0.45)
-        if self.underMouse():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(ink('background.control', '#2a2f37'))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(2, 0, -2, 0), 3, 3)
-        accent = ink('accent.default', '#5b93f0')
-        cy = self.height() / 2.0
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(accent if self.isChecked() else ink('border.default', '#5a606a'), 1.2))
-        painter.drawEllipse(QRectF(8, cy - 6, 12, 12))
-        if self.isChecked():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(accent)
-            painter.drawEllipse(QRectF(11, cy - 3, 6, 6))
-        left = 28.0
-        if self._swatch is not None:
-            colours = self._swatch()
-            sw, sh = SWATCH_SIZE
-            top = cy - sh / 2.0
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            count = max(1, len(colours))
-            for i in range(sw):
-                colour = colours[min(count - 1, int(i * count / sw))] if colours else None
-                if colour is not None:
-                    painter.fillRect(QRectF(left + i, top, 1.0, sh), colour)
+        # DP-8036. ``with`` ends the painter here. Left to Python it could stay
+        # open after its widget: the first swatch imports matplotlib, whose
+        # parser keeps errors that hold this call until the next collection.
+        with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if not self.isEnabled():
+                painter.setOpacity(0.45)
+            if self.underMouse():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(ink('background.control', '#2a2f37'))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(2, 0, -2, 0), 3, 3)
+            accent = ink('accent.default', '#5b93f0')
+            cy = self.height() / 2.0
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QColor(0, 0, 0, 110))
-            painter.drawRoundedRect(QRectF(left + 0.5, top + 0.5, sw - 1, sh - 1), 2, 2)
-            left += sw + 8
-        font = self.font()
-        font.setPixelSize(12)
-        painter.setFont(font)
-        right = self.width() - 8.0
-        if self._tag:
-            small = self.font()
-            small.setPixelSize(10)
-            metrics = QFontMetrics(small)
-            width = metrics.horizontalAdvance(self._tag) + 10
-            pill = QRectF(right - width, cy - 7, width, 14)
-            painter.setFont(small)
-            painter.setPen(QPen(ink('border.default', '#3a3f48'), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
-            painter.setPen(ink('foreground.sub', '#9aa2ae'))
-            painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), self._tag)
-            right -= width + 6
+            painter.setPen(QPen(accent if self.isChecked() else ink('border.default', '#5a606a'), 1.2))
+            painter.drawEllipse(QRectF(8, cy - 6, 12, 12))
+            if self.isChecked():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(accent)
+                painter.drawEllipse(QRectF(11, cy - 3, 6, 6))
+            left = 28.0
+            if self._swatch is not None:
+                colours = self._swatch()
+                sw, sh = SWATCH_SIZE
+                top = cy - sh / 2.0
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                count = max(1, len(colours))
+                for i in range(sw):
+                    colour = colours[min(count - 1, int(i * count / sw))] if colours else None
+                    if colour is not None:
+                        painter.fillRect(QRectF(left + i, top, 1.0, sh), colour)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QColor(0, 0, 0, 110))
+                painter.drawRoundedRect(QRectF(left + 0.5, top + 0.5, sw - 1, sh - 1), 2, 2)
+                left += sw + 8
+            font = self.font()
+            font.setPixelSize(12)
             painter.setFont(font)
-        painter.setPen(self.palette().windowText().color())
-        label = QFontMetrics(font).elidedText(
-            self.text(), Qt.TextElideMode.ElideRight, max(10, int(right - left)))
-        painter.drawText(
-            QRectF(left, 0, max(10, right - left), self.height()),
-            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
-        if self.hasFocus():
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(accent, 1))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(2.5, 0.5, -2.5, -0.5), 3, 3)
+            right = self.width() - 8.0
+            if self._tag:
+                small = self.font()
+                small.setPixelSize(10)
+                metrics = QFontMetrics(small)
+                width = metrics.horizontalAdvance(self._tag) + 10
+                pill = QRectF(right - width, cy - 7, width, 14)
+                painter.setFont(small)
+                painter.setPen(QPen(ink('border.default', '#3a3f48'), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+                painter.setPen(ink('foreground.sub', '#9aa2ae'))
+                painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), self._tag)
+                right -= width + 6
+                painter.setFont(font)
+            painter.setPen(self.palette().windowText().color())
+            label = QFontMetrics(font).elidedText(
+                self.text(), Qt.TextElideMode.ElideRight, max(10, int(right - left)))
+            painter.drawText(
+                QRectF(left, 0, max(10, right - left), self.height()),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
+            if self.hasFocus():
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(accent, 1))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(2.5, 0.5, -2.5, -0.5), 3, 3)
 
     def enterEvent(self, event):                 # noqa: N802 - Qt naming
         self.update()

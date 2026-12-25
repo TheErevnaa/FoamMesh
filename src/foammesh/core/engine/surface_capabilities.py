@@ -37,10 +37,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from foammesh.core.quantities import count_text, names_text
 from foammesh.db import surface_intent as model
 
 ROUTE_SNAPPY = 'snappy'
@@ -103,6 +104,12 @@ _SU2_ONE_ZONE = ('SU2 is written by Gmsh as one zone, so {what} would reach '
                  'and no coupling')
 _SU2_REMEDY = ('Export OpenFOAM for a multi-region case, or make the surface '
                'an external boundary.')
+#: DP-8722. The way out of two walls of surface meshes that are to stay
+#: apart on Gmsh. Not "make it conformal": where the two walls have other
+#: triangles that is refused too, and it sent the person round in a circle.
+KEPT_APART = ('Take the interface away: the run joins two walls that lie '
+              'flat on each other by itself. To keep them apart, import the '
+              'bodies as solids of a STEP file.')
 _AFFINE = ('an affine periodic pair is a native Gmsh control: {target} '
            'periodic patches take only a translation or a rotation')
 _AFFINE_REMEDY = ('Give the pair a translation or a rotation, or export only '
@@ -219,8 +226,7 @@ def _table() -> dict:
             put(model.NON_CONFORMAL, route, target, Capability(
                 True, 'a non-conformal interface is met on the Gmsh route by '
                 'meshing its two solids apart, and a surface-mesh import has '
-                'no solids to keep apart', 'Make the interface conformal, or '
-                'import the solid model.', condition=SOLID_IMPORT,
+                'no solids to keep apart', KEPT_APART, condition=SOLID_IMPORT,
                 note=('coupled by createNonConformalCouples after the region '
                       'split' if target == TARGET_OPENFOAM else
                       'two boundary groups, not coupled')))
@@ -602,6 +608,23 @@ class SurfaceIntentRefused(ValueError):
                 'issues': [issue.to_dict() for issue in self.issues]}
 
 
+def _said_once(issues) -> list[str]:
+    """DP-8793. The text of each issue; surfaces refused for the same
+    reason, as the two sides of an interface are, are named together."""
+    names: dict = {}
+    for issue in issues:
+        # An unresolved surface is told what is missing of itself.
+        alone = issue.subject if issue.code == UNRESOLVED else ''
+        names.setdefault((issue.reason, issue.remedy, issue.code, issue.kind,
+                          alone), {}).setdefault(issue.subject, issue)
+    lines = []
+    for together in names.values():
+        *most, last = together
+        subject = f'{", ".join(most)} and {last}' if most else last
+        lines.append(replace(together[last], subject=subject).text())
+    return lines
+
+
 def refusal_text(issues, *, stage: str) -> str:
     if not issues:
         return ''
@@ -611,7 +634,7 @@ def refusal_text(issues, *, stage: str) -> str:
             }.get(stage, 'The surface settings cannot be built')
     return (f'{what} ({ROUTE_NAMES.get(first.route, first.route)} route, '
             f'{TARGET_NAMES.get(first.target, first.target)}): '
-            + ' '.join(issue.text() for issue in issues))
+            + ' '.join(_said_once(issues)))
 
 
 def assessed_document(document) -> dict:
@@ -783,8 +806,8 @@ def validate(document, route, target, *, stage: str = 'edit',
         return True
 
     def merged_zone_body(subject, mine) -> bool:
-        # DP-6738. Gmsh reads one surface-mesh file as one region, so a body
-        # that shares its file with another cannot be a cell zone there.
+        # DP-6738. Gmsh joins the bodies of one surface-mesh file by itself, so
+        # a body that shares its file with another is no cell zone there.
         if route != ROUTE_GMSH or _condition_met(
                 SOLID_IMPORT, dimensionality=dimensionality,
                 geometry=geometry):
@@ -803,10 +826,12 @@ def validate(document, route, target, *, stage: str = 'edit',
                                  .get('geometryId'))
             if source and files.get(source, 0) > 1:
                 add(subject, f'the body {zone.zone_name} is a cell zone and '
-                    'its surface-mesh file holds another body too, and the '
-                    'Gmsh route reads one such file as one region',
-                    f'Import {zone.zone_name} as a file of its own, or '
-                    'import the solid model.', UNSUPPORTED)
+                    'its surface-mesh file holds another body too: Gmsh joins '
+                    'the bodies of one file by itself',
+                    # DP-8492. No new import is needed for it.
+                    f'Take the pair back: edit {subject} on the Geometry '
+                    'page and choose External boundary. Or import '
+                    f'{zone.zone_name} as a file of its own.', UNSUPPORTED)
                 return True
         return False
 
@@ -1002,7 +1027,8 @@ def measured_document(document, prepared) -> dict:
 #: The stages that build a mesh, and so meet the builders' own refusals.
 BUILD_STAGES = ('run', 'dictionaries')
 
-_REFUSAL_KINDS = {'Relation': 'relation', 'Periodic pair': 'periodic pair'}
+_REFUSAL_KINDS = {'Relation': 'relation', 'Periodic pair': 'periodic pair',
+                  'Body': 'body'}
 
 
 def _snappy_refusals(db, prepared) -> list:
@@ -1015,7 +1041,8 @@ def _snappy_refusals(db, prepared) -> list:
 
 def build_issues(db, route, target, *, document=None, prepared=None,
                  dimensionality: str | None = None,
-                 known: Iterable[IntentIssue] = ()) -> list[IntentIssue]:
+                 known: Iterable[IntentIssue] = (),
+                 castellates: bool = True) -> list[IntentIssue]:
     """DP-6071. What the route's builder would refuse, as blocking issues.
 
     The capability table judges each role on its own; some refusals are
@@ -1034,6 +1061,10 @@ def build_issues(db, route, target, *, document=None, prepared=None,
     :data:`NOT_BUILDABLE`. One already said by *known* (the same reason, or
     a blocking issue on the same subject) is not said twice. Nothing is
     written; anything that cannot be judged adds nothing.
+
+    DP-8157. *castellates* is False where only the base grid or the feature
+    edges are made: a refusal answered on the Refinement page, which opens
+    after them, is then said and does not block.
     """
     route = normalise_route(route)
     target = normalise_target(target, route)
@@ -1050,7 +1081,8 @@ def build_issues(db, route, target, *, document=None, prepared=None,
             found.append(IntentIssue(
                 refusal.surface, refusal.reason, refusal.remedy, route,
                 target, NOT_BUILDABLE,
-                _REFUSAL_KINDS.get(refusal.subject, 'surface')))
+                _REFUSAL_KINDS.get(refusal.subject, 'surface'),
+                blocking=castellates or not refusal.on_refinement))
     elif route == ROUTE_GMSH:
         from foammesh.core.gmsh import layer_sheets
         if document is None:
@@ -1077,6 +1109,127 @@ def build_issues(db, route, target, *, document=None, prepared=None,
 REGION_SIDES = 'region_sides'
 
 
+def _bodies_without_a_type(document, route, target, relations, regions,
+                           bodies, blocking) -> list[IntentIssue]:
+    """DP-8256. The interfaces of Gmsh bodies the export makes no region of.
+
+    On Gmsh a region is a solid with a type, and an interface joins two
+    regions. Two bodies nobody typed were meshed, passed the quality page,
+    and only the OpenFOAM export refused them. A body that is a cell zone is
+    inside a region and has no type of its own.
+    """
+    if (normalise_route(route) != ROUTE_GMSH
+            or normalise_target(target, route) != TARGET_OPENFOAM):
+        return []
+    # Regions of an older table, which the export splits by where no solid
+    # has a type.
+    if not regions and len(document.get('region') or {}) > 1:
+        return []
+    geometry = document.get('geometry') or {}
+    issues: list[IntentIssue] = []
+    for key, relation in relations:
+        if model.shared_around_cell_zone(geometry, relation):
+            continue
+        without = []
+        for side in ('ownerRegion', 'neighbourRegion'):
+            body = model.region_key(relation.get(side))
+            row = geometry.get(str(body)) if body is not None else None
+            if not isinstance(row, dict) or str(body) in bodies:
+                continue
+            # One body row may stand for several solids: with two regions or
+            # more, only a row that names its own solid is judged.
+            if len(regions) < 2 or model._text(row.get('regionUuid')):
+                without.append(_name(row, body))
+        if not without:
+            continue
+        names = ' and '.join(dict.fromkeys(without))
+        many = len(set(without)) > 1
+        issue = IntentIssue(
+            _relation_label(relation, key),
+            f'an interface joins two regions, and {names} '
+            + ('are not given as regions' if many
+               else 'is not given as a region')
+            + ', so the export would have nothing to couple',
+            f'Give {names} the type Fluid or Solid under 4. Structure > '
+            'Volume controls > Type, with Included ticked, then run again.',
+            route, target, REGION_SIDES, 'relation', blocking)
+        if issue not in issues:
+            issues.append(issue)
+    return issues
+
+
+def interfaces_in_one_region(document, route, target, *, case_path=None,
+                             bodies=None) -> list[IntentIssue]:
+    """DP-8995. The region interfaces of a snappyHexMesh case that has not
+    two regions: its mesh is one region, and the OpenFOAM export refuses it.
+
+    With no region the run adds one, never two. This does not block: the same
+    mesh is written to every format that holds no coupling. The interface of
+    a cell zone inside the region is exported and left out; which body is one
+    depends on where the region is (``zone_bodies``), so with no region yet
+    it is said as what may be.
+    """
+    rows = document.get('region') or {}
+    if (normalise_route(route) != ROUTE_SNAPPY
+            or normalise_target(target, route) != TARGET_OPENFOAM
+            or len(rows) > 1):
+        return []
+    relations = [
+        (key, relation) for key, relation in model._sorted_items(
+            document.get('surfaceRelations')) if isinstance(relation, dict)
+        and model._text(relation.get('kind')) in (model.CONFORMAL,
+                                                  model.NON_CONFORMAL)
+        and model._text(relation.get('state')) == model.VALID]
+    if not relations:
+        return []
+    if rows:
+        from foammesh.core.geometry.zone_bodies import zone_interfaces
+
+        inside = {item.relation_key for item in zone_interfaces(
+            document, case_path, bodies=bodies)}
+        names = model.mesh_region_names(document)
+        reason = ('it joins two regions, and the mesh has only '
+                  + (f'the region {names[0]}' if names else 'one')
+                  + ', so the export for OpenFOAM will be refused')
+        remedy = f'Before the run, {model.REGION_EACH_SIDE}.'
+    else:
+        inside = set()
+        reason = ('it joins two regions, no region is set, and the run adds '
+                  'a single one, so the export for OpenFOAM may be refused')
+        remedy = ('If its two sides are to be regions, before the run '
+                  f'{model.REGION_EACH_SIDE}.')
+    return [IntentIssue(
+        f'Region interface {_relation_label(relation, key)}', reason, remedy,
+        ROUTE_SNAPPY, TARGET_OPENFOAM, REGION_SIDES, 'relation', False)
+        for key, relation in relations if str(key) not in inside]
+
+
+def interfaces_said_once(texts) -> list[str]:
+    """DP-9016. The warnings of a page or a run, with those that
+    :func:`interfaces_in_one_region` gives, one an interface, as one that
+    names them. Two paragraphs with the same words filled the Regions page."""
+    texts = [str(text) for text in texts]
+    alike: dict[str, list[tuple[int, str]]] = {}
+    for at, text in enumerate(texts):
+        head, joins, rest = text.partition(': it joins two regions')
+        if joins and head.startswith('Region interface '):
+            alike.setdefault(rest, []).append(
+                (at, head[len('Region interface '):]))
+    for rest, found in alike.items():
+        if len(found) < 2:
+            continue
+        for one, several in (('If its two sides', 'If their two sides'),
+                             ('side of the interface', 'side of every interface')):
+            rest = rest.replace(one, several)
+        texts[found[0][0]] = (
+            count_text(len(found), 'region interface', 'region interfaces')
+            + f' ({names_text(name for _at, name in found)}): '
+            f'each joins two regions{rest}')
+        for at, _name in found[1:]:
+            texts[at] = ''
+    return [text for text in texts if text]
+
+
 def region_side_issues(document, route, target, *, case_path=None,
                        stage: str = 'run') -> list[IntentIssue]:
     """Region interfaces whose two sides do not name two mesh regions.
@@ -1099,13 +1252,21 @@ def region_side_issues(document, route, target, *, case_path=None,
                  and model._text(relation.get('kind'))
                  in (model.CONFORMAL, model.NON_CONFORMAL)
                  and model._text(relation.get('state')) != model.UNRESOLVED]
-    if len(regions) < 2 or not relations:
+    if not relations:
         return []
     try:
         bodies = body_regions(document, case_path)
     except Exception:  # noqa: BLE001 - judged by name alone
         bodies = {}
     blocking = stage != 'edit'
+    untyped = _bodies_without_a_type(document, route, target, relations,
+                                     regions, bodies, blocking)
+    if len(regions) < 2 or untyped:
+        # DP-8995. A mesh that is there is judged by the export itself.
+        return untyped or ([] if stage == 'export' else
+                           interfaces_in_one_region(document, route, target,
+                                                    case_path=case_path,
+                                                    bodies=bodies))
     resolved = []
     for key, relation in relations:
         sides = []
@@ -1155,7 +1316,8 @@ def region_side_issues(document, route, target, *, case_path=None,
 
 def preflight(db, case_path, route, target, *, stage: str, prepared=None,
               geometry: Iterable = (), dimensionality: str | None = None,
-              stale: bool = False) -> list[IntentIssue]:
+              stale: bool = False,
+              castellates: bool = True) -> list[IntentIssue]:
     """Every issue the run (or export) pre-flight judges, blocking or not.
 
     :func:`gate` raises on the blocking ones; the stage report lists them
@@ -1180,7 +1342,8 @@ def preflight(db, case_path, route, target, *, stage: str, prepared=None,
     if stage in BUILD_STAGES:
         issues.extend(build_issues(
             db, route, target, document=document, prepared=prepared,
-            dimensionality=dimensionality, known=issues))
+            dimensionality=dimensionality, known=issues,
+            castellates=castellates))
     if stale and case_path is not None:
         found = stale_issue(case_path, document, route, target)
         if found is not None:
@@ -1190,7 +1353,7 @@ def preflight(db, case_path, route, target, *, stage: str, prepared=None,
 
 def gate(db, case_path, route, target, *, stage: str, prepared=None,
          geometry: Iterable = (), dimensionality: str | None = None,
-         stale: bool = False) -> list[IntentIssue]:
+         stale: bool = False, castellates: bool = True) -> list[IntentIssue]:
     """The one check a run (``stage='run'``) or an export (``'export'``)
     makes before it starts. Raises :class:`SurfaceIntentRefused` naming
     every blocking issue; returns the non-blocking ones.
@@ -1200,7 +1363,8 @@ def gate(db, case_path, route, target, *, stage: str, prepared=None,
     """
     issues = preflight(db, case_path, route, target, stage=stage,
                        prepared=prepared, geometry=geometry,
-                       dimensionality=dimensionality, stale=stale)
+                       dimensionality=dimensionality, stale=stale,
+                       castellates=castellates)
     refused = blocking(issues)
     if refused:
         raise SurfaceIntentRefused(refused, stage=stage)

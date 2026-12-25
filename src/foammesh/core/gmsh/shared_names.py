@@ -17,8 +17,9 @@ No Qt. The session editor is passed in.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 __all__ = ['shared_surface_groups', 'links_path', 'load_links', 'save_links',
            'sync', 'origin_of']
@@ -48,7 +49,7 @@ def save_links(case_path, links: dict) -> None:
     scratch = target.with_suffix('.json.tmp')
     scratch.write_text(json.dumps({'schema_version': 1, 'links': links},
                                   indent=2), encoding='utf-8')
-    os.replace(scratch, target)
+    replace_retrying(scratch, target)
 
 
 def shared_surface_groups(prepared_geometry, surface_tags=None,
@@ -64,24 +65,41 @@ def shared_surface_groups(prepared_geometry, surface_tags=None,
     each position becomes the tag it names; without it the positions are
     returned as they are. MEASURED on the kept Gmsh pipe: three groups at
     positions 0, 1, 2 were seeded on surfaces 1 and 2 (the first refused),
-    each one surface off. *names* (``{patch_uuid: name}``, the patch records
-    the shared Rename writes) wins over the prepared name, which is read only
-    at the next preparation, so a rename reaches the session group now.
+    each one surface off. *names* (``{patch_uuid: name}``, what the next
+    preparation will write) wins over the prepared name, which is read only
+    then, so a rename reaches the session group now.
+
+    DP-8028. The positions count within one file. With two bodies from two
+    files the names of the second went to the faces of the first, so each
+    group is moved past the surfaces of the files before its own. A position
+    two files claim (a file that says no number of surfaces) names nothing.
     """
-    from .execution import _group_manifest, scope_surface_map
+    from .execution import (
+        _group_manifest, _source_of, scope_surface_map, surface_tag_offsets)
 
     if prepared_geometry is None:
         return []
     placed = scope_surface_map(prepared_geometry)
     names = names or {}
+    groups = [group for group in
+              _group_manifest(prepared_geometry).get('groups') or ()
+              if isinstance(group, dict)]
+    offsets = (surface_tag_offsets(prepared_geometry)
+               if len({_source_of(group) for group in groups}) > 1 else {})
+    claimed: dict = {}
+    for group in groups:
+        source = _source_of(group)
+        token = str(group.get('patch_uuid') or '').strip()
+        placed[token] = [int(t) + offsets.get(source, 0)
+                         for t in placed.get(token, ())]
+        for position in placed[token]:
+            claimed.setdefault(position, set()).add(source)
     rows = []
-    for group in _group_manifest(prepared_geometry).get('groups') or ():
-        if not isinstance(group, dict):
-            continue
+    for group in groups:
         token = str(group.get('patch_uuid') or '').strip()
         name = str(names.get(token) or group.get('solver_name')
                    or group.get('display_name') or '').strip()
-        positions = [int(t) for t in placed.get(token, ())]
+        positions = [t for t in placed[token] if len(claimed[t]) == 1]
         if surface_tags is not None:
             positions = [int(surface_tags[i]) for i in positions
                          if 0 <= i < len(surface_tags)]

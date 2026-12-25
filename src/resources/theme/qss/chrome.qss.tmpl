@@ -48,6 +48,9 @@ QStatusBar QPushButton {
     max-height: 18px;
     font-size: 11px;
 }
+/* DP-7957. The focused button has a 2 px border: the pixel comes out of the
+   8 px above. The padding of a full-size button cut "Show log" at both ends. */
+QStatusBar QPushButton:focus { padding: 0 7px; }
 QToolButton#notificationBell {
     border: 1px solid {{border.default}};
     border-radius: 3px;

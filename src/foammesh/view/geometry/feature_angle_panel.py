@@ -11,6 +11,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from foammesh.core.facade import feature_angle as angles
+from foammesh.view import inline_error
 from foammesh.view.facade_client import submit
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, UnitLabel
 
@@ -55,7 +56,15 @@ def seed_from_project(spin, client=None) -> None:
 
 
 class FeatureAnglePanel(QWidget):
-    """``Feature angle [30] deg``, bound to ``mesh/featureAngle``."""
+    """``Feature angle [30] deg``, bound to ``mesh/featureAngle``.
+
+    DP-7855: it answers to the field's id like a ``FieldEditor``
+    (``command_palette.field_editors``), so Find goes to it and Show steps
+    shows a program's change in it.
+    """
+
+    field_id = angles.PROJECT_FIELD
+    tier = 'basic'
 
     def __init__(self, client=None, parent=None):
         super().__init__(parent)
@@ -88,8 +97,20 @@ class FeatureAnglePanel(QWidget):
     def spin(self):
         return self._spin
 
+    @property
+    def editor(self):
+        return self._spin
+
     def value(self) -> float:
         return float(self._spin.value())
+
+    def set_value(self, value) -> None:
+        """Show *value* without announcing a user edit."""
+        blocked = self._spin.blockSignals(True)
+        try:
+            self._spin.setValue(float(value))
+        finally:
+            self._spin.blockSignals(blocked)
 
     def reload(self) -> None:
         seed_from_project(self._spin, self._client)
@@ -101,8 +122,19 @@ class FeatureAnglePanel(QWidget):
             return None
         configuration = client.configuration()
         value = angles.normalise(self._spin.value())
+        inline_error.clear_invalid(self._spin)
         if abs(value - angles.project_angle(configuration)) < 1e-9:
             return None
+
+        def answered(result):
+            # DP-7925. Refused (a locked step), the angle stays in the box
+            # and the reason stands under it; nothing was said before.
+            if getattr(result, 'status', 'accepted') != 'accepted':
+                inline_error.set_invalid(self._spin, self.tr(
+                    'Not saved: {0}').format(getattr(result, 'message', '')))
+            if then is not None:
+                then(result)
+
         return submit(client, 'configuration.patch',
                       {'patch': angles.project_patch(configuration, value)},
-                      then=then)
+                      then=answered)

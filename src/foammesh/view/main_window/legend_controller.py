@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import logging
 
+from foammesh.core import display_unit
 from foammesh.core.quality import legend_model as lm
+from foammesh.rendering import layers_grown
 from foammesh.support import colour_standard
+from foammesh.view.display_control import view_modes
 from foammesh.view.display_control.viewport_legend import ViewportLegend
 from foammesh.view.main_window.clear_area import FLOAT_RANK_LEGEND
 
@@ -40,6 +43,13 @@ class LegendController:
         legend.toleranceChanged.connect(self.toleranceEdited)
         legend.scaleToChanged.connect(self.scaleToEdited)
         legend.scaleButtonClicked.connect(self.scaleButtonClicked)
+        display_unit.subscribe(self._unitChanged)
+
+    def _unitChanged(self):
+        """DP-8121. The deviation's figures, bar and labels say the new unit."""
+        repaint = getattr(self._window, '_refreshDeviationReadout', None)
+        if repaint is not None and self.mode() == lm.DEVIATION:
+            repaint()
 
     # -- what is on screen -------------------------------------------------- #
 
@@ -159,6 +169,7 @@ class LegendController:
         spec = lm.deviation_spec(
             fields.values(), readout.scale, readout.tolerance,
             signed=readout.signed, source=readout.source,
+            left_out=readout.left_out(),
             choice=self.choice, standard=self.standard)
         state = getattr(self._manager(), '_deviationState', None) or {}
         self.legend.setSpec(
@@ -184,15 +195,21 @@ class LegendController:
         if volume is not None and hasattr(volume, 'metricValues'):
             values = volume.metricValues(index)
         metrics = tuple(info.METRIC_LABELS[i] for i in info.metricOrder())
+        # DP-7718. A cell volume in the project's unit; the cells keep m³.
+        factor, unit = info.shownAs(index)
+        low, high, limit = (
+            None if value is None else value * factor
+            for value in (low, high, info.limitFor(index)))
+        if values is not None and factor != 1.0:
+            values = values * factor
         spec = lm.quality_spec(
             info.METRIC_LABELS[index], low, high,
-            unit=info.METRIC_UNITS.get(index, ''),
-            worst_is_high=worst_is_high, limit=info.limitFor(index),
+            unit=unit,
+            worst_is_high=worst_is_high, limit=limit,
             values=values, metrics=metrics, choice=self.choice,
             standard=self.standard)
         self.legend.setSpec(spec, colour_standard.lookup_table(
-            'quality', low, high, worst_is_high,
-            limit=info.limitFor(index)))
+            'quality', low, high, worst_is_high, limit=limit))
         self._describeBand(info)
 
     def _describeBand(self, info=None):
@@ -235,27 +252,35 @@ class LegendController:
     # -- what the legend asks for ------------------------------------------- #
 
     def modeRequested(self, mode: str):
+        """DP-8690. A mode of the legend is a view of the mesh: it is entered
+        as the View mode box enters it, so the box, the caption and the parts
+        drawn go with it. (The colouring alone was changed, and the cells of
+        Quality lay behind the boundary mesh.)"""
         window = self._window
-        info = self._info()
-        self._patchesShown = mode == lm.PATCHES
         try:
             if mode == lm.PATCHES:
-                if getattr(window, '_fidelityPainted', False):
-                    window.toggleGeometryFidelity()
-                if info is not None and info.isHighlighting():
-                    info.clearHighlight()
+                if not window.applyViewMode(view_modes.BOUNDARY):
+                    # No patches to go to: only the colours come off.
+                    if getattr(window, '_fidelityPainted', False):
+                        window.toggleGeometryFidelity()
+                    info = self._info()
+                    if info is not None and info.isHighlighting():
+                        info.clearHighlight()
+                        window.leaveQualityView()
+                window.colourMeshBy(layers_grown.SOLID)
+                self._patchesShown = True
             elif mode == lm.QUALITY:
-                if getattr(window, '_fidelityPainted', False):
-                    window.toggleGeometryFidelity()
-                if info is not None and not info.isHighlighting():
-                    info.highlightWorst()
+                window.applyViewMode(view_modes.QUALITY)
             elif mode == lm.DEVIATION:
-                if info is not None and info.isHighlighting():
-                    info.clearHighlight()
-                if not getattr(window, '_fidelityPainted', False):
-                    window.toggleGeometryFidelity()
+                window.applyViewMode(lm.DEVIATION)
         finally:
             self.refresh()
+
+    def viewModeEntered(self, mode: str):
+        """The window went to another view: the patch colours are listed only
+        beside the patches, and only while they are asked for."""
+        self._patchesShown = False
+        self.refresh()
 
     def metricRequested(self, label: str):
         info = self._info()
@@ -263,7 +288,11 @@ class LegendController:
             return
         for index in info.metricOrder():
             if info.METRIC_LABELS[index] == label:
-                info.highlightWorst(index)
+                info.setWorstChoice(index)
+                if info.isHighlighting():
+                    info.repaint()
+                else:
+                    info.highlightWorst()
                 break
         self.refresh()
 
@@ -322,10 +351,8 @@ class LegendController:
         if rows is not None:
             boxes.append(rows.toleranceBox())
         for box in boxes:
-            if abs(box.value() - float(value)) > 1e-12:
-                box.blockSignals(True)
-                box.setValue(abs(float(value)))
-                box.blockSignals(False)
+            if abs(box.mm() - float(value)) > 1e-12:
+                box.showMm(abs(float(value)))
 
 
 def _low_is_bad():

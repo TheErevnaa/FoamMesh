@@ -281,33 +281,32 @@ class _MenuPainter(QObject):
     def _paint(self, menu: QMenu) -> None:
         left, top, right, bottom = self.margins()
         panel = QRectF(menu.rect()).adjusted(left, top, -right, -bottom)
-        painter = QPainter(menu)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = self._panel_path(panel)
-        painter.fillPath(path, _colour('background.raised', '#262a31'))
-        painter.save()
-        painter.setClipPath(path)
-        base = menu.font()
-        active = menu.activeAction()
-        for action in menu.actions():
-            if not action.isVisible() or isinstance(action, QWidgetAction):
-                continue
-            geometry = menu.actionGeometry(action)
-            if geometry.isEmpty():
-                continue
-            row = QRectF(panel.left() + 1, geometry.top(),
-                         panel.width() - 2, geometry.height())
-            if action.isSeparator():
-                line = QRectF(row.left(), row.center().y() - 0.5, row.width(), 1)
-                painter.fillRect(line, _colour('border.default', '#3a3f48'))
-                continue
-            self._paint_row(painter, action, row, base, action is active)
-        self._paint_scrollers(painter, menu, panel)
-        painter.restore()
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(_colour('border.default', '#3a3f48'), 1))
-        painter.drawPath(self._panel_path(panel.adjusted(0.5, 0.5, -0.5, -0.5)))
-        painter.end()
+        with QPainter(menu) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            path = self._panel_path(panel)
+            painter.fillPath(path, _colour('background.raised', '#262a31'))
+            painter.save()
+            painter.setClipPath(path)
+            base = menu.font()
+            active = menu.activeAction()
+            for action in menu.actions():
+                if not action.isVisible() or isinstance(action, QWidgetAction):
+                    continue
+                geometry = menu.actionGeometry(action)
+                if geometry.isEmpty():
+                    continue
+                row = QRectF(panel.left() + 1, geometry.top(),
+                             panel.width() - 2, geometry.height())
+                if action.isSeparator():
+                    line = QRectF(row.left(), row.center().y() - 0.5, row.width(), 1)
+                    painter.fillRect(line, _colour('border.default', '#3a3f48'))
+                    continue
+                self._paint_row(painter, action, row, base, action is active)
+            self._paint_scrollers(painter, menu, panel)
+            painter.restore()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(_colour('border.default', '#3a3f48'), 1))
+            painter.drawPath(self._panel_path(panel.adjusted(0.5, 0.5, -0.5, -0.5)))
 
     def _paint_row(self, painter, action, row, base, is_active) -> None:
         sub = action.menu()

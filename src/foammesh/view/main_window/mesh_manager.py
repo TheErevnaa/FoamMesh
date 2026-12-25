@@ -4,6 +4,7 @@
 import asyncio
 import functools
 import logging
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -16,24 +17,28 @@ from foammesh.app import app
 from foammesh.view.configuration_read import case_configuration
 from foammesh.core.mesh.msh_scene import MshSceneError, read_msh_scene
 from foammesh.core.mesh import handover_scene
+from foammesh.core.mesh.exact_points import ExactPoints
 from foammesh.core.mesh.presentation import (
     BASE_GRID_VOLUME_OPACITY, BASE_GRID_WALL_OPACITY, EMPTY, ENCLOSURE_OPACITY,
     GRID_FADE_THROTTLE_MS, VOLUME_DEPTH_BIAS, artifact_kind,
     display_mode_name, enclosing_part_ids, grid_cell_pixels, grid_line_fade,
     hides_geometry, summary_text, world_per_pixel)
 from foammesh.core.mesh.mesh_preview import estimated_cells
+from foammesh.core.case import mesh_guard
 from foammesh.core.mesh.poly_mesh_reader import MeshPreviewLoader
 from foammesh.core.run_result import GMSH_MSH, GMSH_SURFACE_MSH, POLY_MESH
 from foammesh.rendering.actor_info import ActorInfo, BoundaryActor, DisplayMode, MeshActor, MeshQualityIndex
 from foammesh.rendering.actor_info import ActorType
 from foammesh.rendering import layers_grown
+from foammesh.rendering.cut_cells import cells_in
 from foammesh.rendering.patch_skin import PatchSkin
 from foammesh.view.main_window.actor_manager import ActorManager
+from foammesh.view.theming.patch_palette import slot_order
 from foammesh.core.quality import extract_selected_cells
 from PySide6.QtGui import QColor
 from foammesh.view.facade_client import query_async
 from foammesh.core.quality.geometry_fidelity import live_distance
-from foammesh.support import gc_policy
+from foammesh.support import being_drawn, gc_policy
 
 
 logger = logging.getLogger(__name__)
@@ -435,6 +440,8 @@ class MeshManager(ActorManager):
         # its cells) rather than the surface pass of a volume run.
         self._section = False
         self._summary = ''
+        #: DP-8511. The mesh on screen is shown in place of its geometry.
+        self._coversGeometry = False
         # Plan 35 CR3. The counts of the mesh behind a surface preview: with
         # no volume on screen, the cells and points come from the headers,
         # and a decimated patch is not its mesh's face count.
@@ -455,6 +462,25 @@ class MeshManager(ActorManager):
     def resultLabel(self) -> str:
         """The run's own one-line description, for a caption or a sidecar."""
         return self._resultLabel
+
+    #: DP-8717. The artifact a step made in place of the one that was loaded.
+    _resultId = ''
+
+    def resultId(self) -> str:
+        """Which artifact a report or a picture is of."""
+        return self._resultId or self._artifactId
+
+    def nameResult(self, handle) -> None:
+        """DP-8717. What the mesh on screen is now, without a load of it: a
+        step made it anew in the case and it was read again under the name it
+        was loaded by, which the report and the pictures went on giving."""
+        self._runId = str(handle.run_id or '')
+        self._resultLabel = str(handle.describe())
+        self._resultId = str(handle.artifact_id or '')
+        if self._asked:
+            self._asked.update(
+                _runId=self._runId, _resultLabel=self._resultLabel,
+                _resultId=self._resultId)
 
     def nativePath(self):
         """The .msh currently drawn, or None when the scene came from a case."""
@@ -596,7 +622,112 @@ class MeshManager(ActorManager):
         if self.hasGmshQuality():
             return [index for index in MeshQualityIndex.gmsh()
                     if self.hasScalar(index)]
+        if self._nativePath is not None:
+            # DP-8029. Gmsh's own file, not measured yet: there is no
+            # polyMesh for the other four to be computed from.
+            return MeshQualityIndex.gmsh()
         return MeshQualityIndex.openfoam()
+
+    #: DP-8029. Why the last measurement gave nothing, in words, or ''.
+    _qualityProblem = ''
+    _nativePath = None
+
+    def qualityProblem(self) -> str:
+        return self._qualityProblem
+
+    def qualityFromFile(self) -> bool:
+        """Whether the mesh is a file, and no mesh of the Gmsh session."""
+        return (self._nativePath is not None
+                and not handover_scene.is_handover(self._nativePath))
+
+    async def _measureNativeFile(self) -> str:
+        """DP-8029. Gmsh measures the file on screen, and its numbers go to
+        the cells drawn from it by element number."""
+        from foammesh.core.gmsh import element_quality
+
+        path, generation = self._nativePath, self._load_generation
+        self._qualityProblem = ''
+        volumes = [info for info in self._actorInfos.values()
+                   if isinstance(info, MeshActor)]
+        if not volumes:
+            return 'no-volume'
+        try:
+            arrays = await asyncio.get_running_loop().run_in_executor(
+                None, functools.partial(
+                    element_quality.measure_file, path, dims=(3,)))
+        except Exception as error:                                 # noqa: BLE001
+            logger.debug('%s could not be measured', path, exc_info=True)
+            self._qualityProblem = str(error).strip()
+            return 'failed'
+        if self._load_generation != generation:
+            return 'mismatch'
+        attached = 0
+        for info in volumes:
+            data = info.dataSet()
+            found = element_quality.attach_quality_by_tag(data, arrays)
+            if found['attached'] and found['missing'] < data.GetNumberOfCells():
+                attached += 1
+        return 'ready' if attached else 'mismatch'
+
+    # -- DP-8850: the cells of the volume parts ---------------------------- #
+
+    #: The volume and its parts the numbers below are of, and per part the
+    #: numbers its cells have in the volume.
+    _partCells = ((), {})
+
+    def _volumeAndParts(self) -> tuple:
+        volume = self._actorInfos.get('internalMesh')
+        parts = {key: info for key in self.volumePartIds()
+                 if isinstance(info := self._actorInfos.get(key), MeshActor)}
+        return volume, parts
+
+    def _findPartCells(self, volume, parts) -> dict:
+        of = tuple(info.dataSet() for info in (volume, *parts.values()))
+        kept, cells = self._partCells
+        if len(kept) != len(of) or any(
+                a() is not b for a, b in zip(kept, of)):
+            cells = dict(zip(parts, cells_in(of[0], of[1:])))
+            self._partCells = (tuple(weakref.ref(a) for a in of), cells)
+        return cells
+
+    async def _measureParts(self, values) -> None:
+        """A zone shown without the volume is coloured too: its cells take
+        the numbers of the same cells of the volume."""
+        volume, parts = self._volumeAndParts()
+        if not isinstance(volume, MeshActor) or not parts:
+            return
+        generation = self._load_generation
+        cells = await asyncio.to_thread(self._findPartCells, volume, parts)
+        if generation != self._load_generation:
+            return
+        for key, ids in cells.items():
+            for name, series in values.items():
+                if ids is not None and len(series) == (
+                        volume.dataSet().GetNumberOfCells()):
+                    parts[key].attachQualityField(
+                        name, np.asarray(series)[ids])
+
+    def partsDrawn(self) -> tuple:
+        """Which of the volume and its parts are drawn."""
+        volume, parts = self._volumeAndParts()
+        if volume is None or volume.isVisible():
+            return ('internalMesh',)
+        return tuple(key for key, info in parts.items() if info.isVisible())
+
+    def cellsDrawn(self):
+        """A mask of the volume's cells that are drawn, with the volume or
+        with one of its parts; None for all of them."""
+        shown = self.partsDrawn()
+        if shown == ('internalMesh',):
+            return None
+        volume, parts = self._volumeAndParts()
+        drawn = np.zeros(volume.dataSet().GetNumberOfCells(), dtype=bool)
+        cells = self._findPartCells(volume, parts) if shown else {}
+        for key in shown:
+            if cells[key] is None:
+                return None
+            drawn[cells[key]] = True
+        return drawn
 
     async def ensureQualityFields(self) -> str:
         """Compute the per-cell quality arrays and attach them to the mesh.
@@ -629,6 +760,9 @@ class MeshManager(ActorManager):
             return 'no-mesh'
         if self.hasAllQualityFields():
             return 'ready'
+        self._qualityProblem = ''
+        if self._nativePath is not None:
+            return await self._measureNativeFile()
 
         try:
             # Plan 35 CR2: the arrays are computed in a worker process, and
@@ -657,6 +791,8 @@ class MeshManager(ActorManager):
         # mesh, so both decline on count and only the whole volume takes the
         # arrays. None taking them means the numbers do not describe what is on
         # screen, which must be said rather than shown as an empty colouring.
+        if attached:
+            await self._measureParts(values)
         return 'ready' if attached else 'mismatch'
 
     def _assignPalettes(self):
@@ -688,6 +824,36 @@ class MeshManager(ActorManager):
         self.assignPatchPalette(
             (MeshActor, BoundaryActor), 'zone',
             keys=set(self._zoneIds) | set(self._regionPartIds))
+        self._zonesStepBack()
+        self.followSurfaceColours()
+
+    #: Whether a patch wears a surface's colour now.
+    _colourFollowed = False
+
+    def followSurfaceColours(self, *_ignored):
+        """DP-7641. A patch wears the colour of the surface with its name.
+
+        Patches took palette slots in the order of the mesh and surfaces in
+        the order of the geometry, so one name had two colours side by side.
+        The patches without a surface take the slots after the surfaces'.
+        With several regions the colours tell the regions apart.
+        """
+        geometry = getattr(app.window, 'geometryManager', None)
+        reader = getattr(geometry, 'surfaceColours', None)
+        colours = reader() if callable(reader) else {}
+        if len(self._regionIds) > 1 or not isinstance(colours, dict):
+            colours = {}
+        if not colours and not self._colourFollowed:
+            return
+        patches = [self._actorInfos[key] for key in slot_order(self._patchIds)
+                   if isinstance(self._actorInfos.get(key), BoundaryActor)]
+        followed = [colours.get(info.name(), '') for info in patches]
+        self._colourFollowed = any(followed)
+        spare = len(colours) if self._colourFollowed else 0
+        for index, (info, colour) in enumerate(zip(patches, followed)):
+            info.followColor(colour)
+            if len(self._regionIds) <= 1 and not colour:
+                info.setPaletteIndex(index + spare, 'patch')
 
     async def loadResult(self, handle) -> str:
         """Draw the artifact ``handle`` names, whichever format it is in.
@@ -711,6 +877,7 @@ class MeshManager(ActorManager):
         self._runId = str(getattr(handle, 'run_id', '') or '')
         describe = getattr(handle, 'describe', None)
         self._resultLabel = str(describe()) if callable(describe) else ''
+        self._resultId = ''
         fmt = getattr(handle, 'artifact_format', '') or ''
         if fmt == POLY_MESH:
             root = getattr(handle, 'case_root', '') or ''
@@ -742,13 +909,14 @@ class MeshManager(ActorManager):
             return 'this run left no artifact to read'
         return f'no reader for {fmt}'
 
-    async def loadSessionMesh(self, controller) -> str:
+    async def loadSessionMesh(self, controller, *, keep=True) -> str:
         """Draw the mesh the resident Gmsh session holds, with its quality.
 
         Plan 41 GN13. The hand-over is written by the session (a file, as
         Plan 39 Q1 decided), read off the GUI thread, and drawn like any
         native mesh -- no ``.msh`` written, no polyMesh made. Returns ''
-        on success or the reason nothing was drawn.
+        on success or the reason nothing was drawn. *keep* is off for a mesh
+        that no meshing pass of this session made.
         """
         directory = Path(controller.case_path) / 'foammesh' / 'gmsh'             / 'handover'
         loop = asyncio.get_running_loop()
@@ -761,11 +929,17 @@ class MeshManager(ActorManager):
         if not mesh.get('host_path'):
             return 'the session holds no mesh to draw'
         use = mesh.get('dims') or []
-        self._keepPassSnapshot(controller, mesh)
+        if keep:
+            self._keepPassSnapshot(controller, mesh)
+        # DP-8717. No run made it: the one on screen before is not its name.
+        named = self._runId, self._resultLabel, self._resultId
+        self._runId = self._resultLabel = self._resultId = ''
         problem = await self.loadNative(
             mesh['host_path'], artifact_id='gmsh-session',
             stage=self.tr('Gmsh session'), surface_only=3 not in use)
-        if not problem:
+        if problem:
+            self._runId, self._resultLabel, self._resultId = named
+        else:
             self._nativeStoreRoot = Path(controller.case_path)
         return problem
 
@@ -805,18 +979,25 @@ class MeshManager(ActorManager):
             return 'this run left no artifact to read'
         if not self._displayControl.isEnabled():
             logger.info('mesh load skipped: rendering is disabled')
+            self._asked = {
+                '_nativePath': Path(path), '_artifactId': str(artifact_id or ''),
+                '_stage': str(stage or ''), '_surfaceOnly': bool(surface_only),
+                '_section': bool(section), '_runId': self._runId,
+                '_resultLabel': self._resultLabel,
+                '_resultId': self._resultId}
+            self._nativeStoreRoot = None
             return ''
 
         self._load_generation += 1
         generation = self._load_generation
-        hidden = {key for key, info in self._actorInfos.items()
-                  if not info.isVisible()}
+        hidden = MeshManager._hiddenByHand(self)
         # DP-128. The scene on screen is not cleared here. Reading a mesh
         # takes seconds, and clearing first means the viewport is empty for
         # every one of them -- a reload blanked the mesh a user was looking
         # at and brought it back unchanged. The old scene stands in until the
         # new one is in hand, and the two swap in `_buildScene` below.
         previous = _sourceState(self)
+        self._asked = None
         self._time = None
         self._root = None
         self._loader = None
@@ -854,7 +1035,11 @@ class MeshManager(ActorManager):
                 None, functools.partial(reader, self._nativePath,
                                         surface_only=self._surfaceOnly))
             cancellation.task = reading
-            scene = await reading
+            self._nativeReading = True
+            try:
+                scene = await reading
+            finally:
+                self._nativeReading = False
         except asyncio.CancelledError:
             if not cancellation.requested:
                 raise
@@ -864,17 +1049,19 @@ class MeshManager(ActorManager):
         except MshSceneError as error:
             # DP-128. The old scene stood in while the read ran; it cannot
             # stand in for a read that failed, so it comes down here instead.
-            self.clear()
+            if generation != self._load_generation:
+                return ''               # DP-8750. Not of the mesh asked for.
             self._nativePath = None
             self._artifactId = ''
-            self.cellCountChanged.emit(0, 0)
+            self._readFailed()
             return str(error)
         except Exception as error:                                 # noqa: BLE001
             logger.debug('native mesh read failed', exc_info=True)
-            self.clear()
+            if generation != self._load_generation:
+                return ''               # DP-8750. Not of the mesh asked for.
             self._nativePath = None
             self._artifactId = ''
-            self.cellCountChanged.emit(0, 0)
+            self._readFailed()
             return f'{Path(path).name}: {error}'
         finally:
             _closeProgress(progressDialog)
@@ -899,6 +1086,15 @@ class MeshManager(ActorManager):
 
         return ''
 
+    def _readFailed(self) -> None:
+        """The mesh that stood in for one that cannot be read goes, and what
+        is drawn from it hears of that (DP-8750)."""
+        self.clear()
+        self._summary = ''
+        self._coversGeometry = False
+        self.meshSummaryChanged.emit('')
+        self.cellCountChanged.emit(0, 0)
+
     #: Plan 50 IP9. ``(load generation, request, files)`` of the load on
     #: screen (see ``mesh_reload_guard``); a later load or a clear bumps the
     #: generation, so a stale entry never matches.
@@ -922,6 +1118,14 @@ class MeshManager(ActorManager):
         """
         assert time >= 0
 
+        # DP-7256. Kept until this load has taken the picture over: a pause
+        # before that asks for it again.
+        self._asked = {
+            '_time': time, '_artifactId': str(artifact_id or ''),
+            '_root': root, '_stage': str(stage or ''),
+            '_runId': getattr(self, '_runId', ''),
+            '_resultLabel': getattr(self, '_resultLabel', ''),
+            '_resultId': getattr(self, '_resultId', '')}
         if not self._displayControl.isEnabled():
             # Rendering is switched off. Nothing to draw into -- but record
             # it, because this return is otherwise indistinguishable from a
@@ -948,12 +1152,12 @@ class MeshManager(ActorManager):
         # actors that come back are restored, so a mesh with different patches
         # starts from its own defaults rather than inheriting a hidden row
         # that no longer means anything.
-        hidden = {key for key, info in self._actorInfos.items()
-                  if not info.isVisible()}
+        hidden = MeshManager._hiddenByHand(self)
         # DP-128. Not cleared here -- see `loadNative`. Reading a polyMesh is
         # seconds of work, and this method is what a stage reload calls, so
         # clearing first emptied the viewport for the whole of every reload.
         previous = _sourceState(self)
+        self._asked = None
         self._time = time
         self._root = Path(root) if root else Path(app.facadeClient.case_root)
         self._nativePath = None
@@ -963,7 +1167,7 @@ class MeshManager(ActorManager):
         self._stage = str(stage or '')
         # DP-711. Region points reach the loader only when there are any.
         # Asked of the class: it needs no state of this manager.
-        seeds = MeshManager._regionSeeds()
+        seeds = MeshManager._seedsOnTheMesh(self._root)
         # Plan 50 IP9 (DP-6271). What this load draws, named before the read
         # starts: a file written while it reads makes the next reload differ.
         from foammesh.view.main_window import mesh_reload_guard as guard
@@ -986,6 +1190,10 @@ class MeshManager(ActorManager):
         progressDialog.setLabelText(self.tr('Loading mesh…'))
         progressDialog.open()
         await asyncio.sleep(SLICE_REST_SECONDS)
+        if generation != self._load_generation:
+            # DP-7967. Put away in that turn, its folder with it.
+            _closeProgress(progressDialog)
+            return
         cancellation = _Cancellation(progressDialog)
 
         options = {'regionSeeds': seeds} if seeds else {}
@@ -1017,7 +1225,8 @@ class MeshManager(ActorManager):
             finished = True
             # DP-128. A read that failed leaves nothing to swap in, so the
             # scene that was standing in for it comes down.
-            self.clear()
+            if generation == self._load_generation:
+                self._readFailed()
             raise
         finally:
             self._readFinished()
@@ -1070,8 +1279,9 @@ class MeshManager(ActorManager):
         if not self._volumeActors() or self.caseRoot() is None:
             return
         try:
-            self._caseFieldsTask = asyncio.get_running_loop().create_task(
-                self._attachCaseFields(generation))
+            self._caseFieldsTask = being_drawn.drawing(
+                asyncio.get_running_loop().create_task(
+                    self._attachCaseFields(generation)))
         except RuntimeError:
             self._caseFieldsTask = None
 
@@ -1097,7 +1307,8 @@ class MeshManager(ActorManager):
                 if not fields.has_member(meshDir, key):
                     continue
                 field = await asyncio.to_thread(
-                    fields.read_case_field, meshDir, key)
+                    mesh_guard.read_aside, self.caseRoot(),
+                    functools.partial(fields.read_case_field, meshDir, key))
                 if (generation != self._load_generation
                         or field.status != fields.READ):
                     continue
@@ -1116,6 +1327,8 @@ class MeshManager(ActorManager):
                         info.AddArray(names)
         except asyncio.CancelledError:
             raise
+        except mesh_guard.MeshReplaced:                     # DP-8162
+            logger.debug('the mesh went before its case fields were read')
         except Exception:                                   # noqa: BLE001
             logger.exception('Reading the case fields for the hover')
 
@@ -1185,6 +1398,29 @@ class MeshManager(ActorManager):
                         previewMode='volume')
 
     @staticmethod
+    def _seedsOnTheMesh(root) -> list:
+        """The region points where the mesh of the case at *root* lies
+        (DP-7740).
+
+        They are typed where the geometry is, and the case's own mesh may
+        have been scaled, moved or turned since. A mesh kept somewhere else
+        (an earlier result) was not.
+        """
+        from foammesh.core.mesh import transform_record
+
+        seeds = MeshManager._regionSeeds()
+        if not seeds:
+            return seeds
+        try:
+            if Path(root) != Path(app.facadeClient.case_root):
+                return seeds
+            frame = transform_record.load(app.facadeClient.case_path)
+        except Exception:                           # noqa: BLE001 - no case
+            return seeds
+        return [(name, transform_record.moved_point(frame, point))
+                for name, point in seeds]
+
+    @staticmethod
     def _regionSeeds() -> list:
         """``[(name, point), ...]`` from the Regions page (DP-711).
 
@@ -1248,6 +1484,15 @@ class MeshManager(ActorManager):
         if not self._loads and idle is not None:
             idle.set()
 
+    #: DP-7380. A native mesh is being read by a thread of its own.
+    _nativeReading = False
+
+    def readsElsewhere(self) -> bool:
+        """DP-7380. Whether the load under way waits for a worker, so that
+        the window's own thread is free until it answers."""
+        return self._nativeReading or bool(
+            getattr(getattr(self, '_loader', None), 'elsewhere', False))
+
     def isLoading(self) -> bool:
         """DP-2852. Whether a mesh is being read into the viewport now."""
         return bool(getattr(self, '_loads', 0))
@@ -1296,6 +1541,7 @@ class MeshManager(ActorManager):
         be built; it is not a patch.
         """
         precomputed = precomputed or {}
+        self._hiddenToCome = True
 
         def _adopt(actor, key):
             parts = precomputed.get(key)
@@ -1419,8 +1665,10 @@ class MeshManager(ActorManager):
         else:
             self._fadeEnclosures(patch_bounds, volume_of)
         yield
-        for key in set(hidden) & set(self._actorInfos):
+        for key in (set(hidden) | MeshManager._hiddenByView(new=True)) & set(
+                self._actorInfos):
             self._actorInfos[key].setVisible(False)
+        self._hiddenToCome = False
         self._buildSkins(skin_regions)
         yield
         yield from self._presentArtifactSteps()
@@ -1434,6 +1682,56 @@ class MeshManager(ActorManager):
             # Inside a sliced swap the overlay is rebuilt once, when the
             # swap announces the parts (`_QuietParts.announce`).
             rebuild()
+
+    @staticmethod
+    def _hiddenByView(*, new: bool = False) -> set:
+        """DP-8745. The parts the view mode on screen hides by itself. A
+        *new* mesh ends the Geometry and the Quality view, which hide all of
+        it or its patches."""
+        window = app.window
+        byMode = getattr(window, '_modeHiddenParts', None)
+        if not callable(byMode) or (
+                new and getattr(window, '_viewMode', '') in (
+                    'geometry', 'quality')):
+            return set()
+        found = byMode()
+        return set(found) if isinstance(found, (set, frozenset)) else set()
+
+    def _hiddenByHand(self) -> set:
+        """The parts a person hid, which stay hidden over a reload.
+
+        DP-8745. Not those the view hides: a mesh drawn in the Geometry view
+        came up with every part of it hidden, over an empty view, and a patch
+        that was not in the mesh before was drawn in the Volume view.
+
+        DP-8786. Nor are they forgotten with the mesh: it was cleared by an
+        unlock, and the mesh of the next run came up with all of it shown. A
+        part that is not in this mesh, or that the view hides, is as it was
+        left; while the mesh is put away its parts say nothing new."""
+        kept = set(getattr(self, '_keptHidden', ()))
+        if getattr(self, '_visibility', True) and not getattr(
+                self, '_hiddenToCome', False):
+            byView = set(MeshManager._hiddenByView())
+            for key, info in self._actorInfos.items():
+                if info.isVisible():
+                    kept.discard(key)
+                elif key not in byView:
+                    kept.add(key)
+        self._keptHidden = kept
+        return set(kept)
+
+    #: DP-8786. The parts of the case's mesh a person hid, by name.
+    _keptHidden = frozenset()
+    #: The mesh is being built, all of it shown so far.
+    _hiddenToCome = False
+
+    def rememberHidden(self) -> set:
+        """Before a view of the mesh shows and hides parts by itself."""
+        return MeshManager._hiddenByHand(self)
+
+    def forgetHidden(self) -> None:
+        """Show all: nothing is hidden, nor is a part of the next mesh."""
+        self._keptHidden = frozenset()
 
     # -- Plan 39 VI4 (F1e): patches as edges over the volume's exterior ----- #
 
@@ -1458,6 +1756,41 @@ class MeshManager(ActorManager):
         if view is not None and hasattr(view, 'setPickResolver'):
             view.setPickResolver(
                 self._resolveSkinPick if self._skins else None)
+        if view is not None and hasattr(view, 'setPickPreferred'):
+            view.setPickPreferred(self._preferredPick)
+        if view is not None and hasattr(view, 'setMeasureSource'):
+            self._exact = None
+            view.setMeasureSource(self.exactPoints)
+
+    _exact = None
+
+    async def exactPoints(self, shown):
+        """DP-7494. The points *shown* of the mesh on screen as its polyMesh
+        holds them, in full precision; None where it does not say."""
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        if self.caseRoot() is None:
+            return None
+        if self._exact is None:
+            # The files are read once per drawn mesh, off the GUI thread.
+            self._exact = ExactPoints(
+                self._root,
+                [vtk_to_numpy(grid.GetPoints().GetData())
+                 for grid in self.volumeGrids()],
+                [folder for _region, folders in self._meshFolders()
+                 for folder in folders])
+        return await asyncio.to_thread(self._exact.of, shown)
+
+    def volumeGrids(self) -> list:
+        """The complete volume of every region on screen."""
+        found = []
+        for name, info in self._actorInfos.items():
+            if name != 'internalMesh' and not name.endswith(':internalMesh'):
+                continue
+            data = info.dataSet()
+            if data is not None and data.GetPoints() is not None:
+                found.append(data)
+        return found
 
     def skins(self) -> list:
         return list(self._skins)
@@ -1470,6 +1803,54 @@ class MeshManager(ActorManager):
                 skin.dispose()
                 self._skins.remove(skin)
         super().remove(key)
+
+    def clear(self):
+        MeshManager._hiddenByHand(self)                         # DP-8786
+        # DP-8105. Parts that are gone were counted as hidden ones.
+        self._patchIds, self._zoneIds = [], []
+        super().clear()
+
+    def _preferredPick(self, actor) -> list:
+        """DP-7633. What a click means where *actor* shares its faces with
+        others: a cell zone and the volume end on the walls. The patches
+        first, then the exteriors that carry patches, then what is drawn in
+        front of it (DP-8727)."""
+        infos = list(self._actorInfos.values())
+        hit = next((i for i in infos if i.actor() is actor), None)
+        if hit is None or isinstance(hit, BoundaryActor):
+            return []
+        carrying = [skin.volume().actor() for skin in self._skins
+                    if skin.active()]
+        # Of an exterior that carries patches each face is looked at
+        # (`_resolveSkinPick`).
+        front = [] if actor in carrying else self._partsInFront(hit)
+        return [[i.actor() for i in infos if isinstance(i, BoundaryActor)],
+                [a for a in carrying if a is not actor], *front]
+
+    def _partsInFront(self, part) -> list:
+        """DP-8727. The actors that are drawn where they have the same faces
+        as *part* (`_zonesStepBack`), the foremost group first."""
+        parts = [i for i in self._actorInfos.values()
+                 if isinstance(i, MeshActor)]
+        return [[i.actor() for i in parts if i.depthBias() == bias]
+                for bias in sorted({i.depthBias() for i in parts})
+                if bias < part.depthBias()]
+
+    def _hiddenWallPick(self, skin, index, picker, x, y, renderer):
+        """DP-8727. Where the wall is hidden, the zone that ends on it is
+        drawn, and not the volume behind it."""
+        from widgets.rendering.rendering_widget import _castPick, _depthOf
+
+        volume, patches = skin.volume(), skin.patches()
+        if not (0 <= index < len(patches)) or patches[index].isVisible():
+            return volume.actor()
+        depth, pixel = _depthOf(renderer, picker)
+        for group in self._partsInFront(volume):
+            again = _castPick(renderer, x, y, [], group)
+            if again is not None and _depthOf(renderer, again)[0] <= (
+                    depth + pixel):
+                return again.GetActor()
+        return volume.actor()
 
     def _resolveSkinPick(self, actor, x, y, renderer, picker=None):
         """A pick on a volume's exterior is the patch whose face it is.
@@ -1498,8 +1879,11 @@ class MeshManager(ActorManager):
             cell = int(picker.GetCellId())
             if ids is None or not 0 <= cell < ids.GetNumberOfTuples():
                 return actor
-            patch = skin.patchAt(int(ids.GetValue(cell)))
-            return patch.actor() if patch is not None else actor
+            index = int(ids.GetValue(cell))
+            patch = skin.patchAt(index)
+            if patch is not None:
+                return patch.actor()
+            return self._hiddenWallPick(skin, index, picker, x, y, renderer)
         return actor
 
     def _fadeEnclosures(self, patch_bounds: dict, volume_of: dict):
@@ -1588,6 +1972,41 @@ class MeshManager(ActorManager):
         self._gridWalls = walls
         self._watchGridCamera()
 
+    def _volumeColouringChanged(self) -> None:
+        self._drawGridVolume()
+        self._zonesStepBack()
+
+    def _zonesStepBack(self) -> None:
+        """DP-7639. A zone that ends on a wall is drawn in the same place as
+        the wall, in one plain colour. It stays behind a patch, and behind
+        the volume too while that shows cell values."""
+        behind = (self.volumeColoured()
+                  or bool(getattr(self, '_qualityFilterOn', False)))
+        bias = VOLUME_DEPTH_BIAS * (2.0 if behind else 0.5)
+        for key in self._zoneIds:
+            zone = self._actorInfos.get(key)
+            if isinstance(zone, MeshActor):
+                zone.setDepthBias(bias)
+
+    def _drawGridVolume(self) -> None:
+        """DP-7639. The base grid's volume is not drawn (its walls are), so
+        a colouring put on it changed nothing on screen: it is drawn while it
+        is coloured. An opacity the user set is theirs and stays."""
+        drawn = getattr(self, '_gridVolumeDrawn', None) or set()
+        coloured = self.isBaseGrid() and (
+            self.volumeColoured() or bool(getattr(self, '_qualityFilterOn', False)))
+        for actor in self._volumeActors():
+            opacity = actor.properties().opacity
+            if coloured and opacity == BASE_GRID_VOLUME_OPACITY:
+                actor.setOpacity(1.0)
+                actor.setFarWalls(False)
+                drawn.add(actor)
+            elif not coloured and actor in drawn:
+                actor.setFarWalls(True)
+                if opacity == 1.0:
+                    actor.setOpacity(BASE_GRID_VOLUME_OPACITY)
+        self._gridVolumeDrawn = drawn if coloured else set()
+
     def _clearBaseGrid(self):
         """Stop watching the camera for the base grid; nothing else to undo.
 
@@ -1597,6 +2016,7 @@ class MeshManager(ActorManager):
         """
         self._baseGrid = False
         self._gridWalls = []
+        self._gridVolumeDrawn = set()
         camera = getattr(self, '_gridCamera', None)
         self._gridCamera = None
         if camera is not None:
@@ -1680,6 +2100,10 @@ class MeshManager(ActorManager):
     def meshSummary(self) -> str:
         """What the viewport is showing and how big it is (DP-96)."""
         return self._summary
+
+    def coversGeometry(self) -> bool:
+        """DP-8511. Whether the bodies stepped aside for this mesh."""
+        return self._coversGeometry and not self.isEmpty()
 
     def boundaryFaceCount(self) -> int:
         """Faces on the named patches, which is the mesh's skin.
@@ -1772,12 +2196,13 @@ class MeshManager(ActorManager):
             size = None
         self._summary = summary_text(
             self._stage, kind, cells, faces, self.pointCount(), size)
+        baseGrid = bool(getattr(self, '_baseGrid', False))
+        self._coversGeometry = hides_geometry(kind, base_grid=baseGrid)
         yield
         self.meshSummaryChanged.emit(self._summary)
         yield
-        baseGrid = bool(getattr(self, '_baseGrid', False))
         geometry = getattr(app.window, 'geometryManager', None)
-        if hides_geometry(kind, base_grid=baseGrid):
+        if self._coversGeometry:
             hide = getattr(geometry, 'hide', None)
             if hide is not None:
                 hide()
@@ -1788,6 +2213,10 @@ class MeshManager(ActorManager):
             if reveal is not None:
                 reveal()
 
+    def abandonLoads(self):
+        """DP-7967. The window is gone: a read still running builds nothing."""
+        self._load_generation += 1
+
     def dispose(self):
         """Release the whole scene for good -- a project closing (Plan 35 CR3).
 
@@ -1795,6 +2224,7 @@ class MeshManager(ActorManager):
         read ends; bumping the generation makes it build nothing afterwards.
         """
         self._load_generation += 1
+        self._asked = None
         self._loader = None
         # DP-6552. The deviation colouring belongs to the closing case: a
         # readout kept here kept the deviation panel up through `_clear`.
@@ -1805,9 +2235,56 @@ class MeshManager(ActorManager):
         self._deviationState = None
         # Plan 50 IP1. The camera outlives the scene; its watch does not.
         self._clearBaseGrid()
+        # A skin lets go of its actors before any of them goes.
+        for skin in self._skins:
+            skin.dispose()
+        self._skins.clear()
         super().dispose()
+        self.forgetHidden()                     # DP-8786. The next case's.
+
+    #: DP-7256. The mesh to draw when 3D drawing goes on again: the one on
+    #: screen when it was paused, or the last one asked for since. Named by
+    #: the fields that say where a picture came from.
+    _asked = None
+
+    def pause(self):
+        """Put the mesh away until :meth:`resume`, which draws it again."""
+        shown = self._asked
+        if not shown and (self._time is not None
+                          or self._nativePath is not None):
+            shown = {**_sourceState(self), '_runId': self._runId,
+                     '_resultLabel': self._resultLabel,
+                     '_resultId': self._resultId}
+        self.unload()
+        self._asked = shown
+
+    async def resume(self) -> str:
+        """Draw the mesh the pause put away, read again from disk.
+
+        Returns '' when it was drawn or there was none, and the read failure
+        otherwise.
+        """
+        asked, self._asked = self._asked, None
+        if not asked:
+            return ''
+        self._runId = asked['_runId']
+        self._resultLabel = asked['_resultLabel']
+        self._resultId = asked.get('_resultId', '')
+        source = {'artifact_id': asked['_artifactId'], 'stage': asked['_stage']}
+        if asked.get('_nativePath') is None:
+            await self.load(asked['_time'], root=asked['_root'], **source)
+            return ''
+        # A session's mesh keeps its notes with its case, not with its file.
+        store = self._nativeStoreRoot
+        problem = await self.loadNative(
+            asked['_nativePath'], surface_only=asked['_surfaceOnly'],
+            section=asked['_section'], **source)
+        if not problem and self._nativePath == asked['_nativePath']:
+            self._nativeStoreRoot = store
+        return problem
 
     def unload(self):
+        self._asked = None
         # A failed-cell overlay belongs to a specific mesh/result pair; never
         # let it survive a case/mesh unload and reappear over different data.
         self.remove('failedCells')
@@ -1817,18 +2294,22 @@ class MeshManager(ActorManager):
         self._qualityFilterOn = False
         # Plan 50 IP1. Nor does the base grid's camera watch outlive it.
         self._clearBaseGrid()
+        MeshManager._hiddenByHand(self)                         # DP-8786
         self.hide()
         self._load_generation += 1
         self._time = None
         self._root = None
+        self._exact = None
         self._nativePath = None
         self._artifactId = ''
         self._runId = ''
         self._resultLabel = ''
+        self._resultId = ''
         self._stage = ''
         self._surfaceOnly = False
         self._section = False
         self._summary = ''
+        self._coversGeometry = False
         self._setPreview({})
         self.meshSummaryChanged.emit('')
         # R87. The toolbar kept the last number it was handed: `36,533 cells`
@@ -1844,6 +2325,39 @@ class MeshManager(ActorManager):
         return (shown is not None and files is not None
                 and shown[0] == self._load_generation
                 and shown[1] == request and shown[2] == files)
+
+    def showsNoMesh(self) -> bool:
+        """Nothing was asked for since the last `unload` (DP-7630)."""
+        return (self._time is None and self._nativePath is None
+                and self._asked is None)
+
+    async def sourceGone(self) -> bool:
+        """Whether the mesh on screen is no longer in the case (DP-7630).
+
+        Not asked while a job writes the mesh: it may be between two of its
+        files, and the load that follows waits for the job.
+        """
+        from foammesh.view.main_window import mesh_reload_guard as guard
+
+        if (self._time is None and self._nativePath is None) \
+                or self._writerActive():
+            return False
+        generation = self._load_generation
+        gone = await asyncio.to_thread(
+            guard.source_gone, self._root, self._nativePath)
+        return gone and generation == self._load_generation
+
+    async def pictureIsOld(self) -> bool:
+        """DP-8631. Whether the case's mesh is another one by now than the
+        one drawn, which a load still going on is about to replace."""
+        from foammesh.view.main_window import mesh_reload_guard as guard
+
+        shown = getattr(self, '_shownIdentity', None)
+        if self._time is None or self._nativePath is not None or not shown:
+            return False
+        files = await asyncio.to_thread(
+            guard.case_files, self._root, self._time)
+        return self._shownIdentity is shown and files != shown[2]
 
     async def reload(self, *, force: bool = False) -> bool:
         """Draw what is on screen again from disk; whether a read started.
@@ -1888,7 +2402,7 @@ class MeshManager(ActorManager):
         if not force and not self._writerActive():
             request = guard.case_request(
                 self._root, self._time, self._artifactId, self._stage,
-                MeshManager._regionSeeds())
+                MeshManager._seedsOnTheMesh(self._root))
             shown = self._shownIdentity
             if (shown is not None and shown[0] == generation
                     and shown[1] == request):
@@ -1907,7 +2421,9 @@ class MeshManager(ActorManager):
         if time < 0:
             return
 
-        if self._time == time:
+        # DP-7630. The mesh on screen may be a run's own file (a case for SU2
+        # has no other): asked for the case's polyMesh, the view was emptied.
+        if self._time == time or self._nativePath is not None:
             self._show()
         else:
             await self.load(time)
@@ -1977,6 +2493,7 @@ class MeshManager(ActorManager):
         for actorInfo in self._actorInfos.values():
             actorInfo.clearCellFilter()
         self._qualityFilterOn = False
+        self._volumeColouringChanged()
         # DP-2725. Failed cells still on screen keep the model see-through,
         # and the whole volume is back, so it is faded round them again.
         if 'failedCells' in self._actorInfos:
@@ -2050,6 +2567,7 @@ class MeshManager(ActorManager):
         overlay = MeshActor(
             extract_selected_cells(internal_mesh.dataSet(), ids),
             'failedCells', self.tr('Failed: {0}').format(set_name))
+        overlay.makeSkin()                                      # DP-8666
         error_colour = '#ef5350'
         if app.themeManager is not None and app.themeManager.tokens is not None:
             error_colour = app.themeManager.tokens.value('status.error')
@@ -2105,9 +2623,10 @@ class MeshManager(ActorManager):
     #: Fidelity verdict -> the status token its colour comes from. Roles, not
     #: hex, so the colouring follows the theme like everything else.
     FIDELITY_ROLES = {
+        # DP-7375. The colours of Good, Fair and Cannot be used.
         'pass': 'status.success',
-        'blemish': 'status.warning',
-        'warning': 'status.warning',
+        'blemish': 'status.fair',
+        'warning': 'status.fair',
         'fail': 'status.error',
         'invalid': 'status.error',
     }
@@ -2188,7 +2707,7 @@ class MeshManager(ActorManager):
                     for name in self._patchIds]
         return self._paintDeviation(
             measured, self.patchStartFaces(), 'run', signed=False,
-            tolerance=tolerance, universe=universe)
+            tolerance=tolerance, universe=universe, state={'unit': unit})
 
     def showLiveDeviation(self, reference,
                           unit=live_distance.DEFAULT_UNIT,
@@ -2348,7 +2867,8 @@ class MeshManager(ActorManager):
         ``universe`` is ``[(name, has_reference, why_not)]`` for every patch
         of the Surfaces list and ``ticked`` the names to paint (default: every
         name in ``fields``); the others keep their plain colour. ``scale``
-        overrides the default, the 98th percentile of |d| over what is shown.
+        overrides the default, the 98th percentile of |d| over what is shown
+        (the largest where that is only rounding, DP-7634).
         """
         if signed is None:
             signed = source != 'run'
@@ -2373,7 +2893,12 @@ class MeshManager(ActorManager):
                 info.clearFaceScalars()
                 info.resetColor()
         values = [field[1] for field in shown.values()]
-        autoScale = live_distance.absolute_scale(values)
+        corners = [info.dataSet().GetBounds() for info in (
+            self._actorInfos.get(name) for name in shown)
+            if info is not None and info.dataSet() is not None]
+        floor = live_distance.distance_floor(
+            corners, (state or {}).get('unit') or live_distance.DEFAULT_UNIT)
+        autoScale = live_distance.absolute_scale(values, floor=floor)
         scale = float(scale) if scale else autoScale
         if not np.isfinite(scale) or scale <= 0.0:
             scale = autoScale
@@ -2404,13 +2929,13 @@ class MeshManager(ActorManager):
                     'deviation', face_ids, np.asarray(
                         field, dtype=np.float64),
                     start_face=starts.get(name), value_range=valueRange,
-                    lookup_table=lut, magnitude=True):
+                    lookup_table=lut, magnitude=True, floor=floor):
                 painted[name] = actorInfo.faceScalars('deviation')
         if painted or keep_empty:
             self._deviation = live_distance.DeviationReadout(
                 fields=painted, value_range=valueRange, lookup_table=lut,
                 source=source, signed=bool(signed), scale=scale,
-                tolerance=tolerance, notice=notice,
+                tolerance=tolerance, notice=notice, floor=floor,
                 surfaces=MeshManager._deviationSurfaceRows(self),
                 signed_fields={name: np.asarray(shown[name][1],
                                                 dtype=np.float64)
@@ -2539,6 +3064,7 @@ class MeshManager(ActorManager):
         self._surfaceMeasures()[name] = task
         task.add_done_callback(functools.partial(
             self._surfaceMeasured, name, state, surface))
+        being_drawn.drawing(task)
         return True
 
     async def _measureSurface(self, name, arrays, centres, unit):
@@ -2624,15 +3150,9 @@ class MeshManager(ActorManager):
         if self._root is None:
             return {}
         found: dict = {}
-        bases = [self._root / str(self._time)] if self._time else []
-        bases.append(self._root / 'constant')
-        for rname in (self._regionIds or {'': []}):
+        for rname, folders in self._meshFolders():
             prefix = f'{rname}:' if rname else ''
-            for base in bases:
-                mesh = (base / rname / 'polyMesh') if rname else (
-                    base / 'polyMesh')
-                if not mesh.is_dir():
-                    continue
+            for mesh in folders:
                 try:
                     patches = _read_boundary(mesh)
                 except Exception:                             # noqa: BLE001
@@ -2643,6 +3163,16 @@ class MeshManager(ActorManager):
                     found[f'{prefix}{patch.name}'] = patch
                 break
         return found
+
+    def _meshFolders(self) -> list:
+        """``(region, its polyMesh folders)`` of the mesh on screen, the
+        time's own first."""
+        bases = [self._root / str(self._time)] if self._time else []
+        bases.append(self._root / 'constant')
+        return [(rname, [folder for folder in (
+            (base / rname / 'polyMesh') if rname else (base / 'polyMesh')
+            for base in bases) if folder.is_dir()])
+            for rname in (self._regionIds or {'': []})]
 
     def patchStartFaces(self) -> dict[str, int]:
         """DP-713. ``actor id -> startFace`` of every patch on screen.
@@ -2685,8 +3215,9 @@ class MeshManager(ActorManager):
     def nativeScaleToMetres(self) -> float:
         """Plan 42 SG2. Metres in one coordinate unit of the native mesh on
         screen: what the session recorded beside it at hand-over
-        (``mesh.names.json``), else 1.0 -- the mesh the product's own Gmsh
-        run writes is in metres. 1.0 for a mesh read from a case."""
+        (``mesh.names.json``), else 1.0. A run's own ``mesh.msh`` may be in
+        another unit; it is brought to metres where it is read (DP-7364).
+        1.0 for a mesh read from a case."""
         if self._nativePath is None:
             return 1.0
         import json
@@ -2779,6 +3310,9 @@ class MeshManager(ActorManager):
         actors = self._volumeActors()
         if not actors:
             return none, 'No volume mesh is loaded.'
+        for actor in actors:
+            # A cut just taken off is still on the volume until this ends.
+            await actor.cutSettled()
         item = section_colour.choice(key)
         names = None
         if item.key == section_colour.CELL_TYPE:
@@ -2793,8 +3327,13 @@ class MeshManager(ActorManager):
             if meshDir is None or not fields.has_member(meshDir, item.key):
                 return none, (why or fields.absent_reason(item.key))
             revision = fields.mesh_revision(meshDir)
-            field = await asyncio.to_thread(
-                fields.read_case_field, meshDir, item.key)
+            try:
+                field = await asyncio.to_thread(
+                    mesh_guard.read_aside, root,
+                    functools.partial(fields.read_case_field, meshDir,
+                                      item.key))
+            except mesh_guard.MeshReplaced as error:        # DP-8162
+                return none, '{0} was not read: {1}.'.format(item.label, error)
             if field.status != fields.READ:
                 return none, field.reason
             if not any(fields.attach(actor.dataSet(), field)
@@ -2825,6 +3364,7 @@ class MeshManager(ActorManager):
         if not painted:
             return none, ('A cut or filter is on the volume; colour it with '
                           'Colour cut by in the section.')
+        self._volumeColouringChanged()
         self.applyToDisplay()
         return mapped, ''
 
@@ -2835,6 +3375,7 @@ class MeshManager(ActorManager):
             clear = getattr(actor, 'clearExteriorPaint', None)
             cleared = (clear is not None and clear()) or cleared
         if cleared:
+            self._volumeColouringChanged()
             self.applyToDisplay()
             self.volumeColourDropped.emit()
         return cleared
@@ -2865,6 +3406,7 @@ class MeshManager(ActorManager):
         # DP-2725. The volume now shows only the poor cells, so a fade put
         # on it for the failed cells would hide them.
         self._restoreFadedVolume()
+        self._volumeColouringChanged()
         self._seeThroughSurfaces()
 
         self._notifyCellCountChange()

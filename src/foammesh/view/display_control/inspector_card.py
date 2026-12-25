@@ -17,9 +17,10 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
+    QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
 
 from foammesh.view.theming.metrics import FORM_MARGIN, GAP, GAP_TIGHT
+from widgets.typed_number import NumberEdit
 
 #: The width of the card (mockup ``.qinsp``).
 CARD_WIDTH = 250
@@ -59,7 +60,8 @@ def _token(name: str) -> QColor:
 
 class QuickButton(QPushButton):
     """The mockup's ``.qbtn``: 20 px tall, 3 px radius, 1 px border, lit
-    (``on``) when checked. Painted, so no style sheet is involved."""
+    (``on``) when checked. Painted; the application sheet has one rule for
+    it, which keeps the 20 px (DP-8624)."""
 
     HEIGHT = 20
 
@@ -78,6 +80,11 @@ class QuickButton(QPushButton):
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
 
+    def shownText(self) -> str:
+        """The button's text as far as there is room for it."""
+        return self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, self.width() - 2 * 6)
+
     def enterEvent(self, event) -> None:
         self._hover = True
         self.update()
@@ -89,31 +96,33 @@ class QuickButton(QPushButton):
         super().leaveEvent(event)
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        lit = self.isChecked()
-        fill = _token('selection.background' if lit else 'background.neutral')
-        edge = _token('accent.default') if (lit or self._hover) \
-            else _token('border.default')
-        ink = _token('foreground.strong') if (lit or self._hover) \
-            else _token('foreground.legend')
-        if not self.isEnabled():
-            painter.setOpacity(0.45)
-        painter.setPen(QPen(edge, 1))
-        painter.setBrush(fill)
-        painter.drawRoundedRect(
-            QRect(0, 0, self.width() - 1, self.height() - 1),
-            BUTTON_RADIUS, BUTTON_RADIUS)
-        painter.setPen(ink)
-        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                         self.text())
-        if self.hasFocus():
-            painter.setPen(QPen(_token('accent.default'), 1,
-                                Qt.PenStyle.DashLine))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            lit = self.isChecked()
+            fill = _token('selection.background' if lit else 'background.neutral')
+            edge = _token('accent.default') if (lit or self._hover) \
+                else _token('border.default')
+            ink = _token('foreground.strong') if (lit or self._hover) \
+                else _token('foreground.legend')
+            if not self.isEnabled():
+                painter.setOpacity(0.45)
+            painter.setPen(QPen(edge, 1))
+            painter.setBrush(fill)
             painter.drawRoundedRect(
-                QRect(1, 1, self.width() - 3, self.height() - 3),
+                QRect(0, 0, self.width() - 1, self.height() - 1),
                 BUTTON_RADIUS, BUTTON_RADIUS)
+            painter.setPen(ink)
+            # DP-8625: a text wider than the button ends in dots; drawn whole
+            # it was cut at both ends.
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             self.shownText())
+            if self.hasFocus():
+                painter.setPen(QPen(_token('accent.default'), 1,
+                                    Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(
+                    QRect(1, 1, self.width() - 3, self.height() - 3),
+                    BUTTON_RADIUS, BUTTON_RADIUS)
 
 
 class InspectorCard(QFrame):
@@ -158,7 +167,7 @@ class InspectorCard(QFrame):
         limit = QHBoxLayout()
         limit.setSpacing(GAP)
         self._limit_label = QLabel(self.tr('Limit'), self)
-        self._limit = QLineEdit(self)
+        self._limit = NumberEdit(self, empty_ok=True)
         self._limit.setObjectName('inspectorCardLimit')
         self._limit.setAccessibleName(self.tr('Limit for the chosen metric'))
         self._limit.setPlaceholderText(self.tr('none'))
@@ -214,6 +223,7 @@ class InspectorCard(QFrame):
         self._inspect = QuickButton(self.tr('Inspect element: click a cell'),
                                     self, checkable=True)
         self._inspect.setObjectName('inspectorCardInspect')
+        self._inspect.setToolTip(self._inspect.text())
         self._save = QuickButton(self.tr('Save listed cells'), self)
         self._save.setObjectName('inspectorCardSave')
         pick.addWidget(self._inspect)
@@ -263,6 +273,7 @@ class InspectorCard(QFrame):
             self._metric.setText(state['metric'])
             if not self._limit.hasFocus():
                 self._limit.setText(state['limit'])
+            self._limit_label.setText(state['limit_label'])
             self._mesher.setEnabled(state['mesher_enabled'])
             self._check.setEnabled(state['check_enabled'])
             self._beyond.setChecked(state['beyond'])
@@ -332,18 +343,18 @@ class InspectorCard(QFrame):
     # -- painting ------------------------------------------------------------- #
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        # DP-6587 / DP-6588: no edge line, and the card fills its whole
-        # rectangle square in its plate colour; smooth_corners cuts and
-        # blends the one 6 px corner (set up in __init__).
-        painter.fillRect(self.rect(), _token('overlay.legend'))
-        muted = _token('foreground.sub')
-        ink = _token('foreground.legend')
-        for label in (self._title, self._metric):
-            _ink(label, muted)
-        for label in (self._limit_label, self._walk_label, self._position,
-                      self._readout):
-            _ink(label, ink)
+        with QPainter(self) as painter:
+            # DP-6587 / DP-6588: no edge line, and the card fills its whole
+            # rectangle square in its plate colour; smooth_corners cuts and
+            # blends the one 6 px corner (set up in __init__).
+            painter.fillRect(self.rect(), _token('overlay.legend'))
+            muted = _token('foreground.sub')
+            ink = _token('foreground.legend')
+            for label in (self._title, self._metric):
+                _ink(label, muted)
+            for label in (self._limit_label, self._walk_label, self._position,
+                          self._readout):
+                _ink(label, ink)
 
 
 def _ink(label: QLabel, colour: QColor) -> None:

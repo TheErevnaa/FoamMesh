@@ -64,9 +64,13 @@ QPushButton:checked, QToolButton:checked {
 /* Focus is a 2px accent ring that takes its pixel from the padding, so the
  * box keeps its size. A tool button has 4px above and below to give; a push
  * button 3px. */
+/* DP-8483. `outline: none`: reached with Tab, Windows drew its own frame as
+ * well, tight round the words and over their last letter ("Rur"). A push
+ * button that has no such ring marks the focus in a way of its own. */
 QPushButton:focus {
     border: 2px solid {{accent.default}};
     padding: 2px 11px;
+    outline: none;
 }
 QToolButton:focus {
     border: 2px solid {{accent.default}};
@@ -89,8 +93,9 @@ QPushButton:default:hover {
     background: {{accent.fill.hover}};
     border-color: {{accent.hover}};
 }
+/* DP-8483. The accent ring is not seen on the accent fill: strong ink. */
 QPushButton:default:focus {
-    border: 2px solid {{accent.hover}};
+    border: 2px solid {{foreground.strong}};
     padding: 2px 11px;
 }
 /* R4. A disabled default button read as enabled: `:default` and `:disabled`

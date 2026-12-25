@@ -20,18 +20,21 @@ from PySide6.QtWidgets import (
 )
 
 
+from foammesh.core import display_unit
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import (align_form_columns,
                                            align_unit_column,
                                            apply_form_metrics)
 
 from foammesh.core.engine.contracts import FieldClassification
-from foammesh.core.facade.errors import ValidationFailedError
+from foammesh.core.facade.errors import FacadeError, ValidationFailedError
 from foammesh.core.facade.fields import REGISTRY as FIELD_REGISTRY
 
 from foammesh.view.menu.help.step_help_dialog import (StepDetailsDialog,
                                                       StepHelpDialog)
 from foammesh.view.theming.sheet_form import (LabelWidthWatcher, SheetForm,
                                                guard_cards, share_label_width)
+from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.view.widgets.folder_header import FolderHeader
 from .conditional_fields import follows_master, refresh_applicability
 from foammesh.core.facade.field_tiers import (
@@ -39,12 +42,14 @@ from foammesh.core.facade.field_tiers import (
 from .field_widgets import FieldEditor, add_editor_row, same_as_default
 from .page_action import PageAction
 from .page_filter import make_filter_box
+from .list_edits import told
 from .lock_chip import (CONFIRM, LOCKED, FilterRow, LockChip, ReadOnlyGuard,
                         unlock_ask_text)
 from foammesh.view.widgets.notice_card import (NoticeCard,
                                                WARNING as NOTICE_WARNING)
 from .tiers import expert_visibility, make_expert_toggle
-from foammesh.view.facade_client import query, submit
+from .typed_edits import TypedOverStored
+from foammesh.view.facade_client import one_edit, query, submit
 
 
 #: Classifications shown in the always-visible guided section. Native and
@@ -64,7 +69,8 @@ _GUIDED = {FieldClassification.PRECHECK, FieldClassification.DERIVED}
 _STATUS_TEXT = {
     'locked': 'Locked — complete the prerequisite tasks first.',
     'failed': 'Failed — change a setting below and run this step again.',
-    'stale': 'Stale — an upstream task changed, so run this step again.',
+    'stale': 'Out of date — this step was unlocked or an earlier one changed, so '
+             'run it again.',
 }
 
 
@@ -271,7 +277,7 @@ class _HoldHidden(QObject):
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.Show and watched is self._toggle:
-            QTimer.singleShot(0, self._hide)
+            QTimer.singleShot(0, self, weak_slot(self._hide))
         return False
 
     def _hide(self) -> None:
@@ -291,7 +297,7 @@ def _release_duplicate(toggle) -> None:
     toggle.setProperty(_DUPLICATE, False)
 
 
-class EngineTaskPage(QWidget):
+class EngineTaskPage(TypedOverStored, QWidget):
     """Base page for one engine workflow task.
 
     The engine identity arrives as a constructor argument so the same page
@@ -441,6 +447,7 @@ class EngineTaskPage(QWidget):
         self._prerequisites = QLabel(self)
         self._prerequisites.setWordWrap(True)
         self._prerequisites.setVisible(False)
+        display_unit.subscribe(self._tellWarnings)
         self._warnings = QLabel(self)
         self._warnings.setObjectName('engineTaskWarnings')
         self._warnings.setWordWrap(True)
@@ -495,8 +502,8 @@ class EngineTaskPage(QWidget):
         self._resultLockText = QLabel(self.tr(
             'Locked: this step is finished, so its settings are read-only and '
             'the mesh always matches them. Unlocking deletes the mesh and the '
-            'quality results; later steps keep their values but go back to '
-            'not done.'),
+            'quality results, if there are any; later steps keep their values '
+            'but go back to not done.'),
             self)
         self._resultLockText.setObjectName('engineTaskResultLockText')
         self._resultLockText.setWordWrap(True)
@@ -559,15 +566,23 @@ class EngineTaskPage(QWidget):
         # reveal. Only the innermost scrollable thing should scroll.
         scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(self._body)
-        outer.addWidget(scroll, 1)
+        if getattr(parent, 'carriesPages', False):
+            # DP-7663. A page another page carries is moved by its host's
+            # scroller. Taking a finished body out of this one again had Qt
+            # style every widget in it twice more.
+            scroll.hide()
+            outer.addWidget(self._body, 1)
+        else:
+            scroll.setWidget(self._body)
+            outer.addWidget(scroll, 1)
         # Plan 44 MF18 (B10). A locked page is read-only without being
         # disabled: the text stays at full contrast and the editors carry the
         # dashed look, while this guard refuses the input and the focus.
         self._readOnly = ReadOnlyGuard(
             self._body, exempt=self._stays_live_when_locked,
             focus_target=lambda: self._unlock,
-            wheel_target=lambda: self._scroll.verticalScrollBar())
+            wheel_target=lambda: self._scroll.verticalScrollBar(),
+            reason=self._lockReason)
 
         self._guided = self._make_group(self.tr('Guided'))
         # DP-149. Advanced used to be a checkable QGroupBox, which in Qt
@@ -619,6 +634,7 @@ class EngineTaskPage(QWidget):
         self._calculated.setAccessibleName(
             self.tr('Calculated native settings for this task'))
         self._calculated.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._calculated.setTabKeyNavigation(False)
         self._calculated.verticalHeader().setVisible(False)
         # Every column used to take a quarter of the width, so the field id
         # was elided to `gmsh.comput...` beside two thirds of a column of
@@ -682,6 +698,10 @@ class EngineTaskPage(QWidget):
 
         self.setRunStageAvailable(not self.run_stage_unavailable,
                                   self.run_stage_unavailable)
+        self._firstRefresh()
+
+    def _firstRefresh(self) -> None:
+        """Fill the page; the last act of its construction."""
         self.refresh()
 
     def setResultLocked(self, locked: bool) -> None:
@@ -730,6 +750,26 @@ class EngineTaskPage(QWidget):
             except Exception:                                # noqa: BLE001
                 pass
 
+    #: DP-8007. Why the step is locked: ``mesh`` (the mesh on disk was made
+    #: from it) or ``finished`` (Proceed finished it). The branch says.
+    lockedBecause = 'mesh'
+
+    def _lockReason(self) -> str:
+        """DP-8007. What a refused press on the locked page says: the words
+        of the refusal the case itself gives (DP-7902)."""
+        from foammesh.core.facade.facade import locked_message, locked_reason
+
+        task = self._task if isinstance(getattr(self, '_task', None), dict) else {}
+        # DP-8033. The mesh may have gone since the branch said so.
+        ran = () if self.lockedBecause == 'finished' else (self.task_id,)
+        try:
+            case_path = getattr(self._client, 'case_path', None)
+        except Exception:                                    # noqa: BLE001
+            case_path = None                          # no case is open
+        name = self._task_titles().get(self.task_id)           # DP-8092
+        return locked_message([str(name or task.get('title') or self.task_id)],
+                              locked_reason((self.task_id,), ran, case_path))
+
     def isResultLocked(self) -> bool:
         return self._resultLockedFlag
 
@@ -741,9 +781,12 @@ class EngineTaskPage(QWidget):
         """A locked page still folds, unfolds and shows its details: those
         change what is on screen, never a setting. DP-7215: an editor of a
         field that only judges the mesh stays live too."""
-        if (isinstance(widget, FolderHeader)
+        if (isinstance(widget, (FolderHeader, FoldedNote))
                 or widget is getattr(self, '_detailsLink', None)
                 or widget is getattr(self, '_expertToggle', None)):
+            return True
+        # DP-7944. Cancel of a form open in the page when it locked.
+        if widget.property('foammeshLiveWhenLocked'):
             return True
         editors = list(self._editors.items())
         for panel in self._panels:
@@ -1097,7 +1140,8 @@ class EngineTaskPage(QWidget):
         titles = self._task_titles()
         self._prerequisites.setText(
             self.tr('Requires: ')
-            + ', '.join(titles.get(item, item) for item in depends)
+            + ', '.join(dict.fromkeys(titles.get(item, item)
+                                      for item in depends))
             if depends else self.tr('No prerequisites.'))
         # `refresh_status` re-reads the page, because it is also called on
         # its own every time the graph moves. Reached from here the page has
@@ -1134,9 +1178,11 @@ class EngineTaskPage(QWidget):
         from .child_controls import ChildControlPanel
         for panel in self.findChildren(ChildControlPanel):
             panel.refresh()
-        # DP-7091. An adopted panel that reads its own stored setting (the
-        # Gmsh options list) reads it again, unless it holds an edit not yet
-        # applied: a value written over the local API shows in it.
+        # DP-7646/DP-7647. Every adopted panel is read again, not only the
+        # five that asked for it (DP-7091): Layers per patch wrote the list
+        # it was built with over the rows a connected program had stored, and
+        # Mesh size said Medium in a Coarse case. An edit not yet applied is
+        # kept (`_reread_panel`).
         # DP-7103. A page reused for another case opened in the same window
         # drops every adopted panel's unapplied edits and reads the new
         # case's rows: the Structure step's entity controls of one case were
@@ -1147,14 +1193,10 @@ class EngineTaskPage(QWidget):
         if case is not None:
             self._shownCaseId = case
         for panel in self._panels:
-            if new_case and hasattr(panel, 'reload'):
-                try:
-                    panel.reload(discard_pending=True)
-                except TypeError:
-                    panel.reload()
-            elif (getattr(panel, 'reloadOnRefresh', False)
-                    and not panel.is_dirty):
-                panel.reload()
+            self._reread_panel(panel, new_case)
+        if self._panels:
+            # DP-156. A panel's reload aligns its own unit column alone.
+            self._align_field_columns()
         self._update_empty_sections()
         # Plan 41 GN25c. "field: 4" beside every control the size field has
         # proposed a value for.
@@ -1164,6 +1206,42 @@ class EngineTaskPage(QWidget):
         # a refresh clears it: it is written at the moment of an edit that
         # has a downstream cost and taken away again when the edit is gone.
         self._clear_revisit_note()
+        self._set_dirty(False)
+
+    @staticmethod
+    def _reread_panel(panel, new_case: bool) -> None:
+        """Show what the case stores in one adopted panel (DP-7646).
+
+        A panel of separate settings (``_pending``) keeps the typed ones and
+        reads the others. A panel that holds one list is left alone while the
+        list has an edit. Another case drops every edit (DP-7103).
+        """
+        if not hasattr(panel, 'reload'):
+            return
+        dirty = not new_case and getattr(panel, 'is_dirty', False)
+        if dirty and not isinstance(getattr(panel, '_pending', None), dict):
+            return
+        try:
+            panel.reload(discard_pending=not dirty)
+        except TypeError:                       # a panel without the choice
+            if not dirty:
+                panel.reload()
+
+    def forgetTypedValues(self) -> None:
+        """DP-7649. The case is closed: drop what was typed and not saved.
+
+        The page lives on in the window. A value the person chose not to
+        save was in its box again when the case was reopened. Nothing is
+        read here (no case is open); the boxes are read when one opens.
+        """
+        self._pending.clear()
+        for panel in self._panels:
+            if isinstance(getattr(panel, '_pending', None), dict):
+                panel._pending.clear()
+            if getattr(panel, '_dirty', False):
+                panel._dirty = False
+        for panel in self._child_panels():
+            panel.dropForms()                                  # DP-7835
         self._set_dirty(False)
 
     def refresh_keeping_edits(self, *_args) -> None:
@@ -1199,8 +1277,12 @@ class EngineTaskPage(QWidget):
             if not _same_value(editor.value(), value):
                 editor.set_value(value)
             self._pending[field_id] = value
+        # DP-7777. Judged by what the page shows, as an edit is: by the
+        # stored element order, "straight edges" typed after order 2 was
+        # taken off the page when anything else was written.
         self._inactive_fields = refresh_applicability(
-            self._client, self._editors, self._pending)
+            self._client, self._editors, None,
+            overrides=dict(self._pending))
         self._refresh_advanced_header()
         self._set_dirty(bool(self._pending))
         # DP-1222. `refresh` worked its derived values out from the stored
@@ -1236,10 +1318,12 @@ class EngineTaskPage(QWidget):
 
     @property
     def save_pending(self) -> bool:
-        """Edits that a run must wait for: unsaved, or an Update in flight."""
+        """Edits that a run must wait for: unsaved, an Update in flight, or
+        a table row in a form still open or on its way (DP-7835)."""
         applying = self._applying
         return self.is_dirty or bool(
-            applying is not None and not applying.done())
+            applying is not None and not applying.done()) or any(
+            panel.rowsPending() for panel in self._child_panels())
 
     def _prerequisite_ids(self) -> tuple:
         """The tasks this line should name: what the user must settle first.
@@ -1270,19 +1354,42 @@ class EngineTaskPage(QWidget):
         Prerequisites were printed as raw ids -- "Requires: common.fidelity,
         common.resolution, gmsh.qa" -- which name rows the user has never seen
         spelled that way anywhere in the interface.
+
+        DP-8092. A task without a tab of its own is named by the tab it is
+        on, but for the parts of this page's own tab.
         """
         try:
-            return dict(self.page_model().get('titles') or {})
+            from foammesh.view.main_window.meshing_method_branch import (
+                visible_title)
+            titles = dict(self.page_model().get('titles') or {})
+            tabs = {item: visible_title(self.engine_id, item, titles)
+                    for item in titles}
+            here = tabs.get(self.task_id)
+            return {item: titles[item] if tab == here and item != self.task_id
+                    else tab for item, tab in tabs.items()}
         except Exception:                                    # noqa: BLE001
             return {}
 
     def tellFailure(self, title: str, text: str) -> None:
         """Plan 41 GN18. Say why a write was refused, without blocking."""
-        self._failureNote.setText(f'{title}: {text}')
+        self._failureNote.setText(
+            f'{title}: {display_unit.in_text(text)}')
         self._failureNote.setVisible(True)
+        self._noteOf = (self._refusedPanel if self.last_save_refusal
+                        and text == self.last_save_refusal else None)
 
     def clearFailure(self) -> None:
         self._failureNote.setVisible(False)
+
+    #: DP-7977. The table whose form stopped the last save, and the one the
+    #: line on the page speaks of: it goes when that form is stored or closed.
+    _refusedPanel = _noteOf = None
+
+    def child_form_closed(self, panel) -> None:
+        """A form of *panel* closed: a line about it has nothing to say."""
+        if panel is self._noteOf and not panel.rowsPending():
+            self._noteOf = None
+            self.clearFailure()
 
     def refresh_status(self) -> None:
         """Re-read just this task's live state.
@@ -1294,6 +1401,7 @@ class EngineTaskPage(QWidget):
         call whenever the graph moves, and it touches no editor.
         """
         self.page_model(refresh=True)
+        self._exported = self._meshed = None
         status, warnings = self.task_state()
         sentence = self._status_sentence(status)
         self._status.setText(sentence)
@@ -1365,7 +1473,8 @@ class EngineTaskPage(QWidget):
         same_step = set(getattr(self, '_sameStepTasks', ()) or ())
         if same_step and blocking and set(blocking) <= same_step:
             return ['']
-        return [str(titles.get(item, item)) for item in (blocking or depends)]
+        return list(dict.fromkeys(str(titles.get(item, item))
+                                  for item in (blocking or depends)))
 
     #: Task states that mean a run has already happened with these settings,
     #: so editing them costs that result. `stale` is deliberately in: the row
@@ -1443,6 +1552,11 @@ class EngineTaskPage(QWidget):
         for editor in editors:
             for token in getattr(editor.descriptor, 'invalidates', ()) or ():
                 token = str(token)
+                if token in ('mesh', 'quality', 'export', 'exports') \
+                        and not self._hasMesh():
+                    continue    # DP-8259: an export of a mesh that went stays
+                if token in ('export', 'exports') and not self._hasExported():
+                    continue
                 if token not in tokens:
                     tokens.append(token)
         words: list[str] = []
@@ -1453,6 +1567,37 @@ class EngineTaskPage(QWidget):
             if word not in words:
                 words.append(word)
         return words
+
+    #: What :meth:`_hasExported` found, until the page is read again.
+    _exported: bool | None = None
+
+    def _hasExported(self) -> bool:
+        """DP-8111. Whether the case's own history holds an export: the page
+        spoke of exported files in a case that never exported any. A history
+        that cannot be read leaves the warning as it was."""
+        if self._exported is None:
+            from foammesh.core.import_export.authored import export_record
+            try:
+                history = query(self._client, 'history.query').payload or {}
+                self._exported = bool(export_record(
+                    history.get('artifacts') or (), project_file=True))
+            except Exception:                                # noqa: BLE001
+                return True
+        return self._exported
+
+    #: What :meth:`_hasMesh` found, until the page is read again.
+    _meshed: bool | None = None
+
+    def _hasMesh(self) -> bool:
+        """DP-8238. After an unlock took the mesh, the page still warned that
+        a change discards it."""
+        if self._meshed is None:
+            from foammesh.core.facade.mesh_presence import holds_a_mesh
+            try:
+                self._meshed = holds_a_mesh(self._client.case_path)
+            except Exception:                                # noqa: BLE001
+                return True                       # no case, or a stand-in
+        return self._meshed
 
     def stepHelpDetail(self) -> tuple:
         """This page's own two paragraphs: what it is for, what it needs.
@@ -1577,10 +1722,16 @@ class EngineTaskPage(QWidget):
         self._warningTexts = tuple(texts)
         self._warnings.setText('')
         self._warnings.setVisible(False)
+        self._tellWarnings()
+
+    def _tellWarnings(self) -> None:
+        """The sentences of ``warningTexts()`` in the project's unit."""
+        texts = self.warningTexts()
         status = getattr(self, '_status', None)
         if status is not None:
-            status.setToolTip(
-                '\n'.join('- ' + text for text in texts))
+            # DP-8009. "target size 0.006124 m derived from ..." in mm.
+            status.setToolTip(display_unit.in_text(
+                '\n'.join('- ' + text for text in texts)))
 
     def warningTexts(self) -> tuple:
         """The derivation sentences the last status read carried."""
@@ -1845,6 +1996,7 @@ class EngineTaskPage(QWidget):
                 if field_id in keep:
                     continue
                 value = values.get(field_id, editor.descriptor.default)
+                self._boxRead(field_id, value)
                 # DP-6343. Only a value that changed is written: a write
                 # moves a line edit's cursor to the end and reselects a spin
                 # box, and the editor being typed in is usually unchanged.
@@ -2248,12 +2400,30 @@ class EngineTaskPage(QWidget):
             or self._editors[field_id].applies())
         return patch
 
+    def _rowEditClashes(self) -> str:
+        """DP-7776. What saving a list of this page would undo of the rows
+        stored meanwhile; said once, and stored by the next press."""
+        asks = (getattr(panel, 'rowEditClash', None)
+                for panel in self._panels)
+        said = [ask() for ask in asks if callable(ask)]
+        typed = self._typedClashes()                            # DP-7886
+        if typed:
+            said.insert(0, told(self, '', typed))
+        return '\n\n'.join(filter(None, said))
+
     def preview(self) -> None:
         if not self.is_dirty:
             return
-        result = query(
-            self._client, 'configuration.dry_run',
-            {'patch': self.pending_patch()})
+        try:
+            result = query(
+                self._client, 'configuration.dry_run',
+                {'patch': self.pending_patch()})
+        except FacadeError as error:
+            # DP-7288. The preview is refused what Update would be refused,
+            # so it says why where it would have listed the changes.
+            self._preview_note.setText(display_unit.in_text(error))
+            self._preview_note.setVisible(True)
+            return
         payload = dict(result.payload or {})
         # Invalidation travels on the OperationResult envelope, not inside the
         # dry-run payload; merge it so the stale summary can actually render.
@@ -2272,7 +2442,7 @@ class EngineTaskPage(QWidget):
         stale = payload.get('invalidates') or []
         if stale:
             text += '\n\n' + self.tr('Stales: ') + ', '.join(str(x) for x in stale)
-        self._preview_note.setText(text)
+        self._preview_note.setText(display_unit.in_text(text))
         self._preview_note.setVisible(True)
 
     def preview_text(self) -> str:
@@ -2305,11 +2475,17 @@ class EngineTaskPage(QWidget):
                              if key in carried
                              and _same_value(carried[key], value)]:
                 self._pending.pop(field_id, None)
+            if self._pending:
+                self._ownStored(carried)
         # DP-157. The panels' values went out in this patch, so their
         # pending sets are spent; reloading clears them and re-reads
-        # what the facade now holds.
+        # what the facade now holds. DP-7941: what was typed in one after
+        # the patch was sent is kept, as the page's own boxes are.
         for panel in self._panels:
-            panel.reload()
+            if carried is None or self._spend_panel(panel, carried):
+                panel.reload()
+            else:
+                self._reread_panel(panel, False)
         self.clear_preview()
         self._set_dirty(False)
         # Plan 37 UF3 DP-1034. A patch the facade answered `no_op` changed
@@ -2332,6 +2508,35 @@ class EngineTaskPage(QWidget):
             return True
         self.refresh()
         return True
+
+    def _patchToSend(self) -> dict:
+        """The patch of a save, which each panel is told goes out now."""
+        for panel in self._panels:
+            going = getattr(panel, '_editsSent', None)
+            if callable(going):
+                going()                                 # DP-7981
+        return self.pending_patch()
+
+    @staticmethod
+    def _spend_panel(panel, carried: dict) -> bool:
+        """DP-7941. Take what the stored patch *carried* off the edits of an
+        adopted panel; True when none is left."""
+        # DP-7981. First: a list changed again, or an option put back, while
+        # its save was on its way is an edit of what is stored now.
+        own = getattr(panel, '_ownStored', None)
+        if callable(own):
+            own(carried)
+        if not getattr(panel, 'is_dirty', False):
+            return True
+        now = panel.pending_patch()
+        spent = {key for key, value in now.items()
+                 if key in carried and _same_value(carried[key], value)}
+        pending = getattr(panel, '_pending', None)
+        if spent and isinstance(pending, dict) and set(pending) & spent:
+            for key in spent:
+                pending.pop(key, None)
+            return not pending
+        return spent == set(now)
 
     def _configured_task(self, payload) -> str:
         """The task an accepted patch made the next one to run.
@@ -2356,6 +2561,8 @@ class EngineTaskPage(QWidget):
         and the mesh on screen was the one made without it. A committed row
         is the same news as a saved field, so it is announced the same way.
         """
+        if panel is not None:
+            self.child_form_closed(panel)
         self.updateRequested.emit(self.task_id)
 
     def _child_panels(self) -> list:
@@ -2369,14 +2576,32 @@ class EngineTaskPage(QWidget):
         in flight when the press saves the page, and the settle that follows
         would read the graph from before it.
         """
-        settled = True
+        settled, self._refusedPanel = True, None
         for panel in self._child_panels():
             waiter = getattr(panel, 'settle_writes', None)
             if waiter is not None and not await waiter():
                 settled = False
+                # DP-7713. The reason, for whoever asked (`last_save_refusal`).
+                reason = str(getattr(panel, 'last_write_refusal', '') or '')
+                if reason:
+                    self.last_save_refusal = reason
+                    self._refusedPanel = panel
+        if hasattr(self._refusedPanel, 'revealForm'):
+            # DP-7959. The form the message speaks of, wherever it is.
+            QTimer.singleShot(0, self._refusedPanel,
+                              weak_slot(self._refusedPanel.revealForm))
         return settled
 
-    def apply(self, *, proposal: bool = False):
+    def _drop_own(self, fields) -> None:
+        """DP-7945. Take values the page filled in itself off its edits."""
+        for field_id in fields:
+            self._pending.pop(field_id, None)
+        self._clear_revisit_note()
+        self._set_dirty(bool(self._pending))
+
+    def apply(self, *, proposal: bool = False, own=()):
+        """Store the edits. *own* names the fields the page filled in itself:
+        refused, they are dropped, for nobody typed them (DP-7945)."""
         if not self.is_dirty:
             return None
         import asyncio
@@ -2384,7 +2609,11 @@ class EngineTaskPage(QWidget):
         # DP-1220. The patch this press sends, kept, so that when it lands
         # only the edits it carried are taken off the page: a value typed
         # while it was on its way is the user's next edit, not this one.
-        carried = self.pending_patch()
+        changed = self._rowEditClashes()
+        if changed:
+            self.tellFailure(self.tr('Changed elsewhere'), changed)
+            return None
+        carried = self._patchToSend()
         self._failureNote.setVisible(False)
         try:
             landed = asyncio.get_running_loop().create_future()
@@ -2395,6 +2624,9 @@ class EngineTaskPage(QWidget):
             try:
                 if not self._patch_accepted(result, carried,
                                             proposal=proposal):
+                    self._drop_own(own)
+                    if own and not set(carried) - set(own):
+                        return
                     self.tellFailure(
                         self.tr('Update failed'),
                         str(getattr(result, 'message', '')
@@ -2413,8 +2645,9 @@ class EngineTaskPage(QWidget):
         # C31-12. The patch is scheduled rather than run on the GUI thread;
         # everything that used to follow it runs in `applied` when it lands,
         # so the order is unchanged and the window stays live meanwhile.
-        return submit(self._client, 'configuration.patch',
-                      {'patch': carried}, then=applied)
+        with one_edit(self._client, self._title.text()):
+            return submit(self._client, 'configuration.patch',
+                          {'patch': carried}, then=applied)
 
     async def save(self) -> bool:
         """Write this page's pending edits and wait to be told the answer.
@@ -2447,7 +2680,15 @@ class EngineTaskPage(QWidget):
                 pass
         if not self.is_dirty:
             return True
-        carried = self.pending_patch()
+        changed = self._rowEditClashes()
+        if changed:
+            self.last_save_refusal = changed
+            return False
+        carried = self._patchToSend()
+        if not carried:
+            # DP-7515. Every edit left is of a field that does not apply now
+            # (UXB6): held here, read by nothing, and no reason to refuse.
+            return True
         runner = getattr(self._client, 'run', None)
         try:
             if runner is None:
@@ -2462,9 +2703,12 @@ class EngineTaskPage(QWidget):
                 result = await runner('configuration.patch',
                                       {'patch': carried})
         except Exception as error:                           # noqa: BLE001
-            self.last_save_refusal = str(error)
+            from .save_refusal import refusal_sentence
+            self.last_save_refusal = refusal_sentence(self._client, error)
             return False
-        accepted = self._patch_accepted(result, carried)
+        with one_edit(self._client, self._title.text()) as step:
+            step.took('configuration.patch', {'patch': carried}, result)
+            accepted = self._patch_accepted(result, carried)
         if not accepted:
             self.last_save_refusal = str(getattr(result, 'message', '') or '')
         return accepted
@@ -2475,6 +2719,7 @@ class EngineTaskPage(QWidget):
             self._pending.clear()
             for panel in self._panels:
                 panel.revert()
+            self.clearFailure()         # it spoke of the edits just dropped
             self.clear_preview()
             self.reload_values()
             self._set_dirty(False)
@@ -2647,3 +2892,30 @@ def _classification_name(value) -> str:
 def _classification_help(value) -> str:
     """One line saying what this classification means (DP-159)."""
     return _CLASSIFICATION_HELP.get(_classification(value), '')
+
+
+class FilledInItsOwnTurn:
+    """Mixed into a page whose sections and settings take long to make.
+
+    DP-7663. ``in_turns=True`` leaves the settings to ``makeNextPart``, so
+    whoever makes the page ahead of need can do it in an event-loop turn of
+    its own (``EngineBranchView._makeAhead``).
+    """
+
+    _fillWaits = False
+
+    def __init__(self, *args, in_turns=False, **kwargs):
+        self._fillWaits = in_turns
+        super().__init__(*args, **kwargs)
+
+    def _firstRefresh(self) -> None:
+        if not self._fillWaits:
+            super()._firstRefresh()
+
+    def makeNextPart(self) -> bool:
+        """Make the next part of this page; False when nothing is left."""
+        if not self._fillWaits:
+            return False
+        self._fillWaits = False
+        self.refresh()
+        return True

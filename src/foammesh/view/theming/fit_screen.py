@@ -20,13 +20,18 @@ routine for a caller that wants it at once.
 """
 from __future__ import annotations
 
+import weakref
+
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QBoxLayout, QColorDialog, QDialog, QDialogButtonBox, QFileDialog, QFrame,
-    QLayout, QMainWindow, QMenu, QPushButton, QScrollArea, QSplashScreen,
-    QTabWidget, QVBoxLayout, QWidget,
+    QLayout, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
+    QSplashScreen, QTabWidget, QVBoxLayout, QWidget,
 )
+
+from foammesh.view import app_events
+from widgets.layout_widgets import cells, let_go, widgets_in
 
 #: The frame Windows draws round a dialog (sides and bottom, caption), used
 #: until the window has been shown once and its real frame can be read.
@@ -150,9 +155,8 @@ def _is_button_row(item) -> bool:
         if inner is None:
             return False
         found = False
-        for index in range(inner.count()):
-            child = inner.itemAt(index)
-            if child.spacerItem() is not None:
+        for child in cells(inner):
+            if child.isSpace():
                 continue
             if not isinstance(child.widget(), QPushButton):
                 return False
@@ -218,9 +222,12 @@ def _scroll_body(window: QWidget) -> bool:
         outer = QVBoxLayout(window)
         outer.setContentsMargins(margins)
         outer.addWidget(area)
+        if window.isVisible():
+            area.show()
         return True
     keep = layout.count()
-    while keep > 0 and _is_button_row(layout.itemAt(keep - 1)):
+    held = cells(layout)
+    while keep > 0 and _is_button_row(held[keep - 1]):
         keep -= 1
     if keep == 0:
         area.deleteLater()
@@ -233,21 +240,36 @@ def _scroll_body(window: QWidget) -> bool:
     for stretch in stretches:
         item = layout.takeAt(0)
         inner.addItem(item)
+        let_go(item)                 # DP-7911: the widget may leave later
         inner.setStretch(inner.count() - 1, stretch)
     body.setLayout(inner)            # takes the widgets with it
     area.setWidget(body)
     layout.setSizeConstraint(QLayout.SizeConstraint.SetDefaultConstraint)
     layout.insertWidget(0, area, 1)
+    # DP-8027. In an open window a layout shows a new widget a turn later,
+    # and a caller that scrolls to a line of the body found it hidden.
+    if window.isVisible():
+        area.show()
     return True
 
 
 def make_scrollable(window: QWidget, room: QSize) -> bool:
     """Give *window* a scrolled body so that it can be made to fit *room*."""
+    # DP-8027. A field that moves into the body loses the keyboard focus: an
+    # open window gave it to the next button, which was Cancel.
+    focus = window.focusWidget() if window.isVisible() else None
+    changed = _make_scrollable(window, room)
+    if changed and focus is not None and focus.isEnabled():
+        focus.setFocus(Qt.FocusReason.OtherFocusReason)
+    return changed
+
+
+def _make_scrollable(window: QWidget, room: QSize) -> bool:
     changed = False
     layout = window.layout()
-    if layout is not None:
-        for index in range(layout.count()):
-            tabs = layout.itemAt(index).widget()
+    # A message box has no tabs, and Qt takes its grid apart (DP-7775).
+    if layout is not None and not isinstance(window, QMessageBox):
+        for _index, tabs in widgets_in(layout):
             if isinstance(tabs, QTabWidget):
                 changed = _scroll_tab_pages(tabs) or changed
     if changed:
@@ -267,20 +289,63 @@ def _needed_after(window: QWidget) -> QSize:
     return window.minimumSizeHint()
 
 
-def fit(window: QWidget, recentre: bool = False) -> bool:
+def grow(window: QWidget) -> bool:
+    """Give an open window the height its words need now. True if it changed.
+
+    DP-8027. A line that gets longer while a dialog is open does not move the
+    dialog's least size (wrapped text has none), and the rows above it were
+    pressed together to a few pixels each. The window never gets smaller, and
+    one that would not fit the screen scrolls, as :func:`fit` does it. One
+    that scrolls already grows by what is out of view, as far as a window may
+    open.
+    """
+    layout = window.layout()
+    if layout is None or not window.isVisible():
+        return False
+    layout.activate()
+    needed = _needed(window, window.width())
+    out_of_view = max((body.verticalScrollBar().maximum()
+                       for body in window.findChildren(FitScrollArea)
+                       if body.isVisible()), default=0)
+    if (needed.height() <= window.height()
+            and needed.width() <= window.width() and not out_of_view):
+        return False
+    area = available_geometry(window)
+    before = window.size()
+    if area.isValid() and not area.isEmpty():
+        room = _room(window, area, before.height())
+        if needed.height() <= room.height() and needed.width() <= room.width():
+            needed.setHeight(min(room.height(), max(
+                needed.height(), before.height() + out_of_view)))
+            window.resize(before.expandedTo(needed))
+    fit(window, least=before.height())
+    return window.size() != before
+
+
+def _room(window: QWidget, area: QRect, least: int = 0) -> QSize:
+    """The largest contents *window* may have: the height it may open with,
+    or *least* where the screen has that."""
+    extra = frame_extra(window)
+    height = max(open_height(area) - extra.height(),
+                 min(least, area.height() - extra.height()))
+    return QSize(max(area.width() - extra.width(), BODY_MINIMUM),
+                 max(height, BODY_MINIMUM))
+
+
+def fit(window: QWidget, recentre: bool = False, least: int = 0) -> bool:
     """Make *window* fit the free area of its screen. True if it was changed.
 
     With *recentre*, a dialog that hangs over an edge goes back to the middle
     of its parent window rather than only as far as the edge: Qt centres a
     dialog on the height it has before its wrapped text is laid out, which put
-    Preferences 170 px low and against the taskbar.
+    Preferences 170 px low and against the taskbar. A window of the height
+    *least* is not made lower, if the screen has that height (DP-8027).
     """
     area = available_geometry(window)
     if not area.isValid() or area.isEmpty():
         return False
     extra = frame_extra(window)
-    room = QSize(max(area.width() - extra.width(), BODY_MINIMUM),
-                 max(open_height(area) - extra.height(), BODY_MINIMUM))
+    room = _room(window, area, least)
     shown = window.isVisible()
     resized = window.testAttribute(Qt.WidgetAttribute.WA_Resized)
     size = window.size() if (shown or resized) else window.sizeHint()
@@ -360,7 +425,8 @@ class _Watcher(QObject):
             except Exception:                           # noqa: BLE001
                 pass             # a window that cannot be fitted still opens
             # Once it is on the screen its real frame and place are known.
-            QTimer.singleShot(0, watched, lambda window=watched: _again(window))
+            one = weakref.ref(watched)
+            QTimer.singleShot(0, watched, lambda: one() and _again(one()))
         return False
 
 
@@ -377,6 +443,6 @@ def install(application) -> QObject:
     watcher = getattr(application, '_foammeshFitScreenWatcher', None)
     if watcher is None:
         watcher = _Watcher(application)
-        application.installEventFilter(watcher)
+        app_events.watch(application, watcher.eventFilter, QEvent.Type.Show)
         application._foammeshFitScreenWatcher = watcher
     return watcher

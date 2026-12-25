@@ -43,6 +43,8 @@ import re
 import struct
 import zipfile
 
+from foammesh.core.quantities import names_text
+
 SUFFIX = '.foamcad'
 MAGIC = b'FOAMCAD\0'
 CONTAINER_VERSION = 1
@@ -343,7 +345,7 @@ def _refuse_duplicates(handoff: dict) -> None:
     if twice:
         raise FoamCadRefusal(
             'duplicate_id',
-            'The .foamcad uses the same id twice: ' + ', '.join(twice) + '.',
+            'The .foamcad uses the same id twice: ' + names_text(twice) + '.',
             twice)
     for key, what in (('surfaces', 'surface'), ('bodies', 'body')):
         names: dict[str, str] = {}
@@ -357,7 +359,7 @@ def _refuse_duplicates(handoff: dict) -> None:
             raise FoamCadRefusal(
                 'duplicate_id',
                 f'The .foamcad gives two {what} entries the same name: '
-                + ', '.join(str(name) for name in clash) + '.', clash)
+                + names_text(str(name) for name in clash) + '.', clash)
     faces: dict[int, str] = {}
     for row in _rows(handoff, 'surfaces'):
         for face in ((row.get('in') or {}).get('brep') or {}).get('faces') or ():
@@ -391,7 +393,7 @@ def _refuse_missing_surfaces(handoff: dict, listed: dict[str, str]) -> None:
                     or name == record.get('file') for name in listed):
                 absent.append(row)
         if absent:
-            names = ', '.join(str(row.get('name')) for row in absent)
+            names = names_text(str(row.get('name')) for row in absent)
             raise FoamCadRefusal(
                 'missing_surface',
                 f'These surfaces are not in {what} of the .foamcad: {names}. '
@@ -578,9 +580,9 @@ def open_foamcad(path, *, keys=None) -> FoamCadPackage:
         if absent or changed:
             parts = []
             if absent:
-                parts.append('missing: ' + ', '.join(absent))
+                parts.append('missing: ' + names_text(absent))
             if changed:
-                parts.append('changed: ' + ', '.join(changed))
+                parts.append('changed: ' + names_text(changed))
             raise FoamCadRefusal(
                 'checksum',
                 'The geometry in this .foamcad does not match what FoamCAD '

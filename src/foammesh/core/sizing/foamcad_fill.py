@@ -26,6 +26,7 @@ the next Apply, and an Undo of the typing gives it back.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import logging
 import math
 import re
@@ -236,12 +237,17 @@ class FillFollower:
         self._state = state
         self._lent = None
         self._paused = False
+        self._set_aside = False
         #: The store file's identity when it last held no fill: not parsed
         #: again until it changes, so a case no model filled costs a stat.
         self._idle = None
         #: DP-6705. ``(identity, store)`` of the file as last parsed, so a
         #: case whose proposals an Apply wrote is not parsed at every commit.
         self._read = None
+        #: DP-8093. ``(identity, rows)`` of the file, as the steps of the
+        #: history keep it, and the rows an Undo or a Redo has brought back.
+        self._rows = (None, {})
+        self._returned = None
         if proposals_path(case_path).is_file():
             # A case that has proposals may hold a model's fills. The sizing
             # service is loaded with the case then, not inside its first
@@ -274,6 +280,36 @@ class FillFollower:
             yield
         finally:
             self._paused = False
+
+    @contextmanager
+    def field_set_aside(self):
+        """DP-8792. The commit made here takes the size field off the mesh for
+        a typed target size. That is nobody's word against the field, so it
+        waits for the next Apply as one that was never applied."""
+        self._set_aside = True
+        try:
+            yield
+        finally:
+            self._set_aside = False
+
+    def _wait_for_apply(self, db) -> None:
+        from .background import CLIENT_FIELD, SET_ASIDE
+        from .gmsh_mapping import FROM_CURVATURE
+        from .service import current_values
+        path = proposals_path(self.case_path)
+        if not path.is_file():
+            return
+        store = ProposalStore.load(path)
+        entry = store.entries.get(CLIENT_FIELD)
+        if entry is not None:
+            entry.source, entry.applied = SOURCE_FIELD, None
+            entry.reason = SET_ASIDE
+        circle = store.entries.get(FROM_CURVATURE)
+        if circle is not None and circle.source == SOURCE_FIELD \
+                and current_values(db, [FROM_CURVATURE])[0].get(
+                    FROM_CURVATURE) is None:
+            circle.applied = None
+        self._save(store)
 
     def _store(self):
         if self._lent is not None:
@@ -312,6 +348,8 @@ class FillFollower:
         if self._paused:
             return
         try:
+            if self._set_aside:
+                self._wait_for_apply(db)
             self._follow(db)
         except Exception:                                   # noqa: BLE001
             logger.warning('the sizes filled from the FoamCAD model could '
@@ -342,6 +380,14 @@ class FillFollower:
                 # Typed over: the person's now, and no longer counted.
                 entry.source = SOURCE_USER
                 changed = True
+        if service.applied_grid(store):
+            # DP-7530. The grid an Apply wrote follows the block it divides,
+            # before the levels a model filled are counted from it.
+            bounds = geometry_bounds(self.case_path)
+            data = db.checkout()
+            if bounds and service.recount_grid(data, store, bounds):
+                db.commit(data)
+                changed = True
         if any(counted(entry) and entry.source == SOURCE_FIELD
                for entry in fills):
             base = base_cell(db, self.case_path)
@@ -353,26 +399,129 @@ class FillFollower:
         if changed:
             self._save(store)
 
+    # -- a scaled model --------------------------------------------------------- #
+
+    def rescale(self, db, scale: float, factor: float | None = None) -> None:
+        """The sizes on record at *scale*, as the case's own now are.
+
+        DP-7545. A typed size grows with the model, and so does the proposal
+        it came from: left as it was, the size would pass for one the person
+        typed, and a level would be counted from a size of the old model.
+        *factor* is how much larger; ``None`` reads it off the record.
+        """
+        path = proposals_path(self.case_path)
+        if not path.is_file():
+            return
+        store = ProposalStore.load(path)
+        if factor is None:
+            factor = scale / store.scale if store.scale else 1.0
+        if abs(factor - 1.0) <= 1e-9 and store.scale is not None \
+                and abs(scale / store.scale - 1.0) <= 1e-9:
+            return
+        from foammesh.core.geometry import tied
+        from . import service
+
+        lengths = set(tied.lengths(db.data(), 1.0)[0])
+        for entry in store.entries.values():
+            if entry.size:
+                entry.size *= factor
+            stored, _reason = service.resolve_target(db, entry.target)
+            if stored in lengths:
+                entry.value = _scaled(entry.value, factor)
+                entry.applied = _scaled(entry.applied, factor)
+        if store.base_cell:                                 # DP-7530
+            store.base_cell *= factor
+        store.scale = scale
+        self._save(store)
+        self._idle = None
+
     # -- an undo or a redo ---------------------------------------------------- #
+
+    def rows(self) -> dict:
+        """DP-8093. The record as it stands beside the settings, for the step
+        that keeps both. One stat for a file that has not changed."""
+        try:
+            stat = proposals_path(self.case_path).stat()
+        except OSError:
+            return {}
+        identity = (stat.st_mtime_ns, stat.st_size)
+        if self._rows[0] != identity:
+            try:
+                document = json.loads(
+                    proposals_path(self.case_path).read_text('utf-8'))
+            except (OSError, ValueError):
+                document = {}
+            self._rows = (identity, {
+                row['target']: row for row in document.get('entries', ())})
+        return self._rows[1]
+
+    def hand_back(self, rows: dict) -> None:
+        """The settings beside *rows* are back: :meth:`after_restore` uses
+        them once the geometry's scale is read."""
+        self._returned = rows
+
+    def opened(self, rows: dict | None) -> None:
+        """DP-8139. The case is open with its saved settings, and *rows* were
+        saved with them; the record on disk may be of changes that were never
+        saved."""
+        if rows is None:
+            return
+        try:
+            self.hand_back(rows)
+            self._give_back()
+        except Exception:                                   # noqa: BLE001
+            logger.warning('whose the saved sizes are could not be read',
+                           exc_info=True)
+
+    def recovered(self, records) -> None:
+        """DP-8139. The unsaved work of a stopped session is back in the
+        settings; *records* are the rows it left, oldest first."""
+        from . import service
+        try:
+            store = ProposalStore.load(proposals_path(self.case_path))
+            held, _missing = service.current_values(
+                self._state.db, {*store.entries, *(
+                    target for rows in records for target in rows)})
+            if any([store.take_over(rows, held) for rows in records]):
+                self._save(store)
+        except Exception:                                   # noqa: BLE001
+            logger.warning('whose the recovered sizes are could not be read',
+                           exc_info=True)
+
+    def _give_back(self) -> bool:
+        """Whether what was kept says whose every value is."""
+        rows, self._returned = self._returned, None
+        if rows is None:
+            return False
+        if rows or proposals_path(self.case_path).is_file():
+            store = ProposalStore.load(proposals_path(self.case_path))
+            if store.give_back(rows):
+                self._save(store)
+        return True
 
     def after_restore(self, **_event) -> None:
         """After Undo or Redo: the record follows what the fields hold."""
         if self._state is None:
             return
         try:
-            self._reconcile(self._state.db)
+            from foammesh.core.geometry import GeometryArtifactStore, tied
+            if proposals_path(self.case_path).is_file():
+                self.rescale(self._state.db, tied.scale_of(
+                    GeometryArtifactStore(self.case_path).entries()))
+            self._reconcile(self._state.db, known=self._give_back())
         except Exception:                                   # noqa: BLE001
             logger.warning('the sizes filled from the FoamCAD model could '
                            'not be read again after this step',
                            exc_info=True)
 
-    def _reconcile(self, db) -> None:
+    def _reconcile(self, db, known: bool = False) -> None:
         """Say again which fields hold the model's fill.
 
         The settings went back or forward and the record did not. A field
         that holds what the model's size gives from the base cell there is
         now is the fill again (an undone base grid edit, an undone typing);
-        one that holds anything else is the person's.
+        one that holds anything else is the person's. *known* (DP-8093): the
+        step kept whose each value is, and only what is counted is counted.
         """
         store = self._store()
         if store is None:
@@ -387,6 +536,19 @@ class FillFollower:
             return
         held, _missing = service.current_values(
             db, [entry.target for entry in fills])
+        # DP-7530. Counts that divide the block as it is now by the applied
+        # cell size are the field's, whatever it was divided by before.
+        grid = {}
+        if service.applied_grid(store):
+            bounds = geometry_bounds(self.case_path)
+            found = bounds and service.writer_grid(db, bounds,
+                                                   store.base_cell)
+            grid = service.grid_values(found) if found else {}
+            if not all(_same(held.get(target), value)
+                       for target, value in grid.items()
+                       if getattr(store.entries.get(target), 'applied',
+                                  None) is not None):
+                grid = {}
         expected = {}
         if any(counted(entry) for entry in fills):
             base = base_cell(db, self.case_path)
@@ -402,7 +564,7 @@ class FillFollower:
                 continue
             value = held[entry.target]
             level = expected.get(entry.target)
-            before = (entry.source, entry.applied)
+            before = entry.to_dict()
             if counted(entry):
                 if level is None:
                     continue
@@ -413,13 +575,43 @@ class FillFollower:
                     settle(entry, level)
                 elif entry.source == SOURCE_FIELD:
                     entry.source = SOURCE_USER
+            elif entry.target in grid:
+                entry.source = SOURCE_FIELD
+                entry.value = entry.applied = grid[entry.target]
+            elif known:
+                continue
             elif _same(value, entry.applied):
                 entry.source = SOURCE_FIELD
             else:
                 entry.source = SOURCE_USER
-            changed = changed or before != (entry.source, entry.applied)
+            changed = changed or before != entry.to_dict()
         if changed:
             self._save(store)
+
+
+def _scaled(value, factor: float):
+    from .proposals import _number
+    number = _number(value)
+    return value if number is None else float(f'{number * factor:.12g}')
+
+
+@contextmanager
+def scaled(session, db, before, after):
+    """Commit inside a move of the geometry from the entries *before* to
+    *after*: the sizes on record grow with it, and go back if it fails."""
+    from foammesh.core.geometry import tied
+
+    follower = getattr(session, 'sizing_fills', None)
+    old, new = tied.scale_of(before), tied.scale_of(after)
+    if follower is None or abs(new / old - 1.0) <= 1e-9:
+        yield
+        return
+    follower.rescale(db, new, new / old)
+    try:
+        yield
+    except BaseException:
+        follower.rescale(db, old, old / new)
+        raise
 
 
 @contextmanager
@@ -441,4 +633,15 @@ def paused(session):
         yield
         return
     with follower.paused():
+        yield
+
+
+@contextmanager
+def field_set_aside(session):
+    """:meth:`FillFollower.field_set_aside` for *session*."""
+    follower = getattr(session, 'sizing_fills', None)
+    if follower is None:
+        yield
+        return
+    with follower.field_set_aside():
         yield

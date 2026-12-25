@@ -17,6 +17,7 @@ because that is exactly the path this module exists to take away.
 """
 
 import collections
+import time
 import warnings
 import weakref
 
@@ -88,6 +89,68 @@ def undisposed_deaths() -> dict[str, int]:
 
 def reset_undisposed_deaths() -> None:
     _undisposed_deaths.clear()
+
+
+#: Disposed objects on their way out, and the timer that lets them go.
+_leaving: list = []
+_leaving_timer = None
+#: DP-7662. No more than this many are let go in one step, and a step of the
+#: rest takes about this long.
+LET_GO_AT_ONCE = 100
+LET_GO_SECONDS = 0.008
+
+
+def let_go(objects) -> None:
+    """Drop the last references to disposed objects, a few per event turn.
+
+    DP-7662. An actor's VTK pipeline is taken down when its last reference
+    goes: MEASURED, 0.3 s of the window's thread in one piece for the 1,000
+    patches of a closing mesh. Still freed on this thread, as everything
+    here is; the caller must not keep a reference of its own. Without an
+    event loop to come back to, or for a few objects, they go at once.
+    """
+    from PySide6.QtCore import QCoreApplication, QTimer
+
+    global _leaving_timer
+    objects = list(objects)
+    application = QCoreApplication.instance()
+    if application is None or len(objects) <= LET_GO_AT_ONCE:
+        return
+    _leaving.extend(objects)
+    if _leaving_timer is None:
+        _leaving_timer = QTimer(application)
+        _leaving_timer.setInterval(0)
+        _leaving_timer.timeout.connect(_let_some_go)
+        application.aboutToQuit.connect(_let_all_go)
+        application.destroyed.connect(_forget_timer)
+    _leaving_timer.start()
+
+
+def _let_some_go() -> None:
+    until = time.perf_counter() + LET_GO_SECONDS
+    while _leaving:
+        _leaving.pop()
+        if time.perf_counter() >= until:
+            return
+    if _leaving_timer is not None:
+        _leaving_timer.stop()
+
+
+def _let_all_go() -> None:
+    _leaving.clear()
+    if _leaving_timer is not None:
+        _leaving_timer.stop()
+
+
+def _forget_timer(*_args) -> None:
+    global _leaving_timer
+    _leaving.clear()
+    _leaving_timer = None
+
+
+def leaving() -> int:
+    """How many disposed objects still wait to be let go."""
+    return len(_leaving)
 
 
 def make_current(render_window) -> bool:

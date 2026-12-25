@@ -115,6 +115,9 @@ class Scene:
     #: is drawn by the far walls (the volume itself steps out so it does not
     #: cover the model), and the model stays in the box.
     base_grid: bool = False
+    #: DP-8511. The model made with Build solid is a body to show, but no
+    #: part of the scene: it has no actor id here.
+    built: bool = False
 
     def mesh_parts(self) -> tuple[str, ...]:
         return tuple(self.patches) + tuple(self.volume) + tuple(self.zones)
@@ -171,11 +174,14 @@ def plan(mode_id: str, scene: Scene) -> ViewPlan:
         raise KeyError(mode_id)
 
     if mode_id == GEOMETRY:
-        if not scene.parts():
+        if not scene.parts() and not scene.built:
             return ViewPlan(mode_id, unavailable=_NO_GEOMETRY)
         visible, hidden = _split(scene, scene.parts())
+        shown = [count_text(len(visible), 'geometry part')] if visible else []
+        if scene.built:
+            shown.append('the model made with Build solid')
         return ViewPlan(mode_id, visible, hidden, SURFACE_EDGE,
-                        summary=count_text(len(visible), 'geometry part'))
+                        summary=' and '.join(shown))
 
     if mode_id == BOUNDARY:
         if not scene.mesh_parts():
@@ -306,7 +312,8 @@ class LayerRow:
     patch: str
     layers: float = 0.0
     requested: int = 0
-    coverage_pct: float = 0.0
+    #: ``None``: not measured.
+    coverage_pct: float | None = 0.0
     frozen: bool = False
 
     @property
@@ -322,8 +329,10 @@ class LayerRow:
         if self.frozen:
             return f'{self.patch}: none, by request'
         if self.requested:
+            covered = ('' if self.coverage_pct is None
+                       else f' ({self.coverage_pct:.0f}% covered)')
             return (f'{self.patch}: {self.layers:.3g} of {self.requested} '
-                    f'layers ({self.coverage_pct:.0f}% covered)')
+                    f'layers{covered}')
         return f'{self.patch}: {self.layers:.3g} layers'
 
 
@@ -389,7 +398,8 @@ def summarise_layers(document) -> LayerCoverage:
         rows.append(LayerRow(
             name, _number(entry.get('layers')),
             int(_number(entry.get('requested_layers'))),
-            _number(entry.get('coverage_pct')),
+            None if entry.get('coverage_pct', 0) is None
+            else _number(entry.get('coverage_pct')),
             bool(entry.get('frozen'))))
     return LayerCoverage(True, tuple(rows))
 

@@ -4,7 +4,7 @@
 """In-process event bus for the project-state engine.
 
 Plain synchronous pub/sub so the core has no Qt dependency (the GUI, API
-WebSocket bridge, and agent all subscribe to the same bus). Phase 09 bridges
+and WebSocket bridge all subscribe to the same bus). Phase 09 bridges
 these events to WebSocket; the GUI can additionally connect them to Qt signals.
 """
 from __future__ import annotations
@@ -23,13 +23,15 @@ class Event:
     TRANSACTION_REVERTED = 'transaction.reverted'
     UNDONE = 'state.undone'
     REDONE = 'state.redone'
-    # proposals (agent / preview)
+    # proposals (suggested changes)
     PROPOSAL_CREATED = 'proposal.created'
     PROPOSAL_ACCEPTED = 'proposal.accepted'
     PROPOSAL_REJECTED = 'proposal.rejected'
     PROJECT_OPENING = 'project.opening'
     PROJECT_OPENED = 'project.opened'
     PROJECT_SAVED = 'project.saved'
+    #: DP-8171. There is something to save though no setting changed.
+    PROJECT_UNSAVED = 'project.unsaved'
     PROJECT_CLOSING = 'project.closing'
     PROJECT_CLOSED = 'project.closed'
     PROJECT_ERROR = 'project.error'

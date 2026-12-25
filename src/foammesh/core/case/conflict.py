@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from foammesh.support import own_writes
 from .model import fingerprint_poly_mesh
 
 
@@ -61,11 +63,25 @@ class CaseExternalSnapshot:
         return tuple(changed)
 
 
+#: DP-7517. (path, size, modification time) -> digest: the case is looked at
+#: before and after every command, and a large surface is read once.
+_DIGESTS: dict[tuple, str] = {}
+
+
 def _sha256(path: Path) -> str:
+    left = own_writes.signature(path)
+    key = (os.path.normcase(os.path.abspath(path)), left)
+    known = _DIGESTS.get(key) if left is not None else None
+    if known is not None:
+        return known
     digest = hashlib.sha256()
     with path.open('rb') as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b''):
             digest.update(chunk)
+    if left is not None:
+        if len(_DIGESTS) >= 512:
+            _DIGESTS.clear()
+        _DIGESTS[key] = digest.hexdigest()
     return digest.hexdigest()
 
 

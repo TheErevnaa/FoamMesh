@@ -77,16 +77,24 @@ def default_inputs(bounds=None, *, diagonal=None, typed=None,
                    **overrides) -> SizeFieldInputs:
     """Defaults from the extent: hbulk = L/20, hmin = L/1000, hmax = hbulk.
 
-    ``typed`` (name -> value) wins over a default and is never replaced.
+    ``typed`` (name -> value) wins over a default and is never replaced; a
+    size nobody typed moves to fit between those that are (DP-7549).
     """
     length = model_length(bounds, diagonal)
     values = {'hbulk': length / HBULK_DIVISOR, 'hmin': length / HMIN_DIVISOR}
     values['hmax'] = values['hbulk']
-    typed = dict(typed or {})
+    typed = {k: v for k, v in dict(typed or {}).items() if v not in (None, '')}
     for source in (overrides, typed):
         for name, value in source.items():
             if value not in (None, ''):
                 values[name] = value
-    if 'hbulk' in typed and 'hmax' not in typed:
+    if 'hbulk' not in typed:
+        if 'hmax' in typed:
+            values['hbulk'] = min(values['hbulk'], values['hmax'])
+        if 'hmin' in typed:
+            values['hbulk'] = max(values['hbulk'], values['hmin'])
+    if 'hmax' not in typed:
         values['hmax'] = max(values['hmax'], values['hbulk'])
+    if 'hmin' not in typed:
+        values['hmin'] = min(values['hmin'], values['hbulk'])
     return SizeFieldInputs(**values).validate()

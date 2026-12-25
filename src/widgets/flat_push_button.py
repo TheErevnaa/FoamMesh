@@ -27,19 +27,18 @@ class FlatPushButton(QPushButton):
             rect = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
             color = self.palette().color(QPalette.ColorRole.Highlight)
             color.setAlpha(100)  # just a good-looking value
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawRoundedRect(rect, 4, 4)
-            painter.end()
-            sp = QStylePainter(self)
-            sp.drawControl(QStyle.ControlElement.CE_PushButtonLabel, option)
+            with QPainter(self) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawRoundedRect(rect, 4, 4)
+            with QStylePainter(self) as sp:
+                sp.drawControl(QStyle.ControlElement.CE_PushButtonLabel, option)
         elif option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Sunken):
             super().paintEvent(event)
         else:  # transparent background
-            painter = QStylePainter(self)
-            painter.drawControl(QStyle.ControlElement.CE_PushButtonLabel, option)
+            with QStylePainter(self) as painter:
+                painter.drawControl(QStyle.ControlElement.CE_PushButtonLabel, option)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         super().mouseDoubleClickEvent(event)

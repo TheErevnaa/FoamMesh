@@ -21,6 +21,7 @@ import time
 from foammesh.core.engine.contracts import (
     TaskCardinality, TaskState, WorkflowDescriptor,
 )
+from foammesh.support.utils import unlink_retrying
 
 from .dynamic import COMPLETABLE, EngineWorkflowGraph
 
@@ -257,9 +258,48 @@ class EngineTaskStateStore:
         stored = document.get('evidence')
         return dict(stored) if isinstance(stored, dict) else {}
 
+    def left_out(self) -> frozenset:
+        """The steps last recorded as skipped, or stale since they were.
+
+        DP-8012. Unlock, a new mesh and an Undo past a run mark a skipped
+        step stale with the rest. That nothing ran there was then forgotten,
+        and the next run recorded a step nobody used as passed.
+        """
+        try:
+            document = json.loads(self.path.read_text(encoding='utf-8'))
+            states = document.get('tasks') or {}
+            known = [task for task in document.get('left_out') or ()
+                     if states.get(task) == TaskState.STALE.value]
+            return frozenset(known) | {
+                task for task, state in states.items()
+                if state == TaskState.SKIPPED.value}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return frozenset()
+
+    def ask_again(self, task_ids) -> None:
+        """DP-8012. The person set these steps again since they left them
+        out: the next run does them."""
+        graph = self.load_result().graph
+        graph.ask_for(task_ids)
+        self.save(graph, left_out=self.left_out() - set(task_ids))
+
+    def read_old_skip(self, task_id: str) -> None:
+        """DP-7974. *task_id* is set, and a document that does not say whose
+        its skip was may have it from a check: the next run does the step."""
+        try:
+            document = json.loads(self.path.read_text(encoding='utf-8'))
+            old = ('skipped_by_person' not in document
+                   and document['tasks'].get(task_id)
+                   == TaskState.SKIPPED.value)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            return
+        if old:
+            self.ask_again((task_id,))
+
     def save(self, graph: EngineWorkflowGraph, *,
-             evidence: dict | None = None) -> dict:
+             evidence: dict | None = None, left_out=None) -> dict:
         retained = self.evidence()
+        left_out = self.left_out() if left_out is None else left_out
         for task_id, record in dict(evidence or {}).items():
             retained[task_id] = dict(record)
         # Evidence for a task that no longer holds a result is not evidence.
@@ -268,6 +308,10 @@ class EngineTaskStateStore:
             if task_id in graph._state and graph.state(task_id) in _SETTLED}
         document = dict(graph.to_dict(), schema_version=SCHEMA_VERSION,
                         evidence=live)
+        left_out = sorted(task for task in left_out if task in graph._state
+                          and graph.state(task) is TaskState.STALE)
+        if left_out:
+            document['left_out'] = left_out
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.json.tmp')
         # Plan 35 CR9: the bytes are on disk before the rename publishes them,
@@ -365,7 +409,7 @@ class EngineTaskStateStore:
         return [task.task_id for task in self.descriptor.ordered_tasks()
                 if task.task_id in wanted]
 
-    def stale_checks_below(self, task_ids) -> list[str]:
+    def stale_checks_below(self, task_ids, *, not_run=()) -> list[str]:
         """Mark stale every judged check that sits below a task just rerun.
 
         Plan 37 UF3 DP-1038. A check's evidence is a report on one mesh. A
@@ -382,6 +426,10 @@ class EngineTaskStateStore:
         run is recorded, so the recorder then stops at the first stale gate
         and the gate is run again, the way it is after a first run. Returns
         the tasks that went stale.
+
+        ``not_run`` names the run's own checks it did not carry out this
+        time (DP-7580): checkMesh reads an OpenFOAM mesh, and a run that
+        published none left the verdict on the mesh before it reading passed.
         """
         performed = set(task_ids)
         if not performed:
@@ -396,7 +444,8 @@ class EngineTaskStateStore:
                 continue
         changed: list[str] = []
         for task in self.descriptor.ordered_tasks():
-            is_check = task.run_gated and not task.engine_stage
+            is_check = (task.run_gated and not task.engine_stage
+                        or task.task_id in not_run)
             if (not is_check or task.task_id not in below
                     or task.task_id in performed
                     or graph.state(task.task_id) not in _SETTLED):
@@ -408,44 +457,131 @@ class EngineTaskStateStore:
             self.save(graph)
         return changed
 
+    def stale_stages_from(self, task_id: str) -> list[str]:
+        """Mark stale every mesh stage from *task_id* on that holds a result.
+
+        DP-7833. A Run to end makes them all again: the results of the run
+        before it are not those of the stages this run has yet to reach.
+        """
+        order = [task.task_id for task in self.descriptor.ordered_tasks()
+                 if task.engine_stage]
+        graph = self.load_result().graph
+        held = [item for item in order[order.index(task_id):]
+                if graph.state(item) in _PUBLISHED_STATES]
+        for item in held:
+            graph._state[item] = TaskState.STALE
+        if held:
+            self.save(graph)
+        return held
+
+    def mark_out_of_date(self, task_id: str) -> None:
+        """DP-8630. *task_id* made the mesh of the case with other settings:
+        a step before it that is done again does not make it one not run."""
+        graph = self.load_result().graph
+        if graph.state(task_id) is not TaskState.STALE:
+            graph._state[task_id] = TaskState.STALE
+            self.save(graph)
+
+    def take_back_check(self, task_id: str) -> list[str]:
+        """DP-8911. *task_id* was run again and gave no verdict: what it held
+        of a check before, and what was judged through it, no longer stand."""
+        graph = self.load_result().graph
+        if graph.state(task_id) not in _SETTLED:
+            return []
+        changed = list(graph.invalidate(task_id, include_self=True))
+        self.save(graph)
+        return changed
+
+    def settled_tasks(self, *, skipped: bool = True) -> set[str]:
+        """The tasks that hold a result, those passed over among them."""
+        states = _SETTLED if skipped else _PUBLISHED_STATES
+        graph = self.load_result().graph
+        return {task.task_id for task in self.descriptor.ordered_tasks()
+                if graph.state(task.task_id) in states}
+
+    def stale_after(self, task_id: str) -> list[str]:
+        """Mark stale what the mesh stages after *task_id* left (DP-7958).
+
+        For a mesh that ends at *task_id*: the steps after it, and the checks
+        of their results, speak of a mesh that is not in the case.
+        """
+        order = [task.task_id for task in self.descriptor.ordered_tasks()
+                 if task.engine_stage]
+        graph = self.load_result().graph
+        marked: list[str] = []
+        for item in order[order.index(task_id) + 1:]:
+            if graph.state(item) in _PUBLISHED_STATES:
+                marked += graph.invalidate(item, include_self=True)
+        if marked:
+            self.save(graph)
+        return marked
+
     def restore_step(self, tasks_text, completion_text, *,
-                     reopened: str | None = None) -> list[str]:
+                     reopened: str | None = None,
+                     left_with: str | None = None) -> list[str]:
         """Put the task states and the finish locks back (undo and redo of a step).
 
         UXD7 (DP-1381). The publication records are not touched: a step's
         acceptance does not write them, and they describe meshes on disk.
 
         ``reopened`` names a step whose acceptance is being undone. Every
-        later result that held a state when this is called is not wiped with
-        the older document: it is marked stale, so the outline says it was
-        made before the step was reopened and needs re-running, and its mesh
-        and reports stay where they are. Returns the tasks marked.
+        result that held a state when this is called is not wiped with the
+        older document: it is marked stale, so the outline says it was made
+        before the step was reopened and needs re-running, and its mesh and
+        reports stay where they are. Returns the tasks marked.
+
+        DP-8317. ``left_with`` is the document on the other side of the step.
+        While it is the one on disk nothing but the step has happened, and
+        what it is taken back to is still true. Otherwise a mesh was made or
+        went out of date in between, which the older document knows nothing
+        of. That is asked of every task and not of the descendants of the
+        step only: nothing depends on a side branch (``gmsh.geometry``), and
+        the mesh was called accepted from its Undo on.
         """
-        held: list[str] = []
-        if reopened:
+        on_disk, _publications = self.document_texts()
+        left_out = self.left_out()
+        current = self.load_result().graph
+        own_skips = current.skipped_by_person()
+        moved_on = left_with is None or left_with != on_disk
+        # The step itself goes back to what it was, and with it the optional
+        # steps before it that its acceptance passed over.
+        own = {reopened} if reopened else set()
+        pending = list(own)
+        while pending:
             try:
-                current = self.load()
-                held = [task_id for task_id in self.descriptor.descendants(reopened)
-                        if current.state(task_id) in _SETTLED]
+                parents = self.descriptor.task(pending.pop()).depends_on
             except (KeyError, LookupError, ValueError):
-                held = []                   # a setup step is not a task
+                break                           # a setup step is not a task
+            fresh = [name for name in parents if name not in own
+                     and not self.descriptor.task(name).engine_stage]
+            own.update(fresh)
+            pending += fresh
+        held = [task.task_id for task in self.descriptor.ordered_tasks()
+                if task.task_id not in own and current.state(task.task_id)
+                in _SETTLED | {TaskState.STALE}] if moved_on else []
+        old = [task.task_id for task in self.descriptor.ordered_tasks()
+               if task.engine_stage and current.state(task.task_id)
+               is TaskState.STALE] if moved_on else []
         if tasks_text is None:
-            try:
-                self.path.unlink()
-            except FileNotFoundError:
-                pass
+            unlink_retrying(self.path)                         # DP-8041
         else:
             _write_text_durably(self.path, tasks_text)
         self.restore_completion(completion_text)
         marked: list[str] = []
-        if held:
+        if held or old:
             graph = self.load_result().graph
             for task_id in held:
                 if graph.state(task_id) not in _SETTLED | {TaskState.STALE}:
                     graph._state[task_id] = TaskState.STALE
                     marked.append(task_id)
+            for task_id in old:
+                # Out of date now, and done in the document: of another mesh.
+                if graph.state(task_id) in _SETTLED:
+                    marked += [name for name in graph.invalidate(task_id)
+                               if name not in marked]
             if marked:
-                self.save(graph)
+                graph._own_skips |= own_skips & set(marked)
+                self.save(graph, left_out=left_out | self.left_out())
         return marked
 
     def record_stage_chain_success(self, task_id: str, *,
@@ -475,7 +611,7 @@ class EngineTaskStateStore:
 
     def record_atomic_run_success(self, task_ids, *,
                                   warning: bool = False,
-                                  waived=(), configured=(),
+                                  waived=(), configured=None,
                                   warning_for=None, reasons=(),
                                   evidenced=()) -> dict:
         """Advance the tasks one atomic engine run actually performed.
@@ -496,7 +632,8 @@ class EngineTaskStateStore:
         for (DP-228). The graph cannot answer that question: a page save that
         was refused as locked leaves its task READY, and DP-35 grades a READY
         optional task as unused. The job the runner consumed can answer it, so
-        that is what the caller reads and hands here.
+        that is what the caller reads and hands here. ``None`` says the
+        caller does not know (DP-8012).
 
         ``warning_for`` names the tasks the run's warning is about (DP-817).
         It defaults to every task the run performed, which is right only when
@@ -509,7 +646,8 @@ class EngineTaskStateStore:
         # A configuration naming a task this engine does not have is dropped
         # rather than raised: it is derived from a job document, and a job that
         # named one must not take down a run that produced a mesh.
-        configured = frozenset(configured) & known
+        if configured is not None:
+            configured = frozenset(configured) & known
         unknown = sorted(performed - known)
         if unknown:
             raise TaskStateError(
@@ -552,9 +690,19 @@ class EngineTaskStateStore:
         A plain confirmation is a task with no engine stage that is not run
         gated, ordered before the last stage the run ``performed``. Proceed
         accepts one (`StepManager._settleTask`), and skips an optional one
-        nobody configured. Only READY and CONFIGURED tasks are touched: a
-        task already settled, still locked, or reopened for editing is left
-        as it is. Returns ``{'accepted', 'skipped', 'tasks'}``.
+        nobody configured. Only READY, CONFIGURED and STALE tasks are
+        touched: a task already settled, still locked, or reopened for
+        editing is left as it is. Returns ``{'accepted', 'skipped',
+        'tasks'}``.
+
+        DP-8003. Unlock, and an Undo past a run, leave the confirmation
+        STALE; Proceed settles it from there, and a whole run made its mesh
+        from the present inputs. Left out, Regions, Refinement, Layers and
+        Quality stayed "Stale" after a run that ended well. The same holds
+        for an optional check Proceed left out (Native mesh fidelity on
+        Gmsh): it is left out again, or Generate stays "to be done again"
+        under the mesh it just made. One somebody ran stays STALE, for its
+        reading is of the older mesh; the outline does not wait for it.
         """
         ordered = list(self.descriptor.ordered_tasks())
         position = {task.task_id: index for index, task in enumerate(ordered)}
@@ -568,17 +716,24 @@ class EngineTaskStateStore:
                     'tasks': self.snapshot()['tasks']}
         last = max(staged)
         graph = self.load_result().graph
+        left_out = self.left_out()
         changed = False
         for task in ordered[:last]:
-            if task.engine_stage or task.run_gated:
-                continue
             state = graph.state(task.task_id)
-            if state not in (TaskState.READY, TaskState.CONFIGURED):
+            if task.engine_stage or task.run_gated and not (
+                    task.cardinality is TaskCardinality.OPTIONAL
+                    and state is TaskState.STALE
+                    and task.task_id in left_out):
+                continue
+            if state not in (TaskState.READY, TaskState.CONFIGURED,
+                             TaskState.STALE):
                 continue
             optional = task.cardinality is TaskCardinality.OPTIONAL
             try:
-                if optional and state is TaskState.READY:
-                    graph.skip(task.task_id)
+                if optional and (state is TaskState.READY
+                                 or state is TaskState.STALE
+                                 and task.task_id in left_out):  # DP-8012
+                    graph.skip(task.task_id, by_person=False)
                     skipped.append(task.task_id)
                 else:
                     if state is not TaskState.CONFIGURED:
@@ -614,7 +769,7 @@ class EngineTaskStateStore:
 
     def _record(self, task_ids, *, warning: bool, evidence: dict,
                 complete: bool = False, warning_for=None, performed=None,
-                configured=frozenset(), waived=frozenset(),
+                configured=None, waived=frozenset(),
                 reasons=(), evidenced=frozenset()) -> dict:
         """Advance the named tasks, stopping cleanly and keeping what advanced.
 
@@ -650,7 +805,11 @@ class EngineTaskStateStore:
         """
         reasons = [str(text) for text in (reasons or ()) if str(text).strip()]
         performed = set(task_ids) if performed is None else set(performed)
-        configured = frozenset(configured)
+        # DP-8012. A stale optional step was used or not as the run says, and
+        # when the run does not say, as it was before it went stale.
+        left_out = self.left_out()
+        told = configured is not None
+        configured = frozenset(configured or ())
         loaded = self.load_result()
         graph = loaded.graph
         advanced: list[str] = []
@@ -691,11 +850,13 @@ class EngineTaskStateStore:
             # 7,914 prisms, and this graded the task SKIPPED because it was
             # still READY. A task whose settings the run consumed was used,
             # whatever the page save left behind.
-            unused = (state in {TaskState.READY, TaskState.LOCKED}
-                      and task_id not in configured)
+            unused = (task_id not in configured
+                      and (state in {TaskState.READY, TaskState.LOCKED}
+                           or state is TaskState.STALE
+                           and (told or task_id in left_out)))
             if task.cardinality is TaskCardinality.REPEATABLE and unused:
                 # An unconfigured repeatable task was explicitly not used.
-                graph.skip(task_id)
+                graph.skip(task_id, by_person=False)
                 advanced.append(task_id)
                 continue
             if (task.cardinality is TaskCardinality.OPTIONAL and unused
@@ -707,7 +868,12 @@ class EngineTaskStateStore:
                 # worse record than the LOCKED it replaces, not a better one.
                 # An optional task the user *did* configure is CONFIGURED here,
                 # so it falls through and is recorded as the pass it was.
-                graph.skip(task_id)
+                try:
+                    graph.skip(task_id, by_person=False)
+                except ValueError as error:     # DP-8012: behind a check
+                    blocked = {'task_id': task_id, 'reason': str(error),
+                               'state': state.value}
+                    break
                 advanced.append(task_id)
                 continue
             try:
@@ -756,6 +922,20 @@ class EngineTaskStateStore:
                 break
             advanced.append(task_id)
 
+        waiting = []
+        if evidence.get('kind') in PUBLISHING_EVIDENCE:
+            # DP-8990. A step the run did behind a check that is not judged
+            # yet: the mesh was made from it, and it waits to be recorded.
+            behind = ([] if blocked is None else
+                      task_ids[task_ids.index(blocked['task_id']):])
+            waiting = [task_id for task_id in behind if task_id in performed
+                       and self.descriptor.task(task_id).engine_stage
+                       not in (None, '', 'checkMesh')]
+            for task_id in waiting:
+                if graph.state(task_id) in (TaskState.STALE,
+                                            TaskState.CONFIGURED):
+                    # What it was out of date with is made anew.
+                    graph._state[task_id] = TaskState.LOCKED
         document = self.save(graph, evidence={
             task_id: (dict(evidence, warnings=list(reasons))
                       if task_id in warned and reasons else dict(evidence))
@@ -770,6 +950,7 @@ class EngineTaskStateStore:
             if blocked is not None and blocked['task_id'] in reached:
                 reached = reached[:reached.index(blocked['task_id'])]
             self._publish(graph, reached, evidence)
+            self._keep_waiting(waiting, performed)
         return {'tasks': document['tasks'], 'advanced': advanced,
                 'skipped': skipped, 'blocked': blocked,
                 'evidence': dict(evidence),
@@ -843,6 +1024,40 @@ class EngineTaskStateStore:
         document['engine_id'] = self.descriptor.engine_id
         return self._write_publications(document)
 
+    def _keep_waiting(self, waiting, performed) -> None:
+        """DP-8990. Note the steps a run did that are not recorded yet. A
+        run of an earlier step made a mesh without the later ones."""
+        document = self.publications()
+        kept = document.get('waiting') or []
+        gone = set(performed).union(
+            *(self.descriptor.descendants(task_id) for task_id in performed))
+        now = [task_id for task_id in kept if task_id not in gone]
+        now += [task_id for task_id in waiting if task_id not in now]
+        if now != kept and not document.get('unreadable'):
+            document['waiting'] = now
+            self._write_publications(document)
+
+    def waiting_tasks(self) -> frozenset:
+        """DP-8990. The steps the mesh was made with that no record has yet:
+        a check before them was not judged when the run ended."""
+        return frozenset(self.publications().get('waiting') or ())
+
+    def held_tasks(self, graph: EngineWorkflowGraph | None = None
+                   ) -> list[str]:
+        """DP-8990. Of :meth:`waiting_tasks`, those that still wait, over
+        steps that stand. A run holds what they set as it does the recorded
+        ones. The window shows such a step shut, waiting for the check."""
+        waiting = self.waiting_tasks()
+        if not waiting:
+            return []
+        graph = graph or self.load()
+        stages = [task.task_id for task in self.descriptor.ordered_tasks()
+                  if task.engine_stage]
+        return [task_id for task_id in stages if task_id in waiting
+                and graph.state(task_id) is TaskState.LOCKED
+                and all(graph.state(before) in _PUBLISHED_STATES
+                        for before in stages[:stages.index(task_id)])]
+
     def locked_tasks(self, graph: EngineWorkflowGraph | None = None) -> list[str]:
         """The tasks whose mesh inputs are locked, in outline order.
 
@@ -869,8 +1084,37 @@ class EngineTaskStateStore:
                        if isinstance(record, dict) and record.get('active')
                        and task_id in graph._state
                        and graph.state(task_id) in _PUBLISHED_STATES}
+            # DP-8640. The run locked the page of a task it left unused.
+            active |= self._drawn_on(active, graph)
         return [task.task_id for task in self.descriptor.ordered_tasks()
                 if task.task_id in active]
+
+    def _drawn_on(self, locked, graph) -> set[str]:
+        """DP-8640. The settled tasks drawn on the page of a step in
+        *locked*. The page is shut as one, and the store left them open:
+        "Sizing is not locked" beside a Sizing page that took no typing."""
+        from .step_tabs import PAGE_STEPS
+        pages = PAGE_STEPS.get(self.descriptor.engine_id) or {}
+        return {task_id for task_id, page in pages.items()
+                if page in locked and task_id in graph._state
+                and graph.state(task_id) in _SETTLED}
+
+    def _page_out_of_date(self, step_id: str, graph) -> bool:
+        from .step_tabs import PAGE_STEPS
+        pages = PAGE_STEPS.get(self.descriptor.engine_id) or {}
+        return any(page == step_id and task_id in graph._state
+                   and graph.state(task_id) is TaskState.STALE
+                   for task_id, page in pages.items())
+
+    def page_step(self, step_id: str, locked=None) -> str:
+        """DP-8640. The step whose lock holds *step_id*: the one of the page
+        that draws it while that is locked, else *step_id* itself."""
+        from .step_tabs import PAGE_STEPS
+        page = (PAGE_STEPS.get(self.descriptor.engine_id) or {}).get(step_id)
+        if page is None:
+            return step_id
+        return page if page in (
+            self.locked_steps() if locked is None else locked) else step_id
 
     # -- Plan 43 LY9: the completion lock --------------------------------- #
 
@@ -903,6 +1147,13 @@ class EngineTaskStateStore:
             return SETUP_TITLES[step_id]
         return self.descriptor.task(step_id).title
 
+    def tab_title(self, step_id: str) -> str:
+        """DP-8092. The tab a sentence names for the step."""
+        if step_id in SETUP_TITLES:
+            return SETUP_TITLES[step_id]
+        from .step_tabs import tab_title
+        return tab_title(self.descriptor, step_id)
+
     def _require_step(self, step_id: str) -> None:
         if step_id in SETUP_TITLES:
             return
@@ -913,7 +1164,8 @@ class EngineTaskStateStore:
         """The steps Proceed has locked and whose finished state still holds.
 
         A setup step has no state of its own to check; it stays locked until
-        it is unlocked. A task also drops out of the list the moment the
+        it is unlocked, or (DP-8759) while a task drawn on its page is out of
+        date: Preparation was ticked, and Sizing waited for it. A task also drops out of the list the moment the
         graph moves it out of a settled state (a reset, an edit that was
         allowed through before the lock existed), so the list never claims a
         lock over a step that is not done.
@@ -922,15 +1174,13 @@ class EngineTaskStateStore:
         if not recorded:
             return []
         graph = graph or self.load()
-        found = []
-        for step_id in self.step_order():
-            if step_id not in recorded:
-                continue
-            if step_id in SETUP_TITLES or (
-                    step_id in graph._state
-                    and graph.state(step_id) in _SETTLED):
-                found.append(step_id)
-        return found
+        found = {step_id for step_id in recorded
+                 if (step_id in SETUP_TITLES
+                     and not self._page_out_of_date(step_id, graph)) or (
+                     step_id in graph._state
+                     and graph.state(step_id) in _SETTLED)}
+        found |= self._drawn_on(found, graph)
+        return [step_id for step_id in self.step_order() if step_id in found]
 
     def completion_locked_tasks(self, graph: EngineWorkflowGraph | None = None
                                 ) -> list[str]:
@@ -946,7 +1196,7 @@ class EngineTaskStateStore:
                 if step in tasks or step in setup]
 
     def is_step_locked(self, step_id: str) -> bool:
-        return step_id in self.locked_steps()
+        return step_id in self.locked_steps() or step_id in self.held_tasks()
 
     def lock_completed(self, step_id: str) -> dict:
         """Proceed locks the step: it is finished and protected (section 2).
@@ -960,7 +1210,7 @@ class EngineTaskStateStore:
         graph = loaded.graph
         if step_id not in SETUP_TITLES and graph.state(step_id) not in _SETTLED:
             raise TaskStateError(
-                f'{self.step_title(step_id)} is not done, so it cannot be '
+                f'{self.tab_title(step_id)} is not done, so it cannot be '
                 'locked')
         document = self.completion_document()
         document.pop('unreadable', None)
@@ -991,10 +1241,7 @@ class EngineTaskStateStore:
     def restore_completion(self, text) -> None:
         """Put the completion document back byte for byte (undo, rollback)."""
         if text is None:
-            try:
-                self.completion_path.unlink()
-            except FileNotFoundError:
-                pass
+            unlink_retrying(self.completion_path)              # DP-8041
             return
         _write_text_durably(self.completion_path, text)
 
@@ -1016,15 +1263,21 @@ class EngineTaskStateStore:
                                ) -> list[str]:
         """DP-7085. The locked tasks whose result some run published (the
         mesh on disk was made from them). A task in :meth:`locked_tasks` and
-        not here is locked only because Proceed finished it."""
+        not here is locked only because Proceed finished it.
+
+        DP-8822. A task drawn on the page of such a step is locked by the same
+        run: "it was finished with Proceed" was said where nobody had."""
         if not self.publications_path.is_file():
             return []
         graph = graph or self.load()
-        return [task_id for task_id, record in
-                self.publications()['publications'].items()
-                if isinstance(record, dict) and record.get('active')
-                and task_id in graph._state
-                and graph.state(task_id) in _PUBLISHED_STATES]
+        found = [task_id for task_id, record in
+                 self.publications()['publications'].items()
+                 if isinstance(record, dict) and record.get('active')
+                 and task_id in graph._state
+                 and graph.state(task_id) in _PUBLISHED_STATES]
+        finished = self.completion_locked_tasks(graph)
+        return found + sorted(self._drawn_on(found, graph).difference(
+            found, finished))
 
     def unlock_scope(self, step_id: str) -> list[str]:
         """The step and every step that has to be done again after it.
@@ -1035,8 +1288,11 @@ class EngineTaskStateStore:
         step, so reopening one reopens the rest. A step that is locked only
         because a run published it keeps the earlier scope, the dependency
         edges (Plan 37 UF5).
+
+        DP-8640. A task drawn on another step's page opens with that page.
         """
         self._require_step(step_id)
+        step_id = self.page_step(step_id)
         recorded = self.completion_document()['locked']
         if step_id not in recorded and step_id not in SETUP_TITLES:
             return [step_id, *self.descriptor.descendants(step_id)]
@@ -1058,8 +1314,10 @@ class EngineTaskStateStore:
         """
         loaded = self.load_result()
         graph = loaded.graph
-        if task_id not in self.locked_steps(graph):
+        locked = [*self.locked_steps(graph), *self.held_tasks(graph)]
+        if task_id not in locked:
             raise TaskStateError(f'{task_id} is not locked')
+        task_id = self.page_step(task_id, locked)
         scope = self.unlock_scope(task_id)
         resets = task_id == GEOMETRY_STEP
         if resets:
@@ -1086,6 +1344,9 @@ class EngineTaskStateStore:
                 record['deactivated_revision'] = revision
                 deactivated.append(scoped)
         publications['revision'] = revision
+        if publications.get('waiting'):                         # DP-8990
+            publications['waiting'] = [
+                step for step in publications['waiting'] if step not in scope]
         publications.pop('unreadable', None)
         self._write_publications(publications)
         return {'task_id': task_id, 'scope': scope,
@@ -1122,12 +1383,24 @@ class EngineTaskStateStore:
         for path, text in ((self.path, tasks_text),
                            (self.publications_path, publications_text)):
             if text is None:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
+                unlink_retrying(path)                          # DP-8041
                 continue
             _write_text_durably(path, text)
+
+
+def step_documents(case_path) -> dict:
+    """``{mesher: {'tasks', 'publications'}}``: the step states of a case, as
+    they are on disk (DP-7958)."""
+    found: dict = {}
+    for path in sorted((Path(case_path) / 'foammesh' / 'workflow').glob(
+            '*-tasks.json')):
+        beside = path.with_name(
+            path.name[:-len('-tasks.json')] + '-publications.json')
+        found[path.name[:-len('-tasks.json')]] = {
+            'tasks': path.read_text(encoding='utf-8'),
+            'publications': (beside.read_text(encoding='utf-8')
+                             if beside.is_file() else None)}
+    return found
 
 
 def _now() -> str:

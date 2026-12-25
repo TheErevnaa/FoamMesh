@@ -14,9 +14,13 @@ the name-preservation logic is verified even without OCCT installed.
 """
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import re
+import unicodedata
 
 from .availability import require
 from .formats import detect_format
@@ -66,6 +70,8 @@ def _pin_reader_unit() -> None:
 class FaceData:
     name: str = ''
     color: str = ''
+    #: DP-8024. The name as the file writes it, where it gives one.
+    written: str = ''
     # DP-92. What the OCCT face answers about itself, carried so the layer
     # page can tell a selection that meshes from one that cannot. Left unset
     # by the pure assembly path and wherever OCCT could not be asked.
@@ -97,23 +103,116 @@ class PartData:
     solid: bool | None = None
 
 
+def _names_of_their_own(names: list[str]) -> list[str]:
+    """*names* with a number after each one that came before (``inlet_2``).
+
+    DP-7990. Two parts of a file may each have a face called ``inlet``, and
+    two parts may have one name. A number that makes a name the file gives
+    elsewhere is left out. A nameless one stays nameless.
+    """
+    given = set(names)
+    taken: set[str] = set()
+    numbers: dict[str, int] = {}
+    out = []
+    for name in names:
+        candidate, number = name, numbers.get(name, 2)
+        while name and (candidate in taken
+                        or candidate != name and candidate in given):
+            candidate = f'{name}_{number}'
+            number += 1
+        numbers[name] = number
+        taken.add(candidate)
+        out.append(candidate)
+    return out
+
+
+#: OCCT's own switch.
+_PIECE_NAMES = 'read.stepcaf.subshapes.name'
+
+#: DP-8024. What CAD programs write where nobody gave a name.
+_NO_NAME = frozenset((
+    'none', 'null', 'unnamed', 'untitled', 'noname', 'no name', 'unknown',
+    'solid', 'compound', 'compsolid', 'shell', 'closed shell', 'open shell',
+    'face', 'wire', 'shape', 'assembly', 'default_brep', 'rhino product',
+    # The main body of every CATIA part.
+    'partbody', 'hauptkörper', 'corps principal', 'corpo principale'))
+_FACE_NUMBER = re.compile(r'(advanced[ _]?)?face[ _.-]?\d*')
+_PART_NUMBER = re.compile(
+    r'(solid|body|part|product|component|volume|shape|brep)[ _.-]*\d*')
+
+
+def _said(name: str) -> str:
+    """*name* as one line, or ``''`` when it says nothing.
+
+    DP-8024. ``NONE``, ``SOLID``, the number of the entity in the file
+    (``#294``) and the writer's own line are no names. A face called
+    ``face7`` is not either: the list counts its faces with that word.
+    """
+    name = ' '.join(unicodedata.normalize('NFC', str(name or '')).split())
+    low = name.casefold()
+    if (not any(letter.isalpha() for letter in name) or low in _NO_NAME
+            or low.startswith('open cascade')
+            or _FACE_NUMBER.fullmatch(low)):
+        return ''
+    return name
+
+
+def _face_word(name: str) -> str:
+    """*name* as the list shows a surface: one word, in its own letters."""
+    from ..store import GeometryArtifactStore
+
+    return GeometryArtifactStore._shown_word(name)
+
+
+def _body_words(name: str) -> str:
+    """*name* as the list shows a body: its letters, spaces, ``-`` and ``.``"""
+    return ' '.join(''.join(
+        letter if letter in ' -_.'
+        or unicodedata.category(letter)[0] in 'LMN' else '_'
+        for letter in name).split())
+
+
+def _name_parts(parts: list) -> list[PartData]:
+    """The parts of ``[(PartData, the name it has without one)]``, named.
+
+    DP-8024. A face or a part the file gives no name keeps its number. So does
+    a part called ``Solid1`` like another one.
+    """
+    for part, _numbered in parts:
+        part.name = _said(part.name)
+        for face in part.faces:
+            face.name = _face_word(face.written) or face.name
+    given = Counter(part.name for part, _numbered in parts)
+    for part, numbered in parts:
+        if (given[part.name] > 1
+                and _PART_NUMBER.fullmatch(part.name.casefold())):
+            part.name = ''
+        part.name = _body_words(part.name) or numbered
+    return [part for part, _numbered in parts]
+
+
 def build_model_from_parts(parts: list[PartData], source_format: str,
                            unit: str = 'mm',
                            declared: str = '') -> CadModel:
     """Assemble a CadModel from extracted (name-bearing) parts. Pure / no OCCT."""
     bodies = []
+    listed = iter(_names_of_their_own(
+        [face.name for part in parts for face in part.faces]))
+    called = _names_of_their_own(
+        [part.name or f'Body {i + 1}' for i, part in enumerate(parts)])
     for i, part in enumerate(parts):
         faces = [
             CadFace(id=f'body{i}_face{j}', name=f.name, color=f.color,
+                    patch=next(listed),
                     source_ref={'body_index': i, 'face_index': j,
-                                'xde_name': f.name or None},
+                                'xde_name': f.written or f.name or None},
                     planar=f.planar, area=f.area, face_order=f.order,
                     centroid=f.centroid, map_index=f.map_index,
                     gmsh_index=f.gmsh_index, gmsh_reads=f.gmsh_reads)
             for j, f in enumerate(part.faces)
         ]
         bodies.append(CadBody(id=f'body{i}',
-                              name=part.name or f'Body {i + 1}',
+                              name=called[i],
                               color=part.color, faces=faces,
                               solid=part.solid))
     # DP-92. The adjacency and the interface twin are answers about the whole
@@ -136,35 +235,125 @@ def build_model_from_parts(parts: list[PartData], source_format: str,
 
 # --- OCCT helpers (lazy) --------------------------------------------------
 
-def _color_to_hex(qcolor) -> str:
-    r = int(round(qcolor.Red() * 255))
-    g = int(round(qcolor.Green() * 255))
-    b = int(round(qcolor.Blue() * 255))
-    return f'#{r:02x}{g:02x}{b:02x}'
+def _shape_color(color_tool, shape) -> str:
+    """The colour of *shape* as ``#rrggbb``, or ``''``."""
+    from OCC.Core.Quantity import Quantity_Color, Quantity_TOC_sRGB
+    from OCC.Core.XCAFDoc import XCAFDoc_ColorSurf, XCAFDoc_ColorGen
 
-
-def _label_name(label) -> str:
-    from OCC.Core.TDataStd import TDataStd_Name
-    attr = TDataStd_Name()
-    try:
-        if label.FindAttribute(TDataStd_Name.GetID(), attr):
-            return str(attr.Get().ToExtString())
-    except Exception as error:  # noqa: BLE001 - a label without the attribute is not an error
-        logger.debug('CAD label attribute unavailable: %s', error)
+    colour = Quantity_Color()
+    for kind in (XCAFDoc_ColorSurf, XCAFDoc_ColorGen):
+        # DP-8024. By the shape: with a label this call takes other arguments,
+        # and the error it raised was taken for "no colour".
+        if color_tool.GetColor(shape, kind, colour):
+            return '#' + ''.join(f'{int(round(value * 255)):02x}'
+                                 for value in colour.Values(Quantity_TOC_sRGB))
     return ''
 
 
-def _label_color(color_tool, label) -> str:
+class _Labels:
+    """The names and colours the file gives, by shape.
+
+    DP-8024. A part of an assembly has its names on its own label, once for
+    all the places it is used at. So a shape is looked up without its place.
+    """
+
+    def __init__(self, shape_tool, color_tool):
+        from OCC.Core.TopTools import TopTools_IndexedMapOfShape
+
+        self._shapes, self._colours = shape_tool, color_tool
+        self._index = TopTools_IndexedMapOfShape()
+        self._found: dict[int, tuple[str, str]] = {}
+        self._parts = TopTools_IndexedMapOfShape()
+
+    @staticmethod
+    def _bare(shape):
+        from OCC.Core.TopLoc import TopLoc_Location
+
+        return shape.Located(TopLoc_Location())
+
+    def _note(self, label, shape) -> None:
+        self._found[self._index.Add(self._bare(shape))] = (
+            str(label.GetLabelName() or ''),
+            _shape_color(self._colours, shape))
+
+    def of(self, shape) -> tuple[str, str]:
+        """``(name, colour)``, each ``''`` where the file says nothing."""
+        return self._found.get(
+            self._index.FindIndex(self._bare(shape)), ('', ''))
+
+    def read(self, label) -> None:
+        """Take in *label*, the parts below it and their pieces."""
+        from OCC.Core.TDF import TDF_Label, TDF_LabelSequence
+        from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_SOLID
+        from OCC.Core.TopExp import topexp
+        from OCC.Core.TopTools import TopTools_IndexedMapOfShape
+
+        tool = self._shapes
+        shape = tool.GetShape(label)
+        if self._parts.Contains(shape):
+            return
+        self._parts.Add(shape)
+        below = TDF_LabelSequence()
+        if tool.IsAssembly(label):
+            tool.GetComponents(label, below)
+            for place in range(1, below.Length() + 1):
+                part = TDF_Label()
+                if tool.GetReferredShape(below.Value(place), part):
+                    self.read(part)
+            return
+        self._note(label, shape)
+        tool.GetSubShapes(label, below)
+        for place in range(1, below.Length() + 1):
+            piece = tool.GetShape(below.Value(place))
+            if piece.ShapeType() in (TopAbs_SOLID, TopAbs_FACE):
+                self._note(below.Value(place), piece)
+        solids = TopTools_IndexedMapOfShape()
+        topexp.MapShapes(shape, TopAbs_SOLID, solids)
+        name, colour = self.of(shape)
+        name = _said(name)
+        default = not name or _PART_NUMBER.fullmatch(name.casefold())
+        for number in range(1, solids.Size() + 1):
+            solid = self._bare(solids.FindKey(number))
+            own, painted = self.of(solid)
+            own = '' if _said(own) == name else _said(own)
+            # CATIA writes the name of the body on each of its faces, which
+            # says nothing about a face.
+            faces = TopTools_IndexedMapOfShape()
+            topexp.MapShapes(solid, TopAbs_FACE, faces)
+            places = [self._index.FindIndex(self._bare(faces.FindKey(face)))
+                      for face in range(1, faces.Size() + 1)]
+            called = {_said(self._found.get(place, ('',))[0])
+                      for place in places}
+            if (len(places) > 1 and len(called) == 1
+                    and (default or called & {own, name})):
+                own = own or called.pop()
+                for place in places:
+                    if place in self._found:
+                        self._found[place] = ('', self._found[place][1])
+            # The one solid of a part is the part.
+            if name and not (default and own):
+                own = (name if solids.Size() == 1
+                       else own or f'{name} solid {number}')
+            self._found[self._index.Add(solid)] = (own, painted or colour)
+
+
+@contextmanager
+def _names_of_pieces_read():
+    """DP-8024. Have the STEP reader read the names of solids and faces.
+
+    It leaves them out unless told, and is told for the whole process.
+    """
+    from OCC.Core.Interface import Interface_Static
+    from OCC.Core.STEPCAFControl import STEPCAFControl_Controller
+
+    STEPCAFControl_Controller.Init()
+    held = Interface_Static.IVal(_PIECE_NAMES)
+    if not Interface_Static.SetIVal(_PIECE_NAMES, 1):
+        logger.warning('the names of the faces of a STEP file are not read')
     try:
-        from OCC.Core.Quantity import Quantity_Color
-        from OCC.Core.XCAFDoc import XCAFDoc_ColorSurf, XCAFDoc_ColorGen
-        c = Quantity_Color()
-        for ctype in (XCAFDoc_ColorSurf, XCAFDoc_ColorGen):
-            if color_tool.GetColor(label, ctype, c):
-                return _color_to_hex(c)
-    except Exception as error:  # noqa: BLE001 - a label without the attribute is not an error
-        logger.debug('CAD label attribute unavailable: %s', error)
-    return ''
+        yield
+    finally:
+        Interface_Static.SetIVal(_PIECE_NAMES, held)
 
 
 # --- readers --------------------------------------------------------------
@@ -237,10 +426,11 @@ def read_with_xde(path, fmt: str):
     reader.SetNameMode(True)
     reader.SetColorMode(True)
     from OCC.Core.IFSelect import IFSelect_RetDone
-    if reader.ReadFile(str(path)) != IFSelect_RetDone:
-        raise ValueError(f'OCCT XDE reader could not read {path}')
-    if not reader.Transfer(doc):
-        raise ValueError(f'OCCT XDE reader could not transfer {path}')
+    with _names_of_pieces_read():
+        if reader.ReadFile(str(path)) != IFSelect_RetDone:
+            raise ValueError(f'OCCT XDE reader could not read {path}')
+        if not reader.Transfer(doc):
+            raise ValueError(f'OCCT XDE reader could not transfer {path}')
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool(doc.Main())
@@ -248,7 +438,8 @@ def read_with_xde(path, fmt: str):
     free = TDF_LabelSequence()
     shape_tool.GetFreeShapes(free)
 
-    parts: list[PartData] = []
+    labels = _Labels(shape_tool, color_tool)
+    parts: list[tuple[PartData, str]] = []
     # DP-92. One numbering across every free shape, because the questions
     # _measure_faces answers -- who shares an edge with whom, which two faces
     # are one interface written twice -- are about the document, not a part.
@@ -259,10 +450,17 @@ def read_with_xde(path, fmt: str):
 
     for i in range(1, free.Length() + 1):
         label = free.Value(i)
-        base_name = _label_name(label) or f'Part {i}'
-        base_color = _label_color(color_tool, label)
         shape = shape_tool.GetShape(label)
         builder.Add(compound, shape)
+        base_name, base_color = str(label.GetLabelName() or ''), ''
+        try:
+            base_color = _shape_color(color_tool, shape)
+            labels.read(label)
+        except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
+            # DP-8024. Said aloud: at the debug level this hid for good that
+            # no name and no colour was ever read.
+            logger.warning('the names in %s could not be read: %s', path,
+                           error)
 
         # The flat walk is the authority. `TopExp_Explorer` visits a shared
         # face once, and `store._cad_solid_names` aligns the model against
@@ -270,31 +468,21 @@ def read_with_xde(path, fmt: str):
         # solids below are only allowed to say where to cut it.
         ordered = []
         explorer = TopExp_Explorer(shape, TopAbs_FACE)
-        fi = 0
         while explorer.More():
             face = explorer.Current()
-            fname = fcolor = ''
-            try:
-                from OCC.Core.TDF import TDF_Label
-                face_label = TDF_Label()
-                if shape_tool.FindSubShape(label, face, face_label):
-                    fname = _label_name(face_label)
-                    fcolor = _label_color(color_tool, face_label)
-            except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
-                logger.debug('CAD face %d has no XDE label: %s', fi, error)
-            # The generic name keeps counting across the whole free shape:
-            # it becomes the patch name, and restarting it inside each solid
-            # would put two `face0` patches in one file.
-            data = FaceData(name=fname or f'face{fi}', color=fcolor,
-                            order=len(walked))
+            fname, fcolor = labels.of(face)
+            # The generic name keeps counting across the whole document: it
+            # becomes the patch name, and restarting it inside each solid
+            # would put two `face0` patches in one file. DP-7990. It did
+            # start again at every part that has no assembly above it.
+            data = FaceData(name=f'face{len(walked)}', color=fcolor,
+                            order=len(walked), written=_said(fname))
             walked.append((face, data))
             ordered.append((face, data))
-            fi += 1
             explorer.Next()
 
         parts.extend(_split_into_solids(
-            shape, ordered, shape_tool, color_tool, label,
-            base_name, base_color))
+            shape, ordered, labels, base_name, f'Part {i}', base_color))
 
     _measure_faces(compound, walked)
 
@@ -303,9 +491,78 @@ def read_with_xde(path, fmt: str):
     # by the declaration afterwards either does it twice or, for the
     # metre-declaring STEP that is most of this corpus, not at all: a
     # 0.6 m tee arrived as a 600 m tee.
-    model = build_model_from_parts(parts, fmt, unit=READER_UNIT,
+    model = build_model_from_parts(_name_parts(parts), fmt, unit=READER_UNIT,
                                    declared=declared_unit(path, fmt))
+    try:
+        model.entity_counts = entity_counts(compound)
+    except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
+        logger.debug('OCCT could not count the entities: %s', error)
     return compound, model
+
+
+def _entities(shape) -> list[list]:
+    """The points, curves, surfaces and volumes Gmsh reads from *shape*: those
+    of its solids, or all of it when it has none. Gmsh leaves an edge of no
+    length out (MEASURED on Gmsh 4.15.2: a sphere has one curve)."""
+    from OCC.Core.BRep import BRep_Tool
+    from OCC.Core.TopAbs import (
+        TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID, TopAbs_VERTEX)
+    from OCC.Core.TopExp import topexp
+    from OCC.Core.TopoDS import topods
+    from OCC.Core.TopTools import TopTools_IndexedMapOfShape
+
+    solids = TopTools_IndexedMapOfShape()
+    topexp.MapShapes(shape, TopAbs_SOLID, solids)
+    volumes = [solids.FindKey(k) for k in range(1, solids.Size() + 1)]
+    out = []
+    for kind in (TopAbs_VERTEX, TopAbs_EDGE, TopAbs_FACE):
+        found = TopTools_IndexedMapOfShape()
+        for owner in volumes or [shape]:
+            topexp.MapShapes(owner, kind, found)
+        items = [found.FindKey(k) for k in range(1, found.Size() + 1)]
+        if kind == TopAbs_EDGE:
+            items = [item for item in items
+                     if not BRep_Tool.Degenerated(topods.Edge(item))]
+        out.append(items)
+    return [*out, volumes]
+
+
+def entity_counts(shape) -> tuple[int, ...]:
+    """DP-7734. How many entities of dimension 0 to 3 Gmsh reads."""
+    return tuple(len(items) for items in _entities(shape))
+
+
+def same_entities(before, after, tolerance: float) -> list[bool]:
+    """DP-7733. By dimension, whether each point, curve, surface and volume of
+    *before* has the place in the count of *after* it had, so that its number
+    still means it. MEASURED: sewing a plain box exchanges two of its faces
+    and moves four curves, and leaves its points."""
+    import numpy as np
+    from OCC.Core.BRep import BRep_Tool
+    from OCC.Core.BRepAdaptor import BRepAdaptor_Curve
+    from OCC.Core.BRepGProp import brepgprop
+    from OCC.Core.GProp import GProp_GProps
+    from OCC.Core.TopoDS import topods
+
+    def place(dim, item):
+        if dim == 0:
+            point = BRep_Tool.Pnt(topods.Vertex(item))
+        elif dim == 1:
+            curve = BRepAdaptor_Curve(topods.Edge(item))
+            point = curve.Value(
+                0.5 * (curve.FirstParameter() + curve.LastParameter()))
+        else:
+            properties = GProp_GProps()
+            (brepgprop.SurfaceProperties if dim == 2
+             else brepgprop.VolumeProperties)(item, properties)
+            point = properties.CentreOfMass()
+        return point.X(), point.Y(), point.Z()
+
+    old, new = _entities(before), _entities(after)
+    return [len(old[dim]) == len(new[dim]) and all(
+        np.linalg.norm(np.subtract(place(dim, one), place(dim, two)))
+        <= tolerance for one, two in zip(old[dim], new[dim]))
+        for dim in range(4)]
 
 
 def gmsh_numbers(shape) -> dict:
@@ -392,6 +649,12 @@ def _measure_faces(shape, walked) -> None:
         topexp.MapShapes(explorer.Current(), TopAbs_FACE, owned)
         solids.append(owned)
         explorer.Next()
+    # The solids each face is in, by its number in the map.
+    homes: dict[int, list[int]] = {}
+    for number, owned in enumerate(solids):
+        for position in range(1, owned.Size() + 1):
+            homes.setdefault(every_face.FindIndex(owned.FindKey(position)),
+                             []).append(number)
 
     sharing, coincident = {}, {}
     for index, (face, data) in enumerate(walked):
@@ -414,8 +677,7 @@ def _measure_faces(shape, walked) -> None:
             number = every_edge.FindIndex(rim.FindKey(position))
             if number:
                 sharing.setdefault(number, []).append(index)
-        home = tuple(number for number, solid in enumerate(solids)
-                     if solid.Contains(face))
+        home = tuple(homes.get(data.map_index, ()))
         # Rounded, because two copies of one cylinder written independently
         # into a STEP agree to the last bit they were both written with and
         # not beyond it.
@@ -424,10 +686,12 @@ def _measure_faces(shape, walked) -> None:
              round(centre.Y(), 9), round(centre.Z(), 9)), []).append(
                  (index, home))
 
+    beside: dict[int, set] = {}
+    for members in sharing.values():
+        for index in members:
+            beside.setdefault(index, set()).update(members)
     for index, (_face, data) in enumerate(walked):
-        neighbours = {other for members in sharing.values()
-                      if index in members for other in members} - {index}
-        data.neighbours = tuple(sorted(neighbours))
+        data.neighbours = tuple(sorted(beside.get(index, set()) - {index}))
 
     for members in coincident.values():
         for index, home in members:
@@ -441,14 +705,15 @@ def _measure_faces(shape, walked) -> None:
             if partners:
                 walked[index][1].twin = min(partners)
 
-def _split_into_solids(shape, ordered, shape_tool, color_tool, label,
-                       base_name: str, base_color: str) -> list:
+def _split_into_solids(shape, ordered, labels, base_name: str,
+                       numbered: str, base_color: str) -> list:
     """Cut one free shape's face walk into one part per closed solid.
 
     *ordered* is ``[(TopoDS_Face, FaceData), ...]`` in flat-walk order. The
     return is that same list, partitioned, with nothing added, dropped or
     reordered. A free shape holding no solid, or exactly one, produces the
-    single part it always did.
+    single part it always did. Each part comes with the name it has when the
+    file gives none: *numbered*, and the number of the solid.
     """
     from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_SOLID
     from OCC.Core.TopExp import TopExp_Explorer, topexp
@@ -465,9 +730,11 @@ def _split_into_solids(shape, ordered, shape_tool, color_tool, label,
     if len(solids) < 2:
         # DP-900. A free shape with no solid in it -- a lone face, an open
         # shell -- is a part, but not a volume.
-        return [PartData(name=base_name, color=base_color,
-                         faces=[data for _face, data in ordered],
-                         solid=bool(solids))]
+        own, colour = labels.of(solids[0][0]) if solids else ('', '')
+        return [(PartData(name=_said(own) or base_name,
+                          color=colour or base_color,
+                          faces=[data for _face, data in ordered],
+                          solid=bool(solids)), numbered)]
 
     buckets: list[list] = [[] for _ in solids]
     loose: list = []
@@ -481,23 +748,18 @@ def _split_into_solids(shape, ordered, shape_tool, color_tool, label,
             # to a solid it does not belong to.
             loose.append(data)
 
+    base_name = _said(base_name)
+    if not _PART_NUMBER.fullmatch(base_name.casefold()):
+        numbered = _body_words(base_name) or numbered
     parts = []
     for index, bucket in enumerate(buckets):
-        name = color = ''
-        try:
-            from OCC.Core.TDF import TDF_Label
-            solid_label = TDF_Label()
-            if shape_tool.FindSubShape(label, solids[index][0], solid_label):
-                name = _label_name(solid_label)
-                color = _label_color(color_tool, solid_label)
-        except Exception as error:  # noqa: BLE001 - OCCT raises many kinds
-            logger.debug('CAD solid %d has no XDE label: %s', index, error)
-        parts.append(PartData(name=name or f'{base_name} solid {index + 1}',
-                              color=color or base_color, faces=bucket,
-                              solid=True))
+        name, color = labels.of(solids[index][0])
+        parts.append((PartData(name=name, color=color or base_color,
+                               faces=bucket, solid=True),
+                      f'{numbered} solid {index + 1}'))
     if loose:
-        parts.append(PartData(name=f'{base_name} loose faces',
-                              color=base_color, faces=loose, solid=False))
+        parts.append((PartData(color=base_color, faces=loose, solid=False),
+                      f'{numbered} loose faces'))
     return parts
 
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import os
 from pathlib import Path
 import shutil
 
@@ -12,6 +11,7 @@ import numpy as np
 from foammesh.core.mesh.connectivity import _FACES, row_groups
 from foammesh.core.mesh.model import CanonicalMesh
 from foammesh.core.mesh.validate import validate_mesh
+from foammesh.support.utils import replace_retrying
 
 
 class PolyMeshWriteError(ValueError):
@@ -65,6 +65,8 @@ class _FoamTopology:
     cell_count: int = 0
     cell_regions: np.ndarray | None = None
     agglomeration: dict | None = None
+    # DP-7914. Points after the mesh's own: the centres of divided cells.
+    extra_points: np.ndarray | None = None
 
 
 class FoamPolyMeshWriter:
@@ -74,9 +76,13 @@ class FoamPolyMeshWriter:
               topology: _FoamTopology | None = None) -> PolyMeshWriteReport:
         report = validate_mesh(mesh)
         if not report.valid:
-            codes = ', '.join(issue.code for issue in report.issues)
-            raise PolyMeshWriteError(f'canonical mesh is invalid: {codes}')
+            raise PolyMeshWriteError(
+                'OpenFOAM cannot use this mesh: ' + '; '.join(
+                    f'{issue.message} ({issue.count} found)'
+                    for issue in report.issues if issue.severity == 'error'))
         _validate_interface_pairs(mesh)
+        _refuse_one_word(mesh.patches, 'boundaries', 'patch')
+        _refuse_one_word(mesh.regions, 'regions', 'region')
         destination = Path(destination).resolve()
         if destination.exists():
             raise PolyMeshWriteError('polyMesh destination already exists')
@@ -85,10 +91,15 @@ class FoamPolyMeshWriter:
         temporary = destination.with_name(destination.name + '.tmp')
         temporary.mkdir(parents=True)
         try:
-            _write_points(temporary / 'points', mesh.points)
+            points = (mesh.points if topology.extra_points is None
+                      else np.vstack((mesh.points, topology.extra_points)))
+            _write_points(temporary / 'points', points)
             _write_faces(temporary / 'faces', topology.faces, topology.face_sizes)
-            _write_labels(temporary / 'owner', topology.owner, 'labelList')
-            _write_labels(temporary / 'neighbour', topology.neighbour, 'labelList')
+            note = _counts_note(len(points), topology)
+            _write_labels(temporary / 'owner', topology.owner, 'labelList',
+                          note)
+            _write_labels(temporary / 'neighbour', topology.neighbour,
+                          'labelList', note)
             patches = _write_boundary(
                 temporary / 'boundary', topology.patch_ids,
                 topology.internal_count, mesh.patches)
@@ -101,7 +112,7 @@ class FoamPolyMeshWriter:
             zones = _write_face_zones(
                 temporary / 'faceZones', topology, mesh) if regions else []
             destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
         except Exception:
             if temporary.exists():
                 shutil.rmtree(temporary)
@@ -112,7 +123,7 @@ class FoamPolyMeshWriter:
                          'cellZones', 'faceZones')
             if (destination / name).is_file()}
         return PolyMeshWriteReport(
-            str(destination), mesh.point_count, topology.cell_count,
+            str(destination), len(points), topology.cell_count,
             len(topology.owner), topology.internal_count,
             len(topology.owner) - topology.internal_count,
             tuple(patches), checksums, tuple(regions), tuple(zones),
@@ -273,22 +284,28 @@ def agglomerated_topology(mesh, topology=None, *, protected_keys=()):
     types = {_patch_type_of(item) for item in mesh.patches.values()}
     if types & {'empty', 'wedge'}:
         return topology
-    coupled = [int(patch_id) for patch_id, item in mesh.patches.items()
-               if (item.get('interface') or {}).get('coupling') == 'cyclic']
+    coupled, paired = ([
+        int(patch_id) for patch_id, item in mesh.patches.items()
+        if (item.get('interface') or {}).get('coupling') == coupling]
+        for coupling in ('cyclic', 'baffle'))
     protected = _internal_labels(topology, protected_keys)
     result = agglomerate(
         mesh.points, topology.faces, topology.face_sizes, topology.owner,
         topology.neighbour, topology.patch_ids, topology.internal_count,
         topology.cell_count, topology.cell_regions,
-        coupled_patches=coupled, protected_faces=protected)
-    if result is None or not result.merged_cells:
+        coupled_patches=coupled, protected_faces=protected,
+        paired_patches=paired)
+    if result is None or not (result.merged_cells or result.divided):
         return topology
     regions = np.empty(result.cell_count, dtype=topology.cell_regions.dtype)
     regions[result.cell_map] = topology.cell_regions
+    if result.divided:
+        parts = np.asarray(result.parts_of, dtype=np.int64)
+        regions[-len(parts):] = topology.cell_regions[parts]
     return _FoamTopology(
         result.faces, result.face_sizes, result.owner, result.neighbour,
         result.patch_ids, result.internal_count, result.cell_count, regions,
-        result.to_dict())
+        result.to_dict(), result.extra_points)
 
 
 def _patch_type_of(item):
@@ -361,11 +378,29 @@ def _row_view(value):
                                      contiguous.shape[1]))).ravel()
 
 
-def _header(class_name, object_name):
+def _header(class_name, object_name, note=''):
     return (
         'FoamFile\n{\n    format      ascii;\n    class       ' + class_name +
+        (f';\n    note        "{note}"' if note else '') +
         ';\n    location    "constant/polyMesh";\n    object      ' + object_name +
         ';\n}\n// Generated by FoamMesh canonical writer v1\n\n')
+
+
+def _counts_note(points, topology):
+    """DP-7660. The counts OpenFOAM writes into ``owner`` and ``neighbour``.
+
+    Without them every reader that wants one number has to read the whole
+    mesh: about eight seconds at five million cells, at the end of the run
+    that wrote it.
+    """
+    cells = int(topology.cell_count)
+    if not cells:
+        cells = 1 + max((int(part.max()) for part in
+                         (topology.owner, topology.neighbour) if len(part)),
+                        default=-1)
+    return (f'nPoints:{int(points)}  nCells:{cells}  '
+            f'nFaces:{len(topology.faces)}  '
+            f'nInternalFaces:{int(topology.internal_count)}')
 
 
 #: Plan 50 IP14 (GM-1). Rows formatted per write: a block of rows goes
@@ -418,9 +453,9 @@ def _write_faces(path, faces, sizes):
         stream.write(')\n')
 
 
-def _write_labels(path, values, class_name):
+def _write_labels(path, values, class_name, note=''):
     with path.open('w', encoding='ascii', newline='\n') as stream:
-        stream.write(_header(class_name, path.name))
+        stream.write(_header(class_name, path.name, note))
         stream.write(f'{len(values)}\n(\n')
         _write_rows(stream, '%d\n', np.asarray(values, dtype=np.int64), 1)
         stream.write(')\n')
@@ -532,7 +567,10 @@ def _write_cell_zones(path, mesh, topology=None):
     unique = sorted(
         {int(value) for value in region_ids},
         key=lambda value: _patch_sort_key(value, mesh.regions))
-    if len(unique) <= 1:
+    # DP-8944. One region is a zone only when its body was made one.
+    alone = {region_id: mesh.regions[region_id].get('cell_zone')
+             for region_id in unique} if len(unique) == 1 else {}
+    if len(unique) <= 1 and not any(alone.values()):
         return []
     rows = []
     with path.open('w', encoding='ascii', newline='\n') as stream:
@@ -543,7 +581,8 @@ def _write_cell_zones(path, mesh, topology=None):
         for region_id in unique:
             item = mesh.regions[int(region_id)]
             name = _foam_name(
-                item.get('solver_name') or item.get('name')
+                alone.get(region_id)
+                or item.get('solver_name') or item.get('name')
                 or f'region_{region_id}')
             labels = np.flatnonzero(region_ids == region_id)
             stream.write(
@@ -866,13 +905,44 @@ def _foam_vector(values):
 
 
 def _foam_name(value):
-    safe = ''.join(character if character.isalnum() or character == '_'
-                   else '_' for character in str(value)).strip('_')
+    from foammesh.core.geometry.prepared import plain_letters
+
+    # DP-8874. The files are ASCII: `Einla\xdf` stopped the publication.
+    safe = ''.join(
+        character if character.isascii() and character.isalnum()
+        or character == '_' else '_'
+        for character in plain_letters(value)).strip('_')
     if not safe:
         safe = 'patch'
     if safe[0].isdigit():
         safe = 'patch_' + safe
     return safe
+
+
+def one_word(names) -> tuple[str, str, str] | None:
+    """The first two of *names* the mesh files hold as one word, and the word.
+
+    DP-8872. `wall top` and `wall_top` were published as two patches called
+    `wall_top`, which OpenFOAM reads as a boundary in error.
+    """
+    held: dict[str, str] = {}
+    for name in names:
+        word = _foam_name(name)
+        if word in held:
+            return held[word], str(name), word
+        held[word] = str(name)
+    return None
+
+
+def _refuse_one_word(metadata, what, fallback):
+    found = one_word(
+        item.get('solver_name') or item.get('name') or f'{fallback}_{number}'
+        for number, item in sorted(metadata.items()))
+    if found:
+        first, second, word = found
+        raise PolyMeshWriteError(
+            f'the {what} {first!r} and {second!r} would both be called '
+            f'{word} in the OpenFOAM mesh. Rename one of them and mesh again')
 
 
 def _sha256(path):

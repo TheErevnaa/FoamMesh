@@ -25,9 +25,13 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from foammesh.support.long_paths import spelt
+from foammesh.support.utils import replace_retrying
 
 #: EXPORT-01. Every conversion this module runs, said out loud: what was
 #: invoked, where from, what it exited with and every byte it wrote to its own
@@ -81,8 +85,11 @@ WRITER_TARGETS = {
 }
 
 
-def census(gmsh) -> dict:
-    """Nodes, volume elements and physical group names of the open model.
+def census(gmsh, dimension: int = 3) -> dict:
+    """Nodes, cells and physical group names of the open model.
+
+    The cells are the volume elements, or the faces when *dimension* is 2:
+    the cells of a two-dimensional mesh (DP-7275).
 
     The census a written file is checked by, rather than its byte count -- a
     number equally happy to describe a mesh with no patch names left in it.
@@ -92,7 +99,7 @@ def census(gmsh) -> dict:
     unstripped comparison calls a perfectly good file wrong.
     """
     tags, _coords, _params = gmsh.model.mesh.getNodes()
-    _types, groups, _nodes = gmsh.model.mesh.getElements(3)
+    _types, groups, _nodes = gmsh.model.mesh.getElements(dimension)
     names = []
     for dim, tag in gmsh.model.getPhysicalGroups():
         label = str(gmsh.model.getPhysicalName(dim, tag)).strip()
@@ -126,15 +133,38 @@ def supported_target(dest) -> str:
 _SAVE_ALL_LINE = 'gmsh.option.setNumber("Mesh.SaveAll", 1)\n'
 
 
+#: DP-8280. Gmsh names the base of a CGNS file after the file it writes, which
+#: is a temporary one here: two files of one mesh differed. It writes a file of
+#: this name, in a folder that :func:`_discard` knows.
+_WRITE = (
+    'def write(path):\n'
+    '    import os\n'
+    '    if not path.lower().endswith(".cgns"):\n'
+    '        return gmsh.write(path)\n'
+    '    folder = path + ".d"\n'
+    '    os.makedirs(folder, exist_ok=True)\n'
+    '    gmsh.write(os.path.join(folder, "mesh.cgns"))\n'
+    '    os.replace(os.path.join(folder, "mesh.cgns"), path)\n'
+    '    os.rmdir(folder)\n')
+
+
+def write_named(gmsh, path) -> None:
+    """Write the open model as the conversion scripts do."""
+    names = {'gmsh': gmsh}
+    exec(_WRITE, names)                                      # noqa: S102
+    names['write'](str(path))
+
+
 def _convert_script(save_all: bool) -> str:
     return (
         'import sys\n'
         'import gmsh\n'
+        + _WRITE +
         'gmsh.initialize()\n'
         + (_SAVE_ALL_LINE if save_all else '')
         + 'try:\n'
         '    gmsh.open(sys.argv[1])\n'
-        '    gmsh.write(sys.argv[2])\n'
+        '    write(sys.argv[2])\n'
         'finally:\n'
         '    gmsh.finalize()\n')
 
@@ -145,7 +175,18 @@ _CONVERT_SCRIPT = _convert_script(False)
 #: The line :func:`convert_and_census` reads its answer off.
 CENSUS_MARKER = 'FOAMMESH_EXPORT_CENSUS '
 
-def _convert_and_census_script(save_all: bool) -> str:
+
+def _msh_options(msh_format) -> tuple:
+    """The options of a ``.msh`` of ``(version, binary)`` (DP-7500)."""
+    if msh_format is None:
+        return ()
+    version, binary = msh_format
+    return (('Mesh.MshFileVersion', float(version)),
+            ('Mesh.Binary', 1 if binary else 0))
+
+
+def _convert_and_census_script(save_all: bool, dimension: int = 3,
+                               scale: float = 1.0, msh_format=None) -> str:
     """Convert, then reopen what was written in a *fresh* Gmsh session.
 
     Plan 31 FC-F. The second ``initialize`` is not decoration. FC-A measured
@@ -160,22 +201,28 @@ def _convert_and_census_script(save_all: bool) -> str:
     return (
         'import json, sys\n'
         'import gmsh\n'
+        + _WRITE +
         'gmsh.initialize()\n'
         + (_SAVE_ALL_LINE if save_all else '')
-        + _CONVERT_AND_CENSUS_TAIL)
+        + (f'gmsh.option.setNumber("Mesh.ScalingFactor", {float(scale)!r})\n'
+           if scale != 1.0 else '')
+        + ''.join(f'gmsh.option.setNumber("{name}", {value!r})\n'
+                  for name, value in _msh_options(msh_format))
+        + _CONVERT_AND_CENSUS_TAIL.replace('CELL_DIMENSION',
+                                           str(int(dimension))))
 
 
 _CONVERT_AND_CENSUS_TAIL = (
     'try:\n'
     '    gmsh.open(sys.argv[1])\n'
-    '    gmsh.write(sys.argv[2])\n'
+    '    write(sys.argv[2])\n'
     'finally:\n'
     '    gmsh.finalize()\n'
     'gmsh.initialize()\n'
     'try:\n'
     '    gmsh.open(sys.argv[2])\n'
     '    tags, _c, _p = gmsh.model.mesh.getNodes()\n'
-    '    _t, cells, _n = gmsh.model.mesh.getElements(3)\n'
+    '    _t, cells, _n = gmsh.model.mesh.getElements(CELL_DIMENSION)\n'
     '    names = []\n'
     '    for dim, tag in gmsh.model.getPhysicalGroups():\n'
     '        label = str(gmsh.model.getPhysicalName(dim, tag)).strip()\n'
@@ -266,6 +313,7 @@ def staging_path(dest) -> Path:
 
 def _discard(staging: Path) -> None:
     """Take the half-written file away, and say so if it will not go."""
+    shutil.rmtree(f'{staging}.d', ignore_errors=True)        # DP-8280
     try:
         staging.unlink(missing_ok=True)
     except OSError as error:                                 # noqa: PERF203
@@ -273,7 +321,7 @@ def _discard(staging: Path) -> None:
 
 
 def _promote(staging: Path, out: Path) -> None:
-    os.replace(staging, out)
+    replace_retrying(staging, out)
     logger.info('Gmsh export promoted %s to %s', staging, out)
 
 
@@ -351,7 +399,7 @@ def convert_with_gmsh(input_mesh, dest) -> Path:
         try:
             gmsh.open(str(input_mesh))
             out = Path(dest)
-            gmsh.write(str(out))
+            write_named(gmsh, out)
             return out
         finally:
             gmsh.finalize()
@@ -361,8 +409,18 @@ def convert_with_gmsh(input_mesh, dest) -> Path:
     return convert_in_runtime(profile, input_mesh, dest)
 
 
+def _finish_msh(path, scale: float, source) -> None:
+    """DP-7401, DP-7403. A ``.msh`` made from *source* says its unit, and its
+    periodic transforms are in that unit as well."""
+    if Path(path).suffix.lower() == '.msh':
+        from foammesh.core.gmsh.manifest import mesh_unit
+        unit = mesh_unit()
+        unit.finish_msh(path, scale, unit.metres_per_unit(source) / scale)
+
+
 def convert_and_census(input_mesh, dest, *, timeout: float = 900,
-                       save_all: bool = False) -> dict:
+                       save_all: bool = False, dimension: int = 3,
+                       scale: float = 1.0, msh_format=None) -> dict:
     """Write *dest* from *input_mesh* and report what reading *dest* back gives.
 
     Returns ``{'nodes': int, 'cells': int, 'groups': [str]}`` measured on the
@@ -373,6 +431,12 @@ def convert_and_census(input_mesh, dest, *, timeout: float = 900,
 
     ``save_all`` writes elements that belong to no physical group as well as
     those that do -- see :data:`_SAVE_ALL_LINE` for what it is worth in cells.
+
+    ``dimension`` says which elements are the cells: 2 for a two-dimensional
+    mesh (DP-7275). The caller says it, because it is never read off the
+    file: a 3D mesh that lost its volume cells would otherwise pass as a 2D
+    one. ``scale`` multiplies the coordinates written (DP-7276), and
+    ``msh_format`` is the ``(version, binary)`` of a ``.msh`` (DP-7500).
     """
     supported_target(dest)
     out = Path(dest)
@@ -388,34 +452,40 @@ def convert_and_census(input_mesh, dest, *, timeout: float = 900,
             gmsh.initialize()
             if save_all:
                 gmsh.option.setNumber('Mesh.SaveAll', 1)
+            if scale != 1.0:
+                gmsh.option.setNumber('Mesh.ScalingFactor', float(scale))
+            for name, value in _msh_options(msh_format):
+                gmsh.option.setNumber(name, value)
             try:
                 gmsh.open(str(input_mesh))
-                gmsh.write(str(staging))
+                write_named(gmsh, staging)
             finally:
                 gmsh.finalize()
             gmsh.initialize()
             try:
                 gmsh.open(str(staging))
-                answered = census(gmsh)
+                answered = census(gmsh, dimension)
             finally:
                 gmsh.finalize()
         except BaseException:
             _discard(staging)
             raise
+        _finish_msh(staging, scale, input_mesh)
         _promote(staging, out)
         return answered
     profile = runtime_profile()
     if profile is None:
         _no_route_here()
     argv = profile.python_argv(
-        _convert_and_census_script(save_all),
+        _convert_and_census_script(save_all, dimension, scale, msh_format),
         profile.translate_host_path(Path(input_mesh).resolve()),
-        profile.translate_host_path(staging.resolve()))
+        profile.translate_host_path(spelt(staging.resolve())))
     completed = _run_conversion(profile, argv, timeout, staging)
     answered = next((line for line in (completed.stdout or '').splitlines()
                      if line.startswith(CENSUS_MARKER)), None)
     written = staging.exists()
     if answered is not None and written:
+        _finish_msh(staging, scale, input_mesh)
         _promote(staging, out)
         return json.loads(answered[len(CENSUS_MARKER):])
     _discard(staging)
@@ -445,7 +515,7 @@ def convert_in_runtime(profile, input_mesh, dest, *, timeout: float = 600) -> Pa
     argv = profile.python_argv(
         _CONVERT_SCRIPT,
         profile.translate_host_path(Path(input_mesh).resolve()),
-        profile.translate_host_path(staging.resolve()))
+        profile.translate_host_path(spelt(staging.resolve())))
     completed = _run_conversion(profile, argv, timeout, staging)
     written = staging.exists()
     if completed.returncode == 0 and written:

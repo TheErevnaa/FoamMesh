@@ -36,8 +36,10 @@ import math
 from dataclasses import dataclass, field
 from typing import Mapping
 
+from foammesh.core.quantities import place_text
+
 from .interface_contact import (
-    _deflection, _distances, _groups, face_triangles, group_manifest_of,
+    _deflection, _distances, _groups, face_parts, group_manifest_of,
     prepared_in_full)
 
 __all__ = ('AREA_TOLERANCE', 'MAX_SAMPLES', 'PeriodicMatch',
@@ -58,10 +60,14 @@ RELATIVE_TOLERANCE = 1e-5
 #: 1.4e-7 or better.
 AREA_TOLERANCE = 1e-4
 
-#: At most this many points of each face are tested. A dense face is
+#: At most this many points of each side are tested. A dense face is
 #: sampled evenly; the measurement is a check of the transform, not of every
 #: facet, and an unbounded face would make saving a pair take minutes.
 MAX_SAMPLES = 4000
+
+#: DP-7615. But every face of a side made of several keeps at least this
+#: many, so that a small one beside a dense one is never skipped.
+MIN_SAMPLES = 64
 
 
 @dataclass(frozen=True)
@@ -143,7 +149,15 @@ def transform_points(points, values: Mapping, inverse: bool = False):
                      f'not "{kind or "none"}"')
 
 
-def _samples(triangles):
+def _samples(parts):
+    """The points tested of a side: those of each of its faces (DP-7615)."""
+    import numpy as np
+
+    most = max(MAX_SAMPLES // len(parts), MIN_SAMPLES)
+    return np.concatenate([_face_samples(part, most) for part in parts])
+
+
+def _face_samples(triangles, most):
     """Vertices, edge midpoints and centroids of *triangles*, evenly capped."""
     import numpy as np
 
@@ -151,8 +165,8 @@ def _samples(triangles):
         triangles.reshape(-1, 3), triangles.mean(axis=1),
         0.5 * (triangles + np.roll(triangles, 1, axis=1)).reshape(-1, 3)]),
         axis=0)
-    if len(points) > MAX_SAMPLES:
-        index = np.linspace(0, len(points) - 1, MAX_SAMPLES).astype(int)
+    if len(points) > most:
+        index = np.linspace(0, len(points) - 1, most).astype(int)
         points = points[index]
     return points
 
@@ -166,12 +180,35 @@ def _area(triangles) -> float:
 
 
 def _gaps(source, target, values, inverse=False):
-    """``(source to target gap, target to source gap)`` under the transform."""
-    moved_source = transform_points(source.reshape(-1, 3), values,
-                                    inverse).reshape(source.shape)
-    forward = float(_distances(_samples(moved_source), target).max())
-    backward = float(_distances(_samples(target), moved_source).max())
-    return forward, backward
+    """``(source to target gap, target to source gap)`` under the transform.
+
+    Each side is the list of its faces.
+    """
+    return tuple(gap for gap, _place in _worst(source, target, values,
+                                               inverse))
+
+
+def _worst(source, target, values, inverse=False):
+    """The largest gap each way and the point of the first side it is at.
+
+    ``((gap, point of the source), (gap, point of the target))``, both points
+    where they stand in the model, unmoved.
+    """
+    import numpy as np
+
+    first, second = _samples(source), _samples(target)
+    whole = np.concatenate(source)
+    moved = transform_points(whole.reshape(-1, 3), values,
+                             inverse).reshape(whole.shape)
+    forward = _distances(transform_points(first, values, inverse),
+                         np.concatenate(target))
+    backward = _distances(second, moved)
+    i, j = int(forward.argmax()), int(backward.argmax())
+    return ((float(forward[i]), first[i]), (float(backward[j]), second[j]))
+
+
+def _where(point) -> str:
+    return place_text(point)
 
 
 def _degenerate(values: Mapping) -> str:
@@ -215,12 +252,13 @@ def periodic_match(prepared: Mapping, source: str, target: str,
     groups = _groups(group_manifest_of(prepared))
     if source not in groups or target not in groups:
         return PeriodicMatch(None, 'a face is not in the prepared geometry')
-    first, reason = face_triangles(prepared, source)
-    if first is None:
+    source_faces, reason = face_parts(prepared, source)
+    if source_faces is None:
         return PeriodicMatch(None, reason)
-    second, reason = face_triangles(prepared, target)
-    if second is None:
+    target_faces, reason = face_parts(prepared, target)
+    if target_faces is None:
         return PeriodicMatch(None, reason)
+    first, second = np.concatenate(source_faces), np.concatenate(target_faces)
 
     every = np.concatenate([first.reshape(-1, 3), second.reshape(-1, 3)])
     size = float(np.linalg.norm(every.max(axis=0) - every.min(axis=0)))
@@ -241,7 +279,8 @@ def periodic_match(prepared: Mapping, source: str, target: str,
                       == str(groups[target].get('geometry_id') or '')),
     }
     try:
-        forward, backward = _gaps(first, second, values)
+        (forward, left), (backward, right) = _worst(source_faces,
+                                                    target_faces, values)
     except ValueError as error:
         return PeriodicMatch(False, str(error), measures)
     measures.update(gap=max(forward, backward), source_to_target_gap=forward,
@@ -258,7 +297,7 @@ def periodic_match(prepared: Mapping, source: str, target: str,
         return PeriodicMatch(True, (
             f'the transform maps the source onto the target within '
             f'{gap:.3g} m ({allowed:.3g} m allowed)'), measures)
-    reverse = max(_gaps(first, second, values, inverse=True))
+    reverse = max(_gaps(source_faces, target_faces, values, inverse=True))
     measures['reversed_gap'] = reverse
     if reverse <= allowed:
         return PeriodicMatch(False, (
@@ -267,4 +306,6 @@ def periodic_match(prepared: Mapping, source: str, target: str,
             'reverse the transform or swap the two sides'), measures)
     return PeriodicMatch(False, (
         f'the transform leaves the faces up to {gap:.3g} m apart, more than '
-        f'the {allowed:.3g} m allowed'), measures)
+        f'the {allowed:.3g} m allowed; the farthest place is on the '
+        + (f'source at {_where(left)}' if forward >= backward
+           else f'target at {_where(right)}')), measures)

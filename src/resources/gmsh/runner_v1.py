@@ -55,12 +55,18 @@ except ImportError:  # pragma: no cover - only a runtime without numpy
 # puts its directory on the path; loading it as a module by file does not.
 try:
     from shell_topology import (
-        ShellTopologyError, plan_interface_sheets, resolve_topology)
+        BodiesWithin, ShellTopologyError, cut_out_flush_bodies,
+        bodies_of_a_solid, body_of_each, free_edges, plan_interface_sheets,
+        resolve_topology)
     from field_graph import FieldGraphError, build_graph
     from layer_targets import (
-        MODE_ALL_WALLS, eligible_wall_names, normalise_mode)
-    from quantities import agreeing, count_text
+        MODE_ALL_WALLS, eligible_wall_names, normalise_mode,
+        requested_walls)
+    from quantities import agreeing, count_text, names_text, place_text
     from layer_scale import merge_spots, thin_spots
+    from common_walls import (
+        CommonWallError, _model, apart_words, have_a_common_wall,
+        join_model, model_apart)
     import farfield_primitives
     import native_fields_v1
     import point_sizes_v1
@@ -68,19 +74,39 @@ try:
     import structure_v1
     import sizefield_consumer_v1
     import gmsh_startup_v1
+    import mesh_unit_v1
+    from stages import bent_cells, empty_faces, made_again, untangle
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
-        LayerLanding, LayerPlanRefusal, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
-        _cavities, _successors_of, invalid_surface_counts)
+        LayerLanding, LayerPlanRefusal, LayerTip, MeshFailure,
+        PoorSurfaceMesh,
+        SurfaceCrossing, TESTED_RECOMBINERS, error_words,
+        _cavities, _successors_of, failure_words,
+        invalid_surface_counts, said_of)
+    from stages.sharp_tips import sharp_tip_at
+    from stages.pockets import DOING
+    from stages.threads import (
+        ON_DELAUNAY, SharedQuads, forget_errors, mesh, note_algorithm,
+        note_compound, note_cut, note_recombine)
+    from round_patches import (
+        classify as classify_round, first_number, keep_borders,
+        numbered_rows, poor_triangles, rows_text)
+    from sheet_rest import SEAM_CURVE_ANGLE
 except ImportError:  # pragma: no cover - exercised only by the module loader
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from shell_topology import (
-        ShellTopologyError, plan_interface_sheets, resolve_topology)
+        BodiesWithin, ShellTopologyError, cut_out_flush_bodies,
+        bodies_of_a_solid, body_of_each, free_edges, plan_interface_sheets,
+        resolve_topology)
     from field_graph import FieldGraphError, build_graph
     from layer_targets import (
-        MODE_ALL_WALLS, eligible_wall_names, normalise_mode)
-    from quantities import agreeing, count_text
+        MODE_ALL_WALLS, eligible_wall_names, normalise_mode,
+        requested_walls)
+    from quantities import agreeing, count_text, names_text, place_text
     from layer_scale import merge_spots, thin_spots
+    from common_walls import (
+        CommonWallError, _model, apart_words, have_a_common_wall,
+        join_model, model_apart)
     import farfield_primitives
     import native_fields_v1
     import point_sizes_v1
@@ -88,10 +114,24 @@ except ImportError:  # pragma: no cover - exercised only by the module loader
     import structure_v1
     import sizefield_consumer_v1
     import gmsh_startup_v1
+    import mesh_unit_v1
+    from stages import bent_cells, empty_faces, made_again, untangle
     from stages import (
         StageRun, InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold,
-        LayerLanding, LayerPlanRefusal, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS,
-        _cavities, _successors_of, invalid_surface_counts)
+        LayerLanding, LayerPlanRefusal, LayerTip, MeshFailure,
+        PoorSurfaceMesh,
+        SurfaceCrossing, TESTED_RECOMBINERS, error_words,
+        _cavities, _successors_of, failure_words,
+        invalid_surface_counts, said_of)
+    from stages.sharp_tips import sharp_tip_at
+    from stages.pockets import DOING
+    from stages.threads import (
+        ON_DELAUNAY, SharedQuads, forget_errors, mesh, note_algorithm,
+        note_compound, note_cut, note_recombine)
+    from round_patches import (
+        classify as classify_round, first_number, keep_borders,
+        numbered_rows, poor_triangles, rows_text)
+    from sheet_rest import SEAM_CURVE_ANGLE
 
 #: Plan 48 seam. One list of hooks per stage of a job, filled from the modules
 #: of ``runner_parts`` (see its docstring) so that an area adds its stage work
@@ -262,8 +302,14 @@ def find_interface_sheets(gmsh, shared_faces=(), source_of_import=None) -> dict:
         # A face DP-2876 made belongs to no file: it stays a surface alone.
         groups = {tag: str(source_of_import[tag]) for tag in triangles
                   if tag in source_of_import and tag not in made}
-    return {sheet: owners for sheet, owners
-            in plan_interface_sheets(triangles, groups).items()
+    if len(triangles) < 3:
+        return {}
+    tags, flat, _parametric = gmsh.model.mesh.getNodes()
+    flat = [float(value) for value in flat]
+    coordinates = {int(tag): tuple(flat[3 * index:3 * index + 3])
+                   for index, tag in enumerate(tags)}
+    return {sheet: owners for sheet, owners in plan_interface_sheets(
+                triangles, groups, coordinates).items()
             if sheet not in made}
 
 
@@ -305,7 +351,50 @@ def regroup_classified(before: dict, after: dict) -> dict:
     return origin
 
 
-def separate_shared_faces(gmsh) -> dict:
+def part_bodies_of_solids(gmsh, files=None) -> dict:
+    """``{new surface: surface}``: a surface for each body of one solid.
+
+    DP-8447. An STL without names is one solid however many closed bodies it
+    draws, and what is between two bodies is found between two surfaces: a
+    bed drawn in its hall was meshed over it, and one beside it was not
+    joined to it. *files* is given the file of each new surface.
+    """
+    made, solids = {}, {}
+    for _dim, tag in gmsh.model.getEntities(2):
+        _elements, nodes = gmsh.model.mesh.getElementsByType(2, tag)
+        flat = [int(value) for value in nodes]
+        bodies = bodies_of_a_solid([tuple(flat[start:start + 3])
+                                    for start in range(0, len(flat) - 2, 3)])
+        if bodies:
+            solids[int(tag)] = bodies
+    if not solids:
+        return made
+    tags, flat, _parametric = gmsh.model.mesh.getNodes()
+    flat = [float(value) for value in flat]
+    places = {int(tag): tuple(flat[3 * index:3 * index + 3])
+              for index, tag in enumerate(tags)}
+    for tag, bodies in sorted(solids.items()):
+        apart = dict(enumerate(bodies, 1))
+        # DP-8448. Two that share an edge do not close as one surface either.
+        if not free_edges([face for body in bodies for face in body]) and (
+                not have_a_common_wall(
+                    places, apart, BodiesWithin(apart, places))):
+            continue
+        gmsh.model.mesh.removeElements(2, tag)
+        for at, faces in enumerate(bodies):
+            surface = int(gmsh.model.addDiscreteEntity(2)) if at else tag
+            gmsh.model.mesh.addElementsByType(
+                surface, 2, [], [node for face in faces for node in face])
+            if at:
+                made[surface] = tag
+                if files is not None and tag in files:
+                    files[surface] = files[tag]
+    if made:
+        gmsh.model.mesh.reclassifyNodes()
+    return made
+
+
+def separate_shared_faces(gmsh, files=None, report=None) -> dict:
     """Give each face two imported bodies share one surface of its own.
 
     DP-2876. MEASURED on Gmsh 4.15.2, the guided walk's `jacketed_pipe`
@@ -330,15 +419,48 @@ def separate_shared_faces(gmsh) -> dict:
     the probe judges the triangulation the run classifies. Returns
     ``{new surface tag: (first owner, second owner)}``; empty, and the model
     untouched, when no two bodies share a face.
+
+    DP-8230. A wall the two draw with different triangles, or that covers
+    only a part of the other's, is given the same triangles on both first
+    (:mod:`common_walls`).
+
+    DP-8410. A body that stands inside another on its wall is cut out of it
+    first (:func:`shell_topology.cut_out_flush_bodies`): what is left of the
+    two bodies then lies side by side, and every face between them is shared.
+    *files* is the file of each surface. *report*, a dict, is given ``cut``
+    (the shared surfaces that were made so, whose second owner did not draw
+    them), ``flush`` (``{surface: (owner, the surfaces of the other bodies
+    that were there too)}``) and ``bodies`` (the tags of each body cut), and
+    ``within``, the :class:`shell_topology.BodiesWithin` of the bodies, and
+    ``parts``, what :func:`part_bodies_of_solids` made.
     """
+    parts = part_bodies_of_solids(gmsh, files)
+    if report is not None:
+        report['parts'] = parts
+    places, drawn = _model(gmsh)
+    within = BodiesWithin(drawn, places, files)
+    join_model(gmsh, within)
     triangles = {}
     for _dim, tag in gmsh.model.getEntities(2):
         _elements, nodes = gmsh.model.mesh.getElementsByType(2, tag)
         flat = [int(value) for value in nodes]
         triangles[int(tag)] = [tuple(flat[start:start + 3])
                                for start in range(0, len(flat) - 2, 3)]
+    cut = None
+    if len(triangles) > 1:
+        tags, flat, _parametric = gmsh.model.mesh.getNodes()
+        flat = [float(value) for value in flat]
+        cut = cut_out_flush_bodies(
+            triangles, {int(tag): tuple(flat[3 * index:3 * index + 3])
+                        for index, tag in enumerate(tags)}, files)
+    if cut:
+        triangles.update(cut['triangles'])
     shared, kept = plan_shared_faces(triangles)
-    if not shared:
+    if report is not None:
+        report['within'] = within
+    if cut:
+        kept = {**cut['triangles'], **kept}
+    elif not shared:
         return {}
     for tag, triples in kept.items():
         gmsh.model.mesh.removeElements(2, tag)
@@ -350,8 +472,65 @@ def separate_shared_faces(gmsh) -> dict:
         gmsh.model.mesh.addElementsByType(
             tag, 2, [], [node for triple in triples for node in triple])
         made[int(tag)] = (int(first), int(second))
+    if cut:
+        said = {'cut': set(), 'flush': {}, 'bodies': cut['bodies']}
+        for kind in ('between', 'flush'):
+            for (first, others), triples in sorted(cut[kind].items()):
+                tag = int(gmsh.model.addDiscreteEntity(2))
+                gmsh.model.mesh.addElementsByType(
+                    tag, 2, [], [node for triple in triples
+                                 for node in triple])
+                if kind == 'flush':
+                    said['flush'][tag] = (int(first), others)
+                else:
+                    said['cut'].add(tag)
+                    made[tag] = (int(first), int(others))
+        if report is not None:
+            report.update(said)
     gmsh.model.mesh.reclassifyNodes()
     return made
+
+
+def in_the_users_names(text, sources) -> str:
+    """*text* with the names of the imports for those of their stored files.
+
+    DP-8285. ``'155be9b8...+f41df3b4...' from /mnt/c/.../155be9b8....stl``
+    said nothing about which two imports did not close.
+    """
+    stored = {}
+    for row in sources or ():
+        name = str(row.get('display_name') or '')
+        file = str(row.get('prepared_name') or '')
+        if name and file:
+            stored[file] = stored[file.rsplit('.', 1)[0]] = name
+    # The file with its folder first, then the bare name of the shell.
+    for name in sorted(stored, key=len, reverse=True):
+        text = re.sub(r'(?:(?:[A-Za-z]:)?[\\/][^\n+\'"]*?)?' + re.escape(name),
+                      lambda _found, shown=stored[name]: shown, text)
+    return text
+
+
+def normals_of_shared(topology, left_out=()) -> dict:
+    """``{(volume, surface): (leaves, hole)}`` of the surfaces two of the
+    volumes to build have in common; see ``GmshRun.shared_normals``."""
+    outward = {int(tag): shell.volume >= 0.0
+               for shell in topology.shells for tag in shell.surfaces}
+    read = {}
+    for plan in topology.volumes:
+        if plan.name in left_out:
+            continue
+        volume = int(topology.shell(plan.name).volume_tag)
+        for hole, group in ((False, plan.outer),
+                            *((True, void) for void in plan.voids)):
+            for tag in map(int, group):
+                if tag in outward:
+                    # The reverse reading of a piece has a negative tag.
+                    read[volume, abs(tag)] = (
+                        (outward[tag] != hole) == (tag > 0), hole)
+    count: dict = {}
+    for _volume, tag in read:
+        count[tag] = count.get(tag, 0) + 1
+    return {key: value for key, value in read.items() if count[key[1]] > 1}
 
 
 def shared_edge_census(triangles: dict, shared_tags) -> tuple[int, int]:
@@ -484,6 +663,76 @@ def layer_fold_parameter(base, top):
             roots.append((-linear - span) / (2.0 * square))
     positive = [value for value in roots if value > 1e-12]
     return min(positive) if positive else None
+
+
+def layer_turn_parameter(base, top):
+    """The fraction of the layer at which the cell on a face turns over.
+
+    DP-7618. A face can reach the top of the layer without folding and still
+    carry a cell that is inside out: the cell turns over at a corner where
+    the column no longer leaves the face it stands on, that is where the
+    face's normal at fraction ``s``, dotted with that corner's own step,
+    passes zero. MEASURED on a box with a through hole (10 mm across, 5 mm
+    cells, five layers from 0.3 mm): no face folded, and 4 prisms came out
+    inverted, so the run was refused after the volume pass with nothing
+    thinned. A corner that is turned at the wall already is left out, since a
+    thinner layer does not mend it. ``None`` where no corner ever turns.
+    """
+    count = len(base)
+    steps = [_minus(high, low) for low, high in zip(base, top)]
+    corners, terms = [], None
+    for index in range(count):
+        if terms and count == 3:
+            # One normal serves the three corners of a triangle.
+            corners.append((terms, steps[index]))
+            continue
+        after, before = (index + 1) % count, index - 1
+        one = _minus(base[after], base[index])
+        two = _minus(base[before], base[index])
+        first = _minus(steps[after], steps[index])
+        second = _minus(steps[before], steps[index])
+        crossed, turned = _cross(first, two), _cross(one, second)
+        terms = (_cross(one, two),
+                 [a + b for a, b in zip(crossed, turned)],
+                 _cross(first, second))
+        corners.append((terms, steps[index]))
+    values = [[_dot(term, step) for term in terms] for terms, step in corners]
+    sense = 1.0 if sum(row[0] for row in values) >= 0.0 else -1.0
+    turns = []
+    for constant, linear, square in values:
+        if constant * sense <= 0.0:
+            continue
+        if abs(square) < 1e-30:
+            roots = [-constant / linear] if abs(linear) > 1e-30 else []
+        else:
+            under = linear * linear - 4.0 * square * constant
+            if under < 0.0:
+                continue
+            span = math.sqrt(under)
+            roots = [(-linear + span) / (2.0 * square),
+                     (-linear - span) / (2.0 * square)]
+        turns += [root for root in roots if root > 1e-12]
+    return min(turns) if turns else None
+
+
+def fanned(rings):
+    """Faces as triangles from their first corner."""
+    return [(ring[0], ring[step], ring[step + 1])
+            for ring in rings for step in range(1, len(ring) - 1)]
+
+
+def layer_limits(low, high):
+    """``(facet, its top, fold fraction, turn fraction)`` over two surfaces.
+
+    Each face is fanned into triangles for the fold reading; the cell on it
+    is read whole, and its fraction goes with every triangle of the face.
+    """
+    for base, top in zip(low, high):
+        turn = layer_turn_parameter(base, top)
+        for step in range(1, len(base) - 1):
+            one = (base[0], base[step], base[step + 1])
+            other = (top[0], top[step], top[step + 1])
+            yield one, other, layer_fold_parameter(one, other), turn
 
 
 # --------------------------------------------------------------------------- #
@@ -620,6 +869,9 @@ PIPELINE_ALGORITHMS = frozenset({11})
 #: DP-505. What Gmsh logs for a surface an extrusion made and meshed: the
 #: sides and tops of a boundary layer. It is not an algorithm anyone chooses.
 EXTRUDED_ALGORITHM = 'Extruded'
+#: DP-7584. What Gmsh logs for a surface or a volume meshed as a structured
+#: grid, which it does only where one was asked for.
+STRUCTURED_ALGORITHM = 'Transfinite'
 #: ``Mesh.SubdivisionAlgorithm`` values that change the element family.
 #: MEASURED: 1 ("all quadrangles") left 682 triangles and 1044 tetrahedra --
 #: the numbers no subdivision at all gives -- and 3 (barycentric) split each
@@ -827,7 +1079,8 @@ UNIT_HELD_NOTE = ('the model is meshed in metres, so every size applies as '
 SCALING_PIN = 'Geometry.OCCScaling'
 SCALING_HELD_NOTE = (
     'the import scaling is held at 1: the unit is chosen when the file is '
-    'imported (File\u00a0\u2192\u00a0Import), and a second factor would size '
+    'imported (File\u00a0\u2192\u00a0Import\u00a0\u2192\u00a0'
+    'Geometry), and a second factor would size '
     'the mesh apart from the viewport and every size on the Gmsh pages')
 
 #: Geometry options the import may have set, put back after a restore so the
@@ -868,7 +1121,8 @@ class RetryCapReached(RuntimeError):
 # already ran is answered with the outcome it had, not run again.
 
 #: ``intent.healing`` keys only the tessellated importer reads.
-FACET_ONLY_HEALING = ('keepTessellation', 'reparamMaxTriangles')
+FACET_ONLY_HEALING = ('keepTessellation', 'reparamMaxTriangles',
+                      'roundPatches', 'poorTriangles')
 
 #: ``[{'reason', 'sameAs', 'outcome'}]``: the repeats this runner process
 #: declined to run, for ``result['attempts']['skipped']``.
@@ -956,12 +1210,16 @@ def time_limit_document(run, dimension, elapsed, limit) -> dict:
     attempts = RUN_STATE.get('attempts') or []
     first = getattr(attempts[0], 'outcome', '') if attempts else ''
     detail = (
-        f'TimeLimit: a retry was still meshing {dimension}D after '
+        f'A retry was still meshing {dimension}D after '
         f'{elapsed:,.0f} s, past the {limit:g} s a retry may take, so the '
         f'runner stopped it and the session stays usable. The retry: '
         f'{reason}.')
     if first and first != 'not finished':
+        first = re.sub(r'^failed: [A-Z]\w*: ', 'failed: ', first)
         detail += f' The first run ended: {first}.'
+    said = said_of(run)
+    if said and said not in detail:
+        detail += f' {said}'                                 # DP-8167
     return {
         'schema_version': SCHEMA_VERSION, 'runner': RUNNER_VERSION,
         'status': 'failed', 'error': detail,
@@ -1087,7 +1345,14 @@ class ImportCheckpoint:
         self.state = state
 
 
+def _brief(error, limit=300) -> str:
+    """What a person reads of *error* (DP-8112)."""
+    text = error_words(error)
+    return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
 def _short(error, limit=300) -> str:
+    """What the record of the attempts keeps of *error*, its class too."""
     text = f'{type(error).__name__}: {error}'
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
@@ -1176,6 +1441,11 @@ def ensure_attempt_allowed(attempts, job):
 
 
 class GmshRun(StageRun):
+    #: DP-8962. A run knows its build steps (``geometry_build``): without one
+    #: nothing makes a volume of the faces, and the import says so before a
+    #: control on the missing body is blamed. The session's may be built on.
+    may_be_built_on = False
+
     def __init__(self, job: dict, reporter: Reporter):
         self.init_stage_state(job, reporter)
 
@@ -1268,6 +1538,9 @@ class GmshRun(StageRun):
         # the option still reads back as the algorithm that failed. So the log
         # is captured and `measure_algorithms` reads it.
         try:
+            # The log outlives `finalize`: a retry read the surfaces of the
+            # run before it as its own.
+            gmsh.logger.stop()
             gmsh.logger.start()
             self.logging = True
         except Exception:                                    # noqa: BLE001
@@ -1291,7 +1564,8 @@ class GmshRun(StageRun):
         self.ledger.record(
             'gmsh/parallel/threads.3d', volume_threads,
             gmsh.option.getNumber('Mesh.MaxNumThreads3D'),
-            note='' if volume_threads == asked_volume else (
+            note='' if (volume_threads == asked_volume
+                        or self.dimensionality.get('planar')) else (
                 f'{asked_volume} requested; the chosen volume algorithm is '
                 'single-threaded, so the request applies to surface meshing '
                 'only'))
@@ -1602,6 +1876,10 @@ class GmshRun(StageRun):
     #: `annulus_shell.stl` (512 triangles) had not returned after 15 minutes,
     #: so the gap between "slow" and "never" is wide enough for a flat budget.
     CLASSIFY_PROBE_SECONDS = 600
+    #: DP-8002. And at least this for each triangle. MEASURED: a clean scan of
+    #: 2 million triangles takes 480 s, 1.5 times that on a busy machine, and
+    #: the flat budget then tried the other three settings for as long each.
+    CLASSIFY_PROBE_TRIANGLE_SECONDS = 1e-3
 
     #: How much memory one probe may commit before the kernel ends it.
     #: MEASURED: a diverging classification grows about 1.4 GB per minute, so
@@ -1611,6 +1889,13 @@ class GmshRun(StageRun):
     #: more address space than it commits: an ``RLIMIT_AS`` of 8 GB makes
     #: ``gmsh.merge`` throw on a 512-triangle file.
     CLASSIFY_PROBE_BYTES = 16 * 1024 ** 3
+
+    #: DP-7679. How Gmsh counts the times it has cut the triangles in two.
+    #: Every cut that works leaves fewer in each part, so a count that reaches
+    #: the number of triangles is the same ones cut again without end. Waiting
+    #: for the budget above instead took the whole time limit of a run.
+    CLASSIFY_LEVEL = re.compile(rb'- Level (\d+) partition with ')
+    CLASSIFY_COUNT = b'FOAMMESH_TRIANGLES '
 
     #: The probe: a second interpreter that merges the same sources and asks
     #: for the same classification, and says whether it survived it.
@@ -1624,35 +1909,56 @@ class GmshRun(StageRun):
         '    pass\n'
         'import gmsh\n'
         + gmsh_startup_v1.INITIALIZE_SOURCE +
-        'gmsh.option.setNumber("General.Terminal", 0)\n'
+        # DP-7679: Gmsh's own lines are what tells an endless cutting apart.
+        'gmsh.option.setNumber("General.Terminal", 1)\n'
+        'gmsh.option.setNumber("General.Verbosity", 5)\n'
         'angle = float(sys.argv[1])\n'
         'reparametrize = int(sys.argv[2])\n'
         # DP-401. The run's options stand when the run makes this call, so
         # they have to stand when the probe makes it: a probe that clears a
         # call under settings the run does not use has cleared nothing.
         'gmsh.option.setNumber("Geometry.Tolerance", float(sys.argv[4]))\n'
+        'files = {}\n'
         'for item in sys.argv[8:]:\n'
         '    gmsh.merge(item)\n'
+        '    for _dim, tag in gmsh.model.getEntities(2):\n'
+        '        files.setdefault(tag, item)\n'
         '    gmsh.model.mesh.removeDuplicateNodes()\n'
         # DP-2876. The run makes a face two bodies share one surface before
         # it classifies, so the probe does too, with the run's own code.
         'if int(sys.argv[6]):\n'
         '    sys.path.insert(0, sys.argv[5])\n'
         '    from runner_v1 import separate_shared_faces\n'
-        '    separate_shared_faces(gmsh)\n'
+        '    separate_shared_faces(gmsh, files)\n'
         # DP-6064. And imprints a role sheet's rim on the walls, as the run
         # does, so what is probed is the triangulation that is classified.
         'sheets = json.loads(sys.argv[7])\n'
         'if sheets.get("tags"):\n'
         '    sys.path.insert(0, sys.argv[5])\n'
-        '    from sheet_imprint import imprint_model\n'
-        '    imprint_model(gmsh, sheets["tags"], sheets["tolerance"])\n'
+        '    from sheet_rest import join_sheets\n'
+        '    join_sheets(gmsh, sheets["tags"], sheets["tolerance"],\n'
+        '                sheets["complete"])\n'
+        'print("FOAMMESH_TRIANGLES %d" % sum(\n'
+        '    len(tags) for tags in gmsh.model.mesh.getElements(2)[1]),\n'
+        '    flush=True)\n'
         'verdict = {"ok": True, "error": ""}\n'
         'try:\n'
-        '    gmsh.model.mesh.classifySurfaces(\n'
-        '        angle * math.pi / 180.0, True, bool(reparametrize),\n'
-        '        math.pi / 2)\n'
-        '    gmsh.model.mesh.createGeometry()\n'
+        # DP-7964. The retry's own patches, with the run's own code.
+        '    if reparametrize == 2:\n'
+        '        sys.path.insert(0, sys.argv[5])\n'
+        '        from round_patches import classify\n'
+        '        classify(gmsh, angle)\n'
+        '    else:\n'
+        '        sys.path.insert(0, sys.argv[5])\n'
+        '        from round_patches import keep_borders\n'
+        '        from sheet_rest import SEAM_CURVE_ANGLE\n'
+        '        curve = sheets.get("curveAngle", math.pi / 2)\n'
+        '        if keep_borders(gmsh, angle):\n'
+        '            curve = min(curve, SEAM_CURVE_ANGLE)\n'
+        '        gmsh.model.mesh.classifySurfaces(\n'
+        '            angle * math.pi / 180.0, True, bool(reparametrize),\n'
+        '            curve)\n'
+        '        gmsh.model.mesh.createGeometry()\n'
         '    verdict["surfaces"] = len(gmsh.model.getEntities(2))\n'
         'except Exception as error:\n'
         '    verdict = {"ok": False, "error": str(error) or '
@@ -1720,35 +2026,75 @@ class GmshRun(StageRun):
                 'there is no interpreter to check the surface classification '
                 'with')
         argv = [sys.executable, '-c', self.CLASSIFY_PROBE,
-                repr(float(angle)), '1' if reparametrize else '0',
+                repr(float(angle)), str(int(reparametrize)),
                 str(self.CLASSIFY_PROBE_BYTES),
                 # DP-401: whatever tolerance is standing here, not Gmsh's
                 # default, because it is what the run will classify under.
                 repr(float(self.gmsh.option.getNumber('Geometry.Tolerance'))),
                 # DP-2876: where the run's own code is, and whether to use it.
                 str(Path(__file__).resolve().parent),
-                '1' if self.shared_faces else '0',
+                '1' if self.shared_faces or self.flush_faces else '0',
                 # DP-6064: the sheets the run imprints, and at what tolerance.
                 json.dumps({'tags': sorted(int(tag) for tag
-                                           in self.role_sheet_imports),
+                                           in self.role_sheet_imports
+                                           if tag not in self.section_rests),
+                            'complete': bool(self.section_rests),
+                            'curveAngle': self.classified_curve_angle(),
                             'tolerance': float(self.role_sheet_tolerance)})]
         argv.extend(str(item) for item in sources)
-        try:
-            completed = subprocess.run(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=self.CLASSIFY_PROBE_SECONDS)
-        except subprocess.TimeoutExpired:
-            return False, (f'it had not returned after '
-                           f'{self.CLASSIFY_PROBE_SECONDS} s')
-        for line in completed.stdout.decode('utf-8', 'replace').splitlines():
-            if line.startswith(self.CLASSIFY_MARKER):
-                verdict = json.loads(line[len(self.CLASSIFY_MARKER):])
-                if verdict.get('ok'):
-                    return True, ''
-                return False, str(verdict.get('error') or 'it failed')
-        detail = completed.stderr.decode('utf-8', 'replace').strip()
+        probe = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        said, complaints, counted = [], [], [0]
+        endless = threading.Event()
+
+        def listen():
+            triangles = None
+            for line in probe.stdout:
+                if line.startswith(self.CLASSIFY_COUNT):
+                    triangles = int(line[len(self.CLASSIFY_COUNT):])
+                    counted[0] = triangles
+                elif self.CLASSIFY_MARKER.encode() in line:
+                    said.append(line.decode('utf-8', 'replace'))
+                level = self.CLASSIFY_LEVEL.search(line)
+                if level and triangles and int(level.group(1)) >= triangles:
+                    endless.set()
+                    probe.kill()
+                    return
+
+        readers = [threading.Thread(target=listen, daemon=True),
+                   threading.Thread(
+                       target=lambda: complaints.append(probe.stderr.read()),
+                       daemon=True)]
+        for reader in readers:
+            reader.start()
+        budget, began = self.CLASSIFY_PROBE_SECONDS, time.monotonic()
+        while True:
+            try:
+                probe.wait(timeout=max(
+                    budget - (time.monotonic() - began), 0))
+                break
+            except subprocess.TimeoutExpired:
+                longer = int(counted[0]
+                             * self.CLASSIFY_PROBE_TRIANGLE_SECONDS) - budget
+                if longer > 0:
+                    budget += longer
+                    counted[0] = 0
+                    continue
+            probe.kill()
+            probe.wait()
+            return False, f'it had not returned after {budget} s'
+        for reader in readers:
+            reader.join()
+        if endless.is_set():
+            return False, 'it cuts the same triangles again without end'
+        for line in said:
+            verdict = json.loads(line.split(self.CLASSIFY_MARKER, 1)[1])
+            if verdict.get('ok'):
+                return True, ''
+            return False, str(verdict.get('error') or 'it failed')
+        detail = b''.join(complaints).decode('utf-8', 'replace').strip()
         return False, (detail[-300:]
-                       or f'the check exited {completed.returncode} without '
+                       or f'the check exited {probe.returncode} without '
                           'saying what it found')
 
     def settle_classification(self, sources, angle, reparametrize=True):
@@ -1802,12 +2148,70 @@ class GmshRun(StageRun):
               're-mesh. Re-export the geometry as CAD (STEP/IGES/BREP), or '
               'export the surfaces again at a finer, cleaner tessellation.')
 
+    def known_classification(self, healing):
+        """The settings the run before this one, on the same surface, found
+        to work. DP-8002: the check takes minutes on millions of triangles."""
+        known = healing.get('classified')
+        if not known:
+            return None
+        self.statistics['classification'] = dict(known)
+        return _Classification(known['angle'], known['reparametrize'])
+
+    rounded_for_rows = False
+
+    def rows_are_on_round_patches(self) -> bool:
+        """Whether a row of the job has the numbers round patches get."""
+        numbers = [number for named in numbered_rows(self.job).values()
+                   for number in named]
+        return bool(numbers) and max(numbers) >= first_number(self.gmsh)
+
+    def settle_round_patches(self, sources, angle):
+        """Check out of process that round patches work on this surface.
+
+        DP-7964. The retry of a surface that came out poor. Out of process
+        for the reason :meth:`probe_classification` gives; where it fails the
+        run before is the one that is kept.
+        """
+        ok, detail = self.probe_classification(sources, angle, 2)
+        if not ok:
+            raise MeshFailure(
+                f'this surface cannot be cut into round patches: {detail}')
+        self.statistics['classification'] = {
+            'configuredAngle': angle, 'angle': angle, 'reparametrize': True,
+            'roundPatches': True, 'attempts': []}
+        return _Classification(angle, True)
+
     @staticmethod
     def _classification_words(angle, reparametrize):
         """One readable phrase for one pair of classification settings."""
         return (f'{angle:g} deg'
                 + (' with reparametrisation' if reparametrize
                    else ' without reparametrisation'))
+
+    def refuse_walls_apart(self):
+        """Refuse walls that touch and that no surface joins.
+
+        DP-8230. Drawn with other facets on a curve, or left out of the
+        non-conformal pairs that keep every body apart, they were meshed as
+        two walls without a word, and nothing passed between the bodies.
+        """
+        scopes = self.import_time_scopes()
+        paired = [tuple({int(tag) for tag in scopes.get(
+            str(pair.get(side) or '')) or ()}
+            for side in ('masterScope', 'slaveScope'))
+            for pair in self.non_conformal_pairs()]
+        apart = model_apart(self.gmsh, self.shared_faces, paired,
+                            self.bodies_within)
+        if not apart:
+            return
+        names = [f"'{self.surface_patch_name(tag)[0]}'" for tag in apart[0]]
+        if paired:
+            raise MeshFailure(
+                f'{names[0]} and {names[1]} lie on each other and are not a '
+                'pair. A non-conformal region interface keeps every body of '
+                'an STL import apart, so nothing would pass between these '
+                'two. Import the bodies as a STEP of solids.')
+        raise MeshFailure(apart_words(*names))
 
     def import_tessellated(self, sources, healing):
         """Build the meshable volumes of an STL/OBJ import from its shells.
@@ -1848,6 +2252,9 @@ class GmshRun(StageRun):
             stem, numbered ``#1``, ``#2`` when one file holds several, largest
             first, and they are listed in the run manifest under
             ``tessellatedImport.shells``.
+        ``zoneShells``
+            ``[source file stem, ...]``: those of them that are a cell zone
+            of the volume around them. A shell inside one is a hole in it.
 
         With neither key the roles alternate with nesting depth, which is what
         a single closed shell has always done: one volume of every surface.
@@ -1870,11 +2277,32 @@ class GmshRun(StageRun):
             self.shared_faces = {}
             self.interface_sheets = {}
         else:
-            self.shared_faces = separate_shared_faces(gmsh)
+            try:
+                report = {}
+                self.shared_faces = separate_shared_faces(
+                    gmsh, source_of_import, report)
+            except CommonWallError as error:
+                raise MeshFailure(
+                    f'{error}, so the two would be meshed apart and nothing '
+                    'would pass between them. Import the bodies as a STEP of '
+                    'solids.') from error
+            for tag, solid in sorted(report['parts'].items()):  # DP-8447
+                self.import_surface_tags.append(tag)
+                for record in self.entity_tags.values():
+                    if (record['kind'] == 'surface'
+                            and solid in record['tags']):
+                        record['tags'].append(tag)
+            self.flush_faces = report.get('flush') or {}
+            self.bodies_within = report.get('within')
+            self.cut_faces = report.get('cut') or set()
+            self.cut_bodies = report.get('bodies') or []
+            for tag, (owner, _others) in self.flush_faces.items():
+                source_of_import[tag] = source_of_import[owner]
             # DP-6056. The other form of the same face: drawn once, in a file
             # of its own, as the Split tab hands an assembly over.
             self.interface_sheets = find_interface_sheets(
                 gmsh, self.shared_faces, source_of_import)
+        self.refuse_walls_apart()
         if self.interface_sheets:
             self.ledger.record(
                 'gmsh/healing/interfaceSheets', True, True,
@@ -1893,10 +2321,13 @@ class GmshRun(StageRun):
         # kept out of the shells, and its rim imprinted on the walls it
         # touches, before anything is classified.
         self.set_aside_role_sheets(
-            set(self.shared_faces) | set(self.interface_sheets))
+            set(self.shared_faces) | set(self.interface_sheets)
+            | set(self.flush_faces))
         owned_before = {tag: self._surface_triangles(tag)
                         for tag in list(self.import_surface_tags)
-                        + sorted(self.shared_faces)}
+                        + sorted(self.shared_faces)
+                        + sorted(self.flush_faces)
+                        + sorted(self.section_rests)}
 
         # Recover patch structure from the triangulation. Without
         # ``forReparametrization`` the surfaces carry no parametrisation and
@@ -1929,7 +2360,14 @@ class GmshRun(StageRun):
                 'for memory rather than told what is wrong. Repair the '
                 'surface where those edges are if the mesh comes back wrong '
                 'near them.')
-        settled = self.settle_classification(sources, angle, reparametrize)
+        # DP-8002. A row made on round patches (in a session that had to cut
+        # them) finds its faces only where the patches are cut so again.
+        self.rounded_for_rows = (not healing.get('keepTessellation')
+                                 and self.rows_are_on_round_patches())
+        rounded = bool(healing.get('roundPatches')) or self.rounded_for_rows
+        settled = (self.settle_round_patches(sources, angle) if rounded else
+                   self.known_classification(healing) or
+                   self.settle_classification(sources, angle, reparametrize))
         self.ledger.record('gmsh/healing/classificationAngle',
                            angle, settled.angle,
                            applied=settled.angle == angle,
@@ -1943,12 +2381,26 @@ class GmshRun(StageRun):
         # patch into pieces of at most this many triangles before each is
         # parametrised; see :func:`execute_with_surface_fallback`.
         patch_limit = int(healing.get('reparamMaxTriangles') or 0)
-        if patch_limit > 0 and settled.reparametrize:
+        if patch_limit > 0 and settled.reparametrize and not rounded:
             self.set_number('Mesh.ReparamMaxTriangles', patch_limit,
                             control='gmsh/healing/reparamMaxTriangles')
-        gmsh.model.mesh.classifySurfaces(
-            settled.angle * math.pi / 180.0, True, settled.reparametrize,
-            math.pi / 2)
+        if rounded:
+            # DP-7964. The facets a cut crosses are other triangles now, so
+            # each imported face is remembered by those.
+            cut, self.round_curved = classify_round(gmsh, angle)
+            owned_before = {tag: {oriented_key(triple) for triple in triples}
+                            for tag, triples in cut.items()}
+            self.ledger.record('gmsh/healing/roundPatches', True, True,
+                               note='the patches are cut by planes, into '
+                                    'pieces about as long as they are wide')
+        else:
+            # DP-8968. The edge round an opening in a flat wall has corners.
+            curve = self.classified_curve_angle()
+            if keep_borders(gmsh, settled.angle):
+                curve = min(curve, SEAM_CURVE_ANGLE)
+            gmsh.model.mesh.classifySurfaces(
+                settled.angle * math.pi / 180.0, True, settled.reparametrize,
+                curve)
         # DP-75. ``createGeometry`` throws the imported facets away and
         # rebuilds every patch on a parametrisation Gmsh invents for it. A
         # patch that wraps -- a boss, a collar, anything whose facets face
@@ -1964,7 +2416,7 @@ class GmshRun(StageRun):
                                 'parametrised remesh of them')
         if keep:
             self.kept_tessellation = True
-        else:
+        elif not rounded:
             gmsh.model.mesh.createGeometry()
         record = self.statistics.get('classification')
         if isinstance(record, dict):
@@ -1986,12 +2438,27 @@ class GmshRun(StageRun):
         # their identities follow it, as both names follow a face the CAD
         # route's fusion made one (DP-410).
         self.shared_pieces = {}
+        self.flush_walls = {}
         sheet_body = {}
+        others_of = []
         for piece, origin in list(self.surface_origin.items()):
             owners = self.shared_faces.get(origin)
             if owners:
                 self.surface_origin[piece] = owners[0]
                 self.shared_pieces[int(piece)] = owners[1]
+                if origin not in self.cut_faces:
+                    others_of.append((int(piece), owners[1]))
+            # DP-8410. A wall a body stands on closes that body, and is the
+            # wall of the one around it that it was drawn as too. The other
+            # faces of the body were never a surface of the one around it.
+            elif origin in self.flush_faces:
+                owner, others = self.flush_faces[origin]
+                self.surface_origin[piece] = owner
+                others_of.extend((int(piece), other) for other in others)
+                self.flush_walls[int(piece)] = {
+                    identity for identity, record in self.entity_tags.items()
+                    if record['kind'] == 'surface'
+                    and set(record['tags']) & set(others)}
             # DP-6056. A piece of an imported face keeps the face's own
             # identity; it closes the first body as itself and the second
             # reversed, as a piece of a shared face does.
@@ -2000,7 +2467,7 @@ class GmshRun(StageRun):
                 self.shared_pieces[int(piece)] = owners[1]
                 sheet_body[int(piece)] = owners[0]
         successors = _successors_of(self.surface_origin)
-        for piece, second in sorted(self.shared_pieces.items()):
+        for piece, second in sorted(others_of):
             if piece not in sheet_body:
                 successors.setdefault(second, []).append(piece)
         # C31-04. Classification is a topology change: it cuts each imported
@@ -2041,20 +2508,52 @@ class GmshRun(StageRun):
             topology_surfaces.append(-piece)
             triangles[-piece] = [(c, b, a) for a, b, c in triangles[piece]]
             surface_source[-piece] = source_of_import.get(second, sole)
+        # DP-8447. The closed body of its file each surface is of.
+        body_of = (body_of_each(self.bodies_within.all())
+                   if self.bodies_within and self.shared_pieces else {})
+        surface_body = {tag: body_of.get(sheet_body.get(
+            tag, self.surface_origin.get(tag))) for tag in surfaces}
+        surface_body.update({-piece: body_of.get(second) for piece, second
+                             in self.shared_pieces.items()})
         seed = self.job.get('seedPoint')
         roles = self.job.get('shellRoles') or {}
         coordinates = self._node_coordinates()
         try:
             topology = resolve_topology(
                 topology_surfaces, triangles, coordinates,
-                sources=surface_source, roles=roles, seed=seed)
+                sources=surface_source, roles=roles, seed=seed,
+                zones=self.job.get('zoneShells') or (), bodies=surface_body)
         except ShellTopologyError as error:
-            raise MeshFailure(str(error)) from error
+            raise MeshFailure(in_the_users_names(
+                str(error), self.job.get('sources'))) from error
 
         def real(group):
             return [abs(int(tag)) for tag in group]
 
+        # DP-7400. A volume the sheets cut right across is built as its parts.
+        sections = self.split_by_sections(topology, triangles, coordinates,
+                                          sheet_pieces)
+        between = {piece for parts in sections.values()
+                   for part in parts for piece in part[2]}
         for plan in topology.volumes:
+            if plan.name in sections:
+                tags = []
+                for part, voids, closing in sections[plan.name]:
+                    loops = [gmsh.model.geo.addSurfaceLoop(
+                        real(part) + sorted(closing))]
+                    loops.extend(gmsh.model.geo.addSurfaceLoop(real(void))
+                                 for void in voids)
+                    tags.append(int(gmsh.model.geo.addVolume(loops)))
+                for void in plan.voids:
+                    self.void_surfaces.update(real(void))
+                topology.shell(plan.name).volume_tag = tags[0]
+                self.section_parts[tags[0]] = tags
+                self.section_facets.update(
+                    (tag, [triple for face in (*part, *closing)
+                           for triple in triangles[face]])
+                    for tag, (part, _voids, closing)
+                    in zip(tags, sections[plan.name]))
+                continue
             loops = [gmsh.model.geo.addSurfaceLoop(real(plan.outer))]
             # Every directly enclosed shell is a hole in this one, whatever it
             # meshes as itself, so two volumes never claim the same region.
@@ -2075,9 +2574,11 @@ class GmshRun(StageRun):
                     continue
                 self.surface_winding[int(tag)] = winding
                 self.surface_shell[int(tag)] = str(shell.name)
+        self.shared_normals = normals_of_shared(topology, set(sections))
         gmsh.model.geo.synchronize()
-        self.embed_tessellated_sheets(topology, triangles, coordinates,
-                                      sheet_pieces)
+        self.embed_tessellated_sheets(
+            topology, triangles, coordinates,
+            [piece for piece in sheet_pieces if piece not in between])
 
         # DP-59. The volumes exist now, and until this call none of them
         # belonged to anything: the receipts above declare `volume: []`,
@@ -2145,9 +2646,20 @@ class GmshRun(StageRun):
                 # belongs to no file, and an identity that cannot be checked
                 # is what these identities exist to stop being invented.
                 continue
+            # DP-8410. What a bed from wall to wall leaves of a hall is two
+            # volumes, and one body.
+            body = next((at for at, tags in enumerate(self.cut_bodies)
+                         if tags & set(imported)), None)
+            whole = next((row for row in ordered.get(
+                str(shell.source or ''), ()) if body is not None
+                and row[2] == body), None)
+            if whole is not None:
+                whole[1].append(tag)
+                continue
             ordered.setdefault(str(shell.source or ''), []).append(
-                (imported[0], tag))
+                (imported[0], [tag], body))
 
+        named = (self.job.get('entityNames') or {}).get('volumes') or {}
         identities: dict[str, int] = {}
         for path, entries in sorted(ordered.items()):
             index = placed.get(path)
@@ -2160,11 +2672,23 @@ class GmshRun(StageRun):
             source_id = str(record.get('source_id') or '')
             if not source_id:
                 continue
-            for local, (_solid, tag) in enumerate(sorted(entries)):
+            volumes = [tags for _solid, tags, _body in sorted(
+                entries, key=lambda row: (row[0], row[1]))]
+            if source_id in (self.job.get('zoneShells') or ()) and sum(
+                    str(name).startswith(f'{source_id}:volume:')
+                    for name in named) == 1:
+                # DP-8034. The pieces of one cell-zone body are one zone.
+                # MEASURED: a porous body of two blocks was two cell zones,
+                # and only the first had the name the body goes by. A file
+                # of several bodies names each, and each stays its own.
+                volumes = [[tag for group in volumes for tag in group]]
+            for local, tags in enumerate(volumes):
                 identity = f'{source_id}:volume:{local}'
                 self.entity_tags[identity] = {
-                    'kind': 'volume', 'dim': 3, 'tags': [tag]}
-                identities[identity] = tag
+                    'kind': 'volume', 'dim': 3,
+                    'tags': [part for tag in tags for part
+                             in self.section_parts.get(tag, [tag])]}
+                identities[identity] = tags[0]
         return identities
 
     def _node_coordinates(self):
@@ -2293,7 +2817,8 @@ class GmshRun(StageRun):
         triangles = {}
         # DP-2876. The faces two bodies share were moved into surfaces of
         # their own before this count, and are read as shared faces.
-        for tag in list(self.import_surface_tags) + sorted(self.shared_faces):
+        for tag in (list(self.import_surface_tags)
+                    + sorted(self.shared_faces) + sorted(self.flush_faces)):
             if int(tag) in self.role_sheet_imports:
                 # DP-6064. A sheet set aside is open by design, and meets the
                 # walls along edges a third triangle uses on purpose.
@@ -2317,7 +2842,11 @@ class GmshRun(StageRun):
     def apply_sizing(self):
         sizing = self.intent.get('sizing') or {}
         algorithms = self.intent.get('algorithms') or {}
-        self.set_number('Mesh.MeshSizeMax', sizing.get('targetSize'),
+        # DP-7715. With cells that grow to an outer domain the target size
+        # holds at the bodies, and the largest size is that of a cell there.
+        self.set_number('Mesh.MeshSizeMax',
+                        self.domain_growth().get('far')
+                        or sizing.get('targetSize'),
                         control='gmsh/globalSizing/targetSize')
         self.set_number('Mesh.MeshSizeMin', sizing.get('minimumSize'),
                         control='gmsh/globalSizing/minimumSize')
@@ -2459,6 +2988,12 @@ class GmshRun(StageRun):
         self.set_number('Mesh.QualityType',
                         QUALITY_MEASURE.get(quality.get('qualityType', 'sicn'), 0),
                         control='gmsh/optimization/qualityType')
+        # DP-8298, DP-8445. Gmsh's untangler of pyramids (1) can end Gmsh and
+        # takes four times as long, so its smoother (0) runs and
+        # stages/pyramid_tips.py mends what that folds. What a person set for
+        # it is applied after.
+        self.set_number('Mesh.OptimizePyramids', 0,
+                        control='gmsh/default/optimizePyramids')
         # DP-623 (field audit 0924 gmsh-generate-export D7). The point
         # perturbation Delaunay uses on large near-flat faces decides whether
         # such a face meshes at all, and nothing in the product set it or
@@ -2509,13 +3044,17 @@ class GmshRun(StageRun):
         # answers for nowhere.
         resolved: dict = {}
         dropped: dict = {}
+        gone: list = []
         for node in graph.nodes:
             if not node.scopes:
                 continue
             found: dict = {}
             for option, dimension, token, explicit in node.scopes:
-                tags = [int(tag) for tag in explicit]
-                if not tags:
+                tags = sorted({tag for number in explicit
+                               for tag in self.surfaces_of_number(number)})
+                if explicit and not tags:
+                    gone.append(node.row)
+                if not explicit:
                     source = (self.scope_surfaces if dimension == 'surfaces'
                               else self.scope_volumes)
                     tags = [int(tag) for tag in (source.get(token) or ())]
@@ -2525,6 +3064,12 @@ class GmshRun(StageRun):
             if node.requires_scope and not found:
                 dropped[node.row] = token
 
+        if gone:
+            raise MeshFailure(
+                'the size ' + names_text(map(repr, sorted(set(gone))))
+                + ' is set on a surface that is no longer in the model: the '
+                'geometry was changed after the import. Choose another '
+                'surface for it, or turn it off, and run again.')
         if dropped:
             # Plan 33 W-G1 (FIELD-06). This used to warn once and mesh
             # anyway: the row was dropped whole, the ledger recorded it as
@@ -2573,6 +3118,7 @@ class GmshRun(StageRun):
                     f'size field {node.row!r} ({node.kind}) was rejected by '
                     f'Gmsh: {error}') from error
             tags[node_id] = tag
+            self.field_names[int(tag)] = ('sizeField', node.row)
             if node.output:
                 created.append(tag)
 
@@ -2622,7 +3168,11 @@ class GmshRun(StageRun):
         for item in result['applied']:
             self.ledger.record(
                 f'pointSize:{item["name"]}', item['requested'],
-                item['effective'], note=(item['note'] or f'point {item["tag"]}'))
+                item['effective'], note='; '.join(filter(None, (
+                    item['note'] or f'point {item["tag"]}', item['limited']))))
+            if item['limited']:                                 # DP-8917
+                self.warnings.append(
+                    f'point size {item["name"]!r}: {item["limited"]}')
         for item in result['skipped']:
             self.warnings.append(
                 f'point size {item["name"]!r} was skipped: {item["reason"]}')
@@ -2662,48 +3212,21 @@ class GmshRun(StageRun):
             return
         try:
             result = entity_controls_v1.apply(self.gmsh, ops)
+            for op in ops:
+                if op.get('kind') == 'compound' and op.get('enabled', True):
+                    note_compound(self.gmsh, op['dim'])
+                if op.get('kind') == 'recombine' and op.get('enabled', True):
+                    note_recombine(self.gmsh, 2)                    # DP-8338
+                if op.get('kind') == 'algorithm' and op.get('enabled', True):
+                    note_algorithm(self.gmsh, 2,                    # DP-8362
+                                   dict(op['params'])['value'],
+                                   op.get('tags') or ())
         except entity_controls_v1.BuildError as error:
             raise MeshFailure(str(error)) from error
         for name, option, requested, effective in result['applied']:
             self.ledger.record(f'entityControl:{name}/{option}', requested,
                                effective)
         self.statistics['entityControls'] = {'applied': result['count']}
-
-    def carry_entity_controls_over_layers(self):
-        """DP-7105. The entity controls, after the boundary layer.
-
-        The layer step deletes every patch that grows no layer and closes the
-        core with a face rebuilt in its place, so a control set on the patch
-        (smoothing, a surface algorithm, recombination, reverse, compound)
-        was lost with it and the mesh came out as if the row were not there.
-        Those controls are set again on the rebuilt face, and a Reverse or
-        Compound on a surface the layer grows from is refused in words.
-        """
-        ops = [o for o in (self.intent.get('entityControls') or [])
-               if o.get('enabled', True)]
-        bases = getattr(self, 'layer_bases', None) or ()
-        if not ops or not ((self.intent.get('layers') or {}).get('enabled')):
-            return
-        try:
-            result = entity_controls_v1.carry_over_layers(
-                self.gmsh, ops, getattr(self, 'layer_replacements', {}),
-                getattr(self, 'layer_rebuilt_faces', ()), bases)
-        except entity_controls_v1.BuildError as error:
-            raise MeshFailure(str(error)) from error
-        for name, old, new in result['carried']:
-            self.ledger.record(f'entityControl:{name}/afterLayers',
-                               f'surface {old}', f'surface {new}',
-                               note='set again on the face the boundary '
-                                    'layer rebuilt in its place')
-        for name, lost in result['dropped']:
-            self.warnings.append(
-                f'entity control {name!r}: surface '
-                + ', '.join(str(t) for t in lost) + ' was replaced when '
-                'the boundary layer was grown and no rebuilt face stands for '
-                'it, so the control does not act on the mesh')
-        stats = self.statistics.setdefault('entityControls', {})
-        stats['carriedOverLayers'] = len(result['carried'])
-        stats['droppedByLayers'] = len(result['dropped'])
 
     def apply_structure(self):
         """Plan 41 GN8 (M-24..M-26). Transfinite surfaces and volumes with
@@ -2736,7 +3259,7 @@ class GmshRun(StageRun):
         ops = self.intent.get('structure') or []
         if not [o for o in ops if o.get('enabled', True)]:
             return
-        measured = structure_v1.measure(self.gmsh, ops)
+        measured = structure_v1.measure(self.gmsh, self.structure_now(ops))
         unstructured = []
         for item in measured:
             self.ledger.record(
@@ -2751,7 +3274,7 @@ class GmshRun(StageRun):
         if unstructured:
             self.warnings.append(
                 'a transfinite constraint was set and the mesh did not come '
-                'out structured: ' + ', '.join(unstructured)
+                'out structured: ' + names_text(unstructured)
                 + '; Gmsh does not refuse such a request, so check the '
                   'element counts on the bounding curves')
         self.statistics.setdefault('structure', {})['measured'] = measured
@@ -2774,6 +3297,7 @@ class GmshRun(StageRun):
         for name, option, requested, effective in built['applied']:
             self.ledger.record(f'nativeField:{name}/{option}', requested,
                                effective)
+        self.name_native_fields(built)
         anisotropic = set(built['anisotropic'])
         for tag in built['background']:
             if tag in anisotropic:
@@ -2840,6 +3364,31 @@ class GmshRun(StageRun):
             'held': {name: 0.0 for name in held},
             'was': dict(held)}
 
+    def domain_growth(self) -> dict:
+        """DP-7715. How cells grow to the outer domain; ``{}`` when not."""
+        return self.intent.get('domainGrowth') or {}
+
+    def _grow_to_domain(self):
+        """The fields of the growth, and the background with them in it.
+
+        Returns ``(sources, limit)``: the size sources with the automatic
+        field growing on past its own largest size, and the field no size may
+        exceed.
+        """
+        growth = self.domain_growth()
+        if not growth:
+            return list(self.background_fields), None
+        automatic = getattr(self, 'automatic_field', None)
+        own = automatic['built']['field'] if automatic else None
+        made = native_fields_v1.outer_domain(self.gmsh, growth, own)
+        self.ledger.record(
+            'gmsh/globalSizing/domainGrowth', growth['far'], growth['far'],
+            note=f"cells grow from {growth['near']:g} m at the bodies to "
+                 f"{growth['far']:g} m, {growth['reach']:g} m away from them")
+        self.statistics['domainGrowth'] = dict(growth)
+        return ([made['automatic'] if tag == own else tag
+                 for tag in self.background_fields], made['limit'])
+
     def assemble_background_field(self):
         """Combine every size source into one background field.
 
@@ -2858,9 +3407,11 @@ class GmshRun(StageRun):
             # `_compose_background` does, so both paths mesh one model alike.
             # (Gmsh 4.15.2 `MinAnisoField` takes an isotropic field's size
             # as the metric 1/h^2 -- from its source, not measured here.)
+            others, limit = self._grow_to_domain()
             sources = list(self.anisotropic_fields) + [
-                tag for tag in self.background_fields
-                if tag not in self.anisotropic_fields]
+                tag for tag in others if tag not in self.anisotropic_fields]
+            if limit is not None:
+                sources.append(limit)
             if self.background_fields and getattr(
                     self, 'automatic_field', None):
                 sizefield_consumer_v1.hold(self.gmsh,
@@ -2876,7 +3427,8 @@ class GmshRun(StageRun):
             self.statistics['backgroundField'] = {
                 'sources': len(sources), 'metric': True}
             return
-        if not self.background_fields:
+        sources, limit = self._grow_to_domain()
+        if not sources and limit is None:
             return
         if getattr(self, 'automatic_field', None):
             # A later step (point sizes) may have switched one back on.
@@ -2890,10 +3442,18 @@ class GmshRun(StageRun):
         sizing = self.intent.get('sizing') or {}
         combiner = str(sizing.get('fieldCombiner') or 'min').lower()
         native = FIELD_COMBINERS.get(combiner, 'Min')
-        combined = field.add(native)
-        field.setNumbers(combined, 'FieldsList',
-                         [float(tag) for tag in self.background_fields])
-        field.setAsBackgroundMesh(combined)
+        if sources:
+            combined = field.add(native)
+            field.setNumbers(combined, 'FieldsList',
+                             [float(tag) for tag in sources])
+            if limit is not None:
+                # However the sources combine, none is larger than this.
+                limit, inner = field.add('Min'), limit
+                field.setNumbers(limit, 'FieldsList',
+                                 [float(combined), float(inner)])
+        field.setAsBackgroundMesh(combined if limit is None else limit)
+        if not sources:
+            return
         self.ledger.record(
             'gmsh/globalSizing/fieldCombiner', combiner, combiner,
             note=f'{native} of '
@@ -2929,7 +3489,7 @@ class GmshRun(StageRun):
                 'the background size field shares the mesh with '
                 + ' and '.join(outvoting)
                 + f'; where those give a smaller size they win{reason}, so '
-                + ', '.join(repr(name) for name in outvotable)
+                + names_text(repr(name) for name in outvotable)
                 + ' may come out finer than asked — turn them off on Global '
                   'sizing if that row looks ignored')
         self.statistics['backgroundField'] = {
@@ -2973,8 +3533,12 @@ class GmshRun(StageRun):
         nodes are dropped: a second-order face carries them and the fold is a
         property of the corners.
         """
+        return fanned(self.surface_rings(tag, points))
+
+    def surface_rings(self, tag, points):
+        """One surface's faces as rings of corner points, in element order."""
         kinds, _tags, nodes = self.gmsh.model.mesh.getElements(2, tag)
-        facets = []
+        rings = []
         for kind, block in zip(kinds, nodes):
             facts = self.gmsh.model.mesh.getElementProperties(kind)
             shape, _dim, _order, per = facts[:4]
@@ -2984,11 +3548,9 @@ class GmshRun(StageRun):
                 continue
             block = [int(item) for item in block]
             for index in range(0, len(block), per):
-                face = [points[item]
-                        for item in block[index:index + corners]]
-                for step in range(1, corners - 1):
-                    facets.append((face[0], face[step], face[step + 1]))
-        return facets
+                rings.append([points[item]
+                              for item in block[index:index + corners]])
+        return rings
 
     def read_surface_crossings(self, error, tags=None):
         """Name the patches whose own faces cross, or return None.
@@ -3064,11 +3626,13 @@ class GmshRun(StageRun):
                      if facets[one][0] == worst or facets[other][0] == worst)
         name = self.surface_patch_name(worst)[0]
         tail = f' The volume mesher refused it: {error}' if error else ''
+        if isinstance(error, made_again.Crossed):
+            tail = f' {error}'                              # DP-8586
         return SurfaceCrossing(
             f'the surface mesh crosses itself: {count_text(len(pairs), "pair")} '
             f'of faces {agreeing(len(pairs), "passes", "pass")} through each '
             f'other, most of them on {name} near '
-            f'({where[0]:.6g}, {where[1]:.6g}, {where[2]:.6g}).' + tail,
+            f'{place_text(where)}.' + tail,
             patch=name, at=tuple(where), pairs=len(pairs),
             remeshed=not self.kept_tessellation)
 
@@ -3127,23 +3691,33 @@ class GmshRun(StageRun):
                              flat[3 * index + 2])
                   for index, tag in enumerate(tags)}
         worst = None
-        folded = 0
+        folded = turned = 0
         total = 0
         spots = []
+        area = beyond = 0.0                 # of the wall, and where it folds
         for base, top in self.layer_columns:
-            low = self.surface_facets(base, points)
-            high = self.surface_facets(top, points)
+            low = self.surface_rings(base, points)
+            high = self.surface_rings(top, points)
+            if [len(ring) for ring in low] != [len(ring) for ring in high]:
+                low, high = fanned(low), fanned(high)
             if len(low) != len(high):
                 # Nothing to compare against, and guessing a correspondence
                 # would invent a fold or hide one.
                 continue
-            for one, other in zip(low, high):
+            for one, other, fold, turn in layer_limits(low, high):
                 total += 1
-                value = layer_fold_parameter(one, other)
+                value = min((item for item in (fold, turn)
+                             if item is not None), default=None)
+                size = triangle_area(*one[:3])
+                area += size
                 if value is None:
                     continue
                 if value <= 1.0:
-                    folded += 1
+                    beyond += size
+                    if fold is not None and fold <= 1.0:
+                        folded += 1
+                    else:
+                        turned += 1
                     # Plan 50 IP28 (DP-6436). The fold parameter is a
                     # fraction of the displacement this facet actually grew,
                     # so what the wall carries here is that fraction of the
@@ -3164,9 +3738,11 @@ class GmshRun(StageRun):
             if base not in names:
                 names[base] = self.surface_patch_name(base)[0]
             spot[4] = names[base]
-        self.record_layer_fit(asked, total, folded, worst, spots)
+        self.record_layer_fit(asked, total, folded, worst, spots, turned,
+                              beyond <= LOCAL_FIT_SHARE * area)
 
-    def record_layer_fit(self, asked, total, folded, worst, spots=()):
+    def record_layer_fit(self, asked, total, folded, worst, spots=(),
+                         turned=0, small=False):
         """Publish what the fit reading found, and refuse if it folded."""
         if worst is None:
             return
@@ -3174,7 +3750,12 @@ class GmshRun(StageRun):
         # there; one spread over more than a quarter of the layer is a stack
         # too thick for the wall as a whole, and the whole stack is refitted.
         spots = [list(item) for item in spots]
-        if total and len(spots) > LOCAL_FIT_SHARE * total:
+        # DP-8514. The tip of a cone is meshed so finely that it holds most of
+        # the faces of the wall on a few hundredths of its area (*small*): it
+        # is fitted there too, where the whole stack would be thinned to less
+        # than is tried. MEASURED: 412 of 1,006 faces, and a refusal.
+        if total and len(spots) > LOCAL_FIT_SHARE * total and not (
+                small and worst[0] * LAYER_FIT_MARGIN < LAYER_FIT_LEAST):
             spots = []
         for spot in spots:
             spot[3] *= LAYER_FIT_MARGIN
@@ -3188,13 +3769,15 @@ class GmshRun(StageRun):
                 'carriesTotalThickness': carries,
                 'facets': total,
                 'foldedFacets': folded,
+                # DP-7618: faces that hold, under a cell that turns over.
+                'turnedFacets': turned,
                 'limitPatch': patch,
                 'limitAt': list(place),
                 # Plan 50 IP28 (DP-6436): the folded places a local refit
                 # thins (0 when the whole stack is refitted).
                 'localSpots': len(spots),
             }
-        if not folded:
+        if not folded and not turned:
             return
         # DP-75. A fold reading this bad is usually a layer too thick for the
         # wall, and refitting it is what DP-74 does. It is sometimes a patch
@@ -3207,13 +3790,18 @@ class GmshRun(StageRun):
         if crossing is not None:
             raise crossing
         raise LayerFold(
-            f'the boundary layer does not fit this geometry: {folded} of the '
-            f'{total} faces it grew turn inside out before they reach the '
-            f'{asked:.6g} m of stack that was asked for. The first fold is on '
-            f'{patch} at ({place[0]:.6g}, {place[1]:.6g}, {place[2]:.6g}), '
+            'the boundary layer does not fit this geometry: '
+            + (f'{folded} of the {total} faces it grew'
+               + (f', and the cells on {turned} more,' if turned else '')
+               if folded else f'the cells on {turned} of the {total} faces '
+               'it grew')
+            + ' turn inside out before they reach the '
+            f'{asked:.6g} m of stack that was asked for. The first is on '
+            f'{patch} at {place_text(place)}, '
             f'where the wall carries {carries:.6g} m.',
             carries=carries, asked=asked, folded=folded, patch=patch,
-            at=place, spots=spots)
+            at=place, spots=spots, turned=turned,
+            tip=sharp_tip_at(self.gmsh, place, LOCAL_FIT_RADIUS * asked))
 
     def layer_cell_tags(self):
         """The cells the boundary-layer extrusion made, by element tag.
@@ -3341,7 +3929,7 @@ class GmshRun(StageRun):
             f'the boundary layer fitted and then did not land: {len(flat)} of '
             f'the {len(resting)} cells resting on the inner surface of the '
             f'layer have no height. The worst measures {worst:.3e} gamma at '
-            f'({place[0]:.6g}, {place[1]:.6g}, {place[2]:.6g}) — flat enough '
+            f'{place_text(place)} — flat enough '
             f'that OpenFOAM reads cells like it as negative volume. The '
             f'stack grew {grew:.6g} m{against}, and a layer that thin under '
             f'the surface mesh around it leaves the volume mesher a gap it '
@@ -3560,6 +4148,10 @@ class GmshRun(StageRun):
             raise MeshFailure(
                 f'Gmsh could not raise the mesh to order {order}: {error}'
             ) from error
+        folds = bent_cells.unfold(self.gmsh)                # DP-8555
+        if folds and folds not in self.warnings:
+            self.warnings.append(folds)
+            self.reporter.emit('progress', 'optimize', 0.85, folds)
         self.ledger.record('gmsh/output/elementOrder', order, order,
                            note='raised after meshing by setOrder')
         self.record_high_order_optimizer(before)
@@ -4035,23 +4627,13 @@ class GmshRun(StageRun):
                 'interface between two bodies were welded, which is what '
                 'makes it conformal')
 
-        at_risk, where = {}, {}
-        for tag, reason in self.protected_surfaces().items():
-            hit = (duplicates - interface) & self.surface_node_set(tag)
-            if hit:
-                # A corner node lies on several of these surfaces at once, so
-                # the tally is a union of nodes rather than a sum of surface
-                # memberships: the reader is told how many of their nodes are
-                # at risk, which is the number the count beside it is out of.
-                at_risk.setdefault(reason, set()).update(hit)
-                where.setdefault(reason, set()).add(
-                    self.surface_patch_name(int(tag))[0])
+        at_risk, where = self.nodes_at_risk(duplicates - interface)
         if at_risk:
             reason = '; '.join(
                 f'{len(nodes):,} of '
                 f'{count_text(len(duplicates - interface), "coincident node")} '
                 f'{agreeing(len(nodes), "lies", "lie")} on '
-                f'{name} ({", ".join(sorted(where[name]))}), which merging '
+                f'{name} ({names_text(sorted(where[name]))}), which merging '
                 'would collapse'
                 for name, nodes in sorted(at_risk.items()))
             self.ledger.record('gmsh/healing/removeDuplicateNodes',
@@ -4085,6 +4667,41 @@ class GmshRun(StageRun):
             self.warnings.append(
                 f'merging coincident nodes changed the boundary layer from '
                 f'{prisms_before:,} to {count_text(prisms_after, "prism")}')
+
+    def refuse_layers_as_grown(self):
+        """What a run asks of the layers once the volume is meshed.
+
+        DP-8532. For the window's session, which merges no nodes: the layers
+        have landed, no column stood still and no two stacks met, in the
+        order of :meth:`generate` and :meth:`merge_duplicate_nodes`.
+        """
+        self.measure_layer_landing()
+        healing = self.intent.get('healing') or {}
+        if self.nonconformal_unfused or not healing.get(
+                'removeDuplicateNodes', True):
+            self.refuse_stalled_layer_columns()
+            return
+        tolerance = self.merge_tolerance()
+        duplicates = self.coincident_nodes(tolerance)
+        if duplicates:
+            self.refuse_collided_layer(*self.nodes_at_risk(
+                duplicates - self.interface_coincidences(tolerance)),
+                duplicates)
+
+    def nodes_at_risk(self, duplicates):
+        """``({reason: nodes}, {reason: patches})`` of what must not merge."""
+        at_risk, where = {}, {}
+        for tag, reason in self.protected_surfaces().items():
+            hit = duplicates & self.surface_node_set(tag)
+            if hit:
+                # A corner node lies on several of these surfaces at once, so
+                # the tally is a union of nodes rather than a sum of surface
+                # memberships: the reader is told how many of their nodes are
+                # at risk, which is the number the count beside it is out of.
+                at_risk.setdefault(reason, set()).update(hit)
+                where.setdefault(reason, set()).add(
+                    self.surface_patch_name(int(tag))[0])
+        return at_risk, where
 
     def refuse_stalled_layer_columns(self):
         """Refuse a layer column of no height where no merge looks for one.
@@ -4388,8 +5005,8 @@ class GmshRun(StageRun):
                 return ()
 
         def first(point):
-            return (f' first at ({point[0]:.6g}, {point[1]:.6g}, '
-                    f'{point[2]:.6g}),' if len(point) == 3 else '')
+            return (f' first at {place_text(point)},' if len(point) == 3
+                    else '')
 
         # DP-381. Which of the two faults this is, measured rather than
         # assumed. Both leave coincident nodes on a protected surface and
@@ -4400,7 +5017,7 @@ class GmshRun(StageRun):
                                for node in nodes})
             grown = sorted({self.surface_patch_name(base)[0]
                             for base in stalled})
-            named = ', '.join(grown)
+            named = names_text(grown)
             asked = float((self.statistics.get('layers') or {}).get(
                 'requestedTotalThickness') or 0.0)
             beside = (f'the columns beside them grew the whole '
@@ -4440,7 +5057,7 @@ class GmshRun(StageRun):
 
         place = place_of(collided)
         at = first(place)
-        named = ', '.join(patches[:6]) + ('...' if len(patches) > 6 else '')
+        named = names_text(patches)
 
         # DP-403. Measure before advising, as the stalled arm above does.
         # Two stacks growing `asked` each can only meet across a gap narrower
@@ -4563,6 +5180,7 @@ class GmshRun(StageRun):
             return
         try:
             self.gmsh.model.mesh.splitQuadrangles()
+            note_cut(self.gmsh)                             # DP-8530
         except Exception as error:                           # noqa: BLE001
             reason = (f'the recombined surface mesh could not be split back '
                       f'into triangles: {error}')
@@ -4705,7 +5323,8 @@ class GmshRun(StageRun):
                 # rather than progress, which is the thing this row is about.
                 self.reporter.emit(
                     'progress', 'mesh', 0.35,
-                    f'still meshing {dimension}D, {elapsed:,.0f}s elapsed',
+                    f'still meshing {dimension}D, {elapsed:,.0f}s elapsed'
+                    + (f': {DOING[0]}' if DOING[0] else ''),    # DP-8531
                     details={'heartbeat': beats[0],
                              'elapsedSeconds': round(elapsed, 1)})
 
@@ -4749,11 +5368,64 @@ class GmshRun(StageRun):
             return
         for tag in sorted(getattr(self, 'layer_bases', None) or ()):
             self.gmsh.model.mesh.setAlgorithm(2, int(tag), int(code))
+            note_algorithm(self.gmsh, 2, int(code), [tag])      # DP-8474
+
+    curved_meshed_with = None
+
+    def apply_round_patch_algorithm(self, algorithms):
+        """Mesh the curved patches of :mod:`round_patches` with MeshAdapt.
+
+        DP-7964. MEASURED on Gmsh 4.15.2, STL parts at the proposed sizes:
+        Frontal-Delaunay works on the flat map of a patch and left triangles
+        of 0.14 to 0.27 on curved ones, round as they were; MeshAdapt works
+        on the surface, and the worst of its triangles was 0.52. The flat
+        patches keep the one asked for.
+        """
+        asked = int((algorithms or {}).get('surfaceCode') or 6)
+        chosen = {int(tag) for row in self.intent.get('entityControls') or ()
+                  if row.get('kind') == 'algorithm' and row.get('enabled', True)
+                  for tag in row.get('tags') or ()}
+        curved = [int(tag) for tag in getattr(self, 'round_curved', None) or ()
+                  if int(tag) not in chosen]
+        if not curved or asked == MESH_ADAPT:
+            return
+        for tag in curved:
+            self.gmsh.model.mesh.setAlgorithm(2, tag, MESH_ADAPT)
+        note_algorithm(self.gmsh, 2, MESH_ADAPT, curved)        # DP-8474
+        if self.curved_meshed_with == MESH_ADAPT:
+            return                      # a session comes here at every pass
+        self.curved_meshed_with = MESH_ADAPT
+        self.ledger.record(
+            'gmsh/algorithms/surface.roundPatches', asked, MESH_ADAPT,
+            note='the curved patches are meshed with MeshAdapt: the '
+                 'algorithm asked for leaves long thin triangles on them')
 
     def mesh_pass(self, dimension):
         """One call of the mesher, with the Plan 48 stage hooks around it."""
         run_stage_hooks('before_mesh_pass', self, dimension=dimension)
-        self.gmsh.model.mesh.generate(dimension)
+        held = mesh(self.gmsh, dimension, self) or ''
+        if ON_DELAUNAY in held:                                 # DP-8441
+            held, _sep, why = held.partition(ON_DELAUNAY)
+            held, why = held.rstrip('; '), ON_DELAUNAY + why
+            self.reporter.emit('progress', 'mesh', 0.35, why)
+            self.warnings.append(why)
+            self.ledger.record(
+                'gmsh/algorithms/volume.pass',
+                int(self.gmsh.option.getNumber('Mesh.Algorithm3D')), 1,
+                matched=True, note=why)
+        if held and not getattr(self, 'surfaces_held', None):
+            # DP-7728, DP-7729. Said once, in the log and in the ledger.
+            self.surfaces_held = held
+            self.reporter.emit('progress', 'mesh', 0.35, self.surfaces_held)
+            asked = int((self.intent.get('parallel') or {}).get(
+                'surfaceThreads') or 0) or int(
+                    self.gmsh.option.getNumber('General.NumThreads') or 0)
+            self.ledger.record('gmsh/parallel/threads.2d.pass', asked, 1,
+                               matched=True, note=self.surfaces_held)
+        told = empty_faces.told(self.gmsh)
+        if told and told not in self.warnings:                  # DP-8345
+            self.warnings.append(told)
+            self.reporter.emit('progress', 'mesh', 0.35, told)
         if dimension >= 2:
             self.refuse_empty_bipartite_recombination()
         run_stage_hooks('after_mesh_pass', self, dimension=dimension)
@@ -4797,7 +5469,7 @@ class GmshRun(StageRun):
         message = (
             f'the surface mesh Gmsh made is not valid: '
             f'{count_text(total, "element")} on '
-            f'{count_text(len(found), "surface")} ({", ".join(names)}) '
+            f'{count_text(len(found), "surface")} ({names_text(names)}) '
             f'{agreeing(total, "is", "are")} still inverted after Gmsh '
             f'retried {agreeing(len(found), "it", "them")} with MeshAdapt, and '
             f'a volume mesher handed such a surface can run without end')
@@ -4810,6 +5482,46 @@ class GmshRun(StageRun):
         raise InvalidSurfaceMesh(message + '.', surfaces=found, patches=names,
                                  triangles=triangles,
                                  remeshed=not self.kept_tessellation)
+
+    def poor_surface_triangles(self) -> dict:
+        """``{surface: long thin triangles}`` of the import."""
+        return poor_triangles(self.gmsh, self.surface_origin)
+
+    def refuse_poor_surfaces(self):
+        """Do not hand the volume pass long thin triangles Gmsh made itself.
+
+        DP-7964. The cells on them fail checkMesh, so the run raises and
+        :func:`execute_with_surface_fallback` makes it again with rounder
+        patches. ``healing.poorTriangles`` is how many the run accepts: as
+        many as the run before had, or any number (-1).
+        """
+        poor = self.poor_surface_triangles()
+        total = sum(poor.values())
+        self.statistics['poorSurfaceTriangles'] = {
+            str(tag): count for tag, count in poor.items()}
+        accepted = int((self.intent.get('healing') or {}).get(
+            'poorTriangles') or 0)
+        if accepted < 0 or total <= accepted:
+            return
+        names = []
+        for tag in sorted(poor, key=lambda item: -poor[item]):
+            name = self.surface_patch_name(tag)[0]
+            if name not in names:
+                names.append(name)
+        said = (
+            f'the surface mesh has {count_text(total, "triangle")} far longer '
+            f'than {agreeing(total, "it is", "they are")} wide '
+            f'({names_text(names)})')
+        if getattr(self, 'rounded_for_rows', False):
+            # DP-8002. The patches are the round ones the rows were made on.
+            self.warnings.append(
+                f'{said}, and the cells on them can fail the OpenFOAM mesh '
+                'check. Rounder patches do not cure it: look at what the '
+                'pages set on these surfaces')
+            return
+        error = PoorSurfaceMesh(said, surfaces=poor, patches=names)
+        error.classified = self.statistics.get('classification')
+        raise error
 
     def report_invalid_volume_surfaces(self, mark):
         """Read what the volume pass's own surface remesh left invalid.
@@ -4844,7 +5556,7 @@ class GmshRun(StageRun):
                 name = f'surface {tag}'
             if name not in names:
                 names.append(name)
-        raise InvalidSurfaceMesh(message + f' ({", ".join(names)}).',
+        raise InvalidSurfaceMesh(message + f' ({names_text(names)}).',
                                  surfaces=found, patches=names)
 
     def refuse_empty_bipartite_recombination(self):
@@ -4880,9 +5592,18 @@ class GmshRun(StageRun):
         # import check, the census, the optimiser and the family count all
         # read a dimension that used to be a constant.
         dimension = self.generate_dimension
+        if (dimension > 2 and self.embeds_role_sheets()
+                and gmsh.option.getNumber('Mesh.OptimizeNetgen')):
+            # DP-7814. Turned on again from the Gmsh options since.
+            gmsh.option.setNumber('Mesh.OptimizeNetgen', 0.0)
+            if self.NETGEN_EMBEDDED_NOTE not in self.warnings:
+                self.warnings.append(self.NETGEN_EMBEDDED_NOTE)
+        self.refuse_split_compounds()
         subject = 'section' if dimension < 3 else 'volume'
+        self.meshing = True                                  # DP-8167
         self.reporter.emit('progress', 'mesh', 0.35,
                            f'meshing {dimension}D')
+        self.apply_round_patch_algorithm(algorithms)
         self.apply_layer_surface_algorithm(algorithms)
         started = time.perf_counter()
         split = bool(dimension >= 2 and algorithms.get('splitQuadrangles'))
@@ -4918,10 +5639,13 @@ class GmshRun(StageRun):
                   # between them; see :meth:`split_quadrangles`. A section has no
                   # second pass, so for it the split is simply the last thing
                   # done to the surfaces -- the same call in the same place.
+                  if fit:
+                      self.refuse_crossed_rims()
                   mark = self.log_mark()
                   self.mesh_pass(2)
                   if guard:
                       self.refuse_invalid_surfaces(mark)
+                      self.refuse_poor_surfaces()
                   if split:
                       self.split_quadrangles()
                   if copy:
@@ -4953,7 +5677,7 @@ class GmshRun(StageRun):
                   self.mesh_pass(dimension)
                   if dimension > 2:
                       self.report_invalid_volume_surfaces(mark)
-        except MeshFailure:
+        except (MeshFailure, SharedQuads):
             raise
         except Exception as error:
             # DP-75. tetgen says only that a segment and a facet intersect,
@@ -5196,7 +5920,13 @@ class GmshRun(StageRun):
         for name in self.REPAIR_METHODS:
             before = self.worst_quality(native)
             try:
-                self.gmsh.model.mesh.optimize(name)
+                forget_errors(self.gmsh)                    # DP-8336
+                if name == untangle.METHOD:
+                    untangle.optimize(                      # DP-8106
+                        self.gmsh,
+                        lambda: self.gmsh.model.mesh.optimize(name))
+                else:
+                    self.gmsh.model.mesh.optimize(name)
             except Exception as error:                       # noqa: BLE001
                 steps.append({'method': name, 'ran': False,
                               'error': str(error)[:200]})
@@ -5228,6 +5958,26 @@ class GmshRun(StageRun):
             note=('ran ' + ', '.join(ran) if ran else 'no repair method ran')
                  + moved_note)
         return changed
+
+    def all_structured(self, dimension) -> bool:
+        """Whether every surface (or volume) is a structured grid.
+
+        DP-7584. By Gmsh's own log; a periodic copy counts with its master.
+        """
+        record = self.statistics.get('algorithms') or {}
+        named = set(record.get('structured' if dimension == 2
+                               else 'structuredVolumes') or ())
+        if not named:
+            return False
+        if dimension == 2:
+            named |= set(record.get('copied') or ())
+        try:
+            entities = self.gmsh.model.getEntities(dimension)
+            return all(str(tag) in named for _dim, tag in entities
+                       if len(self.gmsh.model.mesh.getElements(
+                           dimension, tag)[0]))
+        except Exception:                                    # noqa: BLE001
+            return False
 
     def measure_families(self):
         """The element families the mesh has, against the ones it was to have.
@@ -5302,13 +6052,20 @@ class GmshRun(StageRun):
                 continue
             found = produced[where]
             missing = [name for name in wanted if not found.get(name)]
+            # DP-7584. The cell shape is for what is not a structured grid,
+            # and here nothing else is left: the cells are the grid's own.
+            structured = bool(missing) and self.all_structured(
+                2 if where == 'surface' else 3)
+            missing = [] if structured else missing
             note = ', '.join(f'{name}={count}'
                              for name, count in sorted(found.items())) or 'none'
             self.ledger.record(
                 f'gmsh/algorithms/family.{where}',
                 ' + '.join(wanted), note, applied=not missing,
                 matched=not missing,
-                note='the element families counted out of the finished mesh')
+                note='the element families counted out of the finished mesh'
+                     + ('; the whole of it is the structured grid that was '
+                        'asked for' if structured else ''))
             if missing:
                 self.warnings.append(
                     f'the {where} mesh was asked for '
@@ -5322,7 +6079,10 @@ class GmshRun(StageRun):
     #: the algorithm that was retried with, so the last line for a tag is the
     #: one that produced the mesh.
     SURFACE_LOG = re.compile(
-        r'Meshing surface (\d+) \(([^)]*)\)')
+        r'Meshing surface (\d+) \(([^)]*)\)( as a copy of)?')
+    #: ``Info: Meshing volume 1 (Transfinite)``; one meshed any other way has
+    #: no line of its own.
+    VOLUME_LOG = re.compile(r'Meshing volume (\d+) \(([^)]*)\)')
 
     def measure_algorithms(self):
         """Which algorithm actually meshed each surface.
@@ -5351,13 +6111,29 @@ class GmshRun(StageRun):
             except Exception:                                # noqa: BLE001
                 lines = []
                 record['observed'] = False
+        copied, volumes = set(), set()
         for line in lines:
+            match = self.VOLUME_LOG.search(line)
+            if match and match.group(2) == STRUCTURED_ALGORITHM:
+                volumes.add(match.group(1))
             match = self.SURFACE_LOG.search(line)
             if not match:
+                continue
+            copied.discard(match.group(1))
+            if match.group(3):
+                # DP-7584. 'Meshing surface 2 (Plane) as a copy of surface 1':
+                # the slave of a periodic pair, meshed by no algorithm.
+                copied.add(match.group(1))
+                record['bySurface'].pop(match.group(1), None)
                 continue
             # 'Plane, Frontal-Delaunay' -- the shape first, the algorithm last.
             algorithm = match.group(2).split(',')[-1].strip()
             record['bySurface'][match.group(1)] = algorithm
+        record['copied'] = sorted(copied)
+        record['structured'] = sorted(
+            tag for tag, name in record['bySurface'].items()
+            if name == STRUCTURED_ALGORITHM)
+        record['structuredVolumes'] = sorted(volumes)
         record['used'] = sorted(set(record['bySurface'].values()))
         record['pipeline'] = requested in PIPELINE_ALGORITHMS
         # DP-505. A surface an extrusion made is meshed by that extrusion --
@@ -5371,10 +6147,23 @@ class GmshRun(StageRun):
             tag for tag, name in record['bySurface'].items()
             if name == EXTRUDED_ALGORITHM)
         meshed = {tag: name for tag, name in record['bySurface'].items()
-                  if name != EXTRUDED_ALGORITHM}
+                  if name not in (EXTRUDED_ALGORITHM, STRUCTURED_ALGORITHM)}
         if wanted and not record['pipeline']:
+            # DP-7964. The run itself gave these another algorithm.
+            chosen = {str(tag) for tag in getattr(self, 'round_curved', ())}
+            # DP-8500. So did a person, and got the one that was given.
+            chosen |= {str(tag) for tag, code in
+                       empty_faces.given(self.gmsh).items()
+                       if meshed.get(str(tag)) == ALGORITHM_NAMES.get(code)}
+            # DP-8482. These are said already, with the reason.
+            if getattr(self, 'frontal_said', None):
+                chosen |= {tag for tag, name in meshed.items()
+                           if name == ALGORITHM_NAMES[6] and (
+                               self.frontal_for is None
+                               or int(tag) in self.frontal_for)}
             record['switched'] = sorted(
-                tag for tag, name in meshed.items() if name != wanted)
+                tag for tag, name in meshed.items()
+                if name != wanted and tag not in chosen)
         self.statistics['algorithms'] = record
         if record['switched']:
             self.warnings.append(
@@ -5389,14 +6178,23 @@ class GmshRun(StageRun):
             note += (f'; {count_text(len(record["extruded"]), "surface")} '
                      'made by an extrusion took its mesh from it and are not '
                      'counted')
+        for key, words in (('structured', 'meshed as a structured grid, as '
+                                          'asked'),
+                           ('copied', 'copied from the other side of a '
+                                      'periodic pair')):
+            if record[key]:
+                note += f'; {count_text(len(record[key]), "surface")} {words}'
         observed = sorted(set(meshed.values()))
         self.ledger.record(
             'gmsh/algorithms/surface.used', wanted or requested,
             ', '.join(observed) or (
-                'extruded only' if record['extruded'] else 'not observed'),
+                'extruded only' if record['extruded'] else
+                'structured only' if record['structured'] else
+                'not observed'),
             applied=not record['switched'],
             matched=(None if record['pipeline']
-                     or not (observed or record['extruded'])
+                     or not (observed or record['extruded']
+                             or record['structured'])
                      else not record['switched']),
             note=note)
 
@@ -5446,7 +6244,7 @@ class GmshRun(StageRun):
         if short:
             self.warnings.append(
                 'a transfinite curve did not produce the element count it was '
-                'asked for: curve ' + ', '.join(short))
+                'asked for: curve ' + names_text(short))
 
         surfaces = {}
         unstructured = []
@@ -5475,7 +6273,7 @@ class GmshRun(StageRun):
         if unstructured:
             self.warnings.append(
                 'a surface was asked to be structured and came back '
-                'unstructured: surface ' + ', '.join(unstructured)
+                'unstructured: surface ' + names_text(unstructured)
                 + '; Gmsh does not refuse such a request, so check the node '
                   'counts on the bounding curves')
 
@@ -5506,6 +6304,56 @@ class GmshRun(StageRun):
                 'structured', ', '.join(sorted(families)) or None,
                 applied=bool(families),
                 note='the element family the structured volume produced')
+
+    def thin_first_cells(self, loose, walls) -> dict:
+        """DP-8165. ``{face: {node: the node under it}}`` for the pyramids
+        and tetrahedra under the prism faces of *loose*.
+
+        Where a layer is thinned to almost nothing Gmsh joins the first node
+        of a corner with the node of the wall, and the first cell of the stack
+        is a pyramid (a tetrahedron, for two corners) and no prism. MEASURED:
+        19 stacks at the corners of a 5 micrometre step were read as standing
+        on an unnamed surface, and their walls as bare."""
+        below: dict = {}
+        cells = []
+        types, _tags, groups = (self.gmsh.model.mesh.getElements(3)
+                                if loose else ((), (), ()))
+        for etype, nodes in zip(types, groups):
+            shape, _d, _o, per, *_rest = \
+                self.gmsh.model.mesh.getElementProperties(etype)
+            corners = (5 if shape.startswith('Pyramid') else
+                       4 if shape.startswith('Tetrahedron') else 0)
+            if corners:
+                flat = [int(item) for item in nodes]
+                cells += [flat[index:index + corners]
+                          for index in range(0, len(flat), per)]
+        while loose:
+            ends = {node for face in loose for node in face}
+            found = {}
+            for cell in cells:
+                if len(ends.intersection(cell)) < 3:
+                    continue
+                if len(cell) == 5:
+                    a, b, c, d, top = cell
+                    pairs = [((a, b, top), (d, c, top)),
+                             ((d, c, top), (a, b, top)),
+                             ((b, c, top), (a, d, top)),
+                             ((a, d, top), (b, c, top))]
+                else:
+                    pairs = [(tuple(n for n in cell if n != under),
+                              tuple(under if n == over else n
+                                    for n in cell if n != under))
+                             for over in cell for under in cell
+                             if over != under]
+                for face, under in pairs:
+                    if frozenset(face) in loose and frozenset(face) not in below \
+                            and (len(cell) == 5 or frozenset(under) in walls):
+                        found[frozenset(face)] = dict(zip(face, under))
+            below.update(found)
+            # two layers of a corner may both be joined with the wall
+            loose = {frozenset(row.values()) for row in found.values()
+                     } - set(walls) - set(below)
+        return below
 
     def measure_layers(self):
         """Read the layer back out of the mesh, wall by wall.
@@ -5587,20 +6435,29 @@ class GmshRun(StageRun):
                     owner[frozenset(flat[index:index + corners])] = name
                     faces[name] = faces.get(name, 0) + 1
 
-        by_bottom, tops, prisms = {}, set(), 0
+        by_bottom, tops, prisms, bricks = {}, set(), 0, 0
         types, _tags, nodes = gmsh.model.mesh.getElements(3)
-        for etype, node_group in zip(types, nodes):
+        found = [(*pair, 3) for pair in zip(types, nodes)]
+        for volume in getattr(self, 'layer_volumes', None) or ():
+            # DP-8513. On the quadrangles of a wall stand hexahedra; those of
+            # the core are no layers.
+            types, _tags, nodes = gmsh.model.mesh.getElements(3, int(volume))
+            found += [(*pair, 4) for pair in zip(types, nodes)]
+        for etype, node_group, corners in found:
             shape, _d, _o, per, *_rest = \
                 gmsh.model.mesh.getElementProperties(etype)
-            if not shape.startswith('Prism'):
+            if not shape.startswith('Prism' if corners == 3
+                                    else 'Hexahedron'):
                 continue
             flat = [int(item) for item in node_group]
             for index in range(0, len(flat), per):
                 cell = flat[index:index + per]
-                by_bottom[frozenset(cell[:3])] = (cell[:3], cell[3:6])
-                tops.add(frozenset(cell[3:6]))
-                prisms += 1
-        if not prisms:
+                top = cell[corners:2 * corners]
+                by_bottom[frozenset(cell[:corners])] = (cell[:corners], top)
+                tops.add(frozenset(top))
+                prisms += corners == 3
+                bricks += corners == 4
+        if not prisms and not bricks:
             self.report_layerless_extrusion(lateral, quads)
             return
 
@@ -5608,17 +6465,28 @@ class GmshRun(StageRun):
         # face is the next one's bottom.
         columns: dict[str, dict] = {}
         unattributed = 0
-        for start in [key for key in by_bottom if key not in tops]:
+        starts = [key for key in by_bottom if key not in tops]
+        thin = self.thin_first_cells(
+            {key for key in starts if key not in owner}, owner)
+        for start in starts:
             base, key, steps = by_bottom[start][0], start, []
+            foot = start
+            while foot not in owner and foot in thin:
+                below = thin.pop(foot)
+                steps.insert(0, sum(math.dist(point(tag), point(under))
+                                    for tag, under in below.items())
+                             / len(below))
+                base = [below[tag] for tag in base]
+                foot = frozenset(base)
             while key in by_bottom:
                 bottom, top = by_bottom.pop(key)
                 steps.append(sum(math.dist(point(bottom[k]), point(top[k]))
-                                 for k in range(3)) / 3.0)
+                                 for k in range(len(top))) / len(top))
                 key = frozenset(top)
             normal = self.face_normal([point(tag) for tag in base])
             head = self.centroid([point(tag) for tag in base])
             tail = self.centroid([point(tag) for tag in key])
-            name = owner.get(start)
+            name = owner.get(foot)
             if name is None:
                 unattributed += 1
                 name = '(unnamed surface)'
@@ -5678,6 +6546,7 @@ class GmshRun(StageRun):
             'travelled': self.spread(travelled_all),
             'reach': self.spread(reach_all),
             'unattributed': unattributed, 'byPatch': by_patch,
+            **({'hexahedra': bricks} if bricks else {}),
         }
 
         # A layer over part of a wall is worse than no layer over it: the
@@ -5686,11 +6555,11 @@ class GmshRun(StageRun):
         if short:
             self.warnings.append(
                 'the boundary layer covers only part of '
-                + ', '.join(short) + ': the near-wall spacing jumps where the '
+                + names_text(short) + ': the near-wall spacing jumps where the '
                 'stack stops')
         if unasked:
             self.warnings.append(
-                'a boundary layer grew on ' + ', '.join(unasked)
+                'a boundary layer grew on ' + names_text(unasked)
                 + ', which the plan did not select')
         requested = record['requestedTotalThickness']
         reach = record['achieved']['reach']
@@ -5740,6 +6609,8 @@ class GmshRun(StageRun):
                     <= 0.1 * item['totalThickness'],
                     note='measured perpendicular to the wall the stack grew '
                          'from')
+        if not record.get('localFit'):
+            self.report_unlike_stacks(asked_by_patch, by_patch)
         if requested and reach and reach['min'] < .5 * requested:
             self.warnings.append(
                 f'the boundary layer is pinched: it reaches {reach["min"]:.3g} '
@@ -5765,6 +6636,28 @@ class GmshRun(StageRun):
             min(covered) if covered else None, applied=bool(covered)
             and min(covered) >= 1 - 1e-9,
             note='the smallest fraction of a selected wall that grew a stack')
+
+    def report_unlike_stacks(self, asked, measured):
+        """Say which wall of a shared extrusion missed its own thickness.
+
+        DP-7725. The note about a shared extrusion says each wall got its own
+        total; this holds it to the mesh that came out.
+        """
+        shared = {name for group in
+                  self.statistics['layers'].get('stackGroups') or ()
+                  for name in group['patches']}
+        off = []
+        for name in sorted(shared & set(asked) & set(measured)):
+            total = asked[name]['totalThickness']
+            got = (measured[name].get('reach') or {}).get('median')
+            if got and abs(got - total) > 0.1 * total:
+                off.append(f'{name} ({got:.4g} m, asked {total:.4g} m)')
+        if off:
+            self.warnings.append(
+                'the layers do not have the thickness asked for on '
+                + names_text(off) + '; walls that touch are grown in one '
+                'extrusion, so give them one stack where the thickness '
+                'matters')
 
     def report_layerless_extrusion(self, lateral, quads):
         """No prisms came out. Say which of the two reasons it was.
@@ -5970,14 +6863,14 @@ class GmshRun(StageRun):
         if coupling == 'non_conformal':
             row['reason'] = (
                 f'a non-conformal {transform} coupling is not built on the '
-                'Gmsh route (a transformed match is authored on the Periodic '
+                'Gmsh route (a transformed match is authored on the Geometry '
                 f'page); master is {described("master")}, slave is '
                 f'{described("slave")}')
             return row
         if coupling != 'conformal' or transform != 'coincident':
             row['reason'] = (
                 f'a {coupling} {transform} coupling is not built on the Gmsh '
-                'route (a transformed match is authored on the Periodic '
+                'route (a transformed match is authored on the Geometry '
                 'page); master '
                 f'is {described("master")}, slave is {described("slave")}')
             return row
@@ -6128,6 +7021,9 @@ class GmshRun(StageRun):
                     # map is read off the mesh by the transform.
                     master, slaves, masters, affine = \
                         self.copied_periodic_nodes(slave_tag)
+                if not len(slaves):
+                    master, slaves, masters, affine = \
+                        self.landed_periodic_nodes(pair, slave_tag, master)
                 affine = [float(item) for item in affine]
                 nodes = [(int(a), int(b)) for a, b in zip(slaves, masters)]
                 try:
@@ -6405,12 +7301,19 @@ class GmshRun(StageRun):
                         self.gmsh.option.setNumber(name, 0)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    self.gmsh.write(str(path))
+                    if path.suffix.lower() == '.su2':
+                        import su2_rules_v1
+                        with su2_rules_v1.counter_clockwise(self.gmsh):
+                            mesh_unit_v1.write_named(self.gmsh, str(path))
+                    else:
+                        mesh_unit_v1.write_named(self.gmsh, str(path))
                 except Exception as error:
                     written[key] = {'path': str(path),
                                     'error': str(error)[:300]}
                     self.warnings.append(f'{key} export failed: {error}')
                     continue
+                if path.suffix.lower() == '.su2':
+                    self.refuse_unusable_su2(path)
                 if su2:
                     fmt = 'su2'
                 elif path.suffix.lower() == '.msh':
@@ -6562,6 +7465,68 @@ class GmshRun(StageRun):
             detail[-300:] or f'the reader exited {completed.returncode} '
                              'without saying what it found')
 
+    def refuse_for_su2(self):
+        """DP-8892, DP-8893, DP-8894. Before anything is meshed: what the SU2
+        file of this job could not hold."""
+        if not any(str(path).lower().endswith('.su2')
+                   for path in (self.job.get('output') or {}).values()):
+            return
+        import su2_rules_v1
+        if self.planar:
+            boxes = [self.gmsh.model.getBoundingBox(2, tag)
+                     for _dim, tag in self.gmsh.model.getEntities(2)]
+            problem = boxes and su2_rules_v1.section_problem(
+                [min(box[one] for box in boxes) for one in range(3)]
+                + [max(box[one] for box in boxes) for one in range(3, 6)],
+                self.dimensionality.get('mode'),
+                self.dimensionality.get('wedgeAxis'))
+        else:
+            problem = su2_rules_v1.solid_problem(
+                self.job.get('solidVolumes'),
+                [self.region_name(tag) or f'volume_{tag}'
+                 for _dim, tag in self.gmsh.model.getEntities(3)])
+        if problem:
+            raise MeshFailure(problem)
+
+    def refuse_unusable_su2(self, path):
+        """DP-7812, DP-7813. Stop when the SU2 file just written holds cells
+        that overlap, or a boundary face in two markers or in none.
+
+        Such a file loads in SU2 or stops it, and either way the run had
+        called it a mesh. The OpenFOAM publisher refuses the same mesh; this
+        is the check for the file nobody else reads.
+        """
+        require_numpy()
+        import su2_check_v1
+        cells = (self.statistics.get('mesh') or {}).get('cells')
+        found = su2_check_v1.check(path, int(cells) if cells else None)
+        self.statistics['su2Check'] = found
+        if not found['checked']:
+            self.warnings.append(
+                'the SU2 mesh was not looked at for overlapping cells and '
+                f'doubled markers: {found["reason"]}')
+        if found['problems']:
+            raise MeshFailure(
+                'the SU2 mesh cannot be used: '
+                + '; '.join(found['problems']) + '. '
+                + self.su2_problem_hint())
+
+    def su2_problem_hint(self):
+        """Where to look: what the job did that can leave such a mesh."""
+        rows = [str(row.get('name')) for row
+                in self.intent.get('entityControls') or ()
+                if row.get('enabled', True) and row.get('kind') in
+                ('compound', 'embed')]
+        if rows:
+            return ('Turn off the entity control rows '
+                    + names_text(repr(name) for name in rows)
+                    + ' and mesh again to see whether one of them is the '
+                    'cause.')
+        if self.layer_columns:
+            return ('Mesh again without boundary layers to see whether they '
+                    'are the cause.')
+        return 'Check the geometry for faces that overlap or are doubled.'
+
     def verify_written(self, path):
         """Read *path* back and say whether it is the mesh that was just made.
 
@@ -6636,7 +7601,7 @@ class GmshRun(StageRun):
                 if name not in set(found['groups'])]
         if lost:
             differences.append('these names did not survive the write: '
-                               + ', '.join(sorted(lost)))
+                               + names_text(sorted(lost)))
         return {
             'checked': True,
             'matched': not differences,
@@ -6738,7 +7703,11 @@ class GmshRun(StageRun):
             return None
         gmsh = self.gmsh
         try:
-            if self.tessellated:
+            if self.tessellated or getattr(self, 'geometry_built', False):
+                # DP-8532. A built model is built again. MEASURED on a duct
+                # cut with a box: read back from the BRep it had 5,506
+                # tetrahedra and 5,808 prisms for the 5,451 and 5,820 of the
+                # model as built, which is the one the window meshes.
                 return None
             every = {(int(d), int(t)) for d, t in gmsh.model.getEntities()}
             cad = {(int(d), int(t)) for d, t in gmsh.model.occ.getEntities()}
@@ -6783,7 +7752,7 @@ class GmshRun(StageRun):
                 self.entry_note = ('imported again: the import this retry '
                                    'needs has no checkpoint (it differs '
                                    'from the first run\'s, or is '
-                                   'tessellated)')
+                                   'tessellated or built here)')
             return False
         gmsh = self.gmsh
         try:
@@ -6796,7 +7765,7 @@ class GmshRun(StageRun):
             problems = inventory_differences(checkpoint.inventory,
                                              model_inventory(gmsh))
         except Exception as error:                           # noqa: BLE001
-            problems = [_short(error)]
+            problems = [_brief(error)]
         if problems:
             self.entry_note = ('imported again: the checkpoint did not '
                                'restore the model the import left ('
@@ -6822,13 +7791,17 @@ class GmshRun(StageRun):
         self.entered_at = 'import'
         self.initialise()
         load_runner_parts()
+        ending = True
         try:
             if not self.restore_import_checkpoint():
                 run_stage_hooks('before_import', self)
                 self.import_geometry()
                 run_stage_hooks('after_import', self)
                 run_stage_hooks('geometry', self)
+                self.require_volumes()
+                self.domain_round_build()
                 self.save_import_checkpoint()
+            self.refuse_for_su2()
             self.apply_sizing()
             self.apply_size_fields()
             self.apply_native_fields()
@@ -6842,16 +7815,18 @@ class GmshRun(StageRun):
             # outranks the end-point size a curve control gave it.
             self.apply_point_sizes()
             self.apply_volume_controls()
+            self.carry_fields()     # DP-8109: without what was left out
             self.apply_entity_controls()
             self.apply_structure()
             self.assemble_background_field()
             # R65. The boundary is read off the intact volume; the layer
             # extrusion below destroys the adjacency that identifies it.
             self.record_boundary_surfaces()
+            self.keep_reference()
             self.apply_boundary_layers()
-            # DP-7105. After the layer: the patches it rebuilt lost the
-            # controls set on them, and some controls cannot be layered.
-            self.carry_entity_controls_over_layers()
+            # DP-7105, DP-8133. The layer took the volumes and some patches
+            # apart: what was set on them by number goes to what they are now.
+            self.carry_over_layers()
             self.apply_periodic()
             self.tag_physical_groups()
             # Element order decides what is meshed, not only what is written,
@@ -6869,6 +7844,7 @@ class GmshRun(StageRun):
             # the one Gmsh meshes with.
             self.apply_option_overrides()
             self.generate()
+            self.refuse_moved_faces()                        # DP-8910
             # Plan 49 SR5. After the weld inside generate(), which would
             # merge the two sides back: each baffle split by Crack.
             self.crack_baffles()
@@ -6882,15 +7858,35 @@ class GmshRun(StageRun):
             self.measure_periodic()
             self.trace_interface_pairs()
             self.measure_volume()
+            self.require_outer_domain()
             run_stage_hooks('export', self)
             self.write_outputs()
+        except SharedQuads:
+            ending = False                  # DP-8338: it would end the run
+            raise
         finally:
             try:
-                self.gmsh.finalize()
+                if ending:
+                    self.gmsh.finalize()
             except Exception:
                 pass
         self.reporter.emit('finished', 'gmsh', 1.0, 'mesh complete')
         return self.result('succeeded')
+
+    def keep_reference(self) -> None:
+        """DP-8559. Leave the CAD of a model built here beside its mesh, for
+        the surface deviation: no file holds that shape, and the layers take
+        it apart. A run is not lost for it."""
+        if not self.reference_output:
+            return
+        from stages import reference
+        path = Path(self.reference_output)
+        try:
+            path.unlink(missing_ok=True)            # of an earlier attempt
+            reference.write(self.gmsh, str(path))
+        except Exception as error:                           # noqa: BLE001
+            print('the CAD of the model was not kept: ' + _brief(error),
+                  flush=True)
 
     def result(self, status: str, error: str = '') -> dict:
         # C31-04. The receipt is published once, at the end, so what it says
@@ -6935,6 +7931,15 @@ LOCAL_FIT_SHARE = 0.25
 #: stack, in total thicknesses asked.
 LOCAL_FIT_RADIUS = 3.0
 
+#: A stack thinned to less than this share of the one asked for is not tried.
+LAYER_FIT_LEAST = 0.05
+
+
+def triangle_area(a, b, c) -> float:
+    u, v = ([p - q for p, q in zip(end, a)] for end in (b, c))
+    return math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+                      u[0] * v[1] - u[1] * v[0]) / 2.0
+
 
 def folded_like_a_layer(error) -> bool:
     """A volume-mesher refusal that a thinner boundary layer could clear.
@@ -6947,15 +7952,26 @@ def folded_like_a_layer(error) -> bool:
     return 'plc error' in text and 'intersect' in text
 
 
+def fold_words(fold) -> str:
+    """What a layer that does not fit did, for the notes of the refit."""
+    faces = ('of the faces it grew fold back through themselves')
+    cells = ('of its cells turn inside out')
+    if fold.rims:
+        return f'the layers beside {fold.patch}, which grows none, meet'
+    if not fold.turned:
+        return f'{fold.folded} {faces}'
+    if not fold.folded:
+        return f'{fold.turned} {cells}'
+    return f'{fold.folded} {faces} and {fold.turned} more {cells}'
+
+
 def crossing_like(error) -> bool:
     """A refusal that says the boundary handed to the mesher crosses itself.
 
     DP-75. tetgen's wording and Gmsh's own wording for the same complaint.
     """
-    text = str(error).lower()
-    if 'plc error' in text and 'intersect' in text:
-        return True
-    return 'overlapping facets' in text or 'invalid boundary mesh' in text
+    return (made_again.refused(error) or made_again.overlapping(error)
+            or isinstance(error, made_again.Crossed))
 
 
 def a_remesh_of_imported_facets(job):
@@ -7048,7 +8064,33 @@ def locally_refitted_job(job, spots, radius):
     if isinstance(layers, dict):
         layers['localFit'] = {'spots': [list(item) for item in spots],
                               'radius': float(radius)}
+        images = periodic_images(spots, document['intent'])
+        if images:
+            layers['localFit']['images'] = images
     return document
+
+
+def periodic_images(spots, intent):
+    """Where each periodic pair carries *spots*, forward and back.
+
+    DP-7617. A stack thinned beside one side of a pair has to be thinned
+    beside the other, or the two sides cannot correspond. An image that lands
+    outside the model thins nothing.
+    """
+    images = []
+    for pair in (intent.get('periodic') or {}).get('pairs') or ():
+        if len(pair.get('affine') or ()) < 12:
+            continue
+        matrix = [[float(pair['affine'][4 * row + col]) for col in range(4)]
+                  for row in range(3)]
+        for spot in spots:
+            point = [float(value) for value in spot[:3]]
+            ahead = [_dot(row[:3], point) + row[3] for row in matrix]
+            # A rotation or a translation: its inverse turns by the transpose.
+            back = [sum(matrix[row][col] * (point[row] - matrix[row][3])
+                        for row in range(3)) for col in range(3)]
+            images += [ahead + list(spot[3:]), back + list(spot[3:])]
+    return images
 
 
 def record_layer_refit(document, asked, first, factor, note):
@@ -7060,7 +8102,44 @@ def record_layer_refit(document, asked, first, factor, note):
         record['requestedTotalThickness'] = asked
         record['requestedFirstHeight'] = first
         record['fitScale'] = factor
+        restore_refit_requests(document, record, factor)
     document.setdefault('warnings', []).insert(0, note)
+
+
+def restore_refit_requests(document, record, factor):
+    """Put what was asked for back beside what a refitted run measured.
+
+    DP-7548. The run saw only the cut stack, so its per-patch requests and
+    its control rows held the cut figures, and a layer grown at half its
+    height read as 100 % of what was asked and as matched.
+    """
+    heights = ('firstHeight', 'totalThickness')
+    achieved = (record.get('achieved') or {}).get('byPatch') or {}
+    asked = list((record.get('requestedByPatch') or {}).values())
+    asked += [entry.get('requested') for entry in achieved.values()
+              if isinstance(entry, dict)]
+    # One request may stand in both places as the same object.
+    for row in {id(row): row for row in asked
+                if isinstance(row, dict)}.values():
+        for key in heights:
+            if row.get(key) is not None:
+                row[key] = float(row[key]) / factor
+    controls = document.get('controls')
+    if not isinstance(controls, list):
+        return
+    for row in controls:
+        name = str(row.get('control') or '')
+        if (not name.startswith('gmsh/boundaryLayers/')
+                or name.rsplit('/', 1)[-1] not in heights
+                or not isinstance(row.get('requested'), (int, float))):
+            continue
+        row['requested'] = float(row['requested']) / factor
+        row['matched'] = False
+        row['note'] = '; '.join(filter(None, (
+            row.get('note'), f'grown at {factor:.1%} of what was asked, to '
+                             'fit this geometry')))
+    document['controlMismatches'] = [
+        row for row in controls if row.get('matched') is False]
 
 
 def finite_only(value):
@@ -7079,6 +8158,181 @@ def finite_only(value):
     return value
 
 
+class LayerFitLadder:
+    """The attempts at a boundary layer the geometry cannot carry (DP-74).
+
+    DP-8025. The batch run and the window's session both climb it: *after*
+    takes what refused the attempt just made and answers the job to run next.
+    """
+
+    def __init__(self, job):
+        layers = (job.get('intent') or {}).get('layers') or {}
+        stack = list(layers.get('cumulativeHeights') or ())
+        self.job = job
+        self.carried = bool(layers.get('enabled')) and bool(stack)
+        self.plain = abs(float(stack[-1])) if self.carried else 0.0
+        self.first = abs(float(stack[0])) if self.carried else 0.0
+        # DP-8600. The fold reading measures against the deepest stack, so a
+        # patch with a deeper stack of its own is the one spoken of here.
+        self.asked, self.where = self.plain, ''
+        for row in (layers.get('stacks') or ()) if self.carried else ():
+            depth = abs(float((row.get('cumulativeHeights') or (0.0,))[-1]))
+            if depth > self.asked:
+                self.asked, self.where = depth, f' on {row.get("patch")}'
+        self.factor = 1.0
+        self.attempt = 0
+        self.tried = []
+        self.note = ''
+        self.crossing = None
+        self.tip = None                     # DP-8514: where one fold was
+        # Plan 50 IP28 (DP-6436). The places a fold was fitted at, kept across
+        # attempts, and whether the next attempt thins only there.
+        self.spots = []
+        self.radius = LOCAL_FIT_RADIUS * self.asked
+
+    def after(self, error, say=lambda text: None):
+        """The job that follows a refusal, ``None`` when no thickness is left
+        to try; *error* is raised when no thinner layer would answer it."""
+        attempt, self.attempt = self.attempt, self.attempt + 1
+        asked, factor = self.asked, self.factor
+        self.tried.append(asked * factor)
+        try:
+            raise error
+        except LayerFold as fold:
+            # A fold in a few places thins the stack there and nowhere else,
+            # once; a second fold, or one too widespread to place, falls
+            # back to refitting the whole stack (DP-74), still thinned at
+            # every place already found.
+            self.tip = fold.tip or self.tip
+            local = bool(fold.spots) and not self.spots \
+                and attempt + 2 < LAYER_FIT_ATTEMPTS
+            if fold.spots:
+                self.spots = merge_spots(
+                    self.spots, thin_spots(fold.spots, self.radius),
+                    self.radius)
+            if local:
+                thinnest = min(spot[3] for spot in fold.spots)
+                self.note = (
+                    f'the boundary layer asked for reaches {asked:.6g} m'
+                    f'{self.where}, '
+                    f'which this geometry cannot carry everywhere: '
+                    f'{fold_words(fold)}, first on {fold.patch} at '
+                    f'{place_text(fold.at)}. '
+                    f'The stack was thinned at {len(self.spots)} '
+                    f'{"place" if len(self.spots) == 1 else "places"} only, '
+                    f'to as little as {thinnest:.6g} m, blending back to the '
+                    f'full stack within {self.radius:.6g} m; the rest of the '
+                    f'wall keeps the thickness asked for.')
+                say('thinning the boundary layer where it folded')
+                return mark_retry(
+                    locally_refitted_job(refitted_job(self.job, factor),
+                                         self.spots, self.radius),
+                    'the boundary layer was thinned where the run before '
+                    'found it folding')
+            following = fold.carries * LAYER_FIT_MARGIN / asked
+            note = (
+                f'the boundary layer asked for reaches {asked:.6g} m'
+                f'{self.where}, which '
+                f'this geometry cannot carry: {fold_words(fold)}, first on '
+                f'{fold.patch} '
+                f'at {place_text(fold.at)}, '
+                f'where the wall carries {fold.carries:.6g} m.')
+        except LayerPlanRefusal:
+            # DP-6686. A selection no layer can be planned for is not a
+            # thickness question: refitting runs the same refusal again.
+            raise
+        except LayerTip as tip:
+            return self.without(tip, say)
+        except LayerLanding:
+            # DP-76. A layer that did not land is already too thin for the
+            # mesh above it; halving it again walks further into the fault
+            # the reading just named, so this one leaves immediately and
+            # the message it carries is the message the user gets.
+            raise
+        except MeshFailure as error:
+            crossed = isinstance(error, SurfaceCrossing)
+            if crossed:
+                self.crossing = error
+            if not self.carried or not (crossed
+                                        or folded_like_a_layer(error)):
+                raise
+            following = factor * 0.5
+            note = (
+                f'the volume mesher refused the boundary layer grown at '
+                f'{asked * factor:.6g} m{self.where} as a crossing surface, '
+                f'with no fold '
+                f'in the layer itself to measure.')
+        self.note = note
+        if following < LAYER_FIT_LEAST or attempt + 1 >= LAYER_FIT_ATTEMPTS:
+            return self.without(self.tip, say) if self.tip else None
+        self.factor = factor = following
+        self.note += (
+            f' The layer was regrown at {asked * factor:.6g} m{self.where}, '
+            f'{factor:.1%} of what was asked, keeping the layer count '
+            f'and the growth ratio.')
+        deeper = [spot[3] for spot in self.spots if spot[3] < asked * factor]
+        if deeper:
+            self.note += (
+                f' At {count_text(len(deeper), "place")} that did not '
+                f'fit before it is thinner still, down to '
+                f'{min(deeper):.6g} m.')
+        say('refitting the boundary layer to '
+            f'{asked * factor:.4g} m')
+        job = refitted_job(self.job, factor)
+        if self.spots:
+            job = locally_refitted_job(job, self.spots, self.radius)
+        return mark_retry(
+            job,
+            f'the boundary layer was regrown at {factor:.1%} of the '
+            f'{asked:.6g} m asked for{self.where}: the run before refused it')
+
+    def without(self, tip, say):
+        """DP-8514. No thickness answers a pointed tip: its walls go without
+        a layer, and the others are fitted from the start."""
+        job = copy.deepcopy(self.job)
+        layers = job['intent']['layers']
+        bare = [list(item) for item in layers.get('bareTips') or ()]
+        if {int(item[0]) for item in bare} & set(tip.walls):
+            raise tip
+        layers['bareTips'] = bare + [[wall, *tip.at] for wall in tip.walls]
+        say('meshing without the boundary layer at a pointed tip')
+        self.__init__(job)
+        return mark_retry(job, str(tip))
+
+    def record(self, document):
+        """Say in the receipt of the run that worked what was grown."""
+        if self.factor < 1.0:
+            record_layer_refit(document, self.plain, self.first, self.factor,
+                               self.note)
+        elif self.spots:
+            # Plan 50 IP28 (DP-6436): the stack asked for, grown
+            # everywhere it fits; `statistics.layers.localFit` says where
+            # it was thinned.
+            document.setdefault('warnings', []).insert(0, self.note)
+        return document
+
+    def refusal(self):
+        """What is said when every thickness was refused."""
+        detail = self.note.strip()
+        # DP-8512. Each with its unit, and one tried twice is said once.
+        tried = list(dict.fromkeys(f'{value:.6g} m' for value in self.tried))
+        if len(tried) > 1:
+            detail += (' Thicknesses of ' + ', '.join(tried[:-1])
+                       + f' and {tried[-1]}'
+                       ' were tried and every one was refused.')
+        refusal = MeshFailure(
+            'the boundary layer could not be fitted to this geometry: '
+            + detail
+            + ' Mesh this geometry with a thinner layer, or with layers '
+              'turned off.')
+        # DP-75. A layer refit cannot clear a boundary that crossed itself
+        # before the layer was grown, so what the scan found is carried out of
+        # here for the caller to act on rather than being spent on another
+        # thinner layer.
+        refusal.surface_crossing = self.crossing
+        return refusal
+
+
 def execute_with_layer_fit(job, reporter, attempts=None):
     """Run the job, regrowing a boundary layer the geometry cannot carry.
 
@@ -7090,135 +8344,19 @@ def execute_with_layer_fit(job, reporter, attempts=None):
     from leaves the same message and no fold. Three runs at the outside, and
     every one of them says in the receipt what it grew.
     """
-    layers = (job.get('intent') or {}).get('layers') or {}
-    stack = list(layers.get('cumulativeHeights') or ())
-    carried = bool(layers.get('enabled')) and bool(stack)
-    asked = abs(float(stack[-1])) if carried else 0.0
-    first = abs(float(stack[0])) if carried else 0.0
-    factor = 1.0
-    tried = []
-    note = ''
-    crossing = None
-    current = job
-    # Plan 50 IP28 (DP-6436). The places a fold was fitted at, kept across
-    # attempts, and whether the next attempt thins only there.
-    spots = []
-    radius = LOCAL_FIT_RADIUS * asked
-    local = False
-    for attempt in range(LAYER_FIT_ATTEMPTS):
+    ladder, current = LayerFitLadder(job), job
+    while current is not None:
         # Plan 50 IP18 (DP-6322): one cap over every rung of the ladder.
         ensure_attempt_allowed(attempts, current)
         run = GmshRun(current, reporter)
         if attempts is not None:
             attempts.append(run)
-        tried.append(asked * factor)
         try:
-            document = run_and_record_outcome(run)
-        except LayerFold as fold:
-            # A fold in a few places thins the stack there and nowhere else,
-            # once; a second fold, or one too widespread to place, falls
-            # back to refitting the whole stack (DP-74), still thinned at
-            # every place already found.
-            local = bool(fold.spots) and not spots \
-                and attempt + 2 < LAYER_FIT_ATTEMPTS
-            if fold.spots:
-                spots = merge_spots(spots, thin_spots(fold.spots, radius),
-                                    radius)
-            if local:
-                following = factor
-                thinnest = min(spot[3] for spot in fold.spots)
-                note = (
-                    f'the boundary layer asked for reaches {asked:.6g} m, '
-                    f'which this geometry cannot carry everywhere: '
-                    f'{fold.folded} of the faces it grew fold back through '
-                    f'themselves, first on {fold.patch} at '
-                    f'({fold.at[0]:.6g}, {fold.at[1]:.6g}, {fold.at[2]:.6g}). '
-                    f'The stack was thinned at {len(spots)} '
-                    f'{"place" if len(spots) == 1 else "places"} only, '
-                    f'to as little as {thinnest:.6g} m, blending back to the '
-                    f'full stack within {radius:.6g} m; the rest of the wall '
-                    f'keeps the thickness asked for.')
-                reporter.emit('progress', 'mesh', 0.3,
-                              'thinning the boundary layer where it folded')
-                current = mark_retry(
-                    locally_refitted_job(refitted_job(job, factor), spots,
-                                         radius),
-                    'the boundary layer was thinned where the run before '
-                    'found it folding')
-                continue
-            following = fold.carries * LAYER_FIT_MARGIN / asked
-            note = (
-                f'the boundary layer asked for reaches {asked:.6g} m, which '
-                f'this geometry cannot carry: {fold.folded} of the faces it '
-                f'grew fold back through themselves, first on {fold.patch} '
-                f'at ({fold.at[0]:.6g}, {fold.at[1]:.6g}, {fold.at[2]:.6g}), '
-                f'where the wall carries {fold.carries:.6g} m.')
-        except LayerPlanRefusal:
-            # DP-6686. A selection no layer can be planned for is not a
-            # thickness question: refitting runs the same refusal again.
-            raise
-        except LayerLanding:
-            # DP-76. A layer that did not land is already too thin for the
-            # mesh above it; halving it again walks further into the fault
-            # the reading just named, so this one leaves immediately and
-            # the message it carries is the message the user gets.
-            raise
-        except SurfaceCrossing as error:
-            crossing = error
-            if not carried:
-                raise
-            following = factor * 0.5
-            note = (
-                f'the volume mesher refused the boundary layer grown at '
-                f'{asked * factor:.6g} m as a crossing surface, with no fold '
-                f'in the layer itself to measure.')
+            return ladder.record(run_and_record_outcome(run))
         except MeshFailure as error:
-            if not carried or not folded_like_a_layer(error):
-                raise
-            following = factor * 0.5
-            note = (
-                f'the volume mesher refused the boundary layer grown at '
-                f'{asked * factor:.6g} m as a crossing surface, with no fold '
-                f'in the layer itself to measure.')
-        else:
-            if factor < 1.0:
-                record_layer_refit(document, asked, first, factor, note)
-            elif spots:
-                # Plan 50 IP28 (DP-6436): the stack asked for, grown
-                # everywhere it fits; `statistics.layers.localFit` says where
-                # it was thinned.
-                document.setdefault('warnings', []).insert(0, note)
-            return document
-        if following < 0.05 or attempt + 1 >= LAYER_FIT_ATTEMPTS:
-            break
-        factor = following
-        note += (f' The layer was regrown at {asked * factor:.6g} m, '
-                 f'{factor:.1%} of what was asked, keeping the layer count '
-                 f'and the growth ratio.')
-        reporter.emit('progress', 'mesh', 0.3,
-                      'refitting the boundary layer to '
-                      f'{asked * factor:.4g} m')
-        following_job = refitted_job(job, factor)
-        if spots:
-            following_job = locally_refitted_job(following_job, spots, radius)
-        current = mark_retry(
-            following_job,
-            f'the boundary layer was regrown at {factor:.1%} of the '
-            f'{asked:.6g} m asked for: the run before refused it')
-    detail = note.strip()
-    if len(tried) > 1:
-        detail += (' Thicknesses of '
-                   + ', '.join(f'{value:.6g}' for value in tried)
-                   + ' m were tried and every one was refused.')
-    refusal = MeshFailure(
-        'the boundary layer could not be fitted to this geometry: ' + detail
-        + ' Mesh this geometry with a thinner layer, or with layers turned '
-          'off.')
-    # DP-75. A layer refit cannot clear a boundary that crossed itself before
-    # the layer was grown, so what the scan found is carried out of here for
-    # the caller to act on rather than being spent on another thinner layer.
-    refusal.surface_crossing = crossing
-    raise refusal
+            current = ladder.after(error, lambda text: reporter.emit(
+                'progress', 'mesh', 0.3, text))
+    raise ladder.refusal()
 
 
 def execute_with_surface_fallback(job, reporter, attempts=None):
@@ -7265,6 +8403,29 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
         # 2D pass for more than 15 minutes. The refusal is the answer.
         raise
     except InvalidSurfaceMesh as error:
+        rows = rows_text(numbered_rows(job) or ('',))
+        document = None if rows else execute_with_round_patches(
+            job, reporter, attempts, error)
+        if document is not None:
+            return document
+        if isinstance(error, PoorSurfaceMesh):
+            kept = round_patches_job(job, -1, rounded=False)
+            known = getattr(error, 'classified', None) or {}
+            if known and not known.get('attempts'):
+                kept['intent']['healing']['classified'] = known
+            document = execute_with_surface_fallback(
+                mark_retry(kept,
+                           f'the patches are kept for {rows}: {error}' if rows
+                           else f'rounder patches are no better: {error}'),
+                reporter, attempts)
+            if rows:
+                document.setdefault('warnings', []).insert(0, (
+                    f'{error}, and the cells on them can fail the OpenFOAM '
+                    'mesh check. The surface was not meshed again in rounder '
+                    'patches, because these name entities by their number, '
+                    f'and other patches have other numbers: {rows}. Take '
+                    'them out to have it done.'))
+            return document
         unmeshable = error
     except SurfaceCrossing as error:
         crossing = failure = error
@@ -7312,8 +8473,9 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
     if isinstance(unmeshable, InvalidSurfaceMesh):
         if not a_remesh_of_imported_facets(job):
             raise unmeshable
-        document = execute_with_smaller_patches(
-            job, reporter, attempts, unmeshable)
+        # DP-8002. Smaller patches have other numbers too.
+        document = None if numbered_rows(job) else (
+            execute_with_smaller_patches(job, reporter, attempts, unmeshable))
         if document is not None:
             return document
     reporter.emit('progress', 'mesh', 0.3,
@@ -7321,7 +8483,7 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
     document = execute_with_layer_fit(
         mark_retry(kept_tessellation_job(job),
                    'the remesh of the imported facets could not be meshed '
-                   '(' + _short(crossing if crossing is not None
+                   '(' + _brief(crossing if crossing is not None
                                 else unmeshable, 160)
                    + '), so the facets are meshed as supplied'),
         reporter, attempts)
@@ -7340,6 +8502,54 @@ def execute_with_surface_fallback(job, reporter, attempts=None):
         f'The mesh follows the imported facets exactly and the surface '
         f'sizing asked for did not shape it.'))
     return document
+
+
+#: ``Mesh.Algorithm`` of MeshAdapt.
+MESH_ADAPT = 1
+
+
+def round_patches_job(job, accepted, rounded=True):
+    """A copy of the job that cuts the patches round, or (*rounded* False)
+    keeps them, and accepts so many poor triangles (-1: any number)."""
+    document = copy.deepcopy(job)
+    intent = document.setdefault('intent', {})
+    healing = intent.get('healing')
+    if not isinstance(healing, dict):
+        healing = {}
+        intent['healing'] = healing
+    healing['roundPatches'] = bool(rounded)
+    healing['poorTriangles'] = int(accepted)
+    return document
+
+
+def execute_with_round_patches(job, reporter, attempts, error):
+    """Mesh the imported surface again in patches cut by planes, or ``None``.
+
+    DP-7964. Gmsh cuts a patch that is not a disk by the number of its
+    triangles, along whatever facets are nearest; see :mod:`round_patches`.
+    ``None`` where the job is no remesh of imported facets, has had this
+    retry, or the rounder patches do not mesh or are no better.
+    """
+    healing = (job.get('intent') or {}).get('healing') or {}
+    if ('roundPatches' in healing or healing.get('reparamMaxTriangles')
+            or not a_remesh_of_imported_facets(job)):
+        return None
+    accepted = (sum(error.surfaces.values())
+                if isinstance(error, PoorSurfaceMesh) else -1)
+    reporter.emit('progress', 'mesh', 0.3,
+                  'remeshing the surface in rounder patches: '
+                  + names_text(error.patches or ('a patch',))
+                  + (' has long thin triangles' if accepted >= 0
+                     else ' came out invalid'))
+    try:
+        return execute_with_layer_fit(
+            mark_retry(round_patches_job(job, accepted),
+                       f'{error}; the surface is remeshed in rounder patches'),
+            reporter, attempts)
+    except LayerPlanRefusal:
+        raise
+    except MeshFailure:
+        return None
 
 
 #: DP-6085. The piece sizes, in imported triangles, a retry parametrises the
@@ -7396,6 +8606,8 @@ def smaller_patches_job(job, limit):
         healing = {}
         intent['healing'] = healing
     healing['reparamMaxTriangles'] = int(limit)
+    # DP-7964. This rung is for a surface that would not mesh otherwise.
+    healing['poorTriangles'] = -1
     return document
 
 
@@ -7420,13 +8632,13 @@ def execute_with_smaller_patches(job, reporter, attempts, invalid):
         reporter.emit('progress', 'mesh', 0.3,
                       f'remeshing the surface in patches of at most {limit} '
                       f'triangles: '
-                      + ', '.join(invalid.patches or ('a patch',))
+                      + names_text(invalid.patches or ('a patch',))
                       + ' came out invalid')
         try:
             document = execute_with_layer_fit(
                 mark_retry(smaller_patches_job(job, limit),
                            'invalid surface elements on '
-                           + ', '.join(invalid.patches or ('a patch',))
+                           + names_text(invalid.patches or ('a patch',))
                            + f'; the surface is remeshed in patches of at '
                              f'most {limit} triangles'),
                 reporter, attempts)
@@ -7503,6 +8715,86 @@ def layer_surface_algorithm_job(job, code):
     return document
 
 
+class StallLadder:
+    """The surface algorithms tried when a layer column did not grow (DP-484).
+
+    DP-8532. The batch run and the window's session both climb it, as they do
+    :class:`LayerFitLadder`: *after* takes the collision that refused the
+    attempt just made and answers the job to run next.
+    """
+
+    def __init__(self, job):
+        algorithms = (job.get('intent') or {}).get('algorithms') or {}
+        asked = int(algorithms.get('surfaceCode', 6) or 6)
+        self.job = job
+        self.asked_name = ALGORITHM_NAMES.get(asked, str(asked))
+        self.tried = [self.asked_name]
+        self.first = None
+        self.now = ''
+        self.of_layers = False
+        # DP-6709. First only the surfaces the layer grows from. MEASURED on
+        # FoamCAD's ``duct_cht`` (Gmsh 4.15.2, two regions, layers on walls,
+        # heated and block_walls): every surface re-meshed with Delaunay grew
+        # every column, but four tetrahedra by the block's corners read sicn
+        # 0.0919 against the 0.1 asked for and four layer prisms there
+        # inverted, so the mesh was refused on quality; the stalled patch
+        # alone with MeshAdapt left one prism inverted at a corner of the
+        # block. The layered surfaces with MeshAdapt: 299,418 cells, sicn
+        # 0.165, no prism inverted, every other surface Frontal-Delaunay as
+        # asked.
+        self.rungs = [(of_layers, name, code) for of_layers, algorithms in (
+            (True, PATCH_STALL_ALGORITHMS), (False, STALL_ALGORITHMS))
+            for name, code in algorithms if code != asked]
+
+    def after(self, collision, say=lambda text: None):
+        """The job that follows *collision*, ``None`` when every algorithm
+        left a column; raised when another surface mesh does not answer it."""
+        if not collision.stalled:
+            raise collision
+        if self.first is None:
+            self.first = collision
+        else:
+            self.tried.append(self.now + (
+                ' on the layered surfaces' if self.of_layers else ''))
+        if not self.rungs:
+            return None
+        self.of_layers, name, code = self.rungs.pop(0)
+        self.now = ALGORITHM_NAMES.get(code, name)
+        what = 'the layered surfaces' if self.of_layers else 'the surface'
+        why = (f'a boundary-layer column did not grow on the '
+               f'{self.asked_name} surface mesh')
+        say(f're-meshing {what} with {self.now}: {why}')
+        return mark_retry(
+            layer_surface_algorithm_job(self.job, code) if self.of_layers
+            else another_surface_algorithm_job(self.job, name, code),
+            f'{why}; {what} {"are" if self.of_layers else "is"} meshed with '
+            f'{self.now}')
+
+    @property
+    def note(self):
+        """What was changed, for the mesh that came of it."""
+        if self.first is None:
+            return ''
+        return (
+            ('the surfaces the boundary layer grows from were'
+             if self.of_layers else 'the surface was')
+            + f' meshed with {self.now}, not the {self.asked_name} that was '
+            f'asked for. On the {self.asked_name} surface mesh the boundary '
+            f'layer grew by nothing at {self.first.nodes} of its nodes '
+            f'({names_text(self.first.patches)}), and a column of no height is '
+            f'not a cell. The {self.now} surface mesh grew every column'
+            + (f'; every other surface kept {self.asked_name}.'
+               if self.of_layers else '.'))
+
+    def refusal(self):
+        first = self.first
+        return LayerCollision(
+            f'{first} Surface algorithms {", ".join(self.tried)} were each '
+            'tried and every one left a column that did not grow.',
+            nodes=first.nodes, coincident=first.coincident,
+            patches=first.patches, at=first.at, stalled=True)
+
+
 def execute_with_another_surface_algorithm(job, reporter, attempts=None):
     """Run the job, and re-mesh the surface if a layer column did not grow.
 
@@ -7516,84 +8808,19 @@ def execute_with_another_surface_algorithm(job, reporter, attempts=None):
     did. Only a stalled column is retried: two stacks that met across a gap
     are not moved by a different surface mesh.
     """
-    try:
-        return execute_with_surface_fallback(job, reporter, attempts)
-    except LayerCollision as collision:
-        if not collision.stalled:
-            raise
-        first = collision
-    algorithms = (job.get('intent') or {}).get('algorithms') or {}
-    asked = int(algorithms.get('surfaceCode', 6) or 6)
-    asked_name = ALGORITHM_NAMES.get(asked, str(asked))
-    tried = [asked_name]
-    # DP-6709. First only the surfaces the layer grows from. MEASURED on
-    # FoamCAD's ``duct_cht`` (Gmsh 4.15.2, two regions, layers on walls,
-    # heated and block_walls): every surface re-meshed with Delaunay grew
-    # every column, but four tetrahedra by the block's corners read sicn
-    # 0.0919 against the 0.1 asked for and four layer prisms there inverted,
-    # so the mesh was refused on quality; the stalled patch alone with
-    # MeshAdapt left one prism inverted at a corner of the block. The
-    # layered surfaces with MeshAdapt: 299,418 cells, sicn 0.165, no prism
-    # inverted, every other surface Frontal-Delaunay as asked.
-    for name, code in PATCH_STALL_ALGORITHMS:
-        if code == asked:
-            continue
-        label = ALGORITHM_NAMES.get(code, name)
-        reporter.emit('progress', 'mesh', 0.3,
-                      f're-meshing the layered surfaces with {label}: a '
-                      f'boundary-layer column did not grow on the '
-                      f'{asked_name} surface mesh')
+    ladder, current = StallLadder(job), job
+    while current is not None:
         try:
             document = execute_with_surface_fallback(
-                mark_retry(layer_surface_algorithm_job(job, code),
-                           f'a boundary-layer column did not grow on the '
-                           f'{asked_name} surface mesh; the layered surfaces '
-                           f'are meshed with {label}'),
-                reporter, attempts)
+                current, reporter, attempts)
         except LayerCollision as collision:
-            if not collision.stalled:
-                raise
-            tried.append(f'{label} on the layered surfaces')
+            current = ladder.after(collision, lambda text: reporter.emit(
+                'progress', 'mesh', 0.3, text))
             continue
-        document.setdefault('warnings', []).insert(0, (
-            f'the surfaces the boundary layer grows from were meshed with '
-            f'{label}, not the {asked_name} that was asked for. On the '
-            f'{asked_name} surface mesh the boundary layer grew by nothing at '
-            f'{first.nodes} of its nodes ({", ".join(first.patches)}), and a '
-            f'column of no height is not a cell. The {label} surface mesh '
-            f'grew every column; every other surface kept {asked_name}.'))
+        if ladder.note:
+            document.setdefault('warnings', []).insert(0, ladder.note)
         return document
-    for name, code in STALL_ALGORITHMS:
-        if code == asked:
-            continue
-        label = ALGORITHM_NAMES.get(code, name)
-        tried.append(label)
-        reporter.emit('progress', 'mesh', 0.3,
-                      f're-meshing the surface with {label}: a boundary-layer '
-                      f'column did not grow on the {asked_name} surface mesh')
-        try:
-            document = execute_with_surface_fallback(
-                mark_retry(another_surface_algorithm_job(job, name, code),
-                           f'a boundary-layer column did not grow on the '
-                           f'{asked_name} surface mesh; the surface is '
-                           f'meshed with {label}'),
-                reporter, attempts)
-        except LayerCollision as collision:
-            if not collision.stalled:
-                raise
-            continue
-        document.setdefault('warnings', []).insert(0, (
-            f'the surface was meshed with {label}, not the {asked_name} that '
-            f'was asked for. On the {asked_name} surface mesh the boundary '
-            f'layer grew by nothing at {first.nodes} of its nodes '
-            f'({", ".join(first.patches)}), and a column of no height is '
-            f'not a cell. The {label} surface mesh grew every column.'))
-        return document
-    raise LayerCollision(
-        f'{first} Surface algorithms {", ".join(tried)} were each tried and '
-        f'every one left a column that did not grow.',
-        nodes=first.nodes, coincident=first.coincident,
-        patches=first.patches, at=first.at, stalled=True) from first
+    raise ladder.refusal() from ladder.first
 
 
 def requested_layer_patches(job, run=None) -> dict:
@@ -7613,7 +8840,7 @@ def requested_layer_patches(job, run=None) -> dict:
     by_patch = dict(by_patch) if isinstance(by_patch, dict) else {}
     names = [str(name) for name in (record.get('patches') or by_patch)]
     if not names:
-        names = [str(name).strip() for name in (layers.get('patches') or ())]
+        names = requested_walls(job)
         names += [str(row.get('patch')).strip()
                   for row in (layers.get('stacks') or ())
                   if isinstance(row, dict) and row.get('patch')]
@@ -7625,6 +8852,23 @@ def requested_layer_patches(job, run=None) -> dict:
     return {'patches': sorted({name for name in names if name}),
             'requestedLayers': count,
             'requestedByPatch': by_patch}
+
+
+def landing_note(landing) -> str:
+    """What the mesh made without a layer that does not land says of it."""
+    asked = landing.asked or landing.thickness
+    share = (f'{landing.thickness / asked:.1%} of the {asked:.6g} m '
+             f'asked for' if asked else 'all this wall would carry')
+    return (
+        f'the boundary layer asked for was not grown: this wall carries '
+        f'a stack only {landing.thickness:.6g} m thick before it folds '
+        f'— {share} — and a stack that thin under the surface mesh '
+        f'around it leaves the volume mesher a gap it can fill only with '
+        f'flat cells: {landing.cells} of the cells resting on it came out '
+        f'with no height, the worst at {landing.worst:.3e} gamma. The '
+        f'mesh below was built without a layer. To grow one here, refine '
+        f'the surface mesh at the wall so its elements come nearer the '
+        f'layer in size, or ask for a layer this wall can carry.')
 
 
 def execute_without_a_layer_that_will_not_land(job, reporter, attempts=None):
@@ -7660,8 +8904,6 @@ def execute_without_a_layer_that_will_not_land(job, reporter, attempts=None):
         wanted = requested_layer_patches(
             job, attempts[-1] if attempts else None)
         asked = landing.asked or landing.thickness
-        share = (f'{landing.thickness / asked:.1%} of the {asked:.6g} m '
-                 f'asked for' if asked else 'all this wall would carry')
         reporter.emit('progress', 'mesh', 0.3,
                       'meshing without the boundary layer, which this '
                       'geometry cannot carry at a thickness the mesh above '
@@ -7691,16 +8933,7 @@ def execute_without_a_layer_that_will_not_land(job, reporter, attempts=None):
             'requestedLayers': wanted['requestedLayers'],
             'requestedByPatch': wanted['requestedByPatch'],
         }
-        document.setdefault('warnings', []).insert(0, (
-            f'the boundary layer asked for was not grown: this wall carries '
-            f'a stack only {landing.thickness:.6g} m thick before it folds '
-            f'— {share} — and a stack that thin under the surface mesh '
-            f'around it leaves the volume mesher a gap it can fill only with '
-            f'flat cells: {landing.cells} of the cells resting on it came out '
-            f'with no height, the worst at {landing.worst:.3e} gamma. The '
-            f'mesh below was built without a layer. To grow one here, refine '
-            f'the surface mesh at the wall so its elements come nearer the '
-            f'layer in size, or ask for a layer this wall can carry.'))
+        document.setdefault('warnings', []).insert(0, landing_note(landing))
         return document
 
 
@@ -7752,7 +8985,7 @@ def absolute_job_paths(job: dict, origin) -> dict:
     if isinstance(job.get('output'), dict):
         job['output'] = {key: fix(value)
                          for key, value in job['output'].items()}
-    for key in ('surfaceOutput', 'resultPath'):
+    for key in ('surfaceOutput', 'referenceOutput', 'resultPath'):
         if job.get(key):
             job[key] = fix(job[key])
     return job
@@ -7801,14 +9034,18 @@ def main(argv=None) -> int:
             job, reporter, attempts)
         status = 0
     except Exception as error:  # noqa: BLE001 - the runner reports, never crashes
-        detail = f'{type(error).__name__}: {error}'
-        reporter.emit('failed', 'gmsh', 1.0, detail)
         run = attempts[-1] if attempts else None
+        # DP-8167. Said with the face that is too small for the mesh.
+        detail = failure_words(run, error, error_words(error),
+                               attempts[0] if attempts else None)
+        reporter.emit('failed', 'gmsh', 1.0, detail)
         document = (run.result('failed', detail) if run is not None else {
             'schema_version': SCHEMA_VERSION, 'runner': RUNNER_VERSION,
             'status': 'failed', 'error': detail, 'statistics': {},
             'controls': [], 'warnings': [], 'finished_at': utc_now(),
         })
+        document['warnings'] = [said for said in document['warnings']
+                                if said not in detail]
         document['traceback'] = traceback.format_exc()[-4000:]
         result_path = Path(given_result or fallback_result)
         status = 1

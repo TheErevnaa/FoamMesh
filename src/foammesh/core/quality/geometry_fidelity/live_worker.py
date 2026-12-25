@@ -122,12 +122,11 @@ async def measure(reference: dict, centres: dict, unit, *, group: str = ''):
     """
     import asyncio
     import shutil
-    import tempfile
 
     from foammesh.core.jobs import local_worker
+    from foammesh.support import temp_folders
 
-    work = Path(await asyncio.to_thread(
-        tempfile.mkdtemp, prefix='foammesh-deviation-'))
+    work = await asyncio.to_thread(temp_folders.make, 'deviation')
     try:
         inputs = work / 'inputs.npz'
         names = await asyncio.to_thread(write_inputs, inputs, reference,

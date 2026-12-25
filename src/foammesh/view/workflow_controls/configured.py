@@ -36,16 +36,22 @@ CONFIGURED_PATHS: dict[str, tuple[str, ...]] = {
     # Per-surface sizes are size fields with the geometry already chosen --
     # `AREA_BY_PREFIX` files both under `gmsh.size_fields` and the page draws
     # both tables -- so either one on its own configures the row.
-    'gmsh.size_fields': ('gmsh/sizeFields', 'gmsh/surfaceSizes'),
+    # DP-8201: as do the native fields and the point sizes below them, and on
+    # Structure its other three.
+    'gmsh.size_fields': ('gmsh/sizeFields', 'gmsh/surfaceSizes',
+                         'gmsh/nativeFields/rows', 'gmsh/pointSizes/rows'),
     'gmsh.curve_controls': ('gmsh/curveControls',),
-    'gmsh.volume_controls': ('gmsh/volumeControls',),
+    'gmsh.volume_controls': (
+        'gmsh/volumeControls', 'gmsh/entityControls/rows',
+        'gmsh/structure/rows', 'gmsh/structuring/automatic'),
     'gmsh.boundary_layers': ('gmsh/boundaryLayers/enabled',),
     'gmsh.periodic': ('gmsh/periodicPairs',),
 }
 
 #: Strings a stored scalar uses for "no". SimpleDB keeps booleans as text, so
 #: ``bool(db.getValue(path))`` is ``True`` for the string ``'false'``.
-_FALSE_TEXT = frozenset({'', 'false', 'no', 'off', '0', 'none'})
+#: A table kept as text has no row while it is ``[]`` (DP-8201).
+_FALSE_TEXT = frozenset({'', 'false', 'no', 'off', '0', 'none', '[]', '{}'})
 
 
 def is_collection_path(storage_path: str) -> bool:

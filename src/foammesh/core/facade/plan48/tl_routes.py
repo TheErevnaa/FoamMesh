@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 
 from foammesh.core.facade.errors import (
-    PreconditionFailedError, ValidationFailedError,
+    FacadeError, PreconditionFailedError, ValidationFailedError,
 )
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.plan48.ag_gmsh_routes import (
@@ -177,6 +177,8 @@ async def _create_topology(session, command) -> OperationResult:
         answer = await run_import_action(session, 'topology', work)
     except ga.ActionRefusal as error:
         raise _refused(error, 'topology') from error
+    except FacadeError:
+        raise                                   # DP-8430: the lock's own
     except RuntimeError as error:
         raise PreconditionFailedError(str(error)) from error
     return _result(session, command, {'result': answer})
@@ -204,6 +206,8 @@ async def _reclassify(session, command) -> OperationResult:
         answer = await run_import_action(session, 'reclassify', work)
     except ga.ActionRefusal as error:
         raise _refused(error, 'reclassify') from error
+    except FacadeError:
+        raise                                   # DP-8430: the lock's own
     except RuntimeError as error:
         raise PreconditionFailedError(str(error)) from error
     return _result(session, command, {'result': answer})

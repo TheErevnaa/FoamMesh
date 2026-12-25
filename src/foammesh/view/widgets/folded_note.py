@@ -24,6 +24,7 @@ from PySide6.QtGui import (QAbstractTextDocumentLayout, QFontMetrics,
 from PySide6.QtWidgets import (QLabel, QSizePolicy, QToolTip, QVBoxLayout,
                                QWidget)
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import GAP_TIGHT
 
 #: Drawn after the visible part when the note holds more than it shows.
@@ -46,6 +47,7 @@ class FoldedNote(QLabel):
         super().__init__(parent)
         self._open = False
         self._summary = ''
+        self._others = 0
         self._resting_focus = self.focusPolicy()
         self.setWordWrap(True)
         self._fit_policy()
@@ -76,9 +78,13 @@ class FoldedNote(QLabel):
     def toggle(self) -> None:
         self.setOpen(not self._open)
 
-    def setSummary(self, summary: str) -> None:
-        """The one line the folded note shows; empty = the text on one line."""
-        self._summary = str(summary or '')
+    def setSummary(self, summary: str, others: int = 0) -> None:
+        """The one line the folded note shows; empty = the text on one line.
+
+        DP-8796. *others* is how many more notes the text holds. The line
+        ends with their number, which is never cut off."""
+        self._others = max(int(others), 0)
+        self._summary = display_unit.in_text(summary or '')
         self.updateGeometry()
         self.update()
         self._refresh_affordance()
@@ -87,17 +93,27 @@ class FoldedNote(QLabel):
         return self._summary or self._one_line_text()
 
     def setText(self, text: str) -> None:                  # noqa: N802
-        super().setText(text)
+        super().setText(display_unit.in_text(text))
         self._refresh_affordance()
 
     def setTextFormat(self, text_format) -> None:          # noqa: N802
         super().setTextFormat(text_format)
         self._refresh_affordance()
 
+    def moreMark(self) -> str:
+        """What the folded line ends with when it does not show it all."""
+        if not self._others:
+            return MORE_MARK
+        said = (self.tr(' (+1 more note)') if self._others == 1
+                else self.tr(' (+%d more notes)') % self._others)
+        return said + MORE_MARK
+
     def holdsMore(self) -> bool:
         """Whether the folded line leaves some of the note off screen."""
         if not self.text():
             return False
+        if self._others:
+            return True
         if self._summary and one_line(self._plain(self._summary)) != \
                 one_line(self._plain(self.text())):
             return True
@@ -201,50 +217,50 @@ class FoldedNote(QLabel):
         if self._open or not self.text():
             super().paintEvent(event)
             return
-        painter = QPainter(self)
-        rect = self.contentsRect().adjusted(
-            self.margin(), self.margin(), -self.margin(), -self.margin())
-        colour = self.palette().color(self.foregroundRole())
-        if not self.isEnabled():
-            colour = self.palette().color(
-                QPalette.ColorGroup.Disabled, self.foregroundRole())
-        painter.setPen(colour)
-        painter.setFont(self.font())
-        metrics = QFontMetrics(self.font())
-        more = self.holdsMore()
-        mark = MORE_MARK if more else ''
-        mark_width = metrics.horizontalAdvance(mark)
-        room = max(rect.width() - mark_width, 0)
-        text = self.summary()
-        if not self._rich(text):
-            shown = metrics.elidedText(text, Qt.TextElideMode.ElideRight, room)
-            painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft
-                                       | Qt.AlignmentFlag.AlignVCenter),
-                             shown + mark)
-            return
-        document = self._document(text)
-        cut = document.idealWidth() > room
-        ellipsis = '…' if cut else ''
-        ellipsis_width = metrics.horizontalAdvance(ellipsis)
-        visible = max(room - ellipsis_width, 0)
-        painter.save()
-        painter.translate(rect.left(), rect.top()
-                          + (rect.height() - document.size().height()) / 2)
-        context = QAbstractTextDocumentLayout.PaintContext()
-        palette = QPalette(self.palette())
-        palette.setColor(QPalette.ColorRole.Text, colour)
-        context.palette = palette
-        context.clip = QRectF(0, 0, visible, document.size().height())
-        painter.setClipRect(context.clip)
-        document.documentLayout().draw(painter, context)
-        painter.restore()
-        tail = ellipsis + mark
-        if tail:
-            used = min(document.idealWidth(), visible)
-            tail_rect = rect.adjusted(int(used), 0, 0, 0)
-            painter.drawText(tail_rect, int(Qt.AlignmentFlag.AlignLeft
-                                            | Qt.AlignmentFlag.AlignVCenter),
-                             tail)
+        with QPainter(self) as painter:
+            rect = self.contentsRect().adjusted(
+                self.margin(), self.margin(), -self.margin(), -self.margin())
+            colour = self.palette().color(self.foregroundRole())
+            if not self.isEnabled():
+                colour = self.palette().color(
+                    QPalette.ColorGroup.Disabled, self.foregroundRole())
+            painter.setPen(colour)
+            painter.setFont(self.font())
+            metrics = QFontMetrics(self.font())
+            more = self.holdsMore()
+            mark = self.moreMark() if more else ''
+            mark_width = metrics.horizontalAdvance(mark)
+            room = max(rect.width() - mark_width, 0)
+            text = self.summary()
+            if not self._rich(text):
+                shown = metrics.elidedText(text, Qt.TextElideMode.ElideRight, room)
+                painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft
+                                           | Qt.AlignmentFlag.AlignVCenter),
+                                 shown + mark)
+                return
+            document = self._document(text)
+            cut = document.idealWidth() > room
+            ellipsis = '…' if cut else ''
+            ellipsis_width = metrics.horizontalAdvance(ellipsis)
+            visible = max(room - ellipsis_width, 0)
+            painter.save()
+            painter.translate(rect.left(), rect.top()
+                              + (rect.height() - document.size().height()) / 2)
+            context = QAbstractTextDocumentLayout.PaintContext()
+            palette = QPalette(self.palette())
+            palette.setColor(QPalette.ColorRole.Text, colour)
+            context.palette = palette
+            context.clip = QRectF(0, 0, visible, document.size().height())
+            painter.setClipRect(context.clip)
+            document.documentLayout().draw(painter, context)
+            painter.restore()
+            tail = ellipsis + mark
+            if tail:
+                used = min(document.idealWidth(), visible)
+                tail_rect = rect.adjusted(int(used), 0, 0, 0)
+                painter.drawText(tail_rect, int(Qt.AlignmentFlag.AlignLeft
+                                                | Qt.AlignmentFlag.AlignVCenter),
+                                 tail)
 
     # -- opening ---------------------------------------------------------- #
 

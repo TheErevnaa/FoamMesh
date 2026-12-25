@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from foammesh.core.quantities import names_text
 from foammesh.db import surface_intent as model
 
 from . import setup_data
@@ -93,7 +94,7 @@ _MESHING_KEPT = {
 _WHY_NOT_APPLIED = {
     'curvaturePoints': {
         'gmsh': 'Gmsh sizes from curvature for the whole model, not for one '
-                'surface; set the points per circle on the Gmsh sizing page '
+                'surface; set the points per circle on the Sizing page '
                 '(Mesh size from curvature) if you want it.',
         'snappy': 'it is used only with the smallest curvature radius of the '
                   'same surface.'},
@@ -116,7 +117,7 @@ _WHY_NOT_APPLIED = {
                   'edge file.'},
     'refinementVolumes': {
         'gmsh': 'the Gmsh route has no refinement box field to take a '
-                'volume; add a size box on the Gmsh page.',
+                'volume; add a size box on the Sizing page.',
         'snappy': 'a refinement volume needs its own geometry, and the load '
                   'adds none; add a refinement region on the Refinement '
                   'page.'},
@@ -554,7 +555,7 @@ def plan_import(handoff: dict, route: str) -> ImportPlan:
         raise ApplyRefusal(
             'unknown_pair',
             'The set-up data of this .foamcad names a pair the file does '
-            'not describe (' + ', '.join(unknown) + '). Save the model '
+            'not describe (' + names_text(unknown) + '). Save the model '
             'again in FoamCAD.', unknown)
     # DP-6678 (R19). Every jump surface has its set-up row, with its kind.
     kinds = {surface.id: surface.jump_kind for surface in surfaces
@@ -713,7 +714,7 @@ def match_faces(wanted: list, held: list, diagonal: float) -> dict:
             face = wanted[position]
             return f'{face.get("name")} (face {face.get("index")})'
 
-        names = ', '.join(label(position) for position in chosen)
+        names = names_text(label(position) for position in chosen)
         ids = sorted({str(wanted[position].get('surface'))
                       for position in chosen})
         if missing:
@@ -1130,7 +1131,7 @@ class FoamCadApply:
             raise ApplyRefusal(
                 'missing_surface',
                 'The geometry of this .foamcad does not hold these surfaces: '
-                + ', '.join(lost) + '. Save the model again in FoamCAD.',
+                + names_text(lost) + '. Save the model again in FoamCAD.',
                 [item.id for item in self.plan.surfaces
                  if item.id not in named])
         claimed = {value for surface in groups
@@ -1145,7 +1146,7 @@ class FoamCadApply:
         kept = {item['surface']: str(item['mine'])
                 for item in self.conflicts if item['field'] == 'name'
                 and self.choices.get(item['id']) == KEEP_MINE}
-        from foammesh.core.geometry.patches.pieces import patch_polydata
+        from foammesh.core.geometry.patches.pieces import patch_pieces
 
         self._entries, self._home, self._pieces, rows = [], {}, {}, []
         for position, (name, entry, part) in enumerate(staged):
@@ -1166,9 +1167,7 @@ class FoamCadApply:
             rows.extend(own)
             # Keyed by identity: two faces may share a name, never an
             # identity.
-            self._pieces.update(patch_polydata(
-                entry['artifact'],
-                [{**row, 'name': str(row['patch_uuid'])} for row in own]))
+            self._pieces.update(patch_pieces(entry['artifact'], own))
         self._entry = self._entries[0]
         absent = [str(row['name']) for row in rows
                   if str(row['patch_uuid']) not in self._pieces]
@@ -1176,7 +1175,7 @@ class FoamCadApply:
             raise ApplyRefusal(
                 'missing_surface',
                 'These surfaces have no triangles in the geometry of this '
-                '.foamcad: ' + ', '.join(absent) + '.')
+                '.foamcad: ' + names_text(absent) + '.')
         self._fail_at('stored')
 
     def _stage_cad(self, store, files, section: Path, stem: str, budget):
@@ -1349,8 +1348,12 @@ class FoamCadApply:
 
     @staticmethod
     def _match_step(wanted, held, diagonal) -> dict:
-        """STEP faces carry the surface's name; the BREP facts settle the
-        rest where the names did not come through."""
+        """By the measured facts, as for the BREP. DP-8024. Where they do not
+        settle it, by the surface's name, which the STEP faces carry."""
+        try:
+            return match_faces(wanted, held, diagonal)
+        except ApplyRefusal as refusal:
+            refused = refusal
         named = {}
         for item in held:
             named.setdefault(item['name'], []).append(item['key'])
@@ -1364,7 +1367,7 @@ class FoamCadApply:
                 used.add(free[0])
             else:
                 return found
-        return match_faces(wanted, held, diagonal)
+        raise refused
 
     def _stage_stl(self, store, files, section: Path, budget):
         """The surface files of the snappy route, as store entries.
@@ -2173,7 +2176,9 @@ class FoamCadApply:
         deflection = float(((self._entry.get('tessellation') or {})
                             .get('linear_deflection')) or 0.0) \
             if self.route == 'gmsh' else 0.0
-        with tempfile.TemporaryDirectory(prefix='foamcad-pairs-') as folder:
+        from foammesh.support import temp_folders
+        with tempfile.TemporaryDirectory(
+                prefix='pairs-', dir=temp_folders.session_folder()) as folder:
             sources, groups = [], []
             for key in relation_keys.values():
                 record = relations[key]
@@ -2558,7 +2563,7 @@ class FoamCadApply:
                        'marked as the model\'s.')):
             names_of = sorted(set(names_of))
             if names_of:
-                self.notes.append(sentence.format(', '.join(names_of)))
+                self.notes.append(sentence.format(names_text(names_of)))
 
     def _bounds(self) -> tuple | None:
         """The box around every face of the loaded geometry."""
@@ -2966,8 +2971,8 @@ def summary_lines(report: dict) -> list[str]:
         added, removed = report.get('added') or (), report.get('removed') or ()
         lines.append('Updated from the same model: {0} added, {1} removed.'
                      .format(len(added), len(removed))
-                     + (' Added: ' + ', '.join(added) + '.' if added else '')
-                     + (' Removed: ' + ', '.join(removed) + '.'
+                     + (' Added: ' + names_text(added) + '.' if added else '')
+                     + (' Removed: ' + names_text(removed) + '.'
                         if removed else ''))
     for item in report.get('failed_pairs') or ():
         lines.append(f'Pair {item.get("name")} failed its check: '
@@ -2986,7 +2991,7 @@ def summary_lines(report: dict) -> list[str]:
     unnamed = report.get('unnamed_faces') or ()
     if unnamed:
         lines.append(f'{len(unnamed)} faces of the geometry are in no '
-                     'surface of the model: ' + ', '.join(unnamed) + '.')
+                     'surface of the model: ' + names_text(unnamed) + '.')
     return lines
 
 

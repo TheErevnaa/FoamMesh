@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 VERSION = 1
 FILE = Path('foammesh') / 'provenance.json'
@@ -173,7 +174,7 @@ def _save(root, document: dict) -> None:
     temporary = target.with_suffix('.json.tmp')
     temporary.write_text(json.dumps(document, indent=1, sort_keys=True),
                          encoding='utf-8')
-    os.replace(temporary, target)
+    replace_retrying(temporary, target)
 
 
 def record_mesh(root, mesh_path, *, route: str, settings=None,

@@ -95,7 +95,7 @@
            </widget>
           </item>
           <item row="1" column="1">
-           <widget class="QLineEdit" name="featureAngleText">
+           <widget class="NumberEdit" name="featureAngleText">
             <property name="sizePolicy">
              <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
               <horstretch>0</horstretch>
@@ -189,7 +189,7 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="minAreaText">
+              <widget class="NumberEdit" name="minAreaText">
                <property name="sizePolicy">
                 <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
                  <horstretch>0</horstretch>
@@ -626,6 +626,11 @@
   </layout>
  </widget>
  <customwidgets>
+  <customwidget>
+   <class>NumberEdit</class>
+   <extends>QLineEdit</extends>
+   <header location="global">widgets.typed_number</header>
+  </customwidget>
   <customwidget>
    <class>FlatPushButton</class>
    <extends>QPushButton</extends>

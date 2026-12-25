@@ -63,21 +63,20 @@ class _Segment(QAbstractButton):
         return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 16, 24)
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        rect = self.rect()
-        if self.isChecked():
-            painter.fillRect(rect, _colour('selection.background', '#2f5ca8'))
-            ink = _colour('foreground.strong', '#e6e8eb')
-        else:
-            if self.underMouse() and self.isEnabled():
-                painter.fillRect(rect, _colour('background.control', '#2a2e35'))
-            ink = _colour('foreground.secondary', '#aab0b8')
-        if not self.isEnabled():
-            ink = _colour('disabled.foreground', '#6f747b')
-        painter.setPen(ink)
-        painter.setFont(self.font())
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
-        painter.end()
+        with QPainter(self) as painter:
+            rect = self.rect()
+            if self.isChecked():
+                painter.fillRect(rect, _colour('selection.background', '#2f5ca8'))
+                ink = _colour('foreground.strong', '#e6e8eb')
+            else:
+                if self.underMouse() and self.isEnabled():
+                    painter.fillRect(rect, _colour('background.control', '#2a2e35'))
+                ink = _colour('foreground.secondary', '#aab0b8')
+            if not self.isEnabled():
+                ink = _colour('disabled.foreground', '#6f747b')
+            painter.setPen(ink)
+            painter.setFont(self.font())
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
 
 
 class SegmentedControl(QWidget):
@@ -126,17 +125,16 @@ class SegmentedControl(QWidget):
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        edge = _colour('border.default', '#3a3f48')
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QPen(edge, 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect, 4, 4)
-        for button in self._buttons[:-1]:
-            x = button.geometry().right() + 1
-            painter.drawLine(x, 1, x, self.height() - 2)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            edge = _colour('border.default', '#3a3f48')
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter.setPen(QPen(edge, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect, 4, 4)
+            for button in self._buttons[:-1]:
+                x = button.geometry().right() + 1
+                painter.drawLine(x, 1, x, self.height() - 2)
 
 
 class SnapshotPopover(QFrame):
@@ -199,25 +197,23 @@ class SnapshotPopover(QFrame):
 
         where = make(QHBoxLayout)
         where.setSpacing(GAP_TIGHT)
-        self.folderLabel = make(QLabel, self.tr('case › captures'))
+        self._caseFolder = self.tr('case › captures')
+        self.folderLabel = make(QLabel, self._caseFolder)
         self.folderLabel.setObjectName('snapshotFolder')
         self.folderLabel.setProperty('foammeshTone', 'muted')
         self.folderLabel.setSizePolicy(QSizePolicy.Policy.Ignored,
                                        QSizePolicy.Policy.Preferred)
-        self.folderLabel.setToolTip(self.tr(
-            "Snapshots go into the case's captures folder with a sidecar that "
-            'records the view, the font and what is included'))
         self.folderButton = make(QPushButton, self.tr('Choose…'))
         self.folderButton.setObjectName('snapshotChooseFolder')
         self.folderButton.clicked.connect(self._chooseFolder)
         self.caseButton = make(QPushButton, self.tr('Case'))
         self.caseButton.setObjectName('snapshotCaseFolder')
-        self.caseButton.setToolTip(self.tr("Back to the case's captures folder"))
         self.caseButton.clicked.connect(self._useCaseFolder)
         where.addWidget(self.folderLabel, 1)
         where.addWidget(self.folderButton)
         where.addWidget(self.caseButton)
         self._addRow(grid, self.tr('Saved to'), where)
+        self.setCaseFolder(self._caseFolder)
 
         self.formatCombo = make(QComboBox, self)
         self.formatCombo.setObjectName('snapshotFormat')
@@ -383,9 +379,8 @@ class SnapshotPopover(QFrame):
 
     def paintEvent(self, event):
         if getattr(self, '_corners', None) is not None:
-            painter = QPainter(self)
-            painter.fillRect(self.rect(), self._fill())
-            painter.end()
+            with QPainter(self) as painter:
+                painter.fillRect(self.rect(), self._fill())
         super().paintEvent(event)
 
     def panelRect(self) -> QRect:
@@ -500,12 +495,24 @@ class SnapshotPopover(QFrame):
         elif key in ('worst', 'caption'):
             self._view.setLabelGroupShown(key, on)
 
+    def setCaseFolder(self, text: str, path='') -> None:
+        """DP-7969. What the folder pictures go to by themselves is called,
+        and where it is: of the case, or of the project's exports folder for
+        a case with a project file."""
+        self._caseFolder = text
+        self._caseFolderTip = self.tr(
+            'Snapshots go into {0}, with a sidecar that records the view, '
+            'the font and what is included').format(str(path) or text)
+        self.caseButton.setToolTip(self.tr('Back to {0}').format(text))
+        self._showFolder()
+
     def _showFolder(self) -> None:
         if self._directory:
             self.folderLabel.setText(Path(self._directory).name)
             self.folderLabel.setToolTip(str(self._directory))
         else:
-            self.folderLabel.setText(self.tr('case › captures'))
+            self.folderLabel.setText(self._caseFolder)
+            self.folderLabel.setToolTip(self._caseFolderTip)
 
     def _chooseFolder(self) -> None:
         # A popover closes when a dialog takes focus; reopen it afterwards.

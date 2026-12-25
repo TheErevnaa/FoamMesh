@@ -20,8 +20,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, CompactSpinBox
 from foammesh.core.gmsh.quality import MEASURES, QualityError, derive_limit
+from foammesh.view.widgets.row_buttons import offer_with_row
+from foammesh.view.workflow_controls.list_edits import StoredListEdit
 
 FIELD = 'gmsh.compute.extra_limits'
 PRIMARY_FIELD = 'gmsh.compute.quality_type'
@@ -33,8 +36,13 @@ def _measure_word(value) -> str:
     return str(getattr(value, 'value', value) or 'sicn').split('.')[-1].lower()
 
 
-class QualityLimitsPanel(QWidget):
+class QualityLimitsPanel(StoredListEdit, QWidget):
     """Add, change and remove the further measures the gate judges."""
+
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (FIELD,)
+
+    ROWS_HAVE_NAMES = False
 
     dirtyChanged = Signal(bool)
 
@@ -86,6 +94,8 @@ class QualityLimitsPanel(QWidget):
         buttons.addWidget(self._remove)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self._table.currentCellChanged.connect(
+            lambda *_: self._offerRemove())
         self.reload()
 
     # -- the FieldGroupPage-shaped surface a task page adopts --------------- #
@@ -100,7 +110,7 @@ class QualityLimitsPanel(QWidget):
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        rows = self.rows()
+        rows = self._editedRows()
         return {FIELD: json.dumps(rows) if rows else ''}
 
     def reload(self, *, discard_pending: bool = True) -> None:
@@ -108,6 +118,7 @@ class QualityLimitsPanel(QWidget):
             return
         self._stored = self._read_stored()
         self._fill(self._stored)
+        self._editsStart(self._stored)
         self._set_dirty(False)
 
     def revert(self) -> None:
@@ -123,6 +134,22 @@ class QualityLimitsPanel(QWidget):
             return json.loads(raw) if str(raw or '').strip() else []
         except Exception:                                # noqa: BLE001
             return []
+
+    def _editRows(self) -> list:
+        return self.rows()
+
+    def rowName(self, row) -> str:
+        return _measure_word(row.get('measure') or row.get('qualityType')
+                             or 'gamma').upper()
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[FIELD] if sent else self._client.field_values(
+                (FIELD,)).get(FIELD)
+            raw = getattr(raw, 'value', raw)
+            return json.loads(raw) if str(raw or '').strip() else []
+        except Exception:                                # noqa: BLE001
+            return None
 
     def primary_measure(self) -> str:
         try:
@@ -154,6 +181,7 @@ class QualityLimitsPanel(QWidget):
                 self._append(dict(row))
         finally:
             self._filling = False
+        self._offerRemove()
         self._check()
 
     def _append(self, row: dict) -> None:
@@ -207,6 +235,11 @@ class QualityLimitsPanel(QWidget):
             self._table.removeRow(row)
         if rows:
             self._edited()
+        self._offerRemove()
+
+    def _offerRemove(self) -> None:
+        """DP-8988. With no row chosen the button did nothing, unsaid."""
+        offer_with_row(self._remove, self._table.currentRow() >= 0)
 
     def _edited(self, *_args) -> None:
         if self._filling:
@@ -231,7 +264,7 @@ class QualityLimitsPanel(QWidget):
 
     def _check(self) -> None:
         text = self.problem()
-        self._error.setText(text)
+        self._error.setText(display_unit.in_text(text))
         self._error.setVisible(bool(text))
 
     def _set_dirty(self, dirty: bool) -> None:

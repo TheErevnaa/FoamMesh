@@ -7,6 +7,9 @@ import qasync
 from PySide6.QtCore import Signal
 
 from foammesh.app import app
+from foammesh.core import display_unit
+from foammesh.core.facade.errors import FacadeError
+from foammesh.core.jobs import pipeline_cancel
 from foammesh.view.step_page import StepPage
 from widgets.progress_dialog import ProgressDialog
 
@@ -15,6 +18,38 @@ from .export_form import (
 from .export_2D_plane_dialog import Export2DPlaneDialog
 from .export_2D_wedge_dialog import Export2DWedgeDialog
 from foammesh.view.facade_client import query
+
+
+def _start_run():
+    return pipeline_cancel.start(
+        getattr(getattr(app, 'project', None), 'path', None) or '')
+
+
+def _cancel_with(page, run, progress, said: str) -> None:
+    """Give *progress* its Cancel: it stops *run* and what the case runs.
+
+    DP-7935. Once the export is being put in its place it is too late, and
+    the window says so instead of a Cancel that goes on for ever.
+    """
+    async def stop():
+        answer = await app.facadeClient.cancel_active_jobs()
+        payload = getattr(answer, 'payload', None) or {}
+        if payload.get('pipeline_committing') and progress.isRunning():
+            progress.setLabelText(page.tr(
+                'Too late to cancel: the export is being finished.'))
+
+    def cancel():
+        progress.setLabelText(said)
+        pipeline_cancel.cancel_all(run.case_path)     # before the next step
+        page._cancelTask = asyncio.ensure_future(stop())
+
+    progress.cancelClicked.connect(cancel)
+    progress.stopsJobs = True                                        # DP-8458
+
+
+def _was_cancelled(run, error=None) -> bool:
+    details = getattr(error, 'details', None) or {}
+    return run.cancelled or details.get('outcome') == 'cancelled'
 
 
 class ExportPage(StepPage):
@@ -116,8 +151,7 @@ class ExportPage(StepPage):
         Plan 33 EXPORT-04. When the Export step is on screen, its form has
         already been answered and the press is an export of what the reader
         can see; opening a window to ask the same questions a second time is
-        the fault this package exists to remove. The window stays for the
-        menu route, where there is no form on screen to answer.
+        the fault this package exists to remove.
         """
         step = inline_export_page()
         if step is not None:
@@ -131,41 +165,17 @@ class ExportPage(StepPage):
         # the one place an export is asked for. A press that arrives while
         # that page is not on screen takes the reader to it, and the export
         # is then the reader's to start with what the page shows.
-        if not self._showExportPage():
-            return False
-        step = inline_export_page()
-        if step is None:
-            return False
-        return bool(await step.runExport())
-
-    def _showExportPage(self) -> bool:
-        """Select the Export task of the workflow so its page is on screen."""
-        window = getattr(app, 'window', None)
-        manager = getattr(window, '_stepManager', None)
-        branch = getattr(getattr(manager, '_methodBranch', None),
-                         'branch', None)
-        view = getattr(manager, '_methodBranch', None)
-        select = getattr(view, 'select', None)
-        if branch is None or select is None:
-            return False
-        try:
-            return bool(select('common.export'))
-        except Exception:                                    # noqa: BLE001
-            return False
+        refusal = await app.window._stepManager.showExportPage()
+        self._ui.statusbar.showMessage(refusal or self.tr(
+            'Nothing is exported yet: check this page, then press Export.'),
+            12000)
+        return False
 
     def _openExport2DPlaneDialog(self):
         self._openExportDialog(Export2DPlaneDialog(self._widget), True)
 
     def _openExport2DWedgeDialog(self):
         self._openExportDialog(Export2DWedgeDialog(self._widget), True)
-
-    def open2DExtrudeDialog(self, mode: str):
-        if mode == 'plane':
-            self._openExport2DPlaneDialog()
-        elif mode == 'wedge':
-            self._openExport2DWedgeDialog()
-        else:
-            raise ValueError('2D extrusion mode must be plane or wedge')
 
     def _openExportDialog(self, dialog, to2d=False):
         self._dialog = dialog
@@ -231,36 +241,30 @@ class ExportPage(StepPage):
         # gets a home first.
         if not await app.window._requireSavedCase(self.tr('exporting')):
             return False
-        # Plan 39 VI1 (F6b). Cancel asks the case to stop what it is running
-        # (the OpenFOAM utilities of the authored export, a snapshot copy), the
-        # same request every other progress surface makes. A writer that runs in
-        # this process and is already writing finishes its file, and the dialog
-        # then says so rather than claiming a stop that did not happen.
+        # Plan 39 VI1 (F6b). Cancel asks the case to stop what it is running,
+        # the same request every other progress surface makes.
         progress = ProgressDialog(self._widget, self.tr('Mesh exporting'),
                                   cancelable=True, autoCloseOnCancel=False,
                                   onViewport=True)
         progress.setLabelText(self.tr('Preparing…'))
+        # DP-7935. The run of the case from here, before the command that
+        # exports has begun: a Cancel holds from the first moment, and closing
+        # the window asks about it.
+        run = _start_run()
+        _cancel_with(self, run, progress, self.tr('Cancelling the export…'))
         progress.open()
-        cancelRequested = []
-
-        def _cancelExport():
-            cancelRequested.append(True)
-            progress.setLabelText(self.tr('Cancelling the export…'))
-            self._cancelTask = asyncio.ensure_future(
-                app.facadeClient.cancel_active_jobs())
-
-        progress.cancelClicked.connect(_cancelExport)
         self.lock()
         # C31-12. `clearResult()` schedules its write now, and this one clears
         # the stage *before* the export writes it again, so it is awaited: a
         # clear that landed after the export would drop the result the export
         # had just recorded.
-        cleared = self.clearResult()
-        if cleared is not None:
-            await cleared
         console = app.consoleView
-        console.clear()
         try:
+            cleared = self.clearResult()
+            if cleared is not None:
+                await cleared
+            console.clear()
+            run.check()
             if operation in ('case.export.authored',
                              'case.export.foammesh', 'case.open_in_flow'):
                 # The authored pipeline runs OpenFOAM utilities and has
@@ -270,7 +274,19 @@ class ExportPage(StepPage):
                 parameters = dict(parameters,
                                   on_line=console.append,
                                   on_progress=progress.setLabelText)
-            self.lastPayload = {}
+            elif operation.startswith('case.export.') and \
+                    operation != 'case.export.format_convert':
+                # DP-9001. The project file is written after the export, and
+                # the page said "Preparing" for all of it.
+                progress.setLabelText(self.tr('Writing the exported file…'))
+                parameters = dict(parameters,
+                                  on_progress=progress.setLabelText)
+            self.lastPayload, self.lastRefusal = {}, None
+            if operation in ('case.export.fluent',
+                             'case.export.format_convert'):    # DP-8878
+                from foammesh.view.main_window.engine_branch import (
+                    stage_timeout_parameters)
+                parameters = {**parameters, **stage_timeout_parameters()}
             result = await app.facadeClient.run(operation, parameters)
             # DP-7039. What the run answered, for the Open in button.
             self.lastPayload = dict(result.payload or {})
@@ -280,6 +296,16 @@ class ExportPage(StepPage):
                     (str(payload[key]) for key in ('error', 'message', 'reason')
                      if str(payload.get(key) or '').strip()),
                     self.tr('the export operation failed and gave no reason')))
+            # DP-7277. What the writer warned of was only in the history.
+            warnings = self.lastPayload.get('warnings') or ()
+            for warning in warnings:
+                console.append(display_unit.in_text(
+                    self.tr('Warning: {0}').format(warning)))
+            # DP-8090. And so was what it noted of the file it wrote.
+            for note in self.lastPayload.get('notes') or ():
+                if note not in warnings:
+                    console.append(display_unit.in_text(
+                        self.tr('Note: {0}').format(note)))
             # DP-7224. Every export also writes the FoamMesh file into the
             # project file; the console says whether it did, and why not.
             alongside = self.lastPayload.get('foammesh_file')
@@ -291,18 +317,28 @@ class ExportPage(StepPage):
                 else:
                     console.appendError(self.tr(
                         'The FoamMesh file was not written: {0}').format(
-                            alongside.get('reason') or ''))
+                            display_unit.in_text(
+                                alongside.get('reason') or '')))
             if operation == 'case.open_in_flow':
-                progress.finish(self.tr('Saved and opened in {0}').format(
+                # DP-7394. A host that took the file has not opened it yet.
+                said = (self.tr('Saved. Sent to {0}')
+                        if self.lastPayload.get('sent')
+                        else self.tr('Saved and opened in {0}'))
+                progress.finish(said.format(
                     self.lastPayload.get('app_name') or 'FoamFlow'))
             elif isinstance(alongside, dict) and not alongside.get('written'):
+                # DP-8431. Why, and what to do, stood in the console alone.
                 progress.finish(self.tr(
-                    'Export completed; the FoamMesh file was not written'))
+                    'Export completed; the FoamMesh file was not written. '
+                    '{0}').format(display_unit.in_text(
+                        alongside.get('reason') or '')).strip())
             else:
                 progress.finish(self.tr('Export completed'))
             # R104/R162. The one moment at which the Export task is finished,
             # whichever button opened the dialog. It used to be announced only
             # to the progress dialog the user was about to dismiss.
+            # The run is over by then: what is done after it is no part of it.
+            pipeline_cancel.finish(run)
             self.exported.emit()
             return True
         except Exception as error:
@@ -323,12 +359,78 @@ class ExportPage(StepPage):
             reason = str(error).strip() or self.tr(
                 'the export stopped with no message ({0})').format(
                     type(error).__name__)
-            console.appendError(reason)
-            if cancelRequested:
-                console.appendError(self.tr('Export cancelled.'))
+            # DP-7389. The button that asked says the reason on its page too,
+            # and a connected program gets the refusal with its code.
+            self.lastPayload = {'message': reason}
+            if isinstance(error, FacadeError):
+                self.lastRefusal = error
+            reason = display_unit.in_text(reason)                # DP-8189
+            stopped = _was_cancelled(run, error)
+            # DP-8113. A Cancel is no error, and not written in red.
+            (console.append if stopped else console.appendError)(reason)
+            if stopped:
+                console.append(self.tr('Export cancelled.'))
                 progress.finish(self.tr('Export cancelled'))
+            elif operation == 'case.open_in_flow':
+                progress.finish(self.tr('Not opened: {0}').format(reason))
             else:
                 progress.finish(self.tr('Export failed: {0}').format(reason))
             return False
         finally:
+            pipeline_cancel.finish(run)
+            if run.quiet:                       # the case is being closed
+                progress.close()
             self.unlock()
+
+    async def saveFoamMesh(self, file, parameters) -> dict:
+        """DP-7330. The writing half of the Export page's Save:
+        the hand-off FoamFlow and SU2Flow read goes into the project file
+        *file*, then that file is packed whole, its mesh included.
+
+        *parameters* are those of ``case.export.foammesh``; ``None`` leaves
+        the hand-off out (a case with no mesh). Answers ``{handed_over,
+        reason}``: a refused hand-off is a reason, and the file is packed
+        all the same. A file that cannot be packed raises. The project was
+        saved, not exported, so no earlier export is cleared and
+        ``exported`` stays silent.
+        """
+        progress = ProgressDialog(
+            self._widget, self.tr('Saving {0}').format(file.path.name),
+            cancelable=True, autoCloseOnCancel=False, onViewport=True)
+        progress.setLabelText(self.tr('Preparing…'))
+        run = _start_run()                                           # DP-7935
+        _cancel_with(self, run, progress, self.tr('Cancelling…'))
+        progress.open()
+        self.lock()
+        answer = {'handed_over': False, 'reason': ''}
+        try:
+            if parameters is not None:
+                with file.saving_whole():               # DP-8325
+                    answer = await self._writeHandOff(parameters, progress)
+                if run.cancelled and not answer['handed_over']:
+                    answer['reason'] = self.tr('it was cancelled')
+            progress.hideCancelButton()
+            progress.setLabelText(self.tr('Saving the FoamMesh file'))
+            await asyncio.to_thread(file.save, include_mesh=True)
+            return answer
+        finally:
+            pipeline_cancel.finish(run)
+            progress.close()
+            self.unlock()
+
+    async def _writeHandOff(self, parameters, progress) -> dict:
+        console = app.consoleView
+        try:
+            result = await app.facadeClient.run('case.export.foammesh', dict(
+                parameters, on_line=console.append,
+                on_progress=progress.setLabelText))
+            if result.status == 'accepted':
+                return {'handed_over': True, 'reason': ''}
+            payload = result.payload or {}
+            reason = str(payload.get('error') or payload.get('message')
+                         or payload.get('reason') or '').strip()
+        except Exception as error:                           # noqa: BLE001
+            reason = str(error).strip() or type(error).__name__
+        reason = reason or self.tr('no reason was given')
+        console.appendError(display_unit.in_text(reason))
+        return {'handed_over': False, 'reason': reason}

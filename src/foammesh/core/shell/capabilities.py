@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,8 @@ from foammesh.core.openfoam_runtime import (
     OpenFoamLaunchProfile,
     configured_profiles,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _quiet() -> dict:
@@ -35,10 +38,13 @@ OPENFOAM_UTILITIES = frozenset({
     'createNonConformalCouples',
     # DP-6678: a cell zone's interface is split into its pair of patches.
     'createBaffles', 'splitBaffles',
+    # DP-7531: Refine to field splits the cells larger than the size field.
+    'refineMesh',
     'extrudeMesh', 'collapseEdges', 'transformPoints', 'foamMeshToFluent',
     'foamFormatConvert', 'renumberMesh', 'subsetMesh', 'combinePatchFaces',
     'fluentMeshToFoam', 'gmshToFoam', 'gambitToFoam', 'ideasUnvToFoam',
-    'ansysToFoam', 'cfx4ToFoam', 'star3ToFoam', 'plot3dToFoam',
+    'ansysToFoam', 'cfx4ToFoam', 'star3ToFoam', 'star4ToFoam',
+    'plot3dToFoam',
     'mpirun',
 })
 
@@ -226,7 +232,10 @@ class CapabilityRegistry:
         self._runtime_health.clear()
         self._decomposition_libraries = None
         for callback in tuple(self._state_callbacks):
-            callback()
+            try:
+                callback()
+            except Exception:       # noqa: BLE001 - nor a display a probe
+                logger.exception('a capability observer failed')
 
     def configure_profiles(
             self, profiles: tuple[OpenFoamLaunchProfile, ...]) -> None:

@@ -16,6 +16,8 @@ import logging
 
 import hashlib
 import json
+import threading
+import time
 import weakref
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -28,18 +30,35 @@ from PySide6.QtWidgets import (
 
 from widgets.progress_dialog import ProgressDialog
 
+from foammesh.core import display_unit
 from foammesh.core.engine.contracts import TaskState
+from foammesh.core.mesh.mesh_stage import step_name
 from foammesh.core.quantities import count_text
+from foammesh.support.weak_slot import weak_slot
+from foammesh.view import closed_case
 from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.core.workflow.dynamic import EngineWorkflowGraph
 from foammesh.view.gmsh_workflow import GMSH_TASK_PAGES
 from foammesh.view.snappy_workflow import SNAPPY_TASK_PAGES
 from foammesh.view.facade_client import NoOpenCaseError, query, submit
+from foammesh.support.error_words import error_words
 from foammesh.view.outside_task import modal
-from foammesh.view.workflow_controls.lock_chip import unlock_summary_lines
+from foammesh.view.workflow_controls.labels import setting_names
+from foammesh.view.workflow_controls.lock_chip import (
+    unlock_deleted_text, unlock_deletes, unlock_deletes_text,
+    unlock_step_titles, unlock_summary_lines)
 
-from .run_narration import cell_limit_warnings, describe_result, newest_log
+from .one_command import one_command
+from .run_narration import (cell_limit_warnings, describe_result, newest_log,
+                            layer_warning_lines, missing_lines,
+                            refinement_notes,
+                            region_warnings, show_run_verdict, warning_lines)
 from widgets import async_message_box as messages
+
+
+#: DP-8383, DP-8471. What each stage is called in the window, on the cards and
+#: in every sentence about a run: never by its inner name.
+_step_name = step_name
 
 
 def _submit(client, operation, parameters, on_result):
@@ -81,13 +100,27 @@ def unlock_confirmation_parts(preview: dict, name, size_text) -> tuple:
     tr = lambda text: QCoreApplication.translate('EngineBranchView', text)  # noqa: E731
     titles = [str(t) for t in (preview.get('titles') or preview.get('scope')
                                or ()) if t]
-    later = [title for title in titles if title != str(name)]
+    later = [title for title in unlock_step_titles(preview)[1:]
+             if title != str(name)]
+    if not (preview.get('deletes_mesh', True) or later):
+        # DP-7597. Export: it is reopened and nothing goes.
+        return [tr('Unlocking "{0}" reopens it. The mesh and the quality '
+                   'results stay.').format(name)], later
+    goes = unlock_deletes_text(preview)                         # DP-8027
     if preview.get('resets_values'):
-        head = tr('Unlocking "{0}" deletes the mesh and the quality results, '
-                  'and Preparation must be run again.').format(name)
+        head = (tr('Unlocking "{0}" deletes {1}, and Preparation must be run '
+                   'again.') if goes else
+                tr('Unlocking "{0}" means that Preparation must be run '
+                   'again.')).format(name, goes)
+    elif preview.get('keeps_mesh'):                             # DP-7643
+        head = (tr('Unlocking "{0}" deletes the quality results. The mesh '
+                   'file stays for the later steps.') if goes else
+                tr('Unlocking "{0}" opens it for editing. The mesh file '
+                   'stays for the later steps.')).format(name)
     else:
-        head = tr('Unlocking "{0}" deletes the mesh and the quality '
-                  'results.').format(name)
+        head = (tr('Unlocking "{0}" deletes {1}.') if goes else
+                tr('Unlocking "{0}" opens it for editing.')
+                ).format(name, goes)
     if len(later) > 1:
         head += ' ' + tr('Every step from {0} to {1} ({2} steps) goes back to '
                          'not done; their values are kept.').format(
@@ -102,15 +135,20 @@ def unlock_confirmation_parts(preview: dict, name, size_text) -> tuple:
 
 #: DP-6593. The unlock box's buttons and toggle, in their own words.
 UNLOCK_YES_LABEL = 'Unlock and discard'
+#: DP-8027. The Yes of an unlock that deletes nothing, and its box's title.
+UNLOCK_ONLY_LABEL = 'Unlock'
 UNLOCK_STEPS_LABELS = ('Show steps', 'Hide steps')
 
 
-def unlock_dress(later) -> dict:
-    """The unlock box's dress: Yes is "Unlock and discard", Cancel stays the
-    default and the primary button, the step names behind Show steps."""
+def unlock_dress(later, preview: dict | None = None) -> dict:
+    """The unlock box's dress: Yes is "Unlock and discard" ("Unlock" where
+    nothing is deleted), Cancel stays the default and the primary button, the
+    step names behind Show steps."""
     from PySide6.QtCore import QCoreApplication
     tr = lambda text: QCoreApplication.translate('EngineBranchView', text)  # noqa: E731
-    dress = {'labels': {QMessageBox.StandardButton.Yes: tr(UNLOCK_YES_LABEL)},
+    yes = (UNLOCK_YES_LABEL if unlock_deletes_text(preview or {})
+           else UNLOCK_ONLY_LABEL)
+    dress = {'labels': {QMessageBox.StandardButton.Yes: tr(yes)},
              'primary': QMessageBox.StandardButton.Cancel}
     if later:
         dress['details'] = '\n'.join(later)
@@ -221,11 +259,87 @@ def _page_needs_save(view, task_id: str) -> bool:
     if page is not None and _has_pending(page):
         return True
     return any(_has_pending(other)
-               for other in _feeding_pages(view, task_id))
+               for other in _pages_to_save(view, task_id, False))
 
 
-async def _save_page_edits(view, task_id: str, stage: str) -> str:
-    """Save what is typed on ``task_id``'s page; '' when it was saved.
+def holds_locked_edits(page) -> bool:
+    """DP-7944. Whether ``page`` shows typed values its locked step refuses:
+    an open form, or fields that would change the locked result."""
+    locked = getattr(page, 'isResultLocked', None)
+    if not callable(locked) or not locked() or not _has_pending(page):
+        return False
+    panels = getattr(page, '_child_panels', None)
+    if callable(panels) and any(panel.formPending() for panel in panels()):
+        return True
+    patch = page.pending_patch() if getattr(page, 'is_dirty', False) else {}
+    return bool(patch) and not page._judging_only(patch)
+
+
+def _holds_savable_edits(page) -> bool:
+    """DP-7251. Whether ``page`` holds an edit that a save would write.
+
+    An edit left on a step that locked afterwards is not one: the case
+    refuses it until the step is unlocked, so asking for it on every File >
+    Save would leave a case that can no longer be saved.
+    """
+    if not _has_pending(page):
+        return False
+    locked = getattr(page, 'isResultLocked', None)
+    if not callable(locked) or not locked():
+        return True
+    judging = getattr(page, '_judging_only', None)
+    patch = getattr(page, 'pending_patch', None)
+    return bool(callable(judging) and callable(patch) and judging(patch()))
+
+
+def pages_with_edits(view) -> list:
+    """DP-7251. The task pages holding edits to save, the shown one first.
+
+    A row left by its outline row keeps what was typed on it, so the page on
+    screen is not the only one. Nothing is built to answer.
+    """
+    stack = getattr(view, 'stack', None)
+    shown = stack.currentWidget() if stack is not None else None
+    found = [page for _task, page in _built_pages(view)
+             if page is not None and _holds_savable_edits(page)]
+    return sorted(found, key=lambda page: page is not shown)
+
+
+def typed_titles(view) -> list:
+    """DP-7980. The steps that show typed values the case does not hold."""
+    return list(dict.fromkeys(
+        _page_title(page, view) or str(task)
+        for task, page in _built_pages(view)
+        if page is not None and _has_pending(page)))
+
+
+def locked_edit_titles(view) -> list:
+    """DP-7944. The steps whose typed values wait for an unlock."""
+    return [_page_title(page, view) or str(task)
+            for task, page in _built_pages(view)
+            if page is not None and holds_locked_edits(page)]
+
+
+def _pages_to_save(view, task_id: str, whole: bool) -> list:
+    """DP-7515. The pages to save before something starts: the one it is
+    started on, those that feed it (DP-7201), then every other page with an
+    edit. ``whole``: the mesh is made again from the stored settings, so an
+    edit left on a locked page counts too; it is refused, and named.
+    """
+    own = _page_of(view, task_id)
+    feeding = _feeding_pages(view, task_id)
+    others = ([page for _task, page in _built_pages(view)
+               if page is not None] if whole else pages_with_edits(view))
+    found = []
+    for page in ([own] if own is not None else []) + feeding + others:
+        if page not in found:
+            found.append(page)
+    return found
+
+
+async def _save_page_edits(view, task_id: str, stage: str, *,
+                           whole: bool = False) -> str:
+    """Save what is typed on the pages; '' when it was saved.
 
     DP-1220. MEASURED by reading the two run routes through: "Run this
     step" emitted the run straight from the page, and neither route saved
@@ -233,43 +347,63 @@ async def _save_page_edits(view, task_id: str, stage: str) -> str:
     while the editors showed the typed ones -- and the re-read after the run
     put the stored values back over them. A run meshes what is on the page,
     or it does not run and says why.
+
+    DP-7515. MEASURED: Run to end meshed with the stored size while Sizing
+    showed the typed one. Every start comes here, and every page with an
+    edit is saved, not only the one the start was pressed on. The page whose
+    value is refused says so too.
     """
     own = _page_of(view, task_id)
     tr = getattr(view, 'tr', None) or (lambda text: text)
-    # DP-7201. The page the run is pressed on first, then every page that
-    # edits fields this run reads (`_feeding_pages`).
-    for page in ([own] if own is not None else []) + _feeding_pages(
-            view, task_id):
-        if not _has_pending(page):
-            continue
+    for page in _pages_to_save(view, task_id, whole):
+        reason, pending = '', False
+        settle_rows = getattr(page, 'settle_child_writes', None)
         saver = getattr(page, 'save', None)
-        if saver is None:
-            continue
         try:
-            saved = await saver()
+            if hasattr(page, 'last_save_refusal'):
+                page.last_save_refusal = ''
+            saved = settle_rows is None or await settle_rows()
+            if not saved:
+                reason = str(getattr(page, 'last_save_refusal', '') or '')
+            pending = saved and _has_pending(page) and saver is not None
+            if pending:
+                saved = await saver()
+                reason = str(getattr(page, 'last_save_refusal', '') or '')
         except Exception as error:                           # noqa: BLE001
             logger.exception('the %s page could not be saved before a run',
                              getattr(page, 'task_id', task_id))
             saved, reason = False, str(error)
-        else:
-            reason = str(getattr(page, 'last_save_refusal', '') or '')
         if saved:
+            clear = getattr(page, 'clearFailure', None)
+            if pending and callable(clear):
+                clear()
             continue
+        tell = getattr(page, 'tellFailure', None)
+        if reason and callable(tell):
+            tell(tr('Not saved'), reason)
         if page is own:
             text = tr('The edits on this page were not saved, so %s did '
                       'not run.') % (stage or tr('the step'))
         else:
             text = tr('The edits on %s were not saved, so %s did not run.'
-                      ) % (_page_title(page) or tr('another step'),
+                      ) % (_page_title(page, view) or tr('another step'),
                            stage or tr('the step'))
         return text + ('\n\n' + reason if reason else '')
+    # The steps those saves send back to not done, before a run reads them.
+    landed = getattr(view, 'transitions_landed', None)
+    if landed is not None:
+        await landed()
     return ''
 
 
-def _page_title(page) -> str:
+def _page_title(page, view=None) -> str:
+    """The step ``page`` edits, by the name the outline of ``view`` shows."""
     title = getattr(page, 'title', None)
     try:
-        return str(title() if callable(title) else title or '')
+        title = str(title() if callable(title) else title or '')
+        if title or view is None:
+            return title
+        return str(view.visibleTitle(page.task_id) or '')
     except Exception:                                        # noqa: BLE001
         return ''
 
@@ -427,6 +561,8 @@ class EngineBranchView(QWidget):
     #: Plan 37 UF5 DP-1084. The result-locked task set differs from the one
     #: last applied, so a page shown outside this branch can re-read it.
     resultLocksChanged = Signal()
+    #: DP-7867. What is typed on a page and not written yet may have changed.
+    editsChanged = Signal()
     #: DP-1221. The stored case changed (a write, an undo, a geometry
     #: import); delivered queued so the bus never repaints a page directly.
     _storedStateChanged = Signal()
@@ -470,7 +606,7 @@ class EngineBranchView(QWidget):
         self._warmTimer = QTimer(self)
         self._warmTimer.setSingleShot(True)
         self._warmTimer.setInterval(0)
-        self._warmTimer.timeout.connect(self._buildNextPage)
+        self._warmTimer.timeout.connect(self._warmTurn)
         self._order: list[str] = []
         self._graph: EngineWorkflowGraph | None = None
         self._engine_id = ''
@@ -649,12 +785,16 @@ class EngineBranchView(QWidget):
         payload = result.payload
         engine_id = str(payload.get('engine_id') or '')
         workflow = payload.get('workflow') or {}
-        self._workflow = dict(workflow)
         changed = engine_id != self._engine_id
         digest = hashlib.sha256(json.dumps(
             {'engine_id': engine_id, 'workflow': workflow},
             sort_keys=True, separators=(',', ':'), default=str,
         ).encode('utf-8')).hexdigest()
+        gone = []                       # named by the steps still shown
+        if digest != self._workflow_digest and not getattr(
+                self.window(), '_changingMesher', False):
+            gone = typed_titles(self)
+        self._workflow = dict(workflow)
         self._engine_id = engine_id
         self._engineName = (
             workflow.get('display_name') or engine_id or self.tr('No mesher'))
@@ -662,6 +802,12 @@ class EngineBranchView(QWidget):
         if digest != self._workflow_digest:
             self._workflow_digest = digest
             self._rebuild(engine_id, workflow)
+            if gone:
+                # DP-7980. Every known change of mesher stores first or is
+                # refused (`typed_values.py`); one that did neither says it.
+                messages.warning(self, self.tr('Settings not saved'), self.tr(
+                    'The mesher was changed. What was typed on {0} was not '
+                    'saved and is gone.').format(', '.join(gone)))
         else:
             # State-only refreshes must not destroy an in-progress editor.
             self._graph = self._build_graph(engine_id)
@@ -677,6 +823,9 @@ class EngineBranchView(QWidget):
             widget.deleteLater()
         self.tasks.clear()
         self._warmTimer.stop()
+        self._heldSince = None
+        self._pageReads = {}
+        self._forgetMadePages()
         self._pageSpecs.clear()
         self._pages.clear()
         self._staleBodies = frozenset()
@@ -731,7 +880,7 @@ class EngineBranchView(QWidget):
             # one per event-loop turn.
             self._pages._need(self._order[0])
             if self._pages.pending():
-                self._warmTimer.start()
+                self._warmTimer.start(0)
 
     def _buildPage(self, task_id: str) -> QWidget:
         """Build the page for ``task_id`` now and put it in its place."""
@@ -748,7 +897,11 @@ class EngineBranchView(QWidget):
         page_class, engine_id = self._pageSpecs[task_id]
         self._pages._pending.discard(task_id)
         try:
-            page = self._makePage(page_class, engine_id)
+            page = self._takeMadePage(task_id)
+            if page is None:
+                page = self._makePage(page_class, engine_id)
+            else:
+                self._wirePage(page)
         except BaseException:
             self._pages._pending.add(task_id)
             raise
@@ -767,6 +920,7 @@ class EngineBranchView(QWidget):
         setter = getattr(page, 'setResultLocked', None)
         if callable(setter):
             try:
+                self._sayWhyLocked(task_id, page)
                 setter(task_id in self._resultLocked)
             except Exception:                                # noqa: BLE001
                 logger.exception('the %s page could not show its lock', task_id)
@@ -795,6 +949,7 @@ class EngineBranchView(QWidget):
             setter = getattr(embedded, 'setResultLocked', None)
             if callable(setter):
                 try:
+                    self._sayWhyLocked(task_id, embedded)
                     setter(task_id in self._resultLocked)
                 except Exception:                            # noqa: BLE001
                     logger.exception('the %s page could not show its lock',
@@ -811,6 +966,70 @@ class EngineBranchView(QWidget):
         """The task whose page shows ``task_id``'s settings (itself if none)."""
         return self._hostOf.get(task_id, task_id)
 
+    #: DP-7380. Asked before each page is built ahead of need: True while
+    #: the mesh of the case just opened still needs this thread. A page a
+    #: person or a client asks for is built at once whatever this says.
+    pageWarmUpHeld = None
+    #: How often a held warm-up asks again, and how long it is held at most.
+    HELD_POLL_MS = 50
+    HELD_LIMIT_SECONDS = 20.0
+    #: DP-7663. Event-loop turns left free between two parts, so that what
+    #: else waits for this thread is served before the next part.
+    FREE_TURNS = 2
+    _freeTurnsLeft = 0
+    _heldSince = None
+    #: DP-7381. task -> the thread reading what its page asks of the mesh.
+    _pageReads: dict = {}
+
+    def _warmUpHeld(self) -> bool:
+        held = self.pageWarmUpHeld
+        try:
+            if not callable(held) or not held():
+                return False
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the warm-up hold could not be asked', exc_info=True)
+            return False
+        now = time.monotonic()
+        if self._heldSince is None:
+            self._heldSince = now
+        return now - self._heldSince < self.HELD_LIMIT_SECONDS
+
+    def _readsUnderWay(self, task_id: str) -> bool:
+        """Whether the page of ``task_id`` still waits for its mesh read,
+        started here on a thread the first time."""
+        page_class = (self._pageSpecs.get(task_id) or (None,))[0]
+        reads = getattr(page_class, 'warmReads', None)
+        case = getattr(self._client, 'case_root', None)
+        if reads is None or not case:
+            return False
+        thread = self._pageReads.get(task_id)
+        if thread is None:
+
+            def read():
+                try:
+                    reads(case)
+                except Exception:                            # noqa: BLE001
+                    logger.debug('the read ahead for the %s page failed',
+                                 task_id, exc_info=True)
+            thread = threading.Thread(
+                target=read, name=f'read-ahead:{task_id}', daemon=True)
+            self._pageReads[task_id] = thread
+            thread.start()
+        return thread.is_alive()
+
+    def _warmTurn(self) -> None:
+        """The next part, once what waited during the last one was served.
+
+        DP-7663. Laying out a part follows it, and this timer was due before
+        anything else that had come to wait: several parts ran in a row.
+        """
+        if self._freeTurnsLeft:
+            self._freeTurnsLeft -= 1
+            self._warmTimer.start(0)
+            return
+        self._freeTurnsLeft = self.FREE_TURNS
+        self._buildNextPage()
+
     def _buildNextPage(self) -> None:
         """Plan 45. One more page per event-loop turn until all exist."""
         pending = self._pages.pending()
@@ -825,27 +1044,102 @@ class EngineBranchView(QWidget):
         except NoOpenCaseError:
             self._warmTimer.stop()
             return
+        if self._warmUpHeld():
+            self._warmTimer.start(self.HELD_POLL_MS)
+            return
         first = self._run_all_task_id()
+        reading = False
         for task_id in ([first] if first in pending else []) + list(
                 self._order):
             if task_id in pending:
-                self._pages._need(task_id)
+                if self._readsUnderWay(task_id):
+                    reading = True
+                    continue
+                reading = False
+                if not self._makeAhead(task_id):
+                    self._pages._need(task_id)
                 break
         if self._pages.pending():
-            self._warmTimer.start()
+            self._warmTimer.start(self.HELD_POLL_MS if reading else 0)
+
+    # -- pages made in turns ------------------------------------------------ #
+
+    #: DP-7663. task -> (page, what the case was at) for the pages made ahead
+    #: of need and not yet in the stack.
+    _madePages: dict = {}
+
+    def _caseStamp(self):
+        """What the open case is at; a page made before a change differs."""
+        try:
+            return self._client.case_id, self._client.revisions()
+        except Exception:                                    # noqa: BLE001
+            return None
+
+    def _makeAhead(self, task_id: str) -> bool:
+        """Make one part of the page of ``task_id``; False when all are made.
+
+        DP-7663. The Refinement step carries the pages of three tasks: made
+        in one turn, with their place in the stack and their locks, they held
+        the window for up to a second. Each part is made in a turn of its
+        own, and the page is put in its place in the turn after the last.
+        """
+        task_id = self._hostOf.get(task_id, task_id)
+        made = self._madePages.get(task_id)
+        if made is None:
+            page_class, engine_id = self._pageSpecs[task_id]
+            page = self._newPage(page_class, engine_id, in_turns=True)
+            self._madePages = {**self._madePages,
+                               task_id: (page, self._caseStamp())}
+            return True
+        more = getattr(made[0], 'makeNextPart', None)
+        return more is not None and more()
+
+    def _takeMadePage(self, task_id: str):
+        """The page made ahead for ``task_id``, as the case is now, or None."""
+        page, stamp = self._madePages.get(task_id, (None, None))
+        if page is None:
+            return None
+        self._madePages = {key: value for key, value
+                           in self._madePages.items() if key != task_id}
+        more = getattr(page, 'makeNextPart', None)
+        while more is not None and more():
+            pass
+        if stamp is None or stamp != self._caseStamp():
+            hosted = getattr(page, 'hostedPages', dict)()
+            for each in (page, *hosted.values()):
+                each.refresh()
+        return page
+
+    def _forgetMadePages(self) -> None:
+        made, self._madePages = self._madePages, {}
+        for page, _stamp in made.values():
+            page.deleteLater()
 
     def _makePage(self, page_class, engine_id: str) -> QWidget:
+        page = self._newPage(page_class, engine_id)
+        self._wirePage(page)
+        return page
+
+    def _newPage(self, page_class, engine_id: str, *,
+                 in_turns: bool = False) -> QWidget:
         # Plan 23 WP7B: the `common.*` qualification pages serve both
         # engines, so the branch supplies the engine rather than the page
         # assuming one. Without this they inherit the base default and a
         # Gmsh case would send its transitions to the snappy workflow --
         # which fails as a *missing* task rather than a wrong one, so it
         # would have been read as an unregistered page.
+        #
+        # DP-7663. The page is born in the stack: moving a finished page to
+        # another parent has Qt style every widget of it a second time.
+        # Hidden, because the stack shows its children when it is shown.
+        turns = ({'in_turns': True} if in_turns
+                 and hasattr(page_class, 'makeNextPart') else {})
         try:
-            page = page_class(self._client, self, engine_id=engine_id)
+            page = page_class(self._client, self.stack, engine_id=engine_id,
+                              **turns)
         except TypeError:
-            page = page_class(self._client, self)
-        self._wirePage(page)
+            page = page_class(self._client, self.stack)
+        page.hide()
         return page
 
     def _wirePage(self, page) -> None:
@@ -856,6 +1150,9 @@ class EngineBranchView(QWidget):
         update_signal = getattr(page, 'updateRequested', None)
         if update_signal is not None:
             update_signal.connect(self._on_task_updated)
+        dirty_signal = getattr(page, 'dirtyChanged', None)
+        if dirty_signal is not None:
+            dirty_signal.connect(self._onPageDirty)
         proposal_signal = getattr(page, 'proposalStored', None)
         if proposal_signal is not None:
             proposal_signal.connect(self._on_proposal_stored)
@@ -887,6 +1184,9 @@ class EngineBranchView(QWidget):
         refusal_signal = getattr(page, 'runAllRefusalChanged', None)
         if refusal_signal is not None:
             refusal_signal.connect(lambda _text='': self._gradeRunAll())
+
+    def _onPageDirty(self, _dirty: bool = False) -> None:
+        self.editsChanged.emit()
 
     def _run_all_task_id(self) -> str:
         """The task the whole-pipeline run is recorded against."""
@@ -1025,6 +1325,13 @@ class EngineBranchView(QWidget):
         later. The page is asked here instead, so the sentence reaches the
         button the user presses.
         """
+        from foammesh.core.facade.typed_values import putting_back
+        try:                                                    # DP-9000
+            busy = putting_back(self._client.session())
+        except Exception:                                    # noqa: BLE001
+            busy = ''
+        if busy:
+            return self.tr(busy)
         ask = getattr(self._pages.get(self._run_all_task_id()),
                       'runAllRefusal', None)
         if not callable(ask):
@@ -1044,6 +1351,7 @@ class EngineBranchView(QWidget):
             return
         refusal = self.runAllRefusal()
         self._runAll.setEnabled(not refusal)
+        refusal = display_unit.in_text(refusal)
         self._runAll.setToolTip(refusal)
         self._runAll.setAccessibleDescription(
             refusal or self.tr(self.RUN_ALL_DESCRIPTION))
@@ -1154,6 +1462,8 @@ class EngineBranchView(QWidget):
 
     def _apply_states(self) -> None:
         """Disable tasks whose prerequisites are not satisfied (§5.17)."""
+        self._lostMeshStep = self._find_lost_mesh_step()
+        self._exportsUnchecked = self._holds_a_mesh_no_check_reads()
         self._refresh_page_status()
         self._apply_result_locks()
         if self._graph is None:
@@ -1175,7 +1485,8 @@ class EngineBranchView(QWidget):
             base = item.text().split(_STATE_SEPARATOR)[0]
             item.setText(f'{base}{_STATE_SEPARATOR}{suffix}' if suffix else base)
             flags = item.flags()
-            if state is TaskState.LOCKED and not self.isRunningRow(task_id):
+            if (state is TaskState.LOCKED and not self.isRunningRow(task_id)
+                    and not self.opensUnchecked(task_id)):
                 item.setFlags(flags & ~Qt.ItemFlag.ItemIsEnabled)
             else:
                 item.setFlags(flags | Qt.ItemFlag.ItemIsEnabled)
@@ -1183,6 +1494,127 @@ class EngineBranchView(QWidget):
         self._showCheckNotice()
         self._settleHistoricalLabel()
         self._paintStrip()
+
+    #: DP-7719. The steps that write constant/polyMesh, the last one first. (A
+    #: Gmsh run that publishes nothing keeps its mesh in its own file.)
+    MESH_STEPS = {
+        'snappy': ('snappy.layers', 'snappy.snap', 'snappy.castellation',
+                   'snappy.base_grid'),
+        'gmsh': ('gmsh.publish',)}
+    _lostMeshStep = ''
+
+    def lostMeshStep(self) -> str:
+        """The done step that made the mesh this case no longer has, or ``''``.
+
+        DP-7719. Unlocking Quality deletes the mesh and leaves the step that
+        made it done, so Quality offered a check that could only fail and
+        that step still showed the cells of the mesh that is gone.
+        """
+        return self._lostMeshStep
+
+    def _find_lost_mesh_step(self) -> str:
+        from foammesh.core.facade.domain_operations import holds_a_mesh
+
+        try:
+            path = getattr(self._client, 'case_path', None)
+        except NoOpenCaseError:
+            return ''
+        if self._graph is None or path is None or holds_a_mesh(path):
+            return ''
+        made_by = next((
+            task for task in self.MESH_STEPS.get(self._engine_id, ())
+            if self.is_accepted(task)
+            and self.task_state(task) != TaskState.SKIPPED.value), '')
+        if not made_by or EngineBranchView._keeps_its_mesh(self, path):
+            return ''
+        return made_by
+
+    def _keeps_its_mesh(self, path) -> bool:
+        """Whether a case without ``constant/polyMesh`` has its mesh anyway."""
+        # A mesh for SU2 is the file of its run; its check does not read
+        # constant/polyMesh. Asked last: it is a question to the project.
+        from foammesh.core.engine.base import OPENFOAM_QA_OPERATION
+        from foammesh.core.facade.mesh_presence import native_mesh_artifact
+        if self._qa_operation_name() != OPENFOAM_QA_OPERATION:
+            return True
+        # A run of second order keeps its mesh in its own file and publishes
+        # no polyMesh, and meshing again would not change that; the check says
+        # what would. An unlock takes that file out of the case's mesh.
+        return bool(native_mesh_artifact(path))
+
+    def stepToMesh(self) -> str:
+        """The step to open for a mesh to check, ``''`` when there is one.
+
+        DP-8279. After an unlock that is the first step it opened, which has
+        only to be run; the last step still done is to be unlocked and done
+        again only where no step before the check is open.
+        """
+        from foammesh.core.facade.domain_operations import (
+            CHECK_TASK_OPERATIONS, holds_a_mesh)
+        from .meshing_method_branch import owning_row
+
+        makers = self.MESH_STEPS.get(self._engine_id, ())
+        made_by = self.lostMeshStep()
+        if not made_by:
+            try:
+                path = getattr(self._client, 'case_path', None)
+            except NoOpenCaseError:
+                return ''
+            if (self._graph is None or path is None or not makers
+                    or holds_a_mesh(path) or self._keeps_its_mesh(path)):
+                return ''
+        for item in self.workflow_tasks:
+            task = str(item.get('task_id') or '')
+            if (self.task_state(task) == TaskState.STALE.value
+                    and task not in CHECK_TASK_OPERATIONS
+                    and owning_row(self._engine_id, task)
+                    and (task != 'snappy.layers' or self._layers_are_set())):
+                return task
+            if task in makers[:1]:
+                break
+        return made_by
+
+    def _layers_are_set(self) -> bool:
+        """Whether a group asks for layers: without one that step makes no
+        mesh."""
+        try:
+            groups = (self._client.configuration().get('addLayers') or {}).get(
+                'layers') or {}
+        except Exception:                                    # noqa: BLE001
+            return True
+        return any(str(group.get('layerPolicy') or 'grow') == 'grow'
+                   and int(group.get('nSurfaceLayers') or 0) > 0
+                   for group in dict(groups).values())
+
+    _exportsUnchecked = False
+
+    def opensUnchecked(self, task_id: str) -> bool:
+        """Whether ``task_id`` is Export of a mesh that no check can read.
+
+        DP-7997. A Gmsh run whose mesh is kept in its own file only (OpenFOAM's
+        was refused, or cannot hold it) leaves nothing for checkMesh to read:
+        Quality could never be finished, and Export waited for it although
+        the file can be written in every format that holds it.
+        """
+        return self._exportsUnchecked and task_id == 'common.export'
+
+    def _holds_a_mesh_no_check_reads(self) -> bool:
+        if self._engine_id != 'gmsh' or self._graph is None:
+            return False
+        # DP-8117. Stale too: an earlier mesh was exported, and this one is
+        # held by the same check.
+        if (not self.blocking_prerequisites('common.export')
+                or not self.is_accepted('gmsh.publish')):
+            return False
+        from foammesh.core.engine.base import OPENFOAM_QA_OPERATION
+        from foammesh.core.facade.mesh_presence import (
+            holds_only_the_native_mesh)
+        try:
+            path = getattr(self._client, 'case_path', None)
+        except NoOpenCaseError:
+            return False
+        return (path is not None and holds_only_the_native_mesh(path)
+                and self._qa_operation_name() == OPENFOAM_QA_OPERATION)
 
     def resultStrip(self, task_id: str) -> dict | None:
         """What the step on ``task_id``'s row left, or ``None`` before it ran.
@@ -1202,7 +1634,7 @@ class EngineBranchView(QWidget):
         members = row_tasks(self._engine_id, task_id) or (task_id,)
         held = [name for name in members
                 if name in self._strips and self.is_accepted(name)]
-        if not held:
+        if not held or getattr(self, '_lostMeshStep', '') in members:
             return None
         task = held[-1]
         entry = self._strips[task]
@@ -1307,6 +1739,12 @@ class EngineBranchView(QWidget):
         self._historicalScope = ()
         self._labelViewport('clearHistoricalResult', not writers)
 
+    def _checkAnswered(self, task_id: str) -> bool:
+        try:
+            return self._graph.state(task_id) in _CHECK_ANSWERED
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def _showCheckNotice(self) -> None:
         """Say which checks are running, or why one could not (Plan 35 CR2)."""
         if self._checking:
@@ -1315,13 +1753,15 @@ class EngineBranchView(QWidget):
                            'mesh is published and usable meanwhile.').format(
                                names)
         elif self._checkFailures:
-            text = ' '.join(
-                self.tr('{0} could not run ({1}): {2} Run it again when '
-                        'ready.').format(
-                    self.visibleTitle(task),
-                    failure.get('reason') or failure.get('code') or 'error',
-                    failure.get('message') or '')
-                for task, failure in sorted(self._checkFailures.items()))
+            # DP-8425. The message names the check and says what to do; the
+            # code word beside it is for programs. A check that has an answer
+            # since is not said to have none.
+            text = ' '.join(dict.fromkeys(
+                str(failure.get('message') or '').strip()
+                or self.tr('{0} could not run. Run it again when ready.')
+                .format(self.visibleTitle(task))
+                for task, failure in sorted(self._checkFailures.items())
+                if not self._checkAnswered(task)))
         else:
             text = ''
         self._checkNotice.setText(text)
@@ -1360,7 +1800,7 @@ class EngineBranchView(QWidget):
                     unsubscribe()
                 leave.clear()
                 return
-            QTimer.singleShot(0, owner._checksLanded)
+            QTimer.singleShot(0, owner, weak_slot(owner._checksLanded))
 
         try:
             unsubscribe = subscribe(Event.ARTIFACT_QUALITY_CHANGED, landed)
@@ -1413,17 +1853,46 @@ class EngineBranchView(QWidget):
         that is worked out from the case was worked out again. The page on
         screen is re-read now -- `refresh_keeping_edits`, so nothing typed is
         lost -- and every other page is re-read when it is next opened rather
-        than ten re-reads on every write.
+        than ten re-reads on every write. DP-7648: the pages it carries are
+        on screen with it (Castellation and Snapping on Refinement) and are
+        re-read too; they showed the values from before an undo.
         """
-        current = self.stack.currentWidget() if self._pages else None
+        shown = self._shownTaskIds() if self._pages else ()
         stale = set(self._staleBodies)
         for task_id, page in _built_pages(self):
-            if page is current:
+            if shown is None or task_id in shown:
                 self._reread_body(task_id, page)
                 stale.discard(task_id)
             else:
                 stale.add(task_id)
         self._staleBodies = frozenset(stale)
+
+    def forgetTypedValues(self) -> None:
+        """DP-7649. The case is closed: no page keeps an unsaved edit, and
+        each is read again when it next opens."""
+        pages = _built_pages(self)
+        for _task_id, page in pages:
+            forget = getattr(page, 'forgetTypedValues', None)
+            if callable(forget):
+                forget()
+        self._staleBodies = self._staleBodies | {
+            task_id for task_id, _page in pages}
+        # DP-7907. What was said of its steps is not said of the next case's.
+        self.__dict__.pop('_lockedSaid', None)
+
+    def takeStoredValues(self) -> None:
+        """DP-8371. The case is put back to an earlier state: every page shows
+        what is stored, and nothing typed before stays."""
+        self.forgetTypedValues()
+        self._refresh_page_bodies()
+
+    def typedSettings(self) -> dict:
+        """What is typed on the pages and not stored, by field id."""
+        typed: dict = {}
+        for _task_id, page in _built_pages(self):
+            if getattr(page, 'is_dirty', False):
+                typed.update(page.pending_patch())
+        return typed
 
     def _reread_body(self, task_id: str, page) -> None:
         """One page re-read with its edits kept; a page that raises is
@@ -1504,26 +1973,35 @@ class EngineBranchView(QWidget):
         self.destroyed.connect(
             lambda *_args, gone=unsubscribes: [undo() for undo in gone])
 
+    def builtModelChanged(self) -> None:
+        """DP-8942. Build solid writes no stored setting, so nothing told the
+        pages that work something out from the model."""
+        self._queueDerivedRefresh()
+
     def _queueDerivedRefresh(self) -> None:
         """Coalesce a burst of stored-state events into one recompute."""
         if self._derivedRefreshQueued:
             return
         self._derivedRefreshQueued = True
-        QTimer.singleShot(0, self._onStoredStateChanged)
+        QTimer.singleShot(0, self, weak_slot(self._onStoredStateChanged))
 
     def _onStoredStateChanged(self) -> None:
         """The case changed: the page on screen recomputes what it derives
         from it, and the others are re-read when they open (DP-1221)."""
         self._derivedRefreshQueued = False
         try:
-            current = self.stack.currentWidget() if self._pages else None
+            self.stack.currentWidget()
         except RuntimeError:
             return                              # the branch was deleted
+        # DP-7648. The pages the shown one carries are on screen too.
+        shown = (self._shownTaskIds() or ()) if self._pages else ()
+        pages = _built_pages(self)
         self._staleBodies = frozenset(
-            task_id for task_id, page in _built_pages(self)
-            if page is not current) | self._staleBodies
-        if current is not None:
-            self._refresh_derived(current)
+            task_id for task_id, page in pages
+            if task_id not in shown) | self._staleBodies
+        for task_id, page in pages:
+            if task_id in shown:
+                self._refresh_derived(page)
 
     def _refresh_page_status(self) -> None:
         """Tell the visible page that the graph moved under it.
@@ -1632,6 +2110,16 @@ class EngineBranchView(QWidget):
             task_id, 'configure' if run_gated else 'accept', after_save=True,
             announce=False)
 
+    def _heldBy(self, task_id: str) -> list[str]:
+        """The rows with a task that ``task_id`` still waits for."""
+        graph = self._graph
+        if graph is None:
+            return []
+        try:
+            return self.visibleTitles(graph.blocking_prerequisites(task_id))
+        except Exception:                                    # noqa: BLE001
+            return []
+
     def _locked_sentence(self, task_id: str) -> str:
         """What a user must do before this task can be marked done.
 
@@ -1640,14 +2128,10 @@ class EngineBranchView(QWidget):
         come from the workflow document, which is what the outline shows.
         """
         title = self.visibleTitle(task_id)
-        blocking = ()
-        graph = self._graph
-        if graph is not None:
-            try:
-                blocking = graph.blocking_prerequisites(task_id)
-            except Exception:                                # noqa: BLE001
-                blocking = ()
-        names = ', '.join(self.visibleTitles(blocking))
+        # DP-7907. Not "Refinement ..., because Refinement has still to be
+        # completed": the page holds several tasks, and names the others.
+        names = ', '.join(name for name in self._heldBy(task_id)
+                          if name != title)
         if not names:
             return self.tr(
                 '{0} is not marked done yet: an earlier step is still '
@@ -1723,7 +2207,16 @@ class EngineBranchView(QWidget):
 
         Created on first use so a view assembled without ``__init__`` (the
         row-lock doubles borrow these methods) still coalesces its presses.
+
+        DP-8104. Those of a case closed meanwhile are not of this one: its
+        first save waited for a check of the old project to end.
         """
+        try:
+            of_case = str(self._client.case_path)
+        except Exception:                                   # noqa: BLE001
+            of_case = None                       # no case open, or a double
+        if self.__dict__.get('_landingCase') != of_case:
+            self._landingCase, self._landing = of_case, {}
         return self.__dict__.setdefault('_landing', {})
 
     async def transitions_landed(self) -> bool:
@@ -1751,6 +2244,10 @@ class EngineBranchView(QWidget):
                              after_save: bool = False,
                              announce: bool = True) -> bool:
         """Repaint on the facade's answer, and say whether it took it."""
+        if closed_case.left():                              # DP-8104
+            logger.info('%s: its case was closed: %s', task_id,
+                        getattr(result, 'message', '') or 'recorded')
+            return False
         accepted = getattr(result, 'status', 'accepted') == 'accepted'
         if not accepted:
             # R180. The facade refuses a transition by raising, so the
@@ -1775,16 +2272,35 @@ class EngineBranchView(QWidget):
                 logger.info('%s: a proposal was stored; the task stays '
                             'locked: %s', task_id, message)
             elif after_save and 'locked by prerequisites' in message:
-                messages.warning(
-                    self, self.tr('Settings saved'),
-                    self.tr('Your settings were saved. ')
-                    + self._locked_sentence(task_id))
+                # DP-7717. Once for as long as the same steps hold it: every
+                # accepted row of a table is a save, and each one opened it.
+                # DP-7907. And once for a page: two fields of Refinement are
+                # settings of two tasks, and each opened the same box. A task
+                # that waits only for another one of its own page is a step
+                # that has not run yet, which the page itself says.
+                sentence = self._locked_sentence(task_id)
+                said = self.__dict__.setdefault('_lockedSaid', {})
+                known = sentence in said.values()
+                said[task_id] = sentence
+                if self._heldBy(task_id) == [self.visibleTitle(task_id)]:
+                    logger.info('%s: saved; it waits for its own page: %s',
+                                task_id, message)
+                elif not known:
+                    messages.warning(
+                        self, self.tr('Settings saved'),
+                        self.tr('Your settings were saved. ') + sentence)
             elif self._is_check_task(task_id):
                 # Plan 37 UF4 DP-1025. A check that stopped Check & Proceed
                 # is titled as that, not as an internal "Task state"; the
                 # facade's sentence already says what failed and what to do.
                 messages.warning(
                     self, self.tr('Quality check did not finish'), message)
+            elif 'locked by prerequisites' in message:
+                # DP-8117. The step that holds it, by its tab; the states
+                # here may be older than the refusal.
+                self._graph = self._build_graph(self._engine_id)
+                messages.warning(self, self.tr('Step not done yet'),
+                                 self._locked_sentence(task_id))
             else:
                 messages.warning(self, self.tr('Task state'), message)
         self._graph = self._build_graph(self._engine_id)
@@ -1879,6 +2395,8 @@ class EngineBranchView(QWidget):
     #: the domain, so the window hands the run in rather than this widget
     #: keeping a second opinion about where the block is.
     stage_dictionaries: dict = {}
+    #: What the writes of one press have said, or None between two presses.
+    told_in_act = None
     ACCEPTED_STATES = frozenset(
         {'passed', 'warning', 'skipped', 'completed', 'waived'})
 
@@ -1924,8 +2442,8 @@ class EngineBranchView(QWidget):
             # failure like the others, said like them, with the trace logged.
             logger.exception('writing the %s dictionaries failed', stage)
             tr = getattr(self, 'tr', None) or (lambda text: text)
-            return tr('The dictionaries for %s could not be written: %s: %s'
-                      ) % (stage, type(error).__name__, error)
+            return tr('The dictionaries for %s could not be written: %s'
+                      ) % (stage, error_words(error))
         return ''
 
     def _on_run_requested(self, task_id: str) -> None:
@@ -1967,13 +2485,20 @@ class EngineBranchView(QWidget):
                 # split had ever been visible was the processor* directories.
                 # DP-6483. The sentence says "See the Console": put it there.
                 console = self._console()
-                for warning in (cell_limit_warnings(payload)
-                                if console is not None else ()):
-                    console.append(self.tr('Refinement: %s') % warning)
-                self._report_run(describe_result(payload),
-                                 log=newest_log(payload))
+                for line in (warning_lines(payload)          # DP-8077
+                             + layer_warning_lines(payload)  # DP-8200
+                             + missing_lines(payload)        # DP-8181
+                             if console is not None else ()):
+                    console.append(display_unit.in_text(line))
+                self._report_run(
+                    ' '.join([describe_result(payload),
+                              *missing_lines(payload)]),
+                    log=newest_log(payload))
             elif self._was_cancelled(payload):
-                self._report_cancelled_stage(self.tr('The run'))
+                self._report_cancelled_stage(
+                    self.tr('The run'), kept=(payload.get('kept_stages')
+                                              if not payload.get('earlier_mesh')
+                                              else None))
             else:
                 from .run_follower import refused_before_start
                 # DP-6487. A refused run reads "not started", not "failed".
@@ -2006,6 +2531,8 @@ class EngineBranchView(QWidget):
 
         def on_result(result):
             unsubscribe()
+            if closed_case.left():                          # DP-8104
+                return
             finish(result)
 
         # The run operations have async facade handlers; run_sync raises.
@@ -2046,10 +2573,12 @@ class EngineBranchView(QWidget):
 
         def on_result(result):
             released()
+            if closed_case.left():                          # DP-8104
+                return
             payload = getattr(result, 'payload', {}) or {}
             if getattr(result, 'status', '') == 'accepted':
                 self._report_run(self._with_region_warnings(
-                    self.tr('%s completed.') % stage, payload))
+                    self.tr('%s completed.') % _step_name(stage), payload))
             elif self._was_cancelled(payload):
                 self._report_cancelled_stage(stage)
             elif is_check and isinstance(payload.get('parsed'), dict):
@@ -2059,11 +2588,13 @@ class EngineBranchView(QWidget):
                             'see the Quality tab.'))
             else:
                 self._warn_failure(
-                    self.tr('Stage run'), payload, result,
-                    self.tr('The stage could not run.'), stage=stage)
+                    self.tr('Mesh step'), payload, result,
+                    self.tr('The step could not run.'), stage=stage)
             self._publish_verdict(payload)
             if getattr(result, 'status', '') == 'accepted' and not is_check:
                 self._reload_mesh()
+                if self._engine_id == 'snappy':
+                    self._labelViewport('nameStageResult', stage)
             # DP-1220: the re-read keeps what was typed while it ran.
             _reload_page_keeping_edits(_page_of(self, task_id))
             self._graph = self._build_graph(self._engine_id)
@@ -2124,14 +2655,14 @@ class EngineBranchView(QWidget):
                 # DP-1223. Whatever goes wrong before the run starts, the
                 # guard and the modal are given back and the reason is said.
                 logger.exception('the %s run could not start', stage)
-                failure = self.tr('The stage could not run: %s: %s') % (
-                    type(error).__name__, error)
+                failure = self.tr('The step could not run: %s') % (
+                    error_words(error))
             finally:
                 if not started:
                     released()
             if failure:
                 await modal(lambda: messages.warning(
-                    self, self.tr('Stage run'), failure))
+                    self, self.tr('Mesh step'), failure))
 
         self._stage_task = asyncio.ensure_future(generate_then_run())
 
@@ -2155,9 +2686,10 @@ class EngineBranchView(QWidget):
         try:
             await runner()
         finally:
-            self.refresh_states()
-            self._noticeSkippedSnapshots(baseline)
-            self.taskChanged.emit(task_id)
+            if not closed_case.left():                      # DP-8104
+                self.refresh_states()
+                self._noticeSkippedSnapshots(baseline)
+                self.taskChanged.emit(task_id)
 
     # -- task state queries for the wizard --------------------------------- #
 
@@ -2208,16 +2740,22 @@ class EngineBranchView(QWidget):
         members = list(row_tasks(self._engine_id, row) or (row,))
         if task_id not in members:
             members = [task_id]
-        for member in members[:members.index(task_id) + 1]:
-            if member != task_id and self.is_accepted(member):
-                continue
-            page = self._pages.get(member)
-            stage = getattr(page, 'run_stage', None) or ''
-            if not stage:
-                continue
-            if not await self.run_stage_async(member, stage):
-                return False
-        return True
+        self.told_in_act = set()
+        try:
+            async with one_command(self) as command:            # DP-8696
+                for member in members[:members.index(task_id) + 1]:
+                    if member != task_id and self.is_accepted(member):
+                        continue
+                    page = self._pages.get(member)
+                    stage = getattr(page, 'run_stage', None) or ''
+                    if not stage:
+                        continue
+                    if not await self.run_stage_async(member, stage):
+                        return False
+                command.finished = True
+            return True
+        finally:
+            self.told_in_act = None
 
     def showStageMesh(self, stage: str, root: str) -> None:
         """Draw the kept mesh of ``stage`` (a stage snapshot) from ``root``."""
@@ -2264,6 +2802,9 @@ class EngineBranchView(QWidget):
     #: shows nothing while it works is pressed again, and the second press
     #: used to start a second run of the same stage on the same case.
     _stage_running = False
+    #: DP-8273. Whether the last run of the open step was stopped by the
+    #: person: nothing is to fix then.
+    run_was_cancelled = False
 
     def _open_stage_progress(self, task_id: str, stage: str):
         """Put a stage run on screen the way every other long stage does.
@@ -2284,11 +2825,18 @@ class EngineBranchView(QWidget):
         stays up saying so until the run actually ends and `released()` closes
         it, rather than vanishing over a process that is still running.
         """
+        # DP-8551. How the run before it ended is not said over this one.
+        from foammesh.app import app
+        from .notification_centre import drop_outcome
+        bar = getattr(getattr(app, 'window', None), 'statusBar', None)
+        if callable(bar):
+            drop_outcome(bar())
         title = str(self.task_info(task_id).get('title') or stage)
         progress = ProgressDialog(self, self.tr('Running %s') % title,
                                   cancelable=True, autoCloseOnCancel=False, modal=True)
         progress.setLabelText(
-            self.tr('%s is running. This can take a few minutes.') % stage)
+            self.tr('%s is running. This can take a few minutes.')
+            % _step_name(stage))
         progress.cancelClicked.connect(
             lambda: self._cancel_running_stage(progress))
         progress.open()
@@ -2323,10 +2871,11 @@ class EngineBranchView(QWidget):
         `status='failed'` with `payload['job']['status'] == 'cancelled'` and
         no `reason` -- the same shape a crashed utility produces minus the
         message. The job's own status is the only thing that distinguishes
-        them, so it is what is read.
+        them, so it is what is read. One stopped between two of its steps
+        (DP-8273) has no job, and says so itself.
         """
-        job = payload.get('job') or {}
-        return str(job.get('status') or '') == 'cancelled'
+        from .run_follower import _cancelled
+        return _cancelled(payload)
 
     @staticmethod
     def _console():
@@ -2375,6 +2924,7 @@ class EngineBranchView(QWidget):
         and its job, keeps the long diagnostic behind **Details**, and writes
         the same cause into the Console so it outlives the modal.
         """
+        stage = _step_name(stage)                               # DP-8471
         reason = str(payload.get('reason') or getattr(result, 'message', '')
                      or fallback)
         # DP-1081. A disk refusal carries its reason as a code ('free_space'),
@@ -2399,6 +2949,10 @@ class EngineBranchView(QWidget):
             text = reason
         console = self._console()
         if console is not None:
+            # DP-8077. A point in the wrong place may be why it failed.
+            for warning in region_warnings(payload):
+                console.append(display_unit.in_text(
+                    self.tr('Regions: %s') % warning))
             write = getattr(console, 'appendError', None) or console.append
             write('{0}: {1}'.format(title, reason))
             if log:
@@ -2419,7 +2973,7 @@ class EngineBranchView(QWidget):
                             informativeText='\n'.join(where),
                             detailedText=details)
 
-    def _report_cancelled_stage(self, what: str) -> None:
+    def _report_cancelled_stage(self, what: str, kept=None) -> None:
         """Say the run was stopped, in the words of the thing that happened.
 
         C31-12. Pressing Cancel raised `The stage could not run.` in a
@@ -2433,9 +2987,33 @@ class EngineBranchView(QWidget):
         purpose. The state of the case is said out loud, since the one thing
         a stopped mesher leaves behind is a question about what is on disk.
         """
-        self._report_run(
-            self.tr('%s was cancelled. The mesh is as it was before the run '
-                    'started.') % what)
+        self.run_was_cancelled = True                       # DP-8273
+        # DP-8383. A stage by its name in the window, not its inner one.
+        what = _step_name(what)
+        empty = not kept and self._caseHasNoMesh()              # DP-8596
+        back = self._undoHint()
+        message = (self.tr('%s was cancelled. The steps it finished are '
+                           'kept.') if kept else
+                   self.tr('%s was cancelled. The case has no mesh, as '
+                           'before the run started.') if empty else
+                   # DP-8696. An earlier step of the same press made it.
+                   self.tr('%s was cancelled. The mesh of the steps before '
+                           'it is kept.') if back else
+                   self.tr('%s was cancelled. The mesh is as it was before '
+                           'the run started.')) % what
+        if back:
+            message = '{0} {1}'.format(message, back)
+        console = self._console()
+        if console is not None:
+            console.append(message)                         # DP-8278
+        self._report_run(message)
+
+    def _undoHint(self) -> str:
+        """Where the mesh from before an unlock can be had back, or ''."""
+        return self.tr(
+            '"Restore previous mesh and settings" (right-click a step) puts '
+            'back the one from before the unlock.') if (
+                self.undoAvailable()) else ''
 
     async def run_stage_async(self, task_id: str, stage: str) -> bool:
         """Run one stage and wait for it. The wizard needs the answer."""
@@ -2453,9 +3031,13 @@ class EngineBranchView(QWidget):
         unsubscribe = self._stream_to_console()
         result = None
         failure = ''
+        stopped = False
         not_prepared = False
         baseline = self._skipBaseline()
         published_before = self.publicationRevision(task_id, active_only=False)
+        # DP-7519/7520. The run is active, and can be cancelled, from here.
+        from foammesh.core.jobs import pipeline_cancel
+        run = pipeline_cancel.start(self._caseFolder() or '')
         try:
             # DP-1220. What is typed on the page is what the run meshes: it
             # is saved first, and a refused save is a run that does not start.
@@ -2468,9 +3050,12 @@ class EngineBranchView(QWidget):
                 result = await runner('workflow.run_stage', {
                     'stage': stage, **stage_timeout_parameters()})
         except FacadeError as error:
-            failure = (self.insufficientDiskText(
+            # DP-8273. Stopped by the person between two steps of the run.
+            stopped = (getattr(error, 'details', None) or {}).get(
+                'cancelled') is True
+            failure = '' if stopped else (self.insufficientDiskText(
                 getattr(error, 'details', None),
-                self.tr('The %s run') % stage) or str(error))
+                self.tr('The %s run') % _step_name(stage)) or str(error))
             # DP-7084. Geometry that never went through Preparation: the
             # step is refused before anything runs, and OK opens Preparation.
             not_prepared = ((getattr(error, 'details', None) or {}).get(
@@ -2482,30 +3067,38 @@ class EngineBranchView(QWidget):
                     'then choose Use as-is and proceed (or repair the '
                     'surfaces there) and run this step again.')
         finally:
+            pipeline_cancel.finish(run)
             self._stage_running = False
             unsubscribe()
             # The progress surface goes before anything is said about the
             # run, so a warning is never raised behind a modal still claiming
             # the stage is running (the D6 stacked-dialog shape).
             progress.close()
+        if closed_case.left():                              # DP-8104
+            logger.info('the %s run ended after its case: %s', stage, failure)
+            return False
         # Plan 37 UF20 follow-up: every box this coroutine opens is opened
         # with no task current (`outside_task`), so its nested loop does not
         # refuse -- and drop -- the tasks it steps.
-        if failure:
+        if failure and run.quiet:
+            logger.info('the stage run ended with the case: %s', failure)
+        elif failure:
             await modal(lambda: messages.warning(
-                self, self.tr('Stage run'), failure))
+                self, self.tr('Mesh step'), failure))
             if not_prepared:
                 self._open_preparation()
+        elif stopped and not run.quiet:
+            self._report_cancelled_stage(stage)
         payload = getattr(result, 'payload', {}) or {}
         accepted = getattr(result, 'status', '') == 'accepted'
         if result is not None and not accepted:
             if self._was_cancelled(payload):
                 self._report_cancelled_stage(stage)
-            else:
+            elif not run.quiet:
                 await modal(
                     self._warn_failure,
-                    self.tr('Stage run'), payload, result,
-                    self.tr('The stage could not run.'), stage=stage)
+                    self.tr('Mesh step'), payload, result,
+                    self.tr('The step could not run.'), stage=stage)
         self._publish_verdict(payload)
         if accepted:
             # DP-763. `Run & Proceed` on a stage page comes here, and the
@@ -2513,6 +3106,8 @@ class EngineBranchView(QWidget):
             # base grid, castellation, snap and layers. The tree row's own
             # run (`_on_stage_run_requested`) has always drawn it.
             self._reload_mesh()
+            if self._engine_id == 'snappy':
+                self._labelViewport('nameStageResult', stage)
         # DP-1220: the re-read keeps what was typed while it ran.
         _reload_page_keeping_edits(_page_of(self, task_id))
         self.refresh_states()
@@ -2536,17 +3131,28 @@ class EngineBranchView(QWidget):
             if unpublished:
                 self._report_run(self._with_region_warnings(
                     self.tr('{0} ran, but its result was not published: '
-                            '{1}').format(stage, unpublished), payload),
+                            '{1}').format(_step_name(stage), unpublished),
+                    payload),
                     failed=True)
             elif (revision or payload.get('region_warnings')
+                  or refinement_notes(payload) or missing_lines(payload)
                   or payload.get('layer_warnings')
                   or cell_limit_warnings(payload)):
-                message = self.tr('%s completed.') % stage
+                message = self.tr('%s completed.') % _step_name(stage)
                 if revision:
                     message += ' ' + self.revisionText(revision)
                 self._report_run(self._with_region_warnings(message, payload))
         self._noticeSkippedSnapshots(baseline, payload)
         self.taskChanged.emit(task_id)
+        if accepted and run.stop_asked and not run.quiet:
+            # DP-8457. The Cancel came when the new mesh was already the
+            # case's: the step is done, and nothing is started after it.
+            self.run_was_cancelled = True
+            self._report_run(' '.join(filter(None, (self.tr(
+                '{0} had already finished when the run was stopped, so its '
+                'mesh is kept. Nothing was started after it.').format(
+                    _step_name(stage)), self._undoHint()))))    # DP-8696
+            return False
         return accepted
 
     def publicationRevision(self, task_id: str, *,
@@ -2656,6 +3262,8 @@ class EngineBranchView(QWidget):
                 'above, then press Check & Proceed again.')
             await modal(lambda: messages.warning(
                 self, self.tr('Mesh check'), text))
+        if closed_case.left():                              # DP-8104
+            return False
         payload = getattr(result, 'payload', {}) or {}
         self._publish_verdict(payload)
         # DP-1220: the re-read keeps what was typed while the check ran.
@@ -2750,25 +3358,33 @@ class EngineBranchView(QWidget):
         the strip saying only "completed". The sentence goes on the strip
         and, whole, into the Console, where it outlives the strip.
         """
-        warnings = [str(item) for item in (payload or {}).get(
-            'region_warnings') or () if str(item).strip()]
+        warnings = region_warnings(payload)
         # DP-2403. snappyHexMesh exits successfully even when it rejected
         # layers; the legacy completion box said what the mesh received.
         layers = [str(item) for item in (payload or {}).get(
             'layer_warnings') or () if str(item).strip()]
         # DP-6483. A stage stopped at Max global cells travels the same road.
         limits = cell_limit_warnings(payload)
-        if not warnings and not layers and not limits:
-            return message
         console = self._console()
         if console is not None:
+            console.append(display_unit.in_text(message))       # DP-8278
+            for line in (refinement_notes(payload)              # DP-8118
+                         + missing_lines(payload)):             # DP-8181
+                console.append(display_unit.in_text(line))
+        missing = missing_lines(payload)
+        if not warnings and not layers and not limits and not missing:
+            return message
+        if console is not None:
             for warning in warnings:
-                console.append(self.tr('Regions: %s') % warning)
+                console.append(display_unit.in_text(
+                    self.tr('Regions: %s') % warning))
             for warning in layers:
-                console.append(self.tr('Layers: %s') % warning)
+                console.append(display_unit.in_text(
+                    self.tr('Layers: %s') % warning))
             for warning in limits:
-                console.append(self.tr('Refinement: %s') % warning)
-        return ' '.join([message] + warnings + layers + limits)
+                console.append(display_unit.in_text(
+                    self.tr('Refinement: %s') % warning))
+        return ' '.join([message] + warnings + layers + limits + missing)
 
     def _report_run(self, message: str, *, failed: bool = False,
                     log: str = '') -> None:
@@ -2789,6 +3405,13 @@ class EngineBranchView(QWidget):
         except TypeError:
             # An older window (or a test double) that predates the log.
             show(message, failed=failed)
+        # DP-8278. The strip is in Run details, which is closed: said there
+        # alone, a cancel or a result that was not published was told nowhere.
+        from .notification_centre import say_outcome
+        from .run_follower import END_MESSAGE_MS
+        bar = getattr(window, 'statusBar', None)
+        if callable(bar):
+            say_outcome(bar(), display_unit.in_text(message), END_MESSAGE_MS)
 
     @staticmethod
     def _open_preparation() -> None:
@@ -2813,17 +3436,12 @@ class EngineBranchView(QWidget):
         verdict = payload.get('quality_verdict')
         if not verdict:
             return
-        # Plan 31 CP-05 item 4. Which candidate this verdict is about. The
-        # strip's **Accept anyway** hands it straight back to the facade, and
-        # without it the only thing acceptance could name was "the case", so
-        # it re-meshed to get a run to name.
-        verdict = dict(verdict, run_id=str(payload.get('run_id') or ''))
+        page = _page_of(self, f'{getattr(self, "_engine_id", "")}.qa')
+        if hasattr(page, 'sayLimits'):
+            page.sayLimits(payload)                          # DP-7716
         from foammesh.app import app
 
-        window = getattr(app, 'window', None)
-        show = getattr(window, 'showMeshVerdict', None)
-        if callable(show):
-            show(dict(verdict))
+        show_run_verdict(getattr(app, 'window', None), payload)
 
     # -- navigation -------------------------------------------------------- #
 
@@ -2842,6 +3460,12 @@ class EngineBranchView(QWidget):
     def resultLockedTasks(self) -> tuple:
         return tuple(task for task in self._order if task in self._resultLocked)
 
+    def _sayWhyLocked(self, task_id: str, page) -> None:
+        """DP-8007. Tell the page why its step is locked, for the words of a
+        refused press: a mesh made from it, or finished with Proceed."""
+        page.lockedBecause = ('mesh' if self.publicationRevision(task_id)
+                              else 'finished')
+
     #: The result-locked set last applied to the pages (DP-1084).
     _appliedResultLocks: frozenset = frozenset()
 
@@ -2855,6 +3479,7 @@ class EngineBranchView(QWidget):
             if not callable(setter):
                 continue
             try:
+                self._sayWhyLocked(task_id, page)
                 setter(task_id in self._resultLocked)
             except Exception:                                # noqa: BLE001
                 logger.exception('the %s page could not show its lock', task_id)
@@ -2914,6 +3539,13 @@ class EngineBranchView(QWidget):
         return '\n'.join(lines)
 
     # -- stage snapshots and exports in the unlock confirmation (UF5) ------ #
+    def _caseHasNoMesh(self) -> bool:
+        """DP-8596. Whether the open case holds no mesh."""
+        from foammesh.core.facade.earlier_mesh import has_mesh
+
+        folder = self._caseFolder()
+        return bool(folder) and not has_mesh(folder)
+
     def _caseFolder(self):
         try:
             return getattr(self._client, 'case_path', None)
@@ -2948,26 +3580,31 @@ class EngineBranchView(QWidget):
     def _replayLines(self, replay) -> list[str]:
         if not isinstance(replay, dict) or not replay.get('stage'):
             return []
-        stage = replay['stage']
+        # DP-8733. The steps by their names in the window.
         source = replay.get('from') or None
-        regenerate = [name for name in (replay.get('regenerate') or ())
-                      if name != stage]
+        regenerate = [_step_name(name)
+                      for name in (replay.get('regenerate') or ())
+                      if name != replay['stage']]
+        stage = _step_name(replay['stage'])
+        again = self.tr(' and ').join(filter(None, (
+            ', '.join(regenerate[:-1]), ''.join(regenerate[-1:]))))
+        are = self.tr('is') if len(regenerate) == 1 else self.tr('are')
         lines = ['']
         if source and not regenerate:
             lines.append(self.tr('The next run starts at {0} from the kept '
-                                 '{1} snapshot.').format(
-                                     stage, source.get('stage')))
+                                 '{1} mesh.').format(
+                                     stage, _step_name(source.get('stage'))))
         elif source:
-            lines.append(self.tr('The next run starts at {0}: {1} is '
-                                 'regenerated first from the nearest kept '
-                                 'stage, {2}.').format(
-                                     stage, ', '.join(regenerate),
-                                     source.get('stage')))
+            lines.append(self.tr('The next run starts at {0}: {1} {3} '
+                                 'made again first from the nearest kept '
+                                 'step, {2}.').format(
+                                     stage, again,
+                                     _step_name(source.get('stage')), are))
         elif regenerate:
             lines.append(self.tr('The next run starts at {0}: no earlier '
-                                 'stage is kept, so {1} is regenerated first '
+                                 'step is kept, so {1} {2} made again first '
                                  'from the start.').format(
-                                     stage, ', '.join(regenerate)))
+                                     stage, again, are))
         else:
             lines.append(self.tr('The next run starts at {0}.').format(stage))
         return lines
@@ -2984,10 +3621,10 @@ class EngineBranchView(QWidget):
         reason = {
             'free_space': self.tr('the disk was below the free-space reserve'),
             'quota': self.tr('the stage snapshot quota was full'),
-            'decomposed': self.tr('the mesh was still decomposed'),
+            'decomposed': self.tr('the mesh was still in parts'),
         }.get(entry.get('reason'), str(entry.get('reason') or ''))
         text = self.tr('{0} was not kept because {1}').format(
-            entry.get('stage'), reason)
+            _step_name(entry.get('stage')), reason)
         if entry.get('consequence'):
             text += '; ' + str(entry['consequence'])
         return text + '.'
@@ -2997,12 +3634,12 @@ class EngineBranchView(QWidget):
         managed = list(preview.get('stale_exports') or ())
         if managed:
             lines += ['', self.tr('These exports made by this case no longer '
-                                  'match the mesh and are marked stale:')]
+                                  'match the mesh and are marked out of date:')]
             lines += [f'  • {item.get("destination")}' for item in managed]
         external = list(preview.get('external_exports') or ())
         if external:
             lines += ['', self.tr('These exports were written outside the '
-                                  'case. Their record is marked stale; the '
+                                  'case. Their record is marked out of date; the '
                                   'files themselves are not touched:')]
             lines += [f'  • {item.get("destination")}' for item in external]
         return lines
@@ -3024,8 +3661,8 @@ class EngineBranchView(QWidget):
         policy = details.get('policy') if isinstance(
             details.get('policy'), dict) else {}
         required = int(details.get('required_bytes') or 0)
-        copy = copy or (self.tr('the mesh the {0} stage starts from').format(
-            details['stage']) if details.get('stage') else
+        copy = copy or (self.tr('the mesh the {0} step starts from').format(
+            _step_name(details['stage'])) if details.get('stage') else
             self.tr('the copy it needs'))
         if details.get('reason') == 'quota':
             quota = policy.get('quota_bytes')
@@ -3122,7 +3759,8 @@ class EngineBranchView(QWidget):
             write(text)
         return text
 
-    def requestUnlock(self, task_id: str, *, confirmed: bool = False) -> bool:
+    def requestUnlock(self, task_id: str, *, confirmed: bool = False,
+                      then=None, note: str = '') -> bool:
         """Unlock ``task_id`` after the user has seen what it discards.
 
         ``confirmed`` is True when the caller already asked: the task page's
@@ -3130,7 +3768,9 @@ class EngineBranchView(QWidget):
         modal is not shown a second time. The outline row's menu and the
         legacy banner link do not ask, so they get the modal. A step that is
         not locked, or an unlock that does not fit on the disk, is still
-        refused with its reason either way.
+        refused with its reason either way. *then* is called once the step is
+        unlocked, and not when it stays locked (DP-8421). *note* is said in
+        the question, before what is discarded.
         """
         title = self.tr('Unlock and discard later results')
         try:
@@ -3141,8 +3781,10 @@ class EngineBranchView(QWidget):
             self._warn(title, str(error))
             return False
         if not preview.get('locked'):
-            self._warn(title, self.tr('This step is not locked: its settings '
-                                      'can be changed as they are.'))
+            # DP-7168: a step that waits for another is not a finished one.
+            self._warn(title, self.lockRefusal(task_id) or self.tr(
+                'This step is not locked: its settings can be changed as '
+                'they are.'))
             return False
         reserve = preview.get('reserve_bytes')
         if not preview.get('fits', True):
@@ -3159,16 +3801,19 @@ class EngineBranchView(QWidget):
             # unlock reads a fresh preview once the box closes.
             result = []
             text = self.unlockConfirmation(preview)
+            if note:
+                text = f'{note}\n\n{text}'
             titles = list(preview.get('titles') or preview.get('scope') or ())
             _lines, later = unlock_confirmation_parts(
                 preview, titles[0] if titles else preview.get('task_id'),
                 self._bytes)
             # DP-6593: the box's words, used once by ``_confirm``.
-            self._unlockDress = unlock_dress(later)
-            self._confirm(title, text,
+            self._unlockDress = unlock_dress(later, preview)
+            self._confirm(title if unlock_deletes_text(preview)
+                          else self.tr('Unlock this step'), text,
                           lambda yes: result.append(
                               bool(yes) and self.requestUnlock(
-                                  task_id, confirmed=True)))
+                                  task_id, confirmed=True, then=then)))
             return result[0] if result else True
         baseline = self._skipBaseline()
         # Plan 37 I2. Read before the unlock lands: the label names the
@@ -3183,13 +3828,18 @@ class EngineBranchView(QWidget):
         # transition holds the owner loop for ~2.1 s and the first visible
         # change waited for `landed`. Say so at once, painted before the
         # write is scheduled, and let `landed` replace it.
-        self._setStateNotice(self.tr('Unlocking "{0}"…').format(
-            (preview.get('titles') or [task_id])[0]))
+        # DP-8116. In the status bar as well: the notice is not on the
+        # Geometry and Preparation pages, where the unlock was silent.
+        saying = self.tr('Unlocking "{0}"…').format(
+            (preview.get('titles') or [task_id])[0])
+        self._setStateNotice(saying)
         self._paintStateNotice()
+        self._sayInWindow(saying)
 
         def landed(result) -> None:
             if getattr(result, 'status', '') == 'failed':
                 self._setStateNotice('')
+                self._sayInWindow('')
                 details = dict(getattr(result, 'payload', None) or {})
                 details.setdefault('reserve_bytes', reserve)
                 self._warn(title, self.insufficientDiskText(
@@ -3201,14 +3851,39 @@ class EngineBranchView(QWidget):
                 return
             payload = getattr(result, 'payload', None) or {}
             self.refresh_states()
-            count = len(payload.get('deactivated') or preview.get('scope') or ())
-            self._setStateNotice(self.tr(
-                '"{0}" is unlocked and {1} reopened. The mesh and the quality '
-                'results were deleted; "Restore previous '
-                'mesh and settings" (right-click a step) puts it all '
-                'back.').format(
-                    (preview.get('titles') or [task_id])[0],
-                    count_text(count, 'step')))
+            if payload.get('results_kept'):                    # DP-7597
+                notice = self.tr('"{0}" is unlocked.').format(
+                    (preview.get('titles') or [task_id])[0])
+                self._setStateNotice(notice)
+                self._sayInWindow(notice, 8000)
+                self.taskChanged.emit(task_id)
+                if then is not None:
+                    then()
+                return
+            # DP-8027. The steps the question named, each a step of the
+            # window, and only the results that were there.
+            steps = unlock_step_titles(preview) or [task_id]
+            notice = (self.tr('"{0}" is unlocked and {1} reopened.').format(
+                          steps[0], count_text(len(steps) - 1, 'step'))
+                      if len(steps) > 1 else
+                      self.tr('"{0}" is unlocked.').format(steps[0]))
+            removed = payload.get('removed')
+            gone = unlock_deleted_text(
+                *((removed.get('mesh'), removed.get('quality'))
+                  if isinstance(removed, dict) else unlock_deletes(preview)),
+                done=True)
+            if payload.get('held'):
+                # DP-7261: a file in use keeps the old mesh in the case.
+                notice += ' ' + self.tr(
+                    'The old mesh could not be deleted because a file in it '
+                    'is in use. Close the program that has it open; the next '
+                    'run deletes it.')
+            elif gone:
+                notice += ' ' + self.tr(
+                    '{0}; "Restore previous mesh and settings" (right-click '
+                    'a step) puts it all back.').format(gone)
+            self._setStateNotice(notice)
+            self._sayInWindow(notice, 8000)
             self._noticeSkippedSnapshots(baseline, payload, append=True)
             self._historicalScope = tuple(
                 payload.get('scope') or preview.get('scope') or (task_id,))
@@ -3217,12 +3892,22 @@ class EngineBranchView(QWidget):
             # the settings no longer describe.
             self._labelViewport('discardResultsOnScreen')
             self.taskChanged.emit(task_id)
+            if then is not None:
+                then()
 
         submit(self._client, 'mesh.workflow.unlock', {
             'engine_id': self._engine_id, 'task_id': task_id,
             'expected_revision': preview.get('publication_revision')},
             then=landed)
         return True
+
+    def _sayInWindow(self, text: str, milliseconds: int = 0) -> None:
+        """*text* in the window's status bar, seen from every page."""
+        from foammesh.app import app
+
+        bar = getattr(getattr(app, 'window', None), 'statusBar', None)
+        if callable(bar):
+            bar().showMessage(text, milliseconds)
 
     def _labelViewport(self, method: str, *args) -> None:
         """Tell the window's viewport what the mesh on screen now is (I2).
@@ -3251,19 +3936,46 @@ class EngineBranchView(QWidget):
             return {}
         return preview if preview.get('available') else {}
 
+    def _typedPaths(self) -> list[str]:
+        """Where the settings typed and not stored would be stored. They go
+        with a restore as well (DP-8371), so its question names them."""
+        from foammesh.app import app
+        from foammesh.core.facade.fields import REGISTRY
+
+        steps = getattr(getattr(app, 'window', None), '_stepManager', self)
+        return [REGISTRY.get(field_id).storage_path
+                for field_id in steps.typedSettings() if field_id in REGISTRY]
+
     def undoConfirmation(self, preview: dict) -> str:
         titles = list(preview.get('titles') or preview.get('scope') or ())
         lines = [self.tr('Restore the mesh, the settings and the step states '
                          'as they were before "{0}" was unlocked.').format(
                              titles[0] if titles else preview.get('task_id'))]
-        changed = list(preview.get('discarded_settings') or ())
-        if changed:
+        # DP-7721. In the words of the pages: it listed the names the
+        # settings file stores them under ("gmsh/globalSizing/targetSize").
+        paths = [str(path)
+                 for path in preview.get('discarded_settings') or ()]
+        if preview.get('geometry_changed'):                     # DP-8846
             lines.append('')
-            lines.append(self.tr('These settings changed since, and the '
-                                 'change is discarded:'))
-            lines += [f'  • {path}' for path in changed[:20]]
-            if len(changed) > 20:
-                lines.append(self.tr('  and {0} more').format(len(changed) - 20))
+            lines.append(self.tr('The geometry goes back to what it was '
+                                 'before the unlock. Moves, repairs, imports '
+                                 'and deletions made since are discarded.'))
+            paths = [path for path in paths
+                     if not path.startswith('geometry/')]
+        named = setting_names(paths)
+        if named:
+            lines.append('')
+            # DP-8842. A position typed for the geometry moves with it, and
+            # was listed as a change that nobody had made.
+            lines.append(
+                self.tr('These settings changed since, by hand or because '
+                        'they moved with the geometry. The change is '
+                        'discarded:') if preview.get('geometry_changed') else
+                self.tr('These settings changed since, and the change is '
+                        'discarded:'))
+            lines += [f'  • {name}' for name in named[:20]]
+            if len(named) > 20:
+                lines.append(self.tr('  and {0} more').format(len(named) - 20))
         if preview.get('restores_mesh'):
             lines.append('')
             lines.append(self.tr('The mesh on disk is replaced by the one '
@@ -3276,38 +3988,46 @@ class EngineBranchView(QWidget):
         preview = self.undoAvailable()
         if not preview:
             self._warn(title, self.tr(
-                'There is no unlock to undo: a run since the last unlock '
-                'replaced the restore point, or nothing was unlocked.'))
+                'There is no unlock to undo: a run or a change of mesher '
+                'since the last unlock replaced the restore point, or '
+                'nothing was unlocked.'))
             return False
         if not confirmed:
             result = []  # Plan 50 IP19, as requestUnlock
+            preview = {**preview, 'discarded_settings': list(dict.fromkeys(
+                [*(preview.get('discarded_settings') or ()),
+                 *self._typedPaths()]))}
             self._confirm(title, self.undoConfirmation(preview),
                           lambda yes: result.append(
                               bool(yes) and self.requestUndoUnlock(
                                   confirmed=True)))
             return result[0] if result else True
         baseline = self._skipBaseline()
+        # DP-8116. A mesh with thousands of sets takes most of a minute.
+        saying = self.tr('Restoring the previous mesh and settings…')
+        self._setStateNotice(saying)
+        self._paintStateNotice()
+        self._sayInWindow(saying)
 
         def landed(result) -> None:
             failed = getattr(result, 'status', '') == 'failed'
+            self._setStateNotice('')
+            self._sayInWindow('')
             if failed:
                 self._warn(title, self.insufficientDiskText(
                     getattr(result, 'payload', None), self.tr('Restoring'),
                     copy=self.tr('the restored mesh'))
                     or str(getattr(result, 'message', '') or ''))
             self.refresh_states()
-            for _task, page in _built_pages(self):
-                reload_page = getattr(page, 'refresh', None)
-                if callable(reload_page):
-                    try:
-                        reload_page()
-                    except Exception:                        # noqa: BLE001
-                        logger.exception('a page could not re-read the '
-                                         'restored settings')
+            for task_id, page in _built_pages(self):
+                # What is typed goes with a restore that was made
+                # (`MainWindow._restoreLanded`) and waits after a failed one.
+                self._reread_body(task_id, page)
             if not failed:
-                self._setStateNotice(self.tr(
-                    'The mesh and settings from before the unlock are '
-                    'restored.'))
+                notice = self.tr('The mesh and settings from before the '
+                                 'unlock are restored.')
+                self._setStateNotice(notice)
+                self._sayInWindow(notice, 8000)
                 self._noticeSkippedSnapshots(
                     baseline, getattr(result, 'payload', None), append=True)
                 self._historicalScope = ()
@@ -3340,7 +4060,7 @@ class EngineBranchView(QWidget):
         DP-6664. Except the row of the stage a run is in: the run has
         reached it, though the record says so only when the run ends.
         """
-        if self.isRunningRow(task_id):
+        if self.isRunningRow(task_id) or self.opensUnchecked(task_id):
             return False
         return self.task_state(task_id) == TaskState.LOCKED.value
 

@@ -6,10 +6,12 @@ from pathlib import Path
 
 import weakref
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QGuiApplication, QPainter, QValidator
 from PySide6.QtWidgets import (QFileDialog, QLabel, QLineEdit, QSizePolicy,
                                QStyle, QStyleOptionFrame, QWidget)
+
+from foammesh.support import shares
 
 from .new_project_widget_ui import Ui_NewProjectWidget
 
@@ -24,7 +26,7 @@ def elide_path(text: str, metrics: QFontMetrics, width: int) -> str:
 
     A path keeps its drive (or root) and its last folder -- the two ends a
     reader recognises -- and as many folders beside them as fit, with ``…``
-    for the folders left out: ``N:\\FoamMesh\\…\\ops-cov-gmsh``. Text that
+    for the folders left out: ``C:\\Meshes\\…\\ops-cov-gmsh``. Text that
     fits is returned unchanged, and a name too long for even ``drive…last``
     falls back to Qt's own middle elision.
     """
@@ -91,21 +93,20 @@ class _ElidedPathEdit(QLineEdit):
             super().paintEvent(event)
             return
         shown, rect = elided
-        painter = QPainter(self)
-        option = QStyleOptionFrame()
-        self.initStyleOption(option)
-        self.style().drawPrimitive(
-            QStyle.PrimitiveElement.PE_PanelLineEdit, option, painter, self)
-        margins = self.textMargins()
-        rect = rect.adjusted(margins.left() + 2, margins.top(),
-                             -margins.right() - 2, -margins.bottom())
-        painter.setPen(self.palette().color(
-            self.palette().ColorGroup.Normal if self.isEnabled()
-            else self.palette().ColorGroup.Disabled,
-            self.palette().ColorRole.Text))
-        painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft
-                                   | Qt.AlignmentFlag.AlignVCenter), shown)
-        painter.end()
+        with QPainter(self) as painter:
+            option = QStyleOptionFrame()
+            self.initStyleOption(option)
+            self.style().drawPrimitive(
+                QStyle.PrimitiveElement.PE_PanelLineEdit, option, painter, self)
+            margins = self.textMargins()
+            rect = rect.adjusted(margins.left() + 2, margins.top(),
+                                 -margins.right() - 2, -margins.bottom())
+            painter.setPen(self.palette().color(
+                self.palette().ColorGroup.Normal if self.isEnabled()
+                else self.palette().ColorGroup.Disabled,
+                self.palette().ColorRole.Text))
+            painter.drawText(rect, int(Qt.AlignmentFlag.AlignLeft
+                                       | Qt.AlignmentFlag.AlignVCenter), shown)
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -170,7 +171,16 @@ class _ActivationWatch(QObject):
             pass
 
 
-def _diskFacts(location, written, creatable=None):
+def _isTaken(path, emptyIsFree):
+    """Whether *path* is on disk; with *emptyIsFree* an empty folder is not
+    counted (DP-8755). May block, as `_diskFacts` may."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    return not (emptyIsFree and path.is_dir() and not any(path.iterdir()))
+
+
+def _diskFacts(location, written, creatable=None, emptyIsFree=False):
     """What the disk says about a destination, as `_applyValidation` reads it.
 
     Plan 45 W3. May block -- a share that does not answer, a WSL distro that
@@ -193,13 +203,62 @@ def _diskFacts(location, written, creatable=None):
         # until the first export; it is a place to write, not a refusal.
         return {'locationIsFolder': True, 'exists': False,
                 'isFile': False, 'isFolder': False}
-    exists = isFolder and ask(written.exists)
+    exists = isFolder and ask(lambda: _isTaken(written, emptyIsFree))
     return {
         'locationIsFolder': isFolder,
         'exists': exists,
         'isFile': exists and ask(written.is_file),
         'isFolder': exists and ask(written.is_dir),
     }
+
+
+def _projectFacts(location, model):
+    """What a project folder on a share holds (DP-7472): the project it
+    stands for, its next version file relative to it, and the disk's answer
+    about that file. Asked on a worker thread."""
+    from foammesh.core.case import project as projects
+    root = projects.project_root(location)
+    version = projects.next_version(
+        root, model or projects.model_name(root.name))
+    return {'root': str(root), 'version': str(version.relative_to(root)),
+            'disk': _diskFacts(str(root), version)}
+
+
+def _freeName(location, name, suffix='', emptyIsFree=False):
+    """*name*, or *name* numbered, whichever is not on disk yet (DP-562).
+
+    An offered name that is already there is offered only to be refused in
+    red beneath it -- which is what the Export page did right after its own
+    export wrote the folder it had offered. May block, as `_diskFacts` may.
+    DP-7933: a name typed with its suffix is asked for as it stands, and the
+    number goes before the suffix.
+    """
+    if suffix and name.endswith(suffix) and name != suffix:
+        return _freeName(location, name[:-len(suffix)], suffix,
+                         emptyIsFree) + suffix
+    candidate, number = name, 1
+    try:
+        while _isTaken(Path(location) / f'{candidate}{suffix}', emptyIsFree):
+            number += 1
+            candidate = f'{name}_{number}'
+    except (OSError, ValueError):
+        return name
+    return candidate
+
+
+def _shareFacts(wanted):
+    """What a share says about *wanted*, a `_shareWanted` value. Asked on a
+    worker thread (DP-7472, DP-7477)."""
+    if wanted[0] == 'project':
+        return _projectFacts(*wanted[1:])
+    _kind, location, written, creatable, offered, suffix, empty = wanted
+    return {'disk': _diskFacts(location, Path(written), creatable, empty),
+            'free': (_freeName(location, offered, suffix, empty)
+                     if offered else '')}
+
+
+#: DP-7472. A share is asked this long after the last key typed in the box.
+SHARE_DELAY_MS = 250
 
 
 class _DiskCheckRelay(QObject):
@@ -224,7 +283,10 @@ class _DiskCheckRelay(QObject):
         try:
             from shiboken6 import isValid
             if isValid(widget):
-                widget._diskCheckAnswered(token, inputs, facts)
+                if token is None:
+                    widget._shareAnswered(inputs, facts)
+                else:
+                    widget._diskCheckAnswered(token, inputs, facts)
         except RuntimeError:
             pass
 
@@ -265,6 +327,8 @@ class NewProjectWidget(QWidget):
         #: refusal off the form for good; otherwise it shows when it has
         #: something to say and takes no row when it has not.
         self._validationSuppressed = False
+        #: DP-8202. What the host has just written, until another is named.
+        self._writtenHere = ''
 
         self._validatedPath = None
 
@@ -275,6 +339,20 @@ class NewProjectWidget(QWidget):
         self._diskCheckPending = False
         self._diskCheckAgain = False
         self._diskCheckedWhileHidden = False
+
+        #: DP-7477. The name `offerName` put in the box; the person's own
+        #: name is refused when it is taken, an offered one is numbered.
+        self._offeredName = ''
+        self._offeringName = False
+
+        # DP-7472. A folder on a share is only ever asked about on a
+        # worker thread: what was last asked for, and the answer.
+        self._shareAsked = None
+        self._shareFacts = None
+        self._shareTimer = QTimer(self)
+        self._shareTimer.setSingleShot(True)
+        self._shareTimer.setInterval(SHARE_DELAY_MS)
+        self._shareTimer.timeout.connect(self._askShareNow)
 
         self._dialog = None
 
@@ -334,6 +412,7 @@ class NewProjectWidget(QWidget):
         #: it on; the host confirms and the export checks what it replaces.
         self._overwriteAllowed = False
         self._creatableLocation = None
+        self._emptyFolderFree = False
 
         # DP-202. R43 folded the folder name into the line above, and
         # left the label it came out of on the form, hidden. Every
@@ -365,7 +444,11 @@ class NewProjectWidget(QWidget):
             QFontMetrics(self._ui.projectLocation.font()).averageCharWidth()
             * 48)
 
-        location = str(path.resolve() if path and path.exists() else Path.home())
+        if path and shares.on_share(path):
+            location = shares.full_path(path)
+        else:
+            location = str(path.resolve() if path and path.exists()
+                           else Path.home())
         self._ui.projectLocation.setText(location)
         self._showLocationTail()
         if name:
@@ -439,7 +522,7 @@ class NewProjectWidget(QWidget):
 
     def setFixedProjectPath(self, path):
         self._ui.projectName.setText(path.name)
-        self._ui.projectLocation.setText(str(path.parent.resolve()))
+        self._ui.projectLocation.setText(shares.full_path(path.parent))
         self._validationSuppressed = True
         self._ui.validationMessage.hide()
         self.setEnabled(False)
@@ -527,6 +610,15 @@ class NewProjectWidget(QWidget):
                                    else None)
         self._updateProjectPath()
 
+    def setEmptyFolderFree(self, free: bool) -> None:
+        """DP-8755. An export writes into an empty folder of the name, so
+        that is no destination that already exists."""
+        self._emptyFolderFree = bool(free)
+
+    def _emptyIsFree(self) -> bool:
+        return (getattr(self, '_emptyFolderFree', False)
+                and not self._destinationIsFile)
+
     def setOverwriteAllowed(self, allowed: bool) -> None:
         """Accept an existing destination of the right kind (DP-680).
 
@@ -546,6 +638,7 @@ class NewProjectWidget(QWidget):
         nothing logged. Typing one character into Project Name and deleting
         it again was the only way to make the next identical click export.
         """
+        self._shareFacts = None
         self._updateProjectPath()
 
     def revalidateLater(self):
@@ -567,6 +660,9 @@ class NewProjectWidget(QWidget):
         if not visible:
             self._diskCheckedWhileHidden = True
             return
+        if self._onShare():
+            self._askShare()
+            return
         inputs = self._validationInputs()
         if not inputs['name']:
             # Nothing on disk decides an empty name; typing already said so.
@@ -587,7 +683,8 @@ class NewProjectWidget(QWidget):
 
         def work():
             facts = _diskFacts(inputs['location'], inputs['written'],
-                               inputs.get('creatable'))
+                               inputs.get('creatable'),
+                               inputs.get('emptyIsFree', False))
             try:
                 relay.answered.emit((ref, token, inputs, facts))
             except RuntimeError:
@@ -646,13 +743,112 @@ class NewProjectWidget(QWidget):
         they typed anchored to a root, not a symlink chased to its target.
         """
         location = self._ui.projectLocation.text()
+        if self._projectMode and self._onShare():
+            known = self._shareKnown()
+            return known['root'] if known else os.path.abspath(location)
         if location and self._projectMode:
             # DP-7019. A project's own FoamMesh folder stands for the project.
             from foammesh.core.case.project import project_root
             return str(project_root(os.path.abspath(location)))
         return os.path.abspath(location) if location else ''
 
+    def _onShare(self) -> bool:
+        """Whether the folder in the box lies on a share."""
+        location = self._ui.projectLocation.text()
+        return bool(location and shares.on_share(location))
+
+    def _shareWanted(self) -> tuple:
+        """The question for the share, read off the fields alone."""
+        if self._projectMode:
+            return ('project',
+                    os.path.abspath(self._ui.projectLocation.text()),
+                    self._versionModel)
+        inputs = self._validationInputs()
+        name = self._ui.projectName.text()
+        return ('path', inputs['location'], str(inputs['written']),
+                inputs['creatable'],
+                name if name and name == self._offeredName else '',
+                self._nameSuffix(), inputs['emptyIsFree'])
+
+    def _nameSuffix(self) -> str:
+        return self._destinationSuffix if self._destinationIsFile else ''
+
+    def offerName(self, name: str) -> None:
+        """Put *name* in the box, numbered when it is taken (DP-562).
+
+        DP-7477. On a share the number is found on a worker thread: the name
+        stands in the box while the share is asked, and is numbered when it
+        answers, unless another name was typed meanwhile.
+        """
+        self._offeredName = name if self._onShare() else ''
+        if not self._offeredName:
+            name = _freeName(self._ui.projectLocation.text(), name,
+                             self._nameSuffix(), self._emptyIsFree())
+        if self._ui.projectName.text() != name:
+            self._writeOfferedName(name)
+
+    def _writeOfferedName(self, name: str) -> None:
+        self._offeringName = True
+        try:
+            self._ui.projectName.setText(name)
+        finally:
+            self._offeringName = False
+
+    def offeringName(self) -> bool:
+        """Whether the name in the box is changing by an offer, not by the
+        person."""
+        return self._offeringName
+
+    def _shareKnown(self):
+        """What was found on the share for the folder in the box, or None."""
+        held = self._shareFacts
+        return held[1] if held and held[0] == self._shareWanted() else None
+
+    def askingShare(self) -> bool:
+        """Whether the folder in the box lies on a share that has not
+        answered yet."""
+        return self._onShare() and self._shareKnown() is None
+
+    def _askShare(self):
+        """Ask the share about the folder in the box, unless that is under
+        way. The answer held stands until the new one replaces it."""
+        if self._shareAsked != self._shareWanted():
+            self._shareAsked = self._shareWanted()
+            self._shareTimer.start()
+
+    def _askShareNow(self):
+        wanted = self._shareWanted()
+        if self._shareAsked is None or not self._onShare():
+            return
+        if wanted != self._shareAsked:
+            return
+        relay = _diskCheckRelay()
+        ref = weakref.ref(self)
+
+        def work():
+            try:
+                relay.answered.emit((ref, None, wanted, _shareFacts(wanted)))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, name='NewProjectWidget share check',
+                         daemon=True).start()
+
+    def _shareAnswered(self, wanted, facts):
+        if wanted == self._shareWanted():
+            self._shareAsked = None
+            self._shareFacts = (wanted, facts)
+            free = facts.get('free')
+            if free and free != self._offeredName:
+                # Its own answer: the share is asked about the new name.
+                self._offeredName = free
+                self._writeOfferedName(free)
+                return
+            self._updateProjectPath()
+
     def _updateProjectPath(self):
+        if self.askingShare():
+            self._askShare()
         self._updateDestinationText()
         self._validate()
         self.pathChanged.emit(self._validatedPath)
@@ -681,6 +877,9 @@ class NewProjectWidget(QWidget):
         """The folder written under the location, relative to it."""
         if self._projectMode:
             from foammesh.core.case.project import model_name, next_version
+            if self._onShare():
+                known = self._shareKnown()
+                return known['version'] if known else ''
             location = self._typedLocation()
             if not location:
                 return ''
@@ -707,12 +906,18 @@ class NewProjectWidget(QWidget):
                 'location': location, 'path': path, 'written': written,
                 'overwriteAllowed': self._overwriteAllowed,
                 'isFile': self._destinationIsFile,
-                'creatable': getattr(self, '_creatableLocation', None)}
+                'creatable': getattr(self, '_creatableLocation', None),
+                'emptyIsFree': self._emptyIsFree()}
 
     def _validate(self):
         inputs = self._validationInputs()
+        if self._onShare():
+            known = self._shareKnown()
+            self._applyValidation(inputs, known and known['disk'])
+            return
         facts = (_diskFacts(inputs['location'], inputs['written'],
-                            inputs.get('creatable'))
+                            inputs.get('creatable'),
+                            inputs.get('emptyIsFree', False))
                  if inputs['name'] else None)
         self._applyValidation(inputs, facts)
 
@@ -729,9 +934,24 @@ class NewProjectWidget(QWidget):
                 bool(self._ui.validationMessage.text())
                 and not self._validationSuppressed)
 
+    def noteWritten(self) -> None:
+        """DP-8202. What this row names has just been written: it is there
+        because of that, so the row does not say that it will be replaced."""
+        self._writtenHere = str(self._validationInputs()['written'])
+        self.revalidate()
+
     def _judge(self, inputs, facts, location, path, written):
-        if not inputs['name']:
+        if str(written) != self._writtenHere:
+            self._writtenHere = ''
+        if self.askingShare():
+            self._ui.validationMessage.setText(
+                self.tr('Looking for {0}…').format(location))
+        elif not inputs['name']:
             self._ui.validationMessage.clear()
+        elif not self._projectMode and written.name.endswith((' ', '.')):
+            # DP-8882. Windows keeps neither, and the export then failed.
+            self._ui.validationMessage.setText(self.tr(
+                'A name cannot end with a space or a dot.'))
         elif not facts['locationIsFolder']:
             self._ui.validationMessage.setText(
                 self.tr('{0} is not a folder.').format(location))
@@ -740,8 +960,12 @@ class NewProjectWidget(QWidget):
                    else facts['isFolder'])):
             # DP-680. The host's "Overwrite existing" is on: the destination
             # is accepted and the row says what will happen to it.
-            self._ui.validationMessage.setText(
-                self.tr('{0} exists and will be replaced.').format(written))
+            # DP-7503. In a case folder only the mesh is.
+            self._ui.validationMessage.setText('' if self._writtenHere else (
+                self.tr('{0} exists and will be replaced.')
+                if inputs['isFile'] else
+                self.tr('{0} exists. Its mesh will be replaced, and your '
+                        'other files are kept.')).format(written))
             self._validatedPath = path
         elif facts['exists']:
             # Without the overwrite control an existing destination is
@@ -835,6 +1059,6 @@ class NewProjectWidget(QWidget):
         self._locationSelected(path)
 
     def _locationSelected(self, dir):
-        self._ui.projectLocation.setText(str(Path(dir).resolve()))
+        self._ui.projectLocation.setText(shares.full_path(dir))
         self._showLocationTail()
         self._updateProjectPath()

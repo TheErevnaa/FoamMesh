@@ -40,6 +40,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QSlider, QToolButton, QWidget)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming import motion, smooth_corners
 from foammesh.view.theming.icons import theme_colour
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
@@ -254,20 +255,19 @@ class NubButton(QToolButton):
         # each corner's fringe is blended against the viewport background.
         drawn = self.drawnRect()
         colour = self.colour()
-        painter = QPainter(self)
-        painter.fillRect(drawn, colour)
-        radii = smooth_corners.clamp_radii(drawn.width(), drawn.height(),
-                                           NUB_RADIUS)
-        sample = smooth_corners.viewport_sampler(self)
-        for corner, r in enumerate(radii):
-            if r <= 0:
-                continue
-            square = smooth_corners.corner_rect(
-                drawn.width(), drawn.height(), r, corner).translated(
-                    drawn.topLeft())
-            smooth_corners.paint_corner(painter, square, corner, colour,
-                                        sample)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.fillRect(drawn, colour)
+            radii = smooth_corners.clamp_radii(drawn.width(), drawn.height(),
+                                               NUB_RADIUS)
+            sample = smooth_corners.viewport_sampler(self)
+            for corner, r in enumerate(radii):
+                if r <= 0:
+                    continue
+                square = smooth_corners.corner_rect(
+                    drawn.width(), drawn.height(), r, corner).translated(
+                        drawn.topLeft())
+                smooth_corners.paint_corner(painter, square, corner, colour,
+                                            sample)
 
 
 def make_edge_frame(view: QWidget, key: str, content: QWidget,
@@ -527,20 +527,32 @@ class ToolEdge(QObject):
 
     def _nubRect(self) -> QRect:
         """The nub is centred on the edge's own axis (U3): the middle of the
-        tool bar it brings back, which sits on the clear area's axis."""
+        tool bar it brings back, which sits on the clear area's axis.
+
+        DP-8693. It stands at the border the bar comes out at, not at the
+        view's: with the lower panel open the bottom bar came out 300 px
+        above its nub, and folded before the pointer got there."""
         width, height = self._view.width(), self._view.height()
         rect = self.revealedRect() if self._on() else QRect()
         if self._side == TOP:
             x = centred_span(NUB_LENGTH, rect.center().x() + 0.5
                              if not rect.isNull() else width / 2.0, 0, width)
-            return QRect(x, 0, NUB_LENGTH, NUB_THICKNESS)
+            y = 0 if rect.isNull() else rect.y() - EDGE_MARGIN
+            return QRect(x, min(max(y, 0), max(height - NUB_THICKNESS, 0)),
+                         NUB_LENGTH, NUB_THICKNESS)
         if self._side == BOTTOM:
             x = centred_span(NUB_LENGTH, rect.center().x() + 0.5
                              if not rect.isNull() else width / 2.0, 0, width)
-            return QRect(x, height - NUB_THICKNESS, NUB_LENGTH, NUB_THICKNESS)
+            end = height if rect.isNull() else min(
+                rect.y() + rect.height() + EDGE_MARGIN, height)
+            return QRect(x, max(end - NUB_THICKNESS, 0),
+                         NUB_LENGTH, NUB_THICKNESS)
         y = centred_span(NUB_LENGTH, rect.center().y() + 0.5
                          if not rect.isNull() else height / 2.0, 0, height)
-        return QRect(width - NUB_THICKNESS, y, NUB_THICKNESS, NUB_LENGTH)
+        end = width if rect.isNull() else min(
+            rect.x() + rect.width() + EDGE_MARGIN, width)
+        return QRect(max(end - NUB_THICKNESS, 0), y,
+                     NUB_THICKNESS, NUB_LENGTH)
 
     def slideOffset(self) -> QPoint:
         """Where a revealed rect starts from, and returns to: 48 px (52 on
@@ -940,7 +952,7 @@ class PartsPanelEdge(QObject):
         """A ``popover.hide()`` from code never says ``closed``; the rail and
         the pin would still think the panel is up. Say it, once."""
         self._closedSeen = False
-        QTimer.singleShot(0, self._settleHide)
+        QTimer.singleShot(0, self, weak_slot(self._settleHide))
 
     def _settleHide(self) -> None:
         if not isValid(self) or not isValid(self._rail):

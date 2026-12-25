@@ -20,11 +20,12 @@ from PySide6.QtCore import (QByteArray, QCoreApplication, QEvent, QObject,
                             QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractSlider, QAbstractSpinBox, QApplication,
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-    QPushButton, QRadioButton, QScrollBar, QSizePolicy, QTabBar, QTextEdit,
-    QWidget)
+    QAbstractButton, QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QApplication,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+    QPushButton, QRadioButton, QScrollBar, QSizePolicy, QStatusBar, QTabBar,
+    QTextEdit, QToolTip, QWidget)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import GAP
 
 #: The chip's height (mockup ``.lockt{height:24px}``).
@@ -38,6 +39,10 @@ CONFIRM = 'confirm'
 LOCK_PROPERTY = 'foammeshLock'
 #: The property that gives a locked editor its dashed border.
 READ_ONLY_PROPERTY = 'foammeshReadOnly'
+#: DP-8007. The property that draws a button a locked page refuses as grey.
+HELD_PROPERTY = 'foammeshHeld'
+#: DP-8007. How long the reason stays in the status bar, in ms.
+_REASON_SHOWN = 10000
 
 _LOCK_CLOSED = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
@@ -187,6 +192,10 @@ class LockChip(QWidget):
         row.addWidget(self.chip, 0)
         row.addWidget(self.cancel, 0)
         self._descriptions = {LOCKED: '', OPEN: ''}
+        #: What the chip was last drawn for: every state change of the
+        #: outline sets every page's chip again, mostly to what it shows
+        #: (DP-7663: styling and drawing it anew each time held the window).
+        self._shown = None
         self._paint_state()
 
     # -- state ------------------------------------------------------------ #
@@ -271,6 +280,9 @@ class LockChip(QWidget):
             CONFIRM: self.tr('Unlock now. Press ✕ or Escape to keep it '
                              'locked.'),
         }
+        if self._shown == (state, tips[state]):
+            return
+        self._shown = (state, tips[state])
         self.chip.setToolTip(tips[state])
         self.chip.setAccessibleDescription(tips[state])
         self.ask.setVisible(state == CONFIRM)
@@ -281,6 +293,49 @@ class LockChip(QWidget):
     def _paint_icon(self) -> None:
         name, fallback, template = _INK[self._state]
         self.chip.setIcon(svg_icon(template, _token(name, fallback)))
+
+
+def unlock_deletes(preview: dict) -> tuple:
+    """``(mesh, quality)``: what of the case's results an unlock deletes.
+
+    DP-8027. A step can be locked before there is a mesh (it was confirmed),
+    and its unlock then deletes nothing. A preview that does not say is read
+    by the files it lists, and one that lists none as deleting both.
+    """
+    if 'deletes_mesh' in preview or 'deletes_quality' in preview:
+        mesh = bool(preview.get('deletes_mesh'))
+        return mesh, bool(preview.get('deletes_quality', mesh))
+    listed = preview.get('artifacts')
+    return ((True, True) if listed is None else
+            (bool(listed), bool(listed)))
+
+
+def unlock_deletes_text(preview: dict) -> str:
+    """``the mesh and the quality results``, or what there is of the two."""
+    tr = lambda text: QCoreApplication.translate('LockChip', text)  # noqa: E731
+    mesh, quality = unlock_deletes(preview)
+    if mesh:
+        return (tr('the mesh and the quality results') if quality
+                else tr('the mesh'))
+    return tr('the quality results') if quality else ''
+
+
+def unlock_deleted_text(mesh, quality, *, done: bool = False) -> str:
+    """The sentence that names what goes, or with *done* what has gone.
+
+    DP-8027. It names only what the case has; '' when nothing goes.
+    """
+    tr = lambda text: QCoreApplication.translate('LockChip', text)  # noqa: E731
+    if mesh and quality:
+        return (tr('The mesh and the quality results were deleted') if done
+                else tr('The mesh and the quality results are deleted'))
+    if mesh:
+        return tr('The mesh was deleted') if done else tr(
+            'The mesh is deleted')
+    if quality:
+        return tr('The quality results were deleted') if done else tr(
+            'The quality results are deleted')
+    return ''
 
 
 def unlock_summary_lines(preview: dict, name: str, size_text) -> list:
@@ -299,15 +354,28 @@ def unlock_summary_lines(preview: dict, name: str, size_text) -> list:
     tr = lambda text: QCoreApplication.translate('LockChip', text)  # noqa: E731
     titles = [str(t) for t in (preview.get('titles') or preview.get('scope')
                                or ()) if t]
-    if preview.get('resets_values'):
-        lines = [tr('Unlocking "{0}" deletes the mesh and the quality '
-                    'results, and Preparation must be run again. Every later '
-                    'step keeps its values but goes back to not '
-                    'done:').format(name)]
+    goes = unlock_deletes_text(preview)
+    if preview.get('resets_values') and goes:
+        lines = [tr('Unlocking "{0}" deletes {1}, and Preparation must be '
+                    'run again. Every later step keeps its values but goes '
+                    'back to not done:').format(name, goes)]
+    elif preview.get('resets_values'):
+        lines = [tr('Unlocking "{0}" means that Preparation must be run '
+                    'again. Every later step keeps its values but goes back '
+                    'to not done:').format(name)]
+    elif preview.get('keeps_mesh'):                             # DP-7643
+        lines = [(tr('Unlocking "{0}" deletes the quality results. The mesh '
+                     'file stays for the later steps, which keep their values '
+                     'but go back to not done:') if goes else
+                  tr('Unlocking "{0}" opens it for editing. The mesh file '
+                     'stays for the later steps, which keep their values but '
+                     'go back to not done:')).format(name)]
+    elif goes:
+        lines = [tr('Unlocking "{0}" deletes {1}. Later steps keep their '
+                    'values but go back to not done:').format(name, goes)]
     else:
-        lines = [tr('Unlocking "{0}" deletes the mesh and the quality '
-                    'results. Later steps keep their values but go back to '
-                    'not done:').format(name)]
+        lines = [tr('Unlocking "{0}" opens it for editing. Later steps keep '
+                    'their values but go back to not done:').format(name)]
     lines += [f'  • {title}' for title in titles]
     artifacts = [item for item in preview.get('artifacts') or ()
                  if isinstance(item, dict)]
@@ -328,6 +396,22 @@ def unlock_summary_lines(preview: dict, name: str, size_text) -> list:
     return lines
 
 
+def unlock_step_titles(preview: dict) -> list:
+    """The steps an unlock resets, each by the name of its tab, once.
+
+    DP-7890. The preview names every task ("Resolution adequacy,
+    Qualification summary"); a sentence names what the person can go to.
+    """
+    scope = [str(task) for task in preview.get('scope') or ()]
+    titles = [str(title) for title in preview.get('titles') or scope if title]
+    engine_id = str(preview.get('engine_id') or '')
+    if not engine_id or len(scope) != len(titles):
+        return titles
+    from foammesh.view.main_window.meshing_method_branch import visible_titles
+
+    return visible_titles(engine_id, scope, dict(zip(scope, titles)))
+
+
 def unlock_ask_text(preview: dict, task_id: str = '') -> tuple:
     """``(short, whole)`` for the ask line, from ``mesh.workflow.unlock_preview``.
 
@@ -336,28 +420,40 @@ def unlock_ask_text(preview: dict, task_id: str = '') -> tuple:
     sentence is its tooltip.
     """
     preview = dict(preview or {})
-    titles = [str(t) for t in (preview.get('titles') or preview.get('scope')
-                               or ()) if t]
+    titles = unlock_step_titles(preview)
     name = titles[0] if titles else str(task_id or '')
     later = titles[1:]
-    meshed = bool(preview.get('artifacts'))
+    # DP-8027. The kept geometry folder is listed too, and is no mesh.
+    meshed, checked = (unlock_deletes(preview) if preview.get('artifacts')
+                       else (False, False))
     listed = ', '.join(later)
     tr = lambda text: QCoreApplication.translate('LockChip', text)  # noqa: E731
     if preview.get('resets_values'):
         # DP-6124: the task states restart, the values do not.
-        short = tr('Deletes the mesh; all later steps go back to not done') \
-            if meshed else tr('All later steps go back to not done')
+        short = (
+            tr('Deletes the mesh; all later steps go back to not done')
+            if meshed else
+            tr('Deletes the quality results; all later steps go back to not '
+               'done') if checked else
+            tr('All later steps go back to not done'))
         whole = tr('Unlock "{0}"? Every later step keeps its values but goes '
                    'back to not done, and Preparation must be run '
                    'again.').format(name)
-        if meshed:
-            whole += ' ' + tr('The mesh and the quality results are deleted.')
+        if meshed or checked:
+            whole += f' {unlock_deleted_text(meshed, checked)}.'
         return short, whole
-    if meshed:
+    if checked and not meshed:                                  # DP-7643
+        short = tr('Deletes the quality results; reopens {0}').format(
+            listed) if later else tr('Deletes the quality results')
+        whole = (tr('Unlock "{0}"? The quality results are deleted; the '
+                    'mesh file stays.') if preview.get('keeps_mesh') else
+                 tr('Unlock "{0}"? The quality results are deleted.')
+                 ).format(name)
+    elif meshed:
         short = tr('Deletes the mesh; reopens {0}').format(listed) if later \
-            else tr('Deletes the mesh and the quality results')
-        whole = tr('Unlock "{0}"? The mesh and the quality results are '
-                   'deleted.').format(name)
+            else tr('Deletes {0}').format(unlock_deletes_text(preview))
+        whole = (tr('Unlock "{0}"?').format(name)
+                 + f' {unlock_deleted_text(meshed, checked)}.')
     elif later:
         short = tr('Reopens {0}').format(listed)
         whole = tr('Unlock "{0}"?').format(name)
@@ -454,6 +550,32 @@ def is_editor(widget: QWidget) -> bool:
     return widget.property('foammeshRole') == 'segmentGroup'
 
 
+def is_held_button(widget: QWidget) -> bool:
+    """DP-8007. Whether *widget* is a button that acts, not one that holds a
+    value: a tick box, a round button and one segment of a group are editors."""
+    return (_is_a(widget, (QAbstractButton,))
+            and not _is_a(widget, (QCheckBox, QRadioButton))
+            and widget.property('foammeshRole') != 'segment')
+
+
+def _asks_for_a_change(widget: QWidget, position) -> bool:
+    """DP-8007. Whether a press on *widget* at *position* wants to change
+    something: a button, an editor, or a row that can be ticked or typed in.
+    A press on a label, an empty part of the page or a read-out does not."""
+    if is_editor(widget) or _is_a(widget, (QAbstractButton,)):
+        return True
+    view = widget.parentWidget()
+    if not isinstance(view, QAbstractItemView) or view.viewport() is not widget:
+        return False
+    index = view.indexAt(position)
+    if not index.isValid():
+        return False
+    flags = index.flags()
+    return bool(flags & Qt.ItemFlag.ItemIsUserCheckable) or (
+        bool(flags & Qt.ItemFlag.ItemIsEditable) and view.editTriggers()
+        != QAbstractItemView.EditTrigger.NoEditTriggers)
+
+
 def _changes_value_on_wheel(widget: QWidget, stop: QWidget) -> bool:
     node = widget
     while node is not None and node is not stop:
@@ -481,15 +603,21 @@ class ReadOnlyGuard(QObject):
     Widgets added to the tree while it is locked are taken in as they arrive.
     ``exempt(widget)`` names the ones that stay live (a disclosure header, the
     Details link): they only show or hide what is already there.
+
+    DP-8007. A refused press used to be swallowed without a word, on buttons
+    that looked ready. A held button is drawn grey (``foammeshHeld``), and
+    ``reason()`` is shown where the mouse is, and in the status bar, when a
+    button or an editor is pressed, and when the mouse rests on a button.
     """
 
     def __init__(self, root: QWidget, *, exempt=None, focus_target=None,
-                 wheel_target=None) -> None:
+                 wheel_target=None, reason=None) -> None:
         super().__init__(root)
         self._root = root
         self._exempt = exempt or (lambda _widget: False)
         self._focus_target = focus_target or (lambda: None)
         self._wheel_target = wheel_target or (lambda: None)
+        self._reason = reason or (lambda: '')
         self._locked = False
         self._held: list = []
         self._rescan_queued = False
@@ -514,20 +642,28 @@ class ReadOnlyGuard(QObject):
 
     # -- taking widgets in and letting them go ---------------------------- #
 
-    def _exempt_tree(self, widget: QWidget) -> bool:
-        node = widget
-        while node is not None and node is not self._root:
-            if self._exempt(node):
-                return True
-            node = node.parentWidget()
-        return False
+    def _exempt_tree(self, widget: QWidget, answered: dict) -> bool:
+        """Whether *widget* or anything around it stays live.
+
+        DP-7663. *answered* holds the answers of this walk. Every widget of a
+        page used to ask again for each widget around it, up to the page: a
+        locked page of some 1,000 widgets asked several thousand times and
+        held the window for up to 0.5 s.
+        """
+        if widget is None or widget is self._root:
+            return False
+        if widget not in answered:
+            answered[widget] = (self._exempt(widget) or self._exempt_tree(
+                widget.parentWidget(), answered))
+        return answered[widget]
 
     def _take_in(self, top: QWidget) -> None:
         widgets = [top] + top.findChildren(QWidget)
+        answered: dict = {}
         for widget in widgets:
             if widget.property(_FOCUS_KEY) is not None:
                 continue
-            if widget is not self._root and self._exempt_tree(widget):
+            if self._exempt_tree(widget, answered):
                 continue
             widget.setProperty(_FOCUS_KEY, int(widget.focusPolicy().value))
             widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -536,6 +672,9 @@ class ReadOnlyGuard(QObject):
                 self._hand_focus_on()
             if is_editor(widget):
                 widget.setProperty(READ_ONLY_PROPERTY, True)
+                repolish(widget)
+            elif is_held_button(widget):
+                widget.setProperty(HELD_PROPERTY, True)
                 repolish(widget)
             self._held.append(widget)
 
@@ -549,9 +688,10 @@ class ReadOnlyGuard(QObject):
             widget.setProperty(_FOCUS_KEY, None)
             if policy is not None:
                 widget.setFocusPolicy(Qt.FocusPolicy(int(policy)))
-            if widget.property(READ_ONLY_PROPERTY):
-                widget.setProperty(READ_ONLY_PROPERTY, None)
-                repolish(widget)
+            for look in (READ_ONLY_PROPERTY, HELD_PROPERTY):
+                if widget.property(look):
+                    widget.setProperty(look, None)
+                    repolish(widget)
 
     def _late(self) -> None:
         self._rescan_queued = False
@@ -566,6 +706,55 @@ class ReadOnlyGuard(QObject):
             focused = QApplication.focusWidget()
             if focused is not None:
                 focused.clearFocus()
+
+    # -- the reason (DP-8007) --------------------------------------------- #
+
+    def reason(self) -> str:
+        try:
+            return str(self._reason() or '')
+        except Exception:                                    # noqa: BLE001
+            return ''
+
+    def sayReason(self, widget: QWidget) -> bool:
+        """Say it at *widget*, for a refusal no press on it asked for."""
+        return self._say(widget, widget.mapToGlobal(widget.rect().center()),
+                         pressed=True)
+
+    def _say(self, widget: QWidget, position, *, pressed: bool) -> bool:
+        from foammesh.view.widgets.info_hint import tooltip_html
+
+        reason = self.reason()
+        if not reason:
+            return False
+        QToolTip.showText(position, tooltip_html(reason), widget)
+        if pressed:
+            # The tip goes when the mouse leaves the button; this stays.
+            bar = widget.window().findChild(QStatusBar)
+            if bar is not None:
+                bar.showMessage(reason, _REASON_SHOWN)
+        return True
+
+    def _explain(self, widget: QWidget, event) -> bool:
+        """Say the reason for *event*; True when the event is then done."""
+        kind = event.type()
+        if kind == QEvent.Type.ToolTip:
+            # A button that is off for a reason of its own says that one.
+            return (is_held_button(widget)
+                    and (widget.isEnabled() or not widget.toolTip())
+                    and self._say(widget, event.globalPos(), pressed=False))
+        # On the release: Qt takes a tip away on the press and the release.
+        if (kind == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton):
+            position = event.position().toPoint()
+            if widget.rect().contains(position):
+                # DP-8989. What it sets can be read all the same.
+                pane = widget.window().findChild(QFrame, 'helpPane')
+                if pane is not None:
+                    pane.explain(widget, position)
+                if _asks_for_a_change(widget, position):
+                    self._say(widget, event.globalPosition().toPoint(),
+                              pressed=True)
+        return False
 
     # -- the filter ------------------------------------------------------- #
 
@@ -589,7 +778,7 @@ class ReadOnlyGuard(QObject):
             # access violation). The tree is walked again instead.
             if not self._rescan_queued:
                 self._rescan_queued = True
-                QTimer.singleShot(0, self, self._late)
+                QTimer.singleShot(0, self, weak_slot(self._late))
             return False
         if kind == QEvent.Type.FocusIn:
             self._hand_focus_on()
@@ -601,7 +790,10 @@ class ReadOnlyGuard(QObject):
                     QApplication.sendEvent(target, event)
                 return True
             return False
+        if kind == QEvent.Type.ToolTip:
+            return self._explain(watched, event)
         if kind in _INPUT_EVENTS:
+            self._explain(watched, event)
             return True
         return False
 
@@ -614,6 +806,7 @@ def _alive(widget) -> bool:
     return True
 
 
-__all__ = ['CHIP_HEIGHT', 'CONFIRM', 'ElidedLabel', 'FilterRow', 'LOCKED',
+__all__ = ['CHIP_HEIGHT', 'CONFIRM', 'ElidedLabel', 'FilterRow',
+           'HELD_PROPERTY', 'LOCKED',
            'LockChip', 'OPEN', 'READ_ONLY_PROPERTY', 'ReadOnlyGuard',
            'is_editor', 'repolish', 'svg_icon', 'unlock_ask_text']

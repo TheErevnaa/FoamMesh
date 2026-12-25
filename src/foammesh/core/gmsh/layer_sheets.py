@@ -25,6 +25,15 @@ same way --
   runner imprints rims with (``IMPRINT_TOLERANCE`` of the model diagonal) or
   the tessellation's deflection.
 
+DP-7731, DP-7400. A sheet whose whole rim is on the walls, as one across a
+duct, cuts the volume in two, and the layers are grown on both sides of it:
+it is not refused. Nor is a flat one with only a part of its rim on a wall:
+the runner cuts the volume along the rest of its plane as well
+(``RolesStage.section_rest`` for CAD, ``sheet_rest`` for triangle files), and
+refuses the run itself where that cannot be done. A curved one is refused
+here; on the CAD route (every source is a CAD file) also when it came in one
+file with the solid.
+
 A floating sheet, a file that cannot be read or a face whose triangles
 cannot be told apart is never refused here; the runner keeps its own check.
 Nothing here imports Gmsh.
@@ -35,6 +44,7 @@ import json
 from pathlib import Path
 from typing import Mapping
 
+from foammesh.core.quantities import names_text
 from foammesh.db import surface_intent as model
 
 #: ``resources/gmsh/stages/roles.py`` ``IMPRINT_TOLERANCE``: how near a rim
@@ -53,7 +63,7 @@ def refusal_text(sheet: str, walls) -> tuple[str, str]:
     """
     reason = ('boundary layers cannot be grown with ' + repr(str(sheet))
               + ' in the volume: it is an internal face or blocking baffle '
-              'standing on ' + ', '.join(walls) + '. The layer is carved out '
+              'standing on ' + names_text(walls) + '. The layer is carved out '
               'of the volume and the core rebuilt from its inner surfaces, '
               'and a sheet whose edge is on the wall has nothing to stand on '
               'in that core')
@@ -175,7 +185,8 @@ def _triangles_by_group(prepared: dict, groups: list) -> dict:
                         every, dtype=float)
                 continue
             for group in members:
-                triangles = solids.get(contact._solid_name(group))
+                triangles = [tri for name in contact._solid_names(group)
+                             for tri in solids.get(name) or ()]
                 if triangles:
                     found[str(group['patch_uuid'])] = np.asarray(
                         triangles, dtype=float)
@@ -186,8 +197,18 @@ def _triangles_by_group(prepared: dict, groups: list) -> dict:
     return found
 
 
-def _rim_points(triangles, scale: float):
-    """The points on edges used by one triangle of *triangles*."""
+def _cad_route(prepared: dict) -> bool:
+    """Whether every source is meshed as CAD (one that is not sends them all
+    to the tessellated route)."""
+    sources = [source for source in
+               (prepared.get('manifest') or {}).get('sources') or ()
+               if isinstance(source, Mapping)]
+    return bool(sources) and all(source.get('cad_source_path')
+                                 for source in sources)
+
+
+def _rim_edges(triangles, scale: float):
+    """The two ends of every edge used by one triangle of *triangles*."""
     import numpy as np
 
     step = max(scale * 1e-9, 1e-15)
@@ -202,14 +223,24 @@ def _rim_points(triangles, scale: float):
         for corner in range(3):
             edge = tuple(sorted((triple[corner], triple[(corner + 1) % 3])))
             uses[edge] = uses.get(edge, 0) + 1
-    rim = {node for edge, used in uses.items() if used == 1 for node in edge}
+    rim = [edge for edge, used in uses.items() if used == 1]
     if not rim:
-        return np.zeros((0, 3))
+        return np.zeros((0, 2, 3))
     points = triangles.reshape(-1, 3)
     first = {}
     for position, node in enumerate(nodes):
         first.setdefault(node, position)
-    return points[[first[node] for node in sorted(rim)]]
+    return points[[[first[node] for node in edge] for edge in rim]]
+
+
+def _flat(triangles, tolerance: float) -> bool:
+    """Do all the *triangles* of a sheet lie in one plane?"""
+    import numpy as np
+
+    points = triangles.reshape(-1, 3)
+    points = points - points.mean(axis=0)
+    normal = np.linalg.svd(points, full_matrices=False)[2][-1]
+    return bool(np.abs(points @ normal).max() <= tolerance)
 
 
 def standing_sheets(document, prepared, *,
@@ -250,8 +281,11 @@ def standing_sheets(document, prepared, *,
         if (str(group.get('geometry_id') or '') in sheet_files
                 and str(group['patch_uuid']) not in sheets):
             sheet_files.discard(str(group.get('geometry_id') or ''))
-    sheets = {uuid: value for uuid, value in sheets.items()
-              if str(by_uuid[uuid].get('geometry_id') or '') in sheet_files}
+    cad = _cad_route(prepared)
+    if not cad:
+        sheets = {uuid: value for uuid, value in sheets.items()
+                  if str(by_uuid[uuid].get('geometry_id') or '')
+                  in sheet_files}
     walls = [group for group in groups
              if str(group['patch_uuid']) not in sheets]
     if not sheets or not walls:
@@ -279,23 +313,36 @@ def standing_sheets(document, prepared, *,
             sheet = triangles.get(uuid)
             if sheet is None:
                 continue
-            rim = _rim_points(sheet, diagonal or 1.0)
-            if not len(rim):
+            edges = _rim_edges(sheet, diagonal or 1.0)
+            if not len(edges):
                 continue
+            if _flat(sheet, tolerance):
+                # DP-7400. The runner completes a flat sheet to a section of
+                # its volume and grows the layers on both sides of it; where
+                # it cannot, it says so itself.
+                continue
+            rim = edges.reshape(-1, 3)
             allowed_sheet = max(tolerance, contact._deflection(
                 prepared, str(by_uuid[uuid].get('geometry_id') or '')))
-            met = []
-            for wall in walls:
-                faces = triangles.get(str(wall['patch_uuid']))
+            met, middles = [], edges.mean(axis=1)
+            held = np.zeros(len(middles), dtype=bool)
+            for other in [*walls, *(by_uuid[mate] for mate in sheets
+                                    if mate != uuid)]:
+                faces = triangles.get(str(other['patch_uuid']))
                 if faces is None:
+                    # DP-7731. What cannot be read may hold the rest of it.
+                    held[:] = True
                     continue
                 allowed = max(allowed_sheet, contact._deflection(
-                    prepared, str(wall.get('geometry_id') or '')))
+                    prepared, str(other.get('geometry_id') or '')))
+                held |= contact._distances(middles, faces) <= allowed
+                if str(other['patch_uuid']) in sheets:
+                    continue
                 if float(contact._distances(rim, faces).min()) <= allowed:
-                    met.append(str(wall.get('solver_name')
-                                   or wall.get('display_name')
-                                   or wall['patch_uuid']))
-            if met:
+                    met.append(str(other.get('solver_name')
+                                   or other.get('display_name')
+                                   or other['patch_uuid']))
+            if met and not held.all():
                 found.append({'key': key, 'name': name,
                               'walls': sorted(set(met))})
         return found

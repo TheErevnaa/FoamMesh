@@ -15,6 +15,8 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QMenu
 
 from foammesh.core.engine.contracts import TaskState
+from foammesh.core.workflow.step_tabs import (  # noqa: F401
+    HOSTED_ROW_TITLE, HOSTED_TASKS, ROW_TASKS)
 from foammesh.db.configurations_schema import Step
 from .navigation_view import BASE_LABEL_ROLE, TOKEN_ROLE, WorkflowRowState
 from widgets.async_dialog import popupMenu
@@ -70,65 +72,6 @@ LEGACY_TOKEN_ALIASES = {
 HOSTED_STEPS = {
     TASK_TOKEN_PREFIX + 'gmsh.describe_geometry': Step.GEOMETRY_REPAIR,
     TASK_TOKEN_PREFIX + 'gmsh.geometry': Step.GEOMETRY,
-}
-
-#: Tasks whose settings are hosted on another row's page, so they get no outline
-#: row of their own. The task still exists, still has prerequisites and still
-#: has to be settled -- it is settled from the page that hosts it.
-#: Plan 54 W2: `gmsh.geometry` (the old `Edit geometry` row) is hosted too.
-HOSTED_TASKS = frozenset({'gmsh.describe_geometry', 'gmsh.geometry'})
-
-#: Plan 32 §4.2/§4.3. One outline row, in order, settles these tasks.
-#:
-#: The first entry is the row's own task -- the one whose page the row shows
-#: and whose id the row's token carries -- and the rest are substeps that go
-#: behind the same press. A task that appears as a substep gets no row of its
-#: own: readiness, fidelity, resolution and summary ask the user nothing, they
-#: read what the step above them produced and write a report, and listing them
-#: as steps made a workflow of eight decisions read as thirteen.
-#:
-#: Written out rather than inferred. "Every task between this row and the next
-#: visible one" would swallow a task added later into whichever row happened to
-#: precede it with nobody deciding that, and the gap between two rows is not a
-#: fact about anything: `common.export` is order 80 on snappy and order 110 on
-#: Gmsh. The map is the decision; `test_every_task_belongs_to_exactly_one_row`
-#: is the check that no descriptor task is missing from it.
-ROW_TASKS: dict[str, dict[str, tuple[str, ...]]] = {
-    'snappy': {
-        'snappy.domain_regions': ('snappy.domain_regions',
-                                  'common.reference_readiness'),
-        'snappy.base_grid': ('snappy.base_grid',),
-        # Plan 50 IP25 (D1, D2; DP-6380). One row, `Refinement`: the feature
-        # angle, the refinement tables and the snap settings answer one
-        # question -- how the background grid becomes a body-fitted mesh --
-        # and the decisions are all on the first two. The press extracts the
-        # features, castellates, snaps and measures the snap, in that order.
-        'snappy.surface_features': ('snappy.surface_features',
-                                    'snappy.castellation', 'snappy.snap',
-                                    'snappy.fidelity_snap'),
-        'snappy.layers': ('snappy.layers',),
-        'snappy.qa': ('snappy.qa', 'common.fidelity',
-                      'common.resolution', 'common.summary'),
-        'common.export': ('common.export',),
-    },
-    # Plan 41 GN18 (section 4.1), Plan 54 W2. The seven rows of the Gmsh
-    # route, in the order they are walked: Sizing, Structure, Layers,
-    # Periodic, Generate, Quality, Export. Sizing is one row for the three
-    # tasks that answer how fine the mesh is and where. Periodic is a
-    # conditional row (`CONDITIONAL_ROWS`, Plan 54 W3).
-    'gmsh': {
-        'gmsh.global_sizing': ('gmsh.global_sizing',
-                               'common.reference_readiness',
-                               'gmsh.size_fields', 'gmsh.curve_controls'),
-        'gmsh.volume_controls': ('gmsh.volume_controls',),
-        'gmsh.boundary_layers': ('gmsh.boundary_layers',),
-        'gmsh.periodic': ('gmsh.periodic',),
-        'gmsh.compute': ('gmsh.compute', 'gmsh.fidelity_native',
-                         'gmsh.publish'),
-        'gmsh.qa': ('gmsh.qa', 'common.fidelity',
-                    'common.resolution', 'common.summary'),
-        'common.export': ('common.export',),
-    },
 }
 
 #: Plan 54 W3 (Q9). Rows shown only when the model needs them: the row's
@@ -210,7 +153,7 @@ PROCEED_LABELS: dict[str, dict[str, tuple[str, str]]] = {
             'Saves the domain and its regions, then opens the next step'),
         'snappy.base_grid': (
             'Generate grid & Proceed',
-            'Runs blockMesh, then opens the next step'),
+            'Makes the base grid, then opens the next step'),
         'snappy.surface_features': (
             'Refine & Proceed',
             'Extracts the feature edges, runs the castellation and the snap '
@@ -277,6 +220,13 @@ LOCKED_NEXT: tuple[str, str] = (
     'to change its settings')
 
 
+#: DP-8017. A row that is finished and not locked (Run to end locks none, nor
+#: does an unlock without a change): the press runs nothing either.
+FINISHED_NEXT: tuple[str, str] = (
+    'Next', 'This step is finished and nothing on it has changed; open the '
+    'next one')
+
+
 def row_tasks(engine_id: str, task_id: str) -> tuple[str, ...]:
     """Every task one press on ``task_id``'s row settles, in order.
 
@@ -316,19 +266,56 @@ def row_locked(branch, engine_id: str, row: str) -> bool:
         return False
 
 
+def holds_nothing_back(task_id: str, info: dict, state) -> bool:
+    """DP-8003, DP-8017. Whether ``task_id``, settled by the press of another
+    task's row, leaves that row finished though it is open itself.
+
+    That is an optional check (the native fidelity reading on Gmsh). A run
+    leaves it ready the first time and stale from then on; the mesh of the row
+    is made either way. The outline and the button both ask here. One that
+    failed is news the row carries.
+    """
+    from foammesh.core.facade.domain_operations import CHECK_TASK_OPERATIONS
+
+    return (task_id in CHECK_TASK_OPERATIONS
+            and str(info.get('cardinality') or '').endswith('optional')
+            and state not in (TaskState.FAILED, TaskState.FAILED.value))
+
+
+def row_finished(branch, engine_id: str, row: str) -> bool:
+    """DP-8017. Whether the press on ``row`` would run nothing: every task it
+    settles is accepted (``StepManager._settleTask``) and nothing typed on the
+    page is left to save. A skipped step that has questions of its own is not
+    taken for done: the press asks whether they were answered since.
+
+    A check of the row that holds nothing back is not counted. MEASURED in
+    the window: Run to end leaves the fidelity reading of the Gmsh mesh to
+    this press, so the step never read finished after it."""
+    from foammesh.view.workflow_controls.configured import CONFIGURED_PATHS
+
+    accepted = getattr(branch, 'is_accepted', None)
+    if not callable(accepted):
+        return False
+    try:
+        page = branch.page(row)
+        if getattr(page, 'save_pending', getattr(page, 'is_dirty', False)):
+            return False
+        return all(bool(accepted(task)) and not (
+            task in CONFIGURED_PATHS
+            and branch.task_state(task) == 'skipped')
+            for task in row_tasks(engine_id, row)
+            if task == row or not holds_nothing_back(
+                task, branch.task_info(task), branch.task_state(task)))
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def owning_row(engine_id: str, task_id: str) -> str | None:
     """The row whose press settles ``task_id``, or ``None`` if no row does."""
     for row, entry in effective_rows(engine_id).items():
         if task_id in entry:
             return row
     return None
-
-
-#: Plan 40 UXB4 (#12, #13). What a sentence calls a task that is hosted on
-#: another row and has none of its own: the row that hosts it. Plan 54 W2:
-#: the Gmsh import and healing values live on Preparation, whose press
-#: settles both hosted tasks.
-HOSTED_ROW_TITLE = 'Preparation'
 
 
 def visible_title(engine_id: str, task_id: str, titles: dict) -> str:
@@ -432,6 +419,32 @@ ROW_STATE_FOLD_RANK = {
 FOLDED_MEMBER_STATES = (TaskState.FAILED, TaskState.STALE, TaskState.WARNING)
 
 
+def step_to_mesh_again(branch, token: str) -> tuple[str, str] | None:
+    """``(token, name)`` of the row that makes the mesh, on a check row of a
+    case whose mesh is gone (DP-7719); else ``None``."""
+    ask = getattr(branch, 'stepToMesh', None)
+    if not callable(ask) or not str(token).startswith(TASK_TOKEN_PREFIX):
+        return None
+    engine_id = str(getattr(branch, 'engine_id', '') or '')
+    task_id = str(token)[len(TASK_TOKEN_PREFIX):]
+    if not str(owning_row(engine_id, task_id) or '').endswith('.qa'):
+        return None
+    made_by = ask()
+    row = owning_row(engine_id, made_by) if made_by else None
+    if not row:
+        return None
+    name = str((branch.visibleTitles([row]) or [row])[0])
+    return TASK_TOKEN_PREFIX + row, name
+
+
+def how_to_mesh_again(branch, name: str) -> str:
+    """DP-8279. What to do on the step ``step_to_mesh_again`` names: unlock it
+    only when it is done."""
+    if branch.stepToMesh() == branch.lostMeshStep():
+        return f'Unlock {name} and make the mesh again.'
+    return f'{name} is the next step to make it: run it.'
+
+
 class MeshingMethodBranch(QObject):
     """Owns the Meshing Method node, its engine pages, and their routing."""
 
@@ -441,6 +454,10 @@ class MeshingMethodBranch(QObject):
     #: Plan 37 UF5 DP-1084. The engine branch's set of result-locked tasks
     #: changed (an unlock, an undo, or a run that published a stage).
     resultLocksChanged = Signal()
+    #: DP-7850. The task rows of the outline were painted again.
+    rowsSynced = Signal()
+    #: DP-7867. As the engine branch's.
+    editsChanged = Signal()
 
     #: Plan 32 §7.3. Off, for everybody, unless something turns it on.
     #:
@@ -614,6 +631,15 @@ class MeshingMethodBranch(QObject):
         if row in rows and row != 'common.export' and row_locked(
                 self._branch, engine_id, row):
             return LOCKED_NEXT
+        # DP-7719. Nothing to check: the press opens the step that makes it.
+        maker = step_to_mesh_again(self._branch, token)
+        if maker:
+            return (f'Go to {maker[1]}',
+                    'This case has no mesh to check. '
+                    + how_to_mesh_again(self._branch, maker[1]))
+        if (label[0] != DEFAULT_PROCEED[0] and row != 'common.export'
+                and row_finished(self._branch, engine_id, row)):
+            return FINISHED_NEXT
         # Plan 40 UXA4 (#24). A page with nothing to set says *Continue*: the
         # press saves nothing and opens the next row.
         if label[0] == DEFAULT_PROCEED[0] and self._nothingToSet(task_id):
@@ -670,6 +696,7 @@ class MeshingMethodBranch(QObject):
             if running is not None:
                 running.connect(lambda _tid: self._syncChildren())
             self._branch.resultLocksChanged.connect(self.resultLocksChanged)
+            self._branch.editsChanged.connect(self.editsChanged)
         else:
             self._branch.refresh()
         self._labelBand()
@@ -832,13 +859,19 @@ class MeshingMethodBranch(QObject):
                         member_state = graph.state(member)
                     except Exception:                        # noqa: BLE001
                         continue
-                    if member_state not in FOLDED_MEMBER_STATES:
+                    if (member_state not in FOLDED_MEMBER_STATES
+                            or member_state is TaskState.STALE
+                            and self._holdsNothingBack(member, graph)):
                         continue
                     folded = TASK_ROW_STATE[member_state]
                     if ROW_STATE_FOLD_RANK[folded] > rank:
                         row_state = folded
                         rank = ROW_STATE_FOLD_RANK[folded]
             enabled = state is not TaskState.LOCKED
+            unchecked = getattr(self._branch, 'opensUnchecked', None)
+            if callable(unchecked) and unchecked(task_id):       # DP-7997
+                enabled = True
+                row_state = WorkflowRowState.AVAILABLE
             # DP-6664. The run is on this row's stage: it opens, and says
             # running, though the record settles it only when the run ends.
             running = getattr(self._branch, 'isRunningRow', None)
@@ -851,11 +884,18 @@ class MeshingMethodBranch(QObject):
             if strip is not None:
                 from foammesh.core.mesh.stage_strip import short_cells
                 strip = dict(strip, short_cells=short_cells(strip['cells']))
+            if (row_state is WorkflowRowState.CONFIGURED
+                    and state in self.FINISHED_STATES
+                    and self._onlyItsCheckIsLeft(engine_id, task_id, graph)):
+                strip = dict(strip or {}, meaning=self.CHECK_LEFT)
             entries.append((
                 label, TASK_TOKEN_PREFIX + task_id, enabled,
                 row_state.value, strip))
         self._navigation.setBranchChildren(METHOD_TOKEN, entries)
         self._restoreBranchHighlight()
+        synced = getattr(self, 'rowsSynced', None)
+        if synced is not None:
+            synced.emit()
 
     def _syncConditionalRows(self, engine_id: str) -> None:
         """Plan 54 W3 (Q9). Hide a conditional row the model does not need.
@@ -942,21 +982,25 @@ class MeshingMethodBranch(QObject):
     def rowActions(self, token: str) -> list:
         """``(object name, label, enabled, tooltip, callback)`` per action."""
         token = self.resolveToken(token)
-        if (self._branch is None or token is None
-                or not str(token).startswith(TASK_TOKEN_PREFIX)):
+        if self._branch is None or token is None:
             return []
+        undo = self._branch.undoAvailable()
+        restore = (
+            'outlineUndoUnlock', self.tr(self.UNDO_ACTION), bool(undo),
+            '' if undo else self.tr('There is no unlock to undo.'),
+            self._branch.requestUndoUnlock if undo else None)
+        if not str(token).startswith(TASK_TOKEN_PREFIX):
+            # DP-8260. A step before the mesher's own (1. Geometry): its
+            # unlock says that a right click on a step takes it back.
+            return [restore] if undo else []
         target = self.unlockTarget(token)
         actions = [(
             'outlineUnlockStep', self.tr(self.UNLOCK_ACTION), target is not None,
-            '' if target else self.tr(
+            '' if target else self.lockRefusal(token) or self.tr(
                 'This step is not locked: its settings can be changed as '
                 'they are.'),
             (lambda: self._branch.requestUnlock(target)) if target else None)]
-        undo = self._branch.undoAvailable()
-        actions.append((
-            'outlineUndoUnlock', self.tr(self.UNDO_ACTION), bool(undo),
-            '' if undo else self.tr('There is no unlock to undo.'),
-            self._branch.requestUndoUnlock if undo else None))
+        actions.append(restore)
         return actions
 
     def _onOutlineMenu(self, position, token=None, global_position=None):
@@ -971,12 +1015,13 @@ class MeshingMethodBranch(QObject):
             if tree is None:
                 return None
             index = tree.indexAt(position)
-            token = (str(index.data(TOKEN_ROLE) or '')
-                     if index.isValid() else '')
+            if not index.isValid():
+                return None
+            token = str(index.data(TOKEN_ROLE) or '')
             global_position = tree.viewport().mapToGlobal(position)
         else:
             parent = getattr(self._ui, 'centralwidget', None) or tree
-        actions = self.rowActions(token) if token else []
+        actions = self.rowActions(token)
         if not actions:
             return None
         menu = QMenu(parent)
@@ -1136,6 +1181,12 @@ class MeshingMethodBranch(QObject):
             if task.get('optional')
             or str(task.get('cardinality') or '').endswith('optional'))
 
+    def _holdsNothingBack(self, task_id: str, graph) -> bool:
+        """`holds_nothing_back`, asked of the graph the outline paints."""
+        info = next((task for task in self._branch.workflow_tasks
+                     if task.get('task_id') == task_id), {})
+        return holds_nothing_back(task_id, info, graph.state(task_id))
+
     def _unfinishedMember(self, engine_id: str, task_id: str, graph):
         """The state of the first required member of ``task_id``'s row that
         has not finished, or ``None`` when every one has.
@@ -1157,6 +1208,20 @@ class MeshingMethodBranch(QObject):
                 continue
             return member_state
         return None
+
+    #: DP-8992. With the mesh of the step there, after an undo of Layers, the
+    #: row said "set up but not run yet".
+    CHECK_LEFT = 'its mesh is made, and the check of it is still to be run'
+
+    def _onlyItsCheckIsLeft(self, engine_id, task_id, graph) -> bool:
+        """Whether every step of the row has run and only a check is open."""
+        from foammesh.core.facade.domain_operations import (
+            CHECK_TASK_OPERATIONS)
+
+        optional = self._optionalTasks()
+        return all(member in optional or member in CHECK_TASK_OPERATIONS
+                   or graph.state(member) in self.FINISHED_STATES
+                   for member in row_tasks(engine_id, task_id))
 
     def _rowFinished(self, token: str) -> bool:
         """Whether the row ``token`` is finished, read as the outline paints it.
@@ -1182,11 +1247,19 @@ class MeshingMethodBranch(QObject):
             if graph.state(task_id) not in self.FINISHED_STATES:
                 return False
             if any(graph.state(member) in (TaskState.FAILED, TaskState.STALE)
+                   and not self._holdsNothingBack(member, graph)
                    for member in members if member != task_id):
                 return False
             return self._unfinishedMember(engine_id, task_id, graph) is None
         except Exception:                                    # noqa: BLE001
             return False
+
+    def anyRowFinished(self) -> bool:
+        """DP-7850. Whether a task row of the outline is finished."""
+        node = self._navigation.branchNode(METHOD_TOKEN)
+        return node is not None and any(
+            self._rowFinished(str(node.child(row).data(TOKEN_ROLE) or ''))
+            for row in range(node.rowCount()))
 
     def resumeToken(self) -> str | None:
         """Where a reopened case continues (DP-5711), or None.

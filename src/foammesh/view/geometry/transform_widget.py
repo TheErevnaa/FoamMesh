@@ -1,17 +1,19 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 import qasync
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QFormLayout, QHBoxLayout, QLabel,
                                QPushButton, QSizePolicy, QWidget)
 from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 
+from foammesh.core import display_unit
 from foammesh.core.geometry import transform as core_transform
-from foammesh.core.quantities import aligned
-from foammesh.view.theming.metrics import unit_cell
+from foammesh.core.mesh.seed_work import is_large
+from foammesh.view.theming.metrics import (FULL_FIGURES, plain_number,
+                                           unit_cell)
 from foammesh.view.widgets.limited_inputs import (DirectionPicker, LimitedNumber,
-                                                  VectorRow, tidy_number)
+                                                  VectorRow)
 
 from .transform_widget_ui import Ui_TransformWidget
 
@@ -47,6 +49,11 @@ class TransformWidget(QWidget):
     applied step is listed under the tabs ("Applied: scale 2, 2, 2; rotate
     90 deg about Z") with Undo last. OK saves exactly the listed steps:
     ``operations()`` is the steps' artifact-store operations, in order.
+
+    DP-7606. Enter in a tab presses that tab's Apply; it used to press the
+    dialog's OK, which dropped the numbers just typed without a word. OK
+    applies what is typed and not yet applied. Lengths are typed in the
+    project's unit and stored in metres.
     """
 
     transformed = Signal()
@@ -57,10 +64,15 @@ class TransformWidget(QWidget):
         self._ui.setupUi(self)
 
         self._meshes = None
+        #: DP-8184. A large surface is shown moved (:meth:`place`) and is not
+        #: moved itself: where it was before the steps, or ``None``.
+        self._placed = None
         #: The meshes as they were before any step, for Undo last.
         self._originals = None
         #: The applied steps: (description, operations, vtkTransform).
         self._steps = []
+        #: The tabs with typed numbers not applied yet, in the order typed.
+        self._typed = []
 
         self._buildTabs()
         self._connectSignalsSlots()
@@ -129,7 +141,9 @@ class TransformWidget(QWidget):
         ui.rotationAngle.setAccessibleName(self.tr('Rotation angle'))
         form.addRow(self.tr('Rotation angle'),
                     unit_cell(ui.rotationAngle, 'deg', ui.rotateTab))
-        self._origin = VectorRow(ui.rotateTab, unit='m', box_width=90)
+        self._origin = VectorRow(
+            ui.rotateTab, unit=display_unit.current(), box_width=90,
+            grows=True)
         self._origin.setObjectName('rotationOrigin')
         for axis, box in zip('XYZ', self._origin.boxes):
             box.setObjectName('origin' + axis)
@@ -158,7 +172,9 @@ class TransformWidget(QWidget):
         self._clear(layout)
         form = QFormLayout()
         layout.addLayout(form)
-        self._offset = VectorRow(ui.translateTab, unit='m', box_width=90)
+        self._offset = VectorRow(
+            ui.translateTab, unit=display_unit.current(), box_width=90,
+            grows=True)
         self._offset.setObjectName('translationOffset')
         for axis, box in zip('XYZ', self._offset.boxes):
             box.setObjectName('translate' + axis)
@@ -198,13 +214,35 @@ class TransformWidget(QWidget):
     # -- what the dialogs read ------------------------------------------------ #
 
     def setMeshes(self, sources):
+        if sources is None or not is_large(sources.values()):
+            self._placed = None
+        elif self._placed is None or sources is not self._meshes:
+            self._placed = vtkTransform()
+        else:
+            self._placed = self._whereNow()     # the steps were saved
         self._meshes = sources
         self._originals = dict(sources) if sources is not None else None
         self._steps = []
+        self._typed = []
+        for row in (self._origin, self._offset):
+            row.setUnit(display_unit.current())
         self._showSteps()
 
     def meshes(self):
         return self._meshes
+
+    def _whereNow(self):
+        now = vtkTransform()
+        now.PostMultiply()
+        for transform in (self._placed,
+                          *(step[2] for step in self._steps)):
+            now.Concatenate(transform.GetMatrix())
+        return now
+
+    def place(self, actor):
+        """Show *actor*, of one of the meshes, where the steps put it."""
+        if self._placed is not None:
+            actor.SetUserTransform(self._whereNow())
 
     def operations(self):
         return [dict(op) for _text, ops, _transform in self._steps for op in ops]
@@ -226,10 +264,21 @@ class TransformWidget(QWidget):
         return super().showEvent(ev)
 
     def _connectSignalsSlots(self):
-        self._ui.scale.clicked.connect(self._scale)
-        self._ui.rotate.clicked.connect(self._rotate)
-        self._ui.translate.clicked.connect(self._translate)
+        # At once, not a turn later: an OK pressed next must find the step.
+        self._ui.scale.clicked.connect(self.applyScale)
+        self._ui.rotate.clicked.connect(self.applyRotation)
+        self._ui.translate.clicked.connect(self.applyMove)
         self._undo.clicked.connect(self.undoLast)
+        self._applies = {'scale': self.applyScale, 'rotate': self.applyRotation,
+                         'translate': self.applyMove}
+        for tab, box in (
+                *(('scale', box) for box in (self._ui.scaleX, self._ui.scaleY,
+                                             self._ui.scaleZ)),
+                ('rotate', self._ui.rotationAngle), ('rotate', self._origin),
+                ('rotate', self._axis), ('translate', self._offset)):
+            box.valueChanged.connect(lambda *_, tab=tab: self._typedIn(tab))
+        for mirror in self._mirrors:
+            mirror.toggled.connect(lambda *_: self._typedIn('scale'))
         for box in (self._ui.scaleX, self._ui.scaleY, self._ui.scaleZ):
             box.valueChanged.connect(lambda value, source=box: self._uniformFrom(source, value))
         self._uniform.toggled.connect(
@@ -255,6 +304,45 @@ class TransformWidget(QWidget):
         self._axisProblem.setVisible(bool(problem))
         self._ui.rotate.setEnabled(not problem)
 
+    # -- typed, not applied yet (DP-7606) ------------------------------------- #
+
+    def _typedIn(self, tab):
+        if tab in self._typed:
+            self._typed.remove(tab)
+        if not self._changesNothing(tab):
+            self._typed.append(tab)
+
+    def _changesNothing(self, tab) -> bool:
+        if tab == 'scale':
+            return self.scaleFactors() == [1.0, 1.0, 1.0]
+        if tab == 'rotate':
+            return self._ui.rotationAngle.value() == 0
+        return self._offset.isZero()
+
+    def applyTyped(self) -> bool:
+        """Apply what is typed and not applied yet; False when it cannot be."""
+        for box in self.findChildren(LimitedNumber):
+            box.interpretText()
+        for tab in list(self._typed):
+            if not self._applies[tab]():
+                self._ui.tabWidget.setCurrentWidget(self._ui.rotateTab)
+                return False
+        return True
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        held = self.focusWidget()
+        if not isinstance(held, QPushButton):
+            tabs = {self._ui.scaleTab: self._ui.scale,
+                    self._ui.rotateTab: self._ui.rotate,
+                    self._ui.translateTab: self._ui.translate}
+            held = tabs.get(self._ui.tabWidget.currentWidget())
+        if held is not None:
+            held.click()
+
     # -- the steps ------------------------------------------------------------ #
 
     def _showSteps(self):
@@ -267,7 +355,7 @@ class TransformWidget(QWidget):
         self._undo.setEnabled(bool(self._steps))
 
     def _transformMeshes(self, transform):
-        if not self._meshes:
+        if not self._meshes or self._placed is not None:
             return
         for gId, source in self._meshes.items():
             transformFilter = vtkTransformPolyDataFilter()
@@ -276,7 +364,9 @@ class TransformWidget(QWidget):
             transformFilter.Update()
             self._meshes[gId] = transformFilter.GetOutput()
 
-    def _push(self, text, operations, transform):
+    def _push(self, tab, text, operations, transform):
+        if tab in self._typed:
+            self._typed.remove(tab)
         self._steps.append((text, operations, transform))
         self._transformMeshes(transform)
         self._showSteps()
@@ -297,12 +387,23 @@ class TransformWidget(QWidget):
 
     @staticmethod
     def _numbers(values):
-        # DP-6660: one measurement, one rounding (DP-165), not each number
-        # tidied on its own.
-        return ', '.join(aligned(values))
+        # DP-8271. As they were typed: a move of -5412345.5 read -5412346.
+        return ', '.join(plain_number(value, 0, FULL_FIGURES)
+                         for value in values)
 
     @qasync.asyncSlot()
     async def _scale(self):
+        self.applyScale()
+
+    @qasync.asyncSlot()
+    async def _rotate(self):
+        self.applyRotation()
+
+    @qasync.asyncSlot()
+    async def _translate(self):
+        self.applyMove()
+
+    def applyScale(self) -> bool:
         x, y, z = self.scaleFactors()
         transform = vtkTransform()
         transform.Scale(x, y, z)
@@ -310,15 +411,17 @@ class TransformWidget(QWidget):
         mirrored = [axis for axis, box in zip('XYZ', self._mirrors) if box.isChecked()]
         if mirrored:
             text += self.tr(' (mirrored on {0})').format(', '.join(mirrored))
-        self._push(text, [{'kind': 'scale', 'values': [x, y, z]}], transform)
+        self._push('scale', text, [{'kind': 'scale', 'values': [x, y, z]}],
+                   transform)
+        return True
 
-    @qasync.asyncSlot()
-    async def _rotate(self):
+    def applyRotation(self) -> bool:
         if not self._axis.isValid():
             self._axisValidity()
-            return
+            return False
         angle = self._ui.rotationAngle.value()
-        originX, originY, originZ = self._origin.value()
+        originX, originY, originZ = map(display_unit.from_display,
+                                        self._origin.value())
         axisX, axisY, axisZ = self._axis.value()
 
         transform = vtkTransform()
@@ -338,16 +441,20 @@ class TransformWidget(QWidget):
         axis = AXIS_NAMES.get((float(axisX), float(axisY), float(axisZ)))
         about = axis if axis else '({0})'.format(self._numbers((axisX, axisY, axisZ)))
         text = self.tr('rotate {0}\N{DEGREE SIGN} about {1}').format(
-            tidy_number(angle, digits=4), about)
+            self._numbers((angle,)), about)
         if any((originX, originY, originZ)):
-            text += self.tr(' through {0} m').format(
-                self._numbers((originX, originY, originZ)))
-        self._push(text, operations, transform)
+            text += self.tr(' through {0} {1}').format(
+                self._numbers(self._origin.value()), display_unit.current())
+        self._push('rotate', text, operations, transform)
+        return True
 
-    @qasync.asyncSlot()
-    async def _translate(self):
-        x, y, z = self._offset.value()
+    def applyMove(self) -> bool:
+        x, y, z = map(display_unit.from_display, self._offset.value())
         transform = vtkTransform()
         transform.Translate(x, y, z)
-        self._push(self.tr('move {0} m').format(self._numbers((x, y, z))),
+        self._push('translate',
+                   self.tr('move {0} {1}').format(
+                       self._numbers(self._offset.value()),
+                       display_unit.current()),
                    [{'kind': 'translate', 'values': [x, y, z]}], transform)
+        return True

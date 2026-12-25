@@ -47,7 +47,7 @@ def _fresh_case_check() -> dict:
             version = int(configuration.get('version'))
             engine = configured_engine_id(session.state.db)
             registry = ENGINE_REGISTRY.ids()
-            store_exists = (case_path / 'configurations.h5').is_file()
+            store_exists = (case_path / 'foammesh' / 'configurations.h5').is_file()
             if version != CURRENT_CONFIGURATIONS_VERSION:
                 raise RuntimeError(
                     f'fresh configuration version is {version!r}, '

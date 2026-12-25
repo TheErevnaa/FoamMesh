@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from foammesh.core.quantities import agreeing, count_text
+from foammesh.support.utils import replace_retrying
 
 #: DP-782. What to change when snappy rolls every layer back. MEASURED on
 #: mesh campaign 0925: S8 asked for 3 layers with a 0.6 mm first layer on
@@ -38,6 +40,64 @@ NOT_GROWN_REMEDY = (
     'A first layer much thinner than the wall cells is the usual cause: '
     'thicken the first layer or use relative sizes, refine the wall so its '
     'cells come closer to the layer, or ask for fewer layers.')
+
+#: DP-7678. Why a baffle has none (DP-7571 measured it). No height changes it.
+BAFFLE_REMEDY = (
+    'snappyHexMesh adds no layers on a baffle, because its two sides share '
+    'their points. A thin closed body in its place gets layers on both sides.')
+
+#: DP-7802. Why a wall between two regions or two zones has none: its faces
+#: lie inside the mesh, and snappyHexMesh treats them as it does a baffle.
+#: DP-7873. So do those of a fan or a porous face, which divide no regions.
+SHARED_FACE_REMEDY = (
+    'snappyHexMesh adds no layers on faces between two regions or zones, or '
+    'on a fan, porous or other face inside the mesh, because both sides '
+    'share their points. Refine that surface to get small cells at it. '
+    'Between two regions, Gmsh can grow layers on one side.')
+
+
+#: DP-8160. The layer stage merged the faces of a cell round an edge or a
+#: corner of the geometry into one, which cuts the edge or corner off.
+MERGED_REMEDY = (
+    'Set Merge layer faces on one cell to Off and run the layers again to '
+    'keep the edges and corners sharp.')
+
+
+def merged_line(coverage) -> str:
+    """What merged faces did to the geometry, or ``''`` without any.
+
+    *coverage* is the ``mesh.layer_coverage`` payload.
+    """
+    merged = (coverage or {}).get('merged_cells') or 0
+    return (f'edges or corners cut off at {count_text(merged, "cell")} by '
+            'merged layer faces' if merged else '')
+
+
+def not_grown_advice(coverage) -> str:
+    """What to change where layers asked for were not grown, or ``''``."""
+    return ' '.join(not_grown_advices(coverage))
+
+
+def not_grown_advices(coverage) -> list[str]:
+    """What to change where layers asked for were not grown, once each.
+
+    *coverage* is the ``mesh.layer_coverage`` payload.
+    """
+    missing = [row for row in (coverage or {}).get('patches') or ()
+               if isinstance(row, dict) and row.get('requested_layers')
+               and coverage_verdict(row) in ('not grown', NOT_POSSIBLE)]
+    said = []
+    if any(not (row.get('baffle') or row.get('shared') or row.get('remedy'))
+           for row in missing):
+        said.append(NOT_GROWN_REMEDY)
+    if any(row.get('baffle') for row in missing):
+        said.append(BAFFLE_REMEDY)
+    if any(row.get('shared') for row in missing):
+        said.append(SHARED_FACE_REMEDY)
+    for row in missing:                                         # DP-7888
+        if row.get('remedy') and row['remedy'] not in said:
+            said.append(str(row['remedy']))
+    return said
 
 
 #: Header of the achieved-layer table.
@@ -65,17 +125,40 @@ DEFAULT_COVERAGE_FLOOR = 50.0
 #: (which the share already grades) rather than an absent one.
 ZERO_THICKNESS = 0.0
 
+#: DP-8175. After this line OpenFOAM 13 prints the thickness columns wrongly:
+#: the faces were numbered anew and the thicknesses of the walls are lost.
+#: MEASURED on one duct wall in three meshes, 3 layers of 3.9 mm asked for
+#: and about 3,000 cells within 1 mm of it in each: 3.94 mm (83.3%) with no
+#: cell zone, 0.91 mm (13.7%) round a rotating ring, 0 m (0%) round a porous
+#: plate, whose mesh was called poor for it. The count is right in all three.
+ZONES_MERGED_BACK = 'baffles back into zoned faces'
+
 
 @dataclass
 class PatchLayerCoverage:
     patch: str
     faces: int
     layers: float
-    thickness: float
-    coverage_pct: float
+    #: ``None``: not measured (``ZONES_MERGED_BACK``).
+    thickness: float | None
+    coverage_pct: float | None
     requested_layers: int | None = None
     #: The dictionary asked for ``nSurfaceLayers 0`` on this patch.
     frozen: bool = False
+    #: One side of a baffle, where snappyHexMesh adds none (DP-7571).
+    baffle: bool = False
+    #: Faces inside the mesh between two regions or zones, where it adds none
+    #: either (DP-7802).
+    shared: bool = False
+    #: DP-7888. Why a run that says so left it bare, and what to change;
+    #: '' where only the general advice is known.
+    remedy: str = ''
+    #: DP-8307. The wall has no face in the mesh. The check of the mesh says
+    #: so; no layer was tried on it, and none of the layer advice helps.
+    absent: bool = False
+    #: DP-8370. Its volume can have no layers beside the layered ones it
+    #: touches, and nobody chose this wall by hand.
+    left_out: bool = False
 
     @property
     def layer_fraction(self) -> float | None:
@@ -88,7 +171,7 @@ class PatchLayerCoverage:
     def ok(self) -> bool:
         # A frozen patch was asked to gain nothing and to move nowhere, so no
         # layers on it is the requested outcome, not a failed extrusion.
-        if self.frozen:
+        if self.frozen or self.absent:
             return True
         if self.layers <= 0:
             return False
@@ -96,17 +179,33 @@ class PatchLayerCoverage:
         # thickness says whether they occupy any space. A patch with 2.53
         # layers over zero metres has no boundary layer on it, and grading it
         # on the count alone is this module's own defect one column across.
-        if float(self.thickness or 0.0) <= ZERO_THICKNESS:
+        if self.thickness is not None \
+                and float(self.thickness) <= ZERO_THICKNESS:
             return False
         share = self.layer_fraction
         if share is not None:
             return share * 100.0 >= DEFAULT_COVERAGE_FLOOR
-        return self.coverage_pct >= DEFAULT_COVERAGE_FLOOR
+        return self.coverage_pct is None \
+            or self.coverage_pct >= DEFAULT_COVERAGE_FLOOR
+
+
+def thinned(patch) -> bool:
+    """Whether the layers of a patch are all there, or most of them, and
+    under half as thick as asked for (DP-8884). Five of five layers at 30 % of
+    the thickness were called complete. A share that was not measured is not
+    a thin one."""
+    try:
+        share = float(patch.get('coverage_pct'))
+    except (TypeError, ValueError):
+        return False
+    return 0.0 < share < DEFAULT_COVERAGE_FLOOR
 
 
 @dataclass
 class LayerReport:
     patches: list[PatchLayerCoverage] = field(default_factory=list)
+    #: DP-8160. Cells whose faces on one patch were merged into one.
+    merged_cells: int = 0
 
     @property
     def failed_patches(self) -> list[str]:
@@ -138,14 +237,23 @@ class LayerReport:
         """
         messages = []
         for item in self.patches:
-            if item.frozen:
+            if item.frozen or item.absent:
                 continue
-            if item.layers <= 0:
+            if item.layers <= 0 and (item.baffle or item.shared):
+                messages.append(
+                    f'{item.patch}: no prism layers were added. '
+                    + (BAFFLE_REMEDY if item.baffle else SHARED_FACE_REMEDY))
+            elif item.layers <= 0 and item.remedy:
+                messages.append(
+                    f'{item.patch}: no prism layers were added. '
+                    + item.remedy)
+            elif item.layers <= 0:
                 messages.append(
                     f'{item.patch}: no prism layers were added across '
                     f'{item.faces} faces; the requested layer specification '
                     'could not be extruded. ' + NOT_GROWN_REMEDY)
-            elif float(item.thickness or 0.0) <= ZERO_THICKNESS:
+            elif item.thickness is not None \
+                    and float(item.thickness) <= ZERO_THICKNESS:
                 # DP-461, and it is said in its own words rather than folded
                 # into the share below: "2.53 of 3 requested layers" describes
                 # a mesh that has layers, and this one has none.
@@ -164,6 +272,10 @@ class LayerReport:
                     messages.append(
                         f'{item.patch}: layers reached {item.coverage_pct:g}% '
                         'of the requested thickness.')
+            elif thinned(vars(item)):
+                messages.append(
+                    f'{item.patch}: the layers are {item.coverage_pct:g}% as '
+                    'thick as requested.')
         return messages
 
     def to_dict(self) -> dict:
@@ -171,6 +283,7 @@ class LayerReport:
             'patches': [vars(p) for p in self.patches],
             'failed_patches': self.failed_patches,
             'frozen_patches': self.frozen_patches,
+            'merged_cells': self.merged_cells,
             'notes': self.notes,
             'warnings': self.warnings,
         }
@@ -188,7 +301,13 @@ COVERAGE_UNIT = '%'
 
 #: What a row is allowed to say about a patch. `frozen` is a decision, not a
 #: failure, and is kept distinct from `not grown` for that reason.
-VERDICTS = ('complete', 'partial', 'not grown', 'frozen')
+#: DP-8246. `not possible` is no failure of the run either: the mesher adds
+#: no layers on that kind of face, whatever is asked for.
+NOT_POSSIBLE = 'not possible'
+#: DP-8307. No failure of the layers: the wall itself is missing.
+NOT_IN_MESH = 'not in the mesh'
+VERDICTS = ('complete', 'partial', 'not grown', 'frozen', NOT_POSSIBLE,
+            NOT_IN_MESH)
 
 
 def _figure(value) -> str:
@@ -211,12 +330,16 @@ def coverage_verdict(patch) -> str:
     """
     if patch.get('frozen'):
         return 'frozen'
+    if patch.get('absent'):
+        return NOT_IN_MESH
     try:
         achieved = float(patch.get('layers') or 0.0)
     except (TypeError, ValueError):
         achieved = 0.0
     if achieved <= 0:
-        return 'not grown'
+        return NOT_POSSIBLE if any(
+            patch.get(key) for key in ('shared', 'baffle', 'left_out')) \
+            else 'not grown'
     # DP-461. Counted is not grown: snappy prints a fractional count beside a
     # thickness of zero, and the word on the page must match the pass/fail the
     # report recorded for the same patch.
@@ -238,10 +361,13 @@ def coverage_verdict(patch) -> str:
         share = None
     if share is None:
         # Nothing recorded a request, so the achieved count cannot be
-        # measured against one; the thickness share is what is left.
+        # measured against one; the thickness share is what is left, and
+        # where that was lost (DP-8175) the layers counted are.
+        if patch.get('coverage_pct', 0) is None:
+            return 'complete'
         share = float(patch.get('coverage_pct') or 0.0)
     if share >= 100.0:
-        return 'complete'
+        return 'partial' if thinned(patch) else 'complete'
     if share >= DEFAULT_COVERAGE_FLOOR:
         return 'partial'
     return 'not grown'
@@ -272,6 +398,7 @@ def coverage_rows(document) -> list:
             'requested': requested,
             'achieved': patch.get('layers'),
             'verdict': coverage_verdict(patch),
+            'thinned': thinned(patch),
             # Zero is an answer. `nSurfaceLayers 0` is how a case freezes a
             # patch, so `requested_layer_counts` records nought for it, and a
             # row reading `not recorded` in its request beside `frozen` in its
@@ -287,7 +414,9 @@ def coverage_rows(document) -> list:
             'thickness_unit': THICKNESS_UNIT,
             # A share of a request. Not the same kind of number as above.
             'coverage_text': (f'{_figure(patch.get("coverage_pct"))}'
-                              f'{COVERAGE_UNIT} of requested thickness'),
+                              f'{COVERAGE_UNIT} of requested thickness'
+                              if patch.get('coverage_pct') is not None
+                              or 'coverage_pct' not in patch else '-'),
             'coverage_unit': COVERAGE_UNIT,
         })
     return rows
@@ -299,16 +428,42 @@ _ROW = re.compile(
     r'([0-9.eE+\-]+)\s+([0-9.eE+\-]+)\s*$')
 
 
+_MERGING = re.compile(r'^\s*Merging (\d+) sets of faces', re.M)
+_RESTORED = re.compile(r'^\s*Masters that need to be restored:\s*(\d+)', re.M)
+
+
+def _merged_cells(log: str) -> int:
+    """DP-8160: how many cells the layer stage left with merged faces.
+
+    Each stage prints its own count; the layers stage is the last one. The
+    flat faces were merged by the snap before it, so these are faces round an
+    edge or a corner. What broke the quality limits was put back.
+    """
+    found = list(_MERGING.finditer(log))
+    if not found:
+        return 0
+    restored = sum(int(item) for item in _RESTORED.findall(
+        log, found[-1].end()))
+    return max(0, int(found[-1].group(1)) - restored)
+
+
 def parse_layer_log(log: str,
                     requested: dict[str, int] | None = None,
-                    frozen: set[str] | None = None) -> LayerReport:
+                    frozen: set[str] | None = None,
+                    baffles: set[str] | None = None,
+                    shared: set[str] | None = None) -> LayerReport:
     """Read achieved per-patch layer coverage from a snappyHexMesh log."""
     report = LayerReport()
     requested = requested or {}
     frozen = {str(name) for name in (frozen or ())}
+    baffles = {str(name) for name in (baffles or ())}
+    shared = {str(name) for name in (shared or ())}
     # Restrict to the final achieved table when snappy emitted one; a bare
     # table (tests, trimmed logs) is still read as-is.
     body = log.rsplit(ACHIEVED_HEADER, 1)[-1] if ACHIEVED_HEADER in log else log
+    if ACHIEVED_HEADER in log:
+        report.merged_cells = _merged_cells(log)
+    lost = ZONES_MERGED_BACK in log
     for line in body.splitlines():
         m = _ROW.match(line)
         if not m:
@@ -317,15 +472,50 @@ def parse_layer_log(log: str,
         if name.lower() in ('patch', 'faces', 'layers'):   # header tokens
             continue
         try:
+            layers = float(m.group(3))
+            unread = lost and layers > 0
             report.patches.append(PatchLayerCoverage(
                 patch=name,
                 faces=int(m.group(2)),
-                layers=float(m.group(3)),
-                thickness=float(m.group(4)),
-                coverage_pct=float(m.group(5)),
+                layers=layers,
+                thickness=None if unread else float(m.group(4)),
+                coverage_pct=None if unread else float(m.group(5)),
                 requested_layers=requested.get(name),
                 frozen=name in frozen,
+                baffle=name in baffles,
+                shared=name in shared,
+                # The faces of a zone are inside the mesh again after the
+                # run, and on no patch; those of a baffle stay on theirs.
+                absent=int(m.group(2)) == 0 and name not in shared,
             ))
         except ValueError:
             continue
     return report
+
+
+#: Where the layers of the mesh on disk are kept between runs.
+LAYER_RECORD = 'foammesh/quality/layer-coverage.json'
+
+
+def layer_record_text(case_path) -> str | None:
+    """The layer record of the case's mesh as stored; ``None`` without one.
+
+    DP-7832. Kept with a mesh that can come back (a kept stage, a recovery
+    point), because the record itself is replaced by the next run.
+    """
+    try:
+        return (Path(case_path) / LAYER_RECORD).read_text(encoding='utf-8')
+    except (OSError, ValueError):
+        return None
+
+
+def put_layer_record(case_path, text: str | None) -> None:
+    """Make *text* the layer record of the case's mesh; ``None`` removes it."""
+    path = Path(case_path) / LAYER_RECORD
+    if not text:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.json.tmp')
+    temporary.write_text(text, encoding='utf-8')
+    replace_retrying(temporary, path)

@@ -25,6 +25,16 @@ This module is the ordering contract that makes that true:
    Truncation is garbage collection only, never a correctness step.
 6. **Recovery.** Read ``saved_seq`` = S, read the journal up to its first
    invalid record, replay in order the records with ``seq > S``.
+7. **The offer (DP-7231).** The records recovery offers are moved at open into
+   a file of their own, ``autosave/offered-<seq>.bin``, together with the
+   document they were made from. Nothing the new session saves or compacts
+   touches that file: only Restore (once its result is saved) and Open last
+   saved remove it. A session that ends without an answer leaves it, and a
+   second crash adds a second file. Restore puts the recovered edits under
+   the ones made since: where both changed a value, the later edit stays.
+
+What is typed on a page and not stored yet is in no change set; the window
+keeps it beside the journal, in files of its own (``typed_file.py``, DP-7949).
 
 Mesh outputs never enter the journal: only the configuration document and the
 imported geometry surfaces (authored input) do.
@@ -36,7 +46,6 @@ import errno
 import json
 import logging
 import os
-import re
 import struct
 import sys
 import threading
@@ -47,10 +56,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
+from foammesh.support.utils import replace_retrying
+
 logger = logging.getLogger(__name__)
 
 AUTOSAVE_DIR = 'autosave'
 JOURNAL_FILE = 'journal.bin'
+#: DP-7231. The unanswered recovery offers, one file per crash.
+OFFER_PREFIX = 'offered-'
 
 #: ``length`` (payload bytes), ``seq``, ``crc32`` of seq + payload.
 _HEADER = struct.Struct('<IQI')
@@ -70,7 +83,7 @@ FAULT_POINTS = (
     'after-assign-seq', 'after-append', 'after-fsync',
     'save-temp-written', 'save-temp-fsynced', 'save-replaced', 'save-dir-fsynced',
     'compact-begin', 'compact-temp-written', 'compact-replaced',
-    'replay',
+    'offer-kept', 'replay', 'typed-temp-written', 'typed-settling',
 )
 
 # --------------------------------------------------------------------------- #
@@ -181,8 +194,8 @@ class JournalScan:
         return self.records[-1].seq if self.records else 0
 
 
-def scan_journal(path: str | Path) -> JournalScan:
-    """Read *path* up to its first invalid record.
+def scan_journal(path: str | Path, *, after: int = 0) -> JournalScan:
+    """Read *path* up to its first invalid record; every seq is above *after*.
 
     Everything before a short record, a bad crc, a non-increasing seq or an
     unparseable payload is valid; everything from it on is discarded and
@@ -195,7 +208,7 @@ def scan_journal(path: str | Path) -> JournalScan:
         data = b''
     records: list[JournalRecord] = []
     offset = 0
-    last_seq = 0
+    last_seq = after
     size = len(data)
     while offset + _HEADER.size <= size:
         length, seq, crc = _HEADER.unpack_from(data, offset)
@@ -230,6 +243,11 @@ def scan_journal(path: str | Path) -> JournalScan:
 # --------------------------------------------------------------------------- #
 # "Set to value" change sets
 # --------------------------------------------------------------------------- #
+
+def _plain(document):
+    """*document* as the journal would read it back."""
+    return json.loads(json.dumps(document, default=str))
+
 
 def _same(old, new) -> bool:
     return type(old) is type(new) and old == new
@@ -308,7 +326,7 @@ class FileOps:
             os.fsync(handle.fileno())
 
     def replace(self, source: Path, target: Path) -> None:
-        os.replace(source, target)
+        replace_retrying(source, target)
 
     def fsync_dir(self, directory: Path) -> None:
         fsync_directory(directory)
@@ -325,13 +343,20 @@ def fsync_directory(directory: str | Path) -> None:
         os.close(descriptor)
 
 
-def rewrite_journal(path: Path, raws: Iterable[bytes], ops: FileOps | None = None) -> None:
-    """Replace the journal with *raws*: temp, fsync, replace, fsync dir."""
+def rewrite_journal(path: Path, raws: Iterable[bytes], ops: FileOps | None = None,
+                    *, wanted: Callable[[], bool] | None = None) -> None:
+    """Replace the journal with *raws*: temp, fsync, replace, fsync dir.
+
+    *wanted* is asked just before the replace (DP-7239): a writer that was
+    given up on while its disk hung must not replace a newer journal.
+    """
     ops = ops or FileOps()
     temporary = path.with_name(path.name + '.tmp')
     try:
         ops.write_new(temporary, b''.join(raws))
         fault_point('compact-temp-written', path=str(path))
+        if wanted is not None and not wanted():
+            return
         ops.replace(temporary, path)
         fault_point('compact-replaced', path=str(path))
         ops.fsync_dir(path.parent)
@@ -460,10 +485,18 @@ class JournalWriter:
         flushed = self.flush(timeout)
         with self._cond:
             self._closing = True
+            # DP-7239. A failing disk is tried once more, now; then the thread
+            # ends. It used to go on retrying after the case was closed.
+            self._retry_at = 0.0
             self._cond.notify_all()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+            if thread.is_alive():
+                # Stuck inside a disk call. Whatever it returns to, the
+                # journal may belong to the next session by then.
+                with self._cond:
+                    self._dead = True
         self._close_handle()
         return flushed
 
@@ -504,6 +537,7 @@ class JournalWriter:
                     if self._closing and wait is None:
                         return
                     self._cond.wait(wait)
+            closing = self._closing
             try:
                 self._step()
             except Exception:  # noqa: BLE001 - the writer must never die silently
@@ -515,6 +549,8 @@ class JournalWriter:
                     self._cond.notify_all()
                 self._close_handle()
                 return
+            if closing and self._failing is not None:
+                return      # DP-7239: that was the last try
 
     def _step(self) -> None:
         now = time.monotonic()
@@ -528,6 +564,8 @@ class JournalWriter:
         try:
             if self._handle is None:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._dead:
+                    return
                 self._handle = self.file_ops.open_append(self.path, self._durable_offset)
             for seq, raw in pending:
                 if self._dead:
@@ -579,8 +617,11 @@ class JournalWriter:
                     if seq > low and (high is None or seq <= high)]
             snapshot_len = len(self._retained)
         self._close_handle()
-        rewrite_journal(self.path, (raw for _seq, raw in keep), self.file_ops)
+        rewrite_journal(self.path, (raw for _seq, raw in keep), self.file_ops,
+                        wanted=lambda: not self._dead)
         with self._cond:
+            if self._dead:
+                return
             # Anything appended while the rewrite ran is still unwritten and
             # sits after the kept records.
             extra = self._retained[snapshot_len:]
@@ -650,8 +691,59 @@ class DocumentSource:
     def decode_file(self, text: str | None):
         return text
 
+    def beside(self):
+        """The record kept beside the document, as JSON, or None (DP-8139)."""
+        return None
+
     def replace(self, document: dict, files: dict, *, action: str) -> None:
         raise NotImplementedError
+
+    def forget_files(self) -> None:
+        """Let go of what is kept for files the document no longer has."""
+
+    def mark_file(self, value):
+        """What tells one version of a file from another, as JSON."""
+        return self.encode_file(value)
+
+    def merge_documents(self, base: dict, recovered: dict, current: dict):
+        """*recovered* put under what *current* changed since *base*.
+
+        Answers the merged document and the paths where the later edit
+        stayed and the recovered value was left out (DP-7231).
+        """
+        later = diff_documents(base, _plain(current))
+        if later or self.rows_gone(current):
+            return self.merge_later(base, recovered, current, later)
+        return apply_ops(copy.deepcopy(current),
+                         diff_documents(base, recovered)), []
+
+    def rows_gone(self, current: dict) -> bool:
+        """Whether a row was added and taken away again before this merge."""
+        return False
+
+    def merge_later(self, base: dict, recovered: dict, current: dict,
+                    later: list):
+        """:meth:`merge_documents` when there were *later* edits."""
+        kept, left_out = [], []
+        for op in diff_documents(base, recovered):
+            clash = any(other[1][:len(op[1])] == op[1][:len(other[1])]
+                        for other in later if other != op)
+            if clash:
+                left_out.append('/'.join(str(part) for part in op[1]))
+            else:
+                kept.append(op)
+        return apply_ops(copy.deepcopy(current), kept), left_out
+
+    def merge(self, layer: 'OfferLayer', current: dict, files: dict):
+        """Put *layer*'s records under *current*, which *files* go with.
+
+        Answers the document, the files the records brought back (by key)
+        and the paths left out.
+        """
+        recovered, texts = layer.replayed()
+        document, left_out = self.merge_documents(layer.base, recovered, current)
+        return document, {key: self.decode_file(text)
+                          for key, text in texts.items()}, left_out
 
 
 class ConfigurationSource(DocumentSource):
@@ -682,12 +774,12 @@ class ConfigurationSource(DocumentSource):
     def encode_file(self, value) -> str | None:
         if value is None:
             return None
-        from vtkmodules.vtkIOXML import vtkXMLPolyDataWriter
-        writer = vtkXMLPolyDataWriter()
-        writer.SetInputData(value)
-        writer.WriteToOutputStringOn()
-        writer.Update()
-        return writer.GetOutputString()
+        from foammesh.db import file_db
+        return file_db.shapeText(value)             # DP-7973: written once
+
+    def forget_files(self) -> None:
+        from foammesh.db import file_db
+        file_db.forgetGoneShapes(self.files().values())        # DP-8505
 
     def decode_file(self, text: str | None):
         if text is None:
@@ -699,25 +791,180 @@ class ConfigurationSource(DocumentSource):
         reader.Update()
         return reader.GetOutput()
 
-    def replace(self, document: dict, files: dict, *, action: str) -> None:
+    def mark_file(self, value):
+        if value is None:
+            return None
+        points = value.GetPoints()
+        crc = 0
+        if points is not None and points.GetNumberOfPoints():
+            from vtkmodules.util.numpy_support import vtk_to_numpy
+            # Single precision, so a surface reads the same after a save.
+            crc = zlib.crc32(vtk_to_numpy(points.GetData()).astype('<f4').tobytes())
+        return [value.GetNumberOfPoints(), value.GetNumberOfCells(), crc]
+
+    def rows_gone(self, current: dict) -> bool:
+        from foammesh.db.recovery_merge import rows_gone
+        return rows_gone(self.db, _plain(current))
+
+    def merge_later(self, base: dict, recovered: dict, current: dict,
+                    later: list):
+        from foammesh.db.recovery_merge import merge_under
+        return merge_under(self.db, base, recovered, _plain(current))
+
+    def merge(self, layer: 'OfferLayer', current: dict, files: dict):
+        """See :meth:`DocumentSource.merge`; the surfaces come too.
+
+        A recovered surface goes in under a key of its own, written into the
+        rows that name it: the key it had may be another surface's by now, and
+        Undo has to find the old shape where it was.
+        """
+        recovered, texts = layer.replayed()
+        brought, left_out = {}, []
+        for key, text in texts.items():
+            if text is None:
+                brought[key] = None
+                continue
+            value = self.decode_file(text)
+            now = self.mark_file(files.get(key))
+            if key in layer.marks and now != layer.marks[key]:
+                if now != self.mark_file(value):    # changed, or removed, since
+                    rows = (recovered if now is None else current).get(self.GEOMETRY)
+                    left_out += [f'{self.GEOMETRY}/{row}/path' for row, surface
+                                 in (rows or {}).items()
+                                 if surface.get('path') == key]
+                continue
+            fresh = f'recovered-{layer.first_seq}-{key}'
+            for surface in (recovered.get(self.GEOMETRY) or {}).values():
+                if isinstance(surface, dict) and surface.get('path') == key:
+                    surface['path'] = fresh
+                    brought.update({fresh: value, key: None})
+        document, missed = self.merge_documents(layer.base, recovered, current)
+        return document, brought, left_out + missed
+
+    def beside(self):
+        return self.state.beside()
+
+    def replace(self, document: dict, files: dict, *, action: str,
+                beside=(), bring=None) -> None:
+        # The surfaces go in before the document that names them, and the old
+        # ones out after it, so a save at any moment finds a whole state. Not
+        # one step under ``changing()``: replace_document tells its listeners,
+        # and they write files.
         db = self.db
-        if files:
-            store = db._files.setdefault(self.GEOMETRY, {})
-            for key, value in files.items():
-                store[key] = value
-                match = re.search(r'(\d+)$', key)
-                if match:
-                    cls = type(db)
-                    cls._geometryNextKey = max(getattr(cls, '_geometryNextKey', 0),
-                                               int(match.group(1)))
+        named = {}
+        surfaces = [surface for surface in (document.get(self.GEOMETRY) or {}).values()
+                    if isinstance(surface, dict)]
+        for surface in surfaces:
+            token = surface.get('path')
+            if files.get(token) is not None:
+                if token not in named:
+                    named[token] = db.addGeometryPolyData(files[token])
+                surface['path'] = named[token]
         document = db.validateData(document, fillWithDefault=True)
         from .transactions import Source
-        self.state.replace_document(document, action=action, source=Source.SYSTEM)
+
+        def then():
+            if bring is not None:
+                bring()
+            self.state.recovered_beside(beside)
+        self.state.replace_document(
+            document, action=action, source=Source.SYSTEM, then=then)
+        # What no row names any more. Undo has its own copy of the store.
+        paths = {surface.get('path') for surface in surfaces}
+        for key, value in files.items():
+            if value is None and key not in paths and key in self.files():
+                db.removeGeometryPolyData(key)
 
 
 # --------------------------------------------------------------------------- #
 # The per-project autosave
 # --------------------------------------------------------------------------- #
+
+class OfferLayer:
+    """What one crash left unsaved, and the document it was made from.
+
+    DP-7231. On disk: ``autosave/offered-<first seq>.bin``, written whole
+    before the journal lets the records go and never written again.
+    """
+
+    def __init__(self, base: dict, marks: dict, records: list[JournalRecord], *,
+                 saved_seq: int = 0, dropped_records: int = 0,
+                 path: Path | None = None, beside=None):
+        self.base = base
+        #: DP-8139. What the case held beside the document at the stop.
+        self.beside = beside
+        #: ``mark_file`` of each file the base document goes with.
+        self.marks = marks
+        self.records = records
+        self.saved_seq = saved_seq
+        self.dropped_records = dropped_records
+        self.path = path            # None until it is on disk
+
+    @property
+    def first_seq(self) -> int:
+        return self.records[0].seq
+
+    @property
+    def last_seq(self) -> int:
+        return self.records[-1].seq
+
+    def write(self, directory: Path, ops: FileOps) -> None:
+        path = directory / f'{OFFER_PREFIX}{self.first_seq}.bin'
+        directory.mkdir(parents=True, exist_ok=True)
+        header = encode_record(0, {
+            'base': self.base, 'marks': self.marks, 'saved_seq': self.saved_seq,
+            'dropped_records': self.dropped_records, 'beside': self.beside})
+        temporary = path.with_name(path.name + '.tmp')
+        try:
+            ops.write_new(temporary, b''.join(
+                (header, *(record.raw for record in self.records))))
+            ops.replace(temporary, path)
+            ops.fsync_dir(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self.path = path
+
+    @classmethod
+    def read(cls, path: Path) -> 'OfferLayer':
+        scan = scan_journal(path, after=-1)
+        header = scan.records[0].payload if scan.records else {}
+        if len(scan.records) < 2 or not isinstance(header.get('base'), dict):
+            raise ValueError(f'{path.name} holds no recovery offer')
+        return cls(header['base'], dict(header.get('marks') or {}),
+                   scan.records[1:], saved_seq=int(header.get('saved_seq') or 0),
+                   dropped_records=(int(header.get('dropped_records') or 0)
+                                    + scan.dropped_records), path=path,
+                   beside=header.get('beside'))
+
+    def replayed(self) -> tuple[dict, dict]:
+        """The document after these edits, and the files they changed."""
+        document, files = copy.deepcopy(self.base), {}
+        for record in self.records:
+            fault_point('replay', seq=record.seq)
+            document = apply_ops(document, record.payload.get('ops', ()))
+            files.update(record.payload.get('files', {}))
+        return document, files
+
+
+def offer_files(directory: str | Path) -> list[Path]:
+    """The unanswered offers kept in the storage folder *directory*."""
+    return sorted((Path(directory) / AUTOSAVE_DIR).glob(f'{OFFER_PREFIX}*.bin'))
+
+
+def _read_offers(directory: Path) -> list[OfferLayer]:
+    layers = []
+    for path in offer_files(directory):
+        try:
+            layers.append(OfferLayer.read(path))
+        except (OSError, ValueError):
+            logger.warning('the unsaved changes in %s cannot be read', path,
+                           exc_info=True)
+            try:                    # kept, but out of the way of the next one
+                replace_retrying(path, path.with_suffix('.damaged'))
+            except OSError:
+                pass
+    return sorted(layers, key=lambda layer: layer.first_seq)
+
 
 @dataclass
 class RecoveryOffer:
@@ -726,6 +973,13 @@ class RecoveryOffer:
     records: list[JournalRecord]
     dropped_records: int = 0
     resolved: bool = False
+    #: DP-7231. One per crash, oldest first; ``records`` is all of them.
+    layers: list[OfferLayer] = field(default_factory=list)
+    #: The change set that restored it, once it was restored.
+    restored_seq: int | None = None
+    #: The recovered values a Restore left out, because they were changed
+    #: again after the case was opened.
+    left_out: list[str] = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -753,31 +1007,57 @@ class Autosave:
     def __init__(self, directory: str | Path, source: DocumentSource, *,
                  saved_seq: int = 0, fsync_interval: float = DEFAULT_FSYNC_INTERVAL,
                  retry_interval: float = DEFAULT_RETRY_INTERVAL,
-                 file_ops: FileOps | None = None):
+                 file_ops: FileOps | None = None, case_id: str = ''):
         self.directory = Path(directory)
         self.path = self.directory / AUTOSAVE_DIR / JOURNAL_FILE
         self.source = source
         self._status_listeners: list[Callable[[bool, str | None], None]] = []
+        self._file_ops = file_ops or FileOps()
         scan = scan_journal(self.path)
-        pending = [record for record in scan.records if record.seq > saved_seq]
+        layers = self._unsettled(_read_offers(self.directory), scan.records)
+        kept_to = max((layer.last_seq for layer in layers), default=0)
+        pending = [record for record in scan.records
+                   if record.seq > max(saved_seq, kept_to)]
+        if pending:
+            layers.append(OfferLayer(
+                _plain(source.document()),
+                {key: source.mark_file(value) for key, value in source.files().items()},
+                pending, saved_seq=saved_seq, dropped_records=scan.dropped_records,
+                beside=source.beside()))
+        self.saved_seq = saved_seq
+        self._seq = max(saved_seq, scan.last_seq, kept_to)
+        # Only a torn tail and nothing whole after saved_seq: nothing to offer.
+        self.recovery = (RecoveryOffer(
+            saved_seq, [record for layer in layers for record in layer.records],
+            sum(layer.dropped_records for layer in layers), layers=layers)
+            if layers else None)
+        # DP-7231. Out of the journal, where the next save would drop them.
+        if self.recovery is not None and self._keep_offer():
+            fault_point('offer-kept')
+            pending = []
         if scan.torn or len(pending) != len(scan.records):
             # Drop the torn tail and the saved records before appending, or
             # new records would sit behind garbage and be unreachable.
             rewrite_journal(self.path, (record.raw for record in pending), file_ops)
-        self.saved_seq = saved_seq
-        self._seq = max(saved_seq, scan.last_seq)
-        # Only a torn tail and nothing whole after saved_seq: nothing to offer.
-        self.recovery = (RecoveryOffer(saved_seq, pending, scan.dropped_records)
-                         if pending else None)
         self.writer = JournalWriter(
             self.path, records=pending, durable_seq=self._seq,
             fsync_interval=fsync_interval, retry_interval=retry_interval,
             file_ops=file_ops, on_status=self._writer_status)
+        #: Everything through here is in the saved files; see ``unsaved``.
+        self._settled = self._asked = self._seq
+        self._restoring = False
         self._shadow = self._take_shadow()
         self._closed = False
+        #: DP-8156. The other records of the case; the offer brings back or
+        #: drops what the stopped session left of them.
+        self.records = None
         # Change sets are applied one at a time already; this keeps seq order
         # and the shadow consistent should two threads ever publish at once.
         self._record_lock = threading.RLock()
+        # DP-7949. What the pages hold and the case does not.
+        from .typed_file import TypedFile
+        self.typed = TypedFile(self.path.parent, case_id, file_ops=file_ops,
+                               durable=self.wait_durable)
         _LIVE.add(self)
 
     # -- construction ------------------------------------------------------ #
@@ -806,6 +1086,27 @@ class Autosave:
         return self._seq
 
     @property
+    def unsaved(self) -> bool:
+        """Whether this session made a change set no save has covered yet.
+
+        DP-7231. An offer that waits for its answer is not one: a close must
+        not save the case because of it.
+        """
+        return self._seq > self._settled
+
+    def seq_to_save(self) -> int:
+        """The ``seq`` a save that starts now may say its content includes.
+
+        DP-7231. Normally the last one applied. An offer that could not be set
+        aside in its own file (a full disk) still sits in the journal, and a
+        save claiming its records would drop them.
+        """
+        self._asked = self._seq
+        if self.pending_recovery() is not None and not self._keep_offer():
+            return min(self._seq, self.recovery.layers[-1].saved_seq)
+        return self._seq
+
+    @property
     def durable_seq(self) -> int:
         return self.writer.durable_seq
 
@@ -823,13 +1124,23 @@ class Autosave:
         if self._closed:
             return self._seq
         document = self.source.document()
+        from foammesh.db.configurations import PLACE
         ops = diff_documents(self._shadow.document, document)
+        if ([op[:2] for op in ops] == [['set', [PLACE]]]
+                and not self._restoring
+                and all(self._shadow.files.get(key, _MISSING) is value
+                        for key, value in self.source.files().items())):
+            # DP-8987. Only another step is on screen: nothing to save, and
+            # nothing to offer after a crash. The next change records it too.
+            self.source.forget_files()
+            return self._seq
         self._shadow.document = apply_ops(self._shadow.document, ops)
         files = {}
         for key, value in self.source.files().items():
             if self._shadow.files.get(key, _MISSING) is not value:
                 files[key] = self.source.encode_file(value)
                 self._shadow.files[key] = value
+        self.source.forget_files()
         self._seq += 1
         seq = self._seq
         fault_point('after-assign-seq', seq=seq)
@@ -837,46 +1148,127 @@ class Autosave:
                    'timestamp': timestamp, 'ops': ops}
         if files:
             payload['files'] = files
+        if self._restoring:
+            # DP-7231. Once this is durable the offers before it are settled.
+            payload['restored'] = True
+            self.recovery.restored_seq = seq
         self.writer.append(seq, encode_record(seq, payload))
         return seq
 
     def saved(self, seq: int) -> None:
         """The project files holding everything through *seq* are durable."""
         self.saved_seq = max(self.saved_seq, seq)
-        if self.recovery is not None and seq >= self.recovery.last_seq:
-            self.recovery.resolved = True
+        self._settled = max(self._settled, self._asked, seq)
+        offer = self.recovery
+        if (offer is not None and offer.restored_seq is not None
+                and seq >= offer.restored_seq and not self._drop_offer()):
+            # The restore stays in the journal: it is what tells the next
+            # start that the file it could not remove is settled.
+            seq = offer.restored_seq - 1
         self.writer.compact(seq)
 
     # -- recovery ---------------------------------------------------------- #
+
+    @staticmethod
+    def _unsettled(layers: list[OfferLayer], records) -> list[OfferLayer]:
+        """The layers no recorded restore covers; the others are removed."""
+        restored = max((record.seq for record in
+                        [*records, *(r for layer in layers for r in layer.records)]
+                        if record.payload.get('restored')), default=0)
+        for layer in layers:
+            if layer.last_seq < restored:
+                try:
+                    layer.path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning('could not remove %s', layer.path, exc_info=True)
+        return [layer for layer in layers if layer.last_seq >= restored]
+
+    def _keep_offer(self) -> bool:
+        """Whether every offered record is in a file of its own now."""
+        if self.recovery is None:
+            return True
+        for layer in self.recovery.layers:
+            if layer.path is None:
+                try:
+                    layer.write(self.path.parent, self._file_ops)
+                except OSError:
+                    logger.warning('the unsaved changes on offer stay in the '
+                                   'journal', exc_info=True)
+                    return False
+        return True
+
+    def _drop_offer(self) -> bool:
+        """Remove the files of a settled offer; whether they are gone."""
+        gone = True
+        for layer in self.recovery.layers if self.recovery is not None else ():
+            if layer.path is None:
+                continue
+            try:
+                layer.path.unlink(missing_ok=True)
+                layer.path = None
+            except OSError:
+                gone = False
+                logger.warning('could not remove %s', layer.path, exc_info=True)
+        if gone and self.records is not None:
+            try:
+                self.records.drop_left()
+            except OSError:
+                logger.warning('could not remove the work set aside',
+                               exc_info=True)
+        return gone
 
     def pending_recovery(self) -> RecoveryOffer | None:
         offer = self.recovery
         return offer if offer is not None and not offer.resolved else None
 
     def restore(self) -> int:
-        """Replay the offered records over the state. Returns how many."""
+        """Replay the offered records over the state. Returns how many.
+
+        An edit made since the case was opened stays where a recovered one
+        changed the same thing; ``recovery.left_out`` names those (DP-7231).
+        """
         offer = self.pending_recovery()
         if offer is None:
             return 0
-        document = copy.deepcopy(self.source.document())
-        files = {}
-        for record in offer.records:
-            fault_point('replay', seq=record.seq)
-            document = apply_ops(document, record.payload.get('ops', ()))
-            for key, text in record.payload.get('files', {}).items():
-                files[key] = text
-        decoded = {key: self.source.decode_file(text) for key, text in files.items()}
-        self.source.replace(document, decoded,
-                            action=f'Restore unsaved changes ({offer.count} edits)')
+        document, files, left_out = self.source.document(), {}, []
+        for layer in reversed(offer.layers):
+            document, brought, missed = self.source.merge(
+                layer, document, {**self.source.files(), **files})
+            files.update(brought)
+            left_out += missed
+        beside = [layer.beside for layer in offer.layers
+                  if layer.beside is not None]
+        refused = []
+
+        def bring():                            # DP-8156
+            try:
+                left_out.extend(self.records.bring_back())
+            except OSError as error:            # said below; asked for again
+                refused.append(error)
+        self._restoring = True
+        try:
+            self.source.replace(document, files,
+                                action=f'Restore unsaved changes ({offer.count} edits)',
+                                **({'beside': beside} if beside else {}),
+                                **({'bring': bring} if self.records is not None
+                                   else {}))
+        finally:
+            self._restoring = False
+        if refused:
+            raise refused[0]
+        if offer.restored_seq is None:      # nobody recorded the change set
+            offer.restored_seq = self._seq
+        offer.left_out = sorted(set(left_out))
         offer.resolved = True
         return offer.count
 
     def discard_recovery(self) -> None:
-        """Open last saved: the offered records are dropped from the journal."""
+        """Open last saved: the offered records are dropped."""
         offer = self.pending_recovery()
         if offer is None:
             return
         offer.resolved = True
+        self._drop_offer()
         self.writer.compact(offer.last_seq)
 
     # -- lifetime ---------------------------------------------------------- #
@@ -885,7 +1277,8 @@ class Autosave:
         return self.writer.wait_durable(self._seq if seq is None else seq, timeout)
 
     def flush(self, timeout: float | None = 10.0) -> bool:
-        return self.writer.flush(timeout)
+        done = self.writer.flush(timeout)
+        return self.typed.flush(timeout) and done
 
     def close(self, *, discard: bool = True, timeout: float | None = 10.0) -> None:
         """An orderly close. *discard* drops this session's unsaved records.
@@ -898,11 +1291,12 @@ class Autosave:
         self._closed = True
         if discard:
             offer = self.pending_recovery()
-            if offer is not None:
-                self.writer.compact(offer.saved_seq, offer.last_seq)
-            else:
+            if offer is not None and not self._keep_offer():
+                self.writer.compact(offer.layers[-1].saved_seq, offer.last_seq)
+            elif offer is not None or self._drop_offer():
                 self.writer.compact(self._seq)
         self.writer.close(timeout)
+        self.typed.close(discard=discard, timeout=timeout)
         _LIVE.discard(self)
 
     # -- status ------------------------------------------------------------ #

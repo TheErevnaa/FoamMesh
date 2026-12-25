@@ -212,6 +212,26 @@ def zone_interfaces(document, case_path=None, *,
     return found
 
 
+def zones_of_internal_faces(document, case_path=None, *,
+                            bodies=None) -> dict[str, str]:
+    """``{volume key: name}`` of the cell-zone bodies whose surfaces are
+    internal faces, with no relation to name them by.
+
+    DP-8034. That is how Geometry > Rotating or porous zone makes a porous
+    body and one that turns with its cells (MRF).
+    """
+    if not has_zone_volume(document):
+        return {}
+    zones = zone_bodies(document, case_path, bodies=bodies)
+    return {key: model._text(row.get('name')) for key, row in zones.items()
+            if any(isinstance(surface, dict)
+                   and _enum(surface.get('gType')) == 'surface'
+                   and str(surface.get('volume')) == key
+                   and model._text(surface.get('surfaceRole'))
+                   in model.ZONE_FACE_ROLES
+                   for surface in document['geometry'].values())}
+
+
 def has_zone_volume(document) -> bool:
     """Does *document* hold a volume whose type is ``cellZone``? The cheap
     question that says whether anything here needs reading at all."""
@@ -241,6 +261,8 @@ def warm() -> None:
         import foammesh.core.import_export.handoff         # noqa: F401
         import foammesh.core.import_export.jump_surfaces   # noqa: F401
         import foammesh.core.import_export.zone_split      # noqa: F401
+        import foammesh.core.quality.asked_zones           # noqa: F401
+        import foammesh.core.quality.zone_shape            # noqa: F401
         from vtkmodules.vtkCommonCore import vtkIdList     # noqa: F401
         from vtkmodules.vtkIOGeometry import vtkSTLReader  # noqa: F401
     except Exception:  # noqa: BLE001 - the first read then pays them

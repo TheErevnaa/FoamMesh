@@ -40,6 +40,10 @@ class SizingError(ValueError):
     pass
 
 
+class NoSizeKnown(SizingError):
+    """No size is typed and there is no geometry to take one from."""
+
+
 @dataclass(frozen=True)
 class GlobalSizing:
     target_size: float
@@ -66,6 +70,8 @@ class GlobalSizing:
     sources: dict = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     calculation_version: str = CALCULATION_VERSION
+    #: DP-8940. How cells grow from the holes a flat section is sized by.
+    section_growth: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -107,10 +113,29 @@ def bounding_box_diagonal(bbox) -> float | None:
     return diagonal if diagonal > 0 else None
 
 
+def size_in_run(sizes, largest: float = 0.0, smallest: float = 0.0,
+                factor: float = 1.0):
+    """DP-8634. The size Gmsh meshes with where *sizes* are asked for.
+
+    ``Mesh.MeshSizeMax`` and ``MeshSizeMin`` bound it, the smallest never
+    above the largest, as below; ``MeshSizeFactor`` then scales it. The one
+    place the estimates take it from.
+    """
+    import numpy as np
+    sizes = np.asarray(sizes, float)
+    if largest > 0:
+        sizes = np.minimum(sizes, largest)
+        smallest = min(smallest, largest)
+    if smallest > 0:
+        sizes = np.maximum(sizes, smallest)
+    return sizes * (factor if factor > 0 else 1.0)
+
+
 def derive_global_sizing(values: dict, bbox=None,
                          diagonal_divisor: float | None = None,
                          curvature_default: int | None = None,
-                         *, check_memory: bool = True
+                         *, check_memory: bool = True, bodies=None,
+                         section_body=None
                          ) -> GlobalSizing:
     """Turn persisted sizing values into the numbers the runner will set.
 
@@ -119,6 +144,10 @@ def derive_global_sizing(values: dict, bbox=None,
     ``check_memory`` refuses a size the machine cannot mesh *now*; a reader
     asking what size a finished mesh was asked for passes False, because the
     free RAM of the moment says nothing about a request already made.
+    ``bodies`` gives the volume and the area of the closed bodies, or
+    ``None``; asked only for a size the box round them is too large for.
+    ``section_body`` gives the box round the holes a flat section is sized by
+    (``section_body.py``), or ``None``; asked only for a size left on Auto.
     """
     divisor = float(diagonal_divisor or DEFAULT_DIAGONAL_DIVISOR)
     values = dict(values or {})
@@ -126,20 +155,33 @@ def derive_global_sizing(values: dict, bbox=None,
     sources: dict[str, str] = {}
     diagonal = bounding_box_diagonal(bbox)
 
+    section_growth: dict = {}
     target = _positive(values.get('targetSize'))
     if target is None:
         if diagonal is None:
-            raise SizingError(
+            raise NoSizeKnown(
                 'a target element size is required: it could not be derived '
                 'because the geometry has no usable bounding box')
         target = diagonal / divisor
         sources['targetSize'] = 'derived'
+        box = section_body() if section_body is not None else None
         # DP-614: the number itself, because this is where the Global
         # Sizing page tells the user what "Auto" came to.
-        warnings.append(
-            f'target size {target:.4g} m derived from the bounding-box '
-            f'diagonal ({diagonal:.6g} m / {divisor:g}); '
-            'type a size to override it')
+        if box is None:
+            warnings.append(
+                f'target size {target:.4g} m derived from the bounding-box '
+                f'diagonal ({diagonal:.6g} m / {divisor:g}); '
+                'type a size to override it')
+        else:                                               # DP-8940
+            from .section_body import growth
+
+            across, far = math.dist(box[:3], box[3:]), target
+            target = across / divisor
+            section_growth = growth(box, target, far)
+            warnings.append(
+                f'target size {target:.4g} m derived from the diagonal of '
+                f'the holes ({across:.6g} m / {divisor:g}), growing to '
+                f'{far:.4g} m away from them; type a size to override it')
     else:
         sources['targetSize'] = 'configured'
 
@@ -178,10 +220,15 @@ def derive_global_sizing(values: dict, bbox=None,
         raise SizingError(f'fromCurvature {curvature} is outside 0-50')
 
     if diagonal is not None and check_memory:
-        estimate = _element_estimate(diagonal, target * factor)
+        estimate = _element_estimate(bbox, target * factor)
         from foammesh.support.resource_budget import mesher_memory_refusal
 
         refusal = mesher_memory_refusal('gmsh', estimate)
+        held = bodies() if refusal is not None and bodies else None
+        if held is not None:
+            # DP-8875. A bent pipe or a shell fills little of its box.
+            estimate = min(estimate, _elements_in(*held, target * factor))
+            refusal = mesher_memory_refusal('gmsh', estimate)
         if refusal is not None:
             raise SizingError(
                 f'a target size of {target * factor:.6g} m across a '
@@ -215,7 +262,65 @@ def derive_global_sizing(values: dict, bbox=None,
         minimum_curve_points=curve_points,
         barycentric_refinement=bool(values.get('barycentricRefinement',
                                                False)),
-        sources=sources, warnings=tuple(warnings))
+        sources=sources, warnings=tuple(warnings),
+        section_growth=section_growth)
+
+
+def refuse_section_memory(bbox, sizing, recombine: bool, split: bool,
+                          subdivision: int) -> None:
+    """DP-8933. ``check_memory`` of a flat section: it is meshed in cells of
+    an area, and was refused for the tetrahedra of a cube on its diagonal."""
+    from foammesh.support.resource_budget import mesher_memory_refusal
+
+    one, other = _section(bbox)
+    size = sizing.target_size * sizing.size_factor
+    grown = ' at the holes' if sizing.section_growth else ''
+    estimate = section_cells(bbox, sizing, recombine, split, subdivision)
+    refusal = mesher_memory_refusal('gmsh', estimate)
+    if refusal is not None:
+        raise SizingError(
+            f'a target size of {size:.6g} m{grown} on a section of {one:.6g} m by '
+            f'{other:.6g} m asks for roughly {estimate:,} cells: {refusal}; '
+            'increase the target size or refine locally with a size field')
+
+
+def _section(bbox) -> list:
+    spans = [abs(float(getattr(bbox, f'{axis}max'))
+                 - float(getattr(bbox, f'{axis}min'))) for axis in 'xyz']
+    return sorted(spans)[1:]
+
+
+def section_cells(bbox, sizing, recombine: bool, split: bool,
+                  subdivision: int) -> int:
+    """About how many cells a flat section gets of the sizes asked for."""
+    one, other = _section(bbox)
+    size = sizing.target_size * sizing.size_factor
+    if sizing.barycentric_refinement and not subdivision:
+        subdivision = 3
+    held = one * other / size ** 2
+    if sizing.section_growth:                               # DP-8940
+        from .section_body import squares
+
+        held = squares([float(getattr(bbox, f'{axis}{end}'))
+                        for end in ('min', 'max') for axis in 'xyz'],
+                       sizing.section_growth, sizing.size_factor)
+    cells = held * cells_per_square(recombine, split, subdivision)
+    return int(min(cells, float(ESTIMATE_CEILING)))
+
+
+def cells_per_square(recombine: bool, split: bool, subdivision: int) -> float:
+    """The cells Gmsh makes on a square of the size asked for.
+
+    DP-8933. MEASURED with Gmsh 4.15.2 on a rectangle, Frontal-Delaunay:
+    triangles 2.33, all quadrangles 7.0 (three of each triangle), recombined
+    1.17, recombined and subdivided 4.65 (four of each quadrangle).
+    """
+    triangles = 4 / math.sqrt(3)
+    if not recombine:
+        return triangles * (3 if subdivision in (1, 3) else 1)
+    if split:
+        return triangles
+    return triangles / 2 * (4 if subdivision == 1 else 1)
 
 
 def _extension(value) -> int:
@@ -248,12 +353,27 @@ def _positive(value):
     return number if math.isfinite(number) and number > 0 else None
 
 
-def _element_estimate(diagonal: float, size: float) -> int:
-    """Very rough tetrahedron count for a domain of this diagonal.
+def _element_estimate(bbox, size: float) -> int:
+    """The most tetrahedra of this size the box *bbox* holds.
 
-    Only ever used to reject a runaway, so an order of magnitude is enough.
+    DP-8875. This was a cube on the diagonal of the box. MEASURED: a pipe of
+    1 m by 20 mm at 1 mm was refused for 6 thousand million elements, and
+    Gmsh makes 1.4 million of it.
     """
     if size <= 0:
         return ESTIMATE_CEILING
-    per_edge = diagonal / size
-    return int(min(per_edge ** 3 * 6, float(ESTIMATE_CEILING)))
+    cubes = 6.0
+    for axis in 'xyz':
+        span = float(getattr(bbox, f'{axis}max')) - float(
+            getattr(bbox, f'{axis}min'))
+        cubes *= max(abs(span) / size, 1.0)
+    return int(min(cubes, float(ESTIMATE_CEILING)))
+
+
+def _elements_in(volume: float, area: float, size: float) -> int:
+    """The tetrahedra in closed bodies. The area counts where a wall is
+    thinner than one of them."""
+    if size <= 0:
+        return ESTIMATE_CEILING
+    return int(min(6.0 * volume / size ** 3 + 3.0 * area / size ** 2,
+                   float(ESTIMATE_CEILING)))

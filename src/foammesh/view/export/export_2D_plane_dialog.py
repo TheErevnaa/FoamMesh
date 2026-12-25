@@ -6,10 +6,9 @@ from PySide6.QtWidgets import QDialog, QWidget, QVBoxLayout
 
 from widgets.async_message_box import AsyncMessageBox
 from widgets.new_project_widget import NewProjectWidget
-from widgets.selector_dialog import SelectorDialog, SelectorItem
+from widgets.selector_dialog import SelectorDialog
 
 from foammesh.app import app
-from foammesh.db.configurations_schema import CFDType
 from foammesh.core.mesh.extrusion_options import ExtrudeOptions, ExtrudeModel
 from foammesh.view import inline_error
 from foammesh.core import display_unit
@@ -17,7 +16,8 @@ from foammesh.view.theming.metrics import FORM_MARGIN, place_unit
 from foammesh.view.workflow_controls.length_box import model_text
 from foammesh.view.widgets.limited_inputs import LimitedNumber
 from .export_2D_plane_dialog_ui import Ui_Export2DPlaneDialog
-from .export_2D_region_widgets import Export2DPlaneRegionWidget
+from .export_2D_region_widgets import (
+    Export2DPlaneRegionWidget, extruded_regions, extruded_sides)
 
 
 class Export2DPlaneDialog(QDialog):
@@ -27,6 +27,7 @@ class Export2DPlaneDialog(QDialog):
         self._ui.setupUi(self)
 
         self._pathWidget = NewProjectWidget(self._ui.path, suffix=None)
+        self._pathWidget.setEmptyFolderFree(True)               # DP-8755
 
         self.setWindowTitle(self.tr('Export 2D plane mesh'))
 
@@ -74,20 +75,15 @@ class Export2DPlaneDialog(QDialog):
         layout.setContentsMargins(0, FORM_MARGIN, 0, 0)
 
         db = app.facadeClient.checkout()
-        for region in db.getElements('region').values():
-            widget = Export2DPlaneRegionWidget(region.value('name'))
+        for region in extruded_regions(db):
+            widget = Export2DPlaneRegionWidget(region)
             widget.boundarySelectClicked.connect(self._openBoundarySelectorDialog)
             layout.addWidget(widget)
             self._regionWidgets.append(widget)
 
-        for gId, geometry in db.getElements(
-                'geometry', lambda i, e: e['cfdType'] == CFDType.BOUNDARY.value).items():
-            name = geometry.value('name')
-            self._boundaries.append(SelectorItem(name, name, gId))
-
-        # DP-6599. With no regions the container was an empty band at the
-        # top of the parameters box.
-        regionsWidget.setVisible(bool(self._regionWidgets))
+        self._boundaries, front, back = extruded_sides(db)
+        for widget in self._regionWidgets:
+            widget.offerSides(front, back)
 
         self._connectSignalsSlots()
         self._updateOk()

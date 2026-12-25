@@ -172,6 +172,9 @@ class OpenFoamLaunchProfile:
         pid_name = f'.foammesh-openfoam-{token}.pid'
         exit_name = f'.foammesh-openfoam-{token}.exit'
         run = shlex.join((utility, *suffix))
+        from foammesh.core.openfoam_runtime import fluent_pipe
+        if utility == fluent_pipe.UTILITY and not suffix:            # DP-8985
+            run = fluent_pipe.command_line(Path(cwd).name)
         # Plan 35 CR5. The wrapper reports the run, holds the lifetime pipe
         # and acknowledges the exit only once no writer is left.
         from foammesh.core.jobs.wsl_wrapper import cleanup_script as _cleanup

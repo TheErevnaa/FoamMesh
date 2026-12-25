@@ -19,6 +19,9 @@ from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+#: The height of a line of text below the bars.
+LABEL_HEIGHT = 18.0
+
 
 class QualityHistogram(QWidget):
     """One metric's distribution, with the limit marked.
@@ -85,9 +88,26 @@ class QualityHistogram(QWidget):
         return list(self._counts)
 
     def _plot_area(self) -> QRectF:
-        margin, label_height = 6.0, 18.0
+        margin = 6.0
         return QRectF(margin, margin, self.width() - 2 * margin,
-                      self.height() - 2 * margin - label_height)
+                      self.height() - 2 * margin
+                      - LABEL_HEIGHT * self._footer_lines())
+
+    def _title(self) -> str:
+        return self.tr('%s over %s cells') % (self._metric, f'{self.total:,}')
+
+    def _ends(self) -> tuple:
+        return tuple(f'{edge:.4g}' for edge in (self._edges[0],
+                                                self._edges[-1]))
+
+    def _footer_lines(self) -> int:
+        """DP-8153. The title takes a line of its own where it would be
+        written over the figures at the two ends of the axis."""
+        if not self._counts:
+            return 1
+        wide = self.fontMetrics().horizontalAdvance
+        room = self.width() - 12 - 2 * (max(map(wide, self._ends())) + 6)
+        return 1 if wide(self._title()) <= room else 2
 
     def value_at(self, x: float) -> float | None:
         """The metric value under a horizontal pixel position, clamped to the
@@ -159,63 +179,65 @@ class QualityHistogram(QWidget):
     # -- painting ---------------------------------------------------------- #
 
     def paintEvent(self, event) -> None:      # noqa: N802 - Qt naming
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        palette = self.palette()
-        text_colour = palette.windowText().color()
-        painter.setPen(QPen(text_colour))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            palette = self.palette()
+            text_colour = palette.windowText().color()
+            painter.setPen(QPen(text_colour))
 
-        if not self._counts:
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                             self.tr('No mesh has been measured yet.'))
-            return
+            if not self._counts:
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                                 self.tr('No mesh has been measured yet.'))
+                return
 
-        label_height = 18.0
-        area = self._plot_area()
-        tallest = max(self._counts) or 1
-        span = len(self._counts)
-        width = area.width() / span
+            area = self._plot_area()
+            tallest = max(self._counts) or 1
+            span = len(self._counts)
+            width = area.width() / span
 
-        normal = QColor(text_colour)
-        normal.setAlpha(150)
-        # The failing region is marked with a hatch as well as a colour, so the
-        # distinction survives a colour-blind reader and a greyscale print.
-        beyond = QColor(text_colour)
-        beyond.setAlpha(90)
+            normal = QColor(text_colour)
+            normal.setAlpha(150)
+            # The failing region is marked with a hatch as well as a colour, so the
+            # distinction survives a colour-blind reader and a greyscale print.
+            beyond = QColor(text_colour)
+            beyond.setAlpha(90)
 
-        for index, count in enumerate(self._counts):
-            height = (count / tallest) * area.height()
-            bar = QRectF(area.left() + index * width,
-                         area.bottom() - height, max(width - 1.0, 1.0), height)
-            middle = 0.5 * (self._edges[index] + self._edges[index + 1])
-            failing = self._limit is not None and (
-                middle > self._limit if self._beyond_is_above
-                else middle < self._limit)
-            painter.fillRect(bar, beyond if failing else normal)
-            if failing:
-                painter.setPen(QPen(text_colour, 1, Qt.PenStyle.DotLine))
-                painter.drawRect(bar)
-                painter.setPen(QPen(text_colour))
+            for index, count in enumerate(self._counts):
+                height = (count / tallest) * area.height()
+                bar = QRectF(area.left() + index * width,
+                             area.bottom() - height, max(width - 1.0, 1.0), height)
+                middle = 0.5 * (self._edges[index] + self._edges[index + 1])
+                failing = self._limit is not None and (
+                    middle > self._limit if self._beyond_is_above
+                    else middle < self._limit)
+                painter.fillRect(bar, beyond if failing else normal)
+                if failing:
+                    painter.setPen(QPen(text_colour, 1, Qt.PenStyle.DotLine))
+                    painter.drawRect(bar)
+                    painter.setPen(QPen(text_colour))
 
-        # The limit itself, as a line the eye can find without reading a key.
-        if self._limit is not None and self._edges[-1] > self._edges[0]:
-            fraction = ((self._limit - self._edges[0])
-                        / (self._edges[-1] - self._edges[0]))
-            if 0.0 <= fraction <= 1.0:
-                x = area.left() + fraction * area.width()
-                painter.setPen(QPen(text_colour, 2, Qt.PenStyle.DashLine))
-                painter.drawLine(int(x), int(area.top()),
-                                 int(x), int(area.bottom()))
-                painter.setPen(QPen(text_colour))
+            # The limit itself, as a line the eye can find without reading a key.
+            if self._limit is not None and self._edges[-1] > self._edges[0]:
+                fraction = ((self._limit - self._edges[0])
+                            / (self._edges[-1] - self._edges[0]))
+                if 0.0 <= fraction <= 1.0:
+                    x = area.left() + fraction * area.width()
+                    painter.setPen(QPen(text_colour, 2, Qt.PenStyle.DashLine))
+                    painter.drawLine(int(x), int(area.top()),
+                                     int(x), int(area.bottom()))
+                    painter.setPen(QPen(text_colour))
 
-        painter.drawLine(int(area.left()), int(area.bottom()),
-                         int(area.right()), int(area.bottom()))
-        footer = QRectF(area.left(), area.bottom() + 2, area.width(),
-                        label_height)
-        painter.drawText(footer, Qt.AlignmentFlag.AlignLeft,
-                         f'{self._edges[0]:.4g}')
-        painter.drawText(footer, Qt.AlignmentFlag.AlignRight,
-                         f'{self._edges[-1]:.4g}')
-        painter.drawText(
-            footer, Qt.AlignmentFlag.AlignCenter,
-            self.tr('%s over %s cells') % (self._metric, f'{self.total:,}'))
+            painter.drawLine(int(area.left()), int(area.bottom()),
+                             int(area.right()), int(area.bottom()))
+            footer = QRectF(area.left(), area.bottom() + 2, area.width(),
+                            LABEL_HEIGHT)
+            low, high = self._ends()
+            painter.drawText(footer, Qt.AlignmentFlag.AlignLeft, low)
+            painter.drawText(footer, Qt.AlignmentFlag.AlignRight, high)
+            if self._footer_lines() > 1:
+                footer.translate(0, LABEL_HEIGHT)
+            painter.drawText(
+                footer, Qt.AlignmentFlag.AlignCenter,
+                self.fontMetrics().elidedText(
+                    self._title(), Qt.TextElideMode.ElideRight,
+                    int(footer.width())))

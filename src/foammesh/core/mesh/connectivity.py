@@ -239,6 +239,42 @@ def signed_cell_volumes(points: np.ndarray, block: CellBlock) -> np.ndarray:
     return result
 
 
+#: DP-7681. A cell holding less than this part of the cube of its own size is
+#: flat. A layer cell a millionth as high as it is long holds far more.
+_FLAT_PART = 1.0e-12
+
+
+def flat_volume_limits(points: np.ndarray, cell_blocks,
+                       volumes: np.ndarray) -> np.ndarray:
+    """The volume at or under which each cell is flat, by its own size.
+
+    ``volumes`` holds the cells of ``cell_blocks`` in order. The rounding of
+    the coordinates gives a flat cell a little volume, more the further it is
+    from the origin, so that is allowed for. Only a cell that would be flat
+    at the size of the whole mesh is measured: a mesh usually has none.
+    """
+    limits = np.zeros(len(volumes), dtype=np.float64)
+    if not len(volumes):
+        return limits
+    rounding = 4.0 * np.finfo(np.float64).eps * float(np.abs(points).max())
+
+    def limit(size):
+        return _FLAT_PART * size ** 3 + rounding * size ** 2
+
+    suspects = np.flatnonzero(
+        np.abs(volumes) <= limit(float(np.linalg.norm(np.ptp(points, axis=0)))))
+    offset = 0
+    for block in cell_blocks:
+        count = len(block.connectivity)
+        rows = suspects[(suspects >= offset) & (suspects < offset + count)]
+        for start in range(0, len(rows), 1 << 18):
+            chosen = rows[start:start + (1 << 18)]
+            spans = np.ptp(points[block.connectivity[chosen - offset]], axis=1)
+            limits[chosen] = limit(np.linalg.norm(spans, axis=1))
+        offset += count
+    return limits
+
+
 # --------------------------------------------------------------------------- #
 # DP-400: a face between two cells that are both on the same side of it
 # --------------------------------------------------------------------------- #

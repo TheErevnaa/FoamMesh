@@ -242,9 +242,12 @@ def _engine_branches(window) -> list:
     window was built (MEASURED live 18 October 2026).
     """
     module = sys.modules.get('foammesh.view.main_window.engine_branch')
-    if module is None or not hasattr(window, 'findChildren'):
+    # DP-8048. The start-up import thread may still be running the module; its
+    # class is not there yet, and no window has a branch then either.
+    branch = getattr(module, 'EngineBranchView', None)
+    if branch is None or not hasattr(window, 'findChildren'):
         return []
-    return window.findChildren(module.EngineBranchView)
+    return window.findChildren(branch)
 
 
 def gmsh_pages(window) -> dict:

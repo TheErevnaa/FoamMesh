@@ -10,12 +10,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import json
 import sys
 from pathlib import Path
 
 from foammesh.core.facade import (
-    Actor, ActorKind, CaseSession, Command, CommandSource, FoamMeshFacade)
+    Actor, ActorKind, CasePathNotFoundError, CaseSession, Command,
+    CommandSource, FacadeError,
+    FoamMeshFacade, ValidationFailedError)
+from foammesh.core.facade import left_work
+from foammesh.core.facade.operations import OperationKind
 
 
 def _coerce(raw: str):
@@ -26,8 +31,26 @@ def _coerce(raw: str):
         return raw
 
 
-def _open(path):
+#: DP-7450. The operations a new case can begin with. For any other one a
+#: folder that is not there is a mistyped name, not a case to make.
+_BEGINS_A_CASE = frozenset({
+    'configuration.patch', 'geometry.import', 'geometry.import_foamcad',
+    'gmsh.model.open', 'mesh.engine.select', 'mesh.import.converter',
+    'mesh.import.foammesh', 'mesh.import.native', 'mesh.target_solver.set'})
+
+
+def require_folder(path) -> None:
+    """Refuse a case folder that does not exist, by its name."""
+    if not Path(path).exists():
+        raise CasePathNotFoundError(f'There is no folder {path}', details={
+            'path': str(path)})
+
+
+def _open(path, operation: str = '', leftover: str | None = None):
     """Open the case at ``path``, creating a configuration if it has none.
+
+    A folder that is not there is made only for an ``operation`` a case can
+    begin with.
 
     The question asked here has to be the one :meth:`CaseSession.open` asks,
     which is whether the configuration *file* is there. It used to ask whether
@@ -37,18 +60,58 @@ def _open(path):
     fixture is -- answered "yes, it exists" here and "no, it does not" one
     call later, so every CLI verb on such a case died with a FileNotFoundError
     naming a file the CLI had just decided not to create.
+
+    DP-7759. *leftover* answers for unsaved work a stopped session left
+    (``recover`` or ``discard``). What is recovered is saved: this command is
+    the whole session.
     """
     facade = FoamMeshFacade()
+    if leftover is not None:
+        session = _open_leftover(facade, path, left_work.checked(leftover))
+        return facade, session
     case_path = Path(path)
     from foammesh.core.case.project_files import is_project_file_path
     if is_project_file_path(case_path):
-        return facade, facade.open_case(case_path)
+        session = facade.open_case(case_path)
+        for warning in session.warnings():                      # DP-7797
+            print(f'warning: {warning}', file=sys.stderr)
+        return facade, session
+    if operation not in _BEGINS_A_CASE and not operation.endswith('.create'):
+        require_folder(case_path)
     from foammesh.db.configurations import FILE_NAME
     configured = ((case_path / 'foammesh' / FILE_NAME).is_file()
                   or (case_path / FILE_NAME).is_file())
-    session = CaseSession.open(case_path, create=not configured)
+    from foammesh.core.facade.session import case_path_errors
+    with case_path_errors(case_path, create=not configured):
+        session = CaseSession.open(case_path, create=not configured)
     facade.attach(session)
+    facade.settle_ended_run(session)                            # DP-8947
     return facade, session
+
+
+def _open_leftover(facade, path, leftover: str):
+    from foammesh.core.case import project_files
+    if not project_files.is_project_file_path(path):
+        require_folder(path)
+    session = facade.open_case(path, leftover=leftover)
+    note = session.left_work or {}
+    try:
+        if note.get('state') == 'recovered' and (
+                not project_files.is_project_file_path(path)
+                or note.pop('not_saved', None)):
+            # The command ends with its case closed: the work is kept now.
+            session.save_state()
+            held = project_files.session_for(session.case_path)
+            if held is not None:
+                held.save(include_mesh=True)
+    except BaseException:
+        facade.detach(session.case_id, save=False, close_file=False,
+                      keep_unsaved=True)
+        project_files.close_file(session.case_path, save=False, remove=False)
+        raise
+    print(json.dumps({'left_work': note or None}, sort_keys=True),
+          file=sys.stderr)
+    return session
 
 
 def _cli_command(session, operation, parameters, *, scope='case'):
@@ -60,44 +123,91 @@ def _emit(payload) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True, default=str))
 
 
-def execute_case_operation(case, operation: str, parameters: dict | None = None):
+def _answer(result) -> int:
+    """Print an operation's result; the exit code says whether it was done."""
+    _emit(result.to_dict())
+    return 0 if result.status == 'accepted' else 1
+
+
+def _refusing(command):
+    """DP-7287. A refusal says what it is -- ``error: code: reason`` -- then
+    its details, and exits with 2, so a script can tell it from a failure."""
+    @functools.wraps(command)
+    def run(args) -> int:
+        try:
+            return command(args)
+        except FacadeError as error:
+            details = dict(getattr(error, 'details', None) or {})
+            print(f'error: {details.get("error") or error.code}: {error}',
+                  file=sys.stderr)
+            if details:
+                print(json.dumps(details, sort_keys=True, default=str),
+                      file=sys.stderr)
+            return 2
+    return run
+
+
+async def _with_its_checks(facade, session, command):
+    """DP-8969. A whole run ends when the checks it started have ended: they
+    end with this program, and Export stayed locked over a good mesh."""
+    from foammesh.core.facade.typed_values import WHOLE_RUNS
+
+    result = await facade.execute(command)
+    if command.operation in WHOLE_RUNS:
+        tasks = facade.domain.check_tasks_in_flight(session)
+        if tasks:
+            await asyncio.wait(tasks)
+    return result
+
+
+def execute_case_operation(case, operation: str, parameters: dict | None = None,
+                           leftover: str | None = None):
     """Execute one semantic operation through a short-lived CLI session."""
-    facade, session = _open(case)
+    facade, session = _open(case, operation, leftover)
     try:
-        return asyncio.run(facade.execute(
-            _cli_command(session, operation, parameters or {})))
+        return asyncio.run(_with_its_checks(
+            facade, session, _cli_command(session, operation,
+                                          parameters or {})))
     finally:
-        facade.detach(session.case_id)
+        # DP-7231. A command that only reads leaves the case file alone.
+        facade.detach(session.case_id, save=facade.operation_kind(operation)
+                      is not OperationKind.QUERY)
 
 
+@_refusing
 def cmd_field_get(args) -> int:
-    facade, session = _open(args.case)
+    facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(facade.field(session.case_id, args.field))
     finally:
-        facade.detach(session.case_id)
+        facade.detach(session.case_id, save=False)     # DP-7231: only read
     return 0
 
 
+@_refusing
 def cmd_field_set(args) -> int:
-    facade, session = _open(args.case)
+    facade, session = _open(args.case, 'configuration.patch', getattr(args, 'leftover', None))
     try:
         patch = {args.field: _coerce(args.value)}
         result = asyncio.run(facade.execute(
             _cli_command(session, 'configuration.patch', {'patch': patch})))
-        _emit(result.to_dict())
+        code = _answer(result)
     finally:
         facade.detach(session.case_id)
-    return 0
+    return code
 
 
+@_refusing
 def cmd_op(args) -> int:
     parameters = _coerce(args.parameters) if args.parameters else {}
-    result = execute_case_operation(args.case, args.operation, parameters)
-    _emit(result.to_dict())
-    return 0
+    if not isinstance(parameters, dict):
+        raise ValidationFailedError(
+            '--parameters must be a JSON object, e.g. \'{"count": 2}\'')
+    return _answer(execute_case_operation(
+        args.case, args.operation, parameters, getattr(args, 'leftover', None)))
 
 
+@_refusing
 def cmd_fluid_regions(args) -> int:
     """Plan 36 RP7: detect the fluid spaces, then write the chosen ones.
 
@@ -129,37 +239,27 @@ def cmd_fluid_regions(args) -> int:
         if args.replace:
             parameters['replace'] = True
         operation = 'geometry.fluid_regions.apply'
-    from foammesh.core.facade import FacadeError
-    try:
-        result = execute_case_operation(args.case, operation, parameters)
-    except FacadeError as error:
-        # RP13 #3: a refusal says what it is -- ``error: detection_stale``
-        # -- then why, and exits non-zero.
-        details = dict(getattr(error, 'details', None) or {})
-        print(f'error: {details.get("error") or error.code}: {error}',
-              file=sys.stderr)
-        if details:
-            print(json.dumps(details, sort_keys=True), file=sys.stderr)
-        return 2
-    _emit(result.to_dict())
-    return 0
+    # RP13 #3: a refusal is ``error: detection_stale``, then why.
+    return _answer(execute_case_operation(args.case, operation, parameters))
 
 
+@_refusing
 def cmd_snapshot(args) -> int:
-    facade, session = _open(args.case)
+    facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(facade.snapshot(session.case_id))
     finally:
-        facade.detach(session.case_id)
+        facade.detach(session.case_id, save=False)     # DP-7231: only read
     return 0
 
 
+@_refusing
 def cmd_history(args) -> int:
-    facade, session = _open(args.case)
+    facade, session = _open(args.case, leftover=getattr(args, 'leftover', None))
     try:
         _emit(asyncio.run(facade.history(session.case_id, limit=args.limit)))
     finally:
-        facade.detach(session.case_id)
+        facade.detach(session.case_id, save=False)     # DP-7231: only read
     return 0
 
 
@@ -212,6 +312,12 @@ def add_facade_commands(sub: argparse._SubParsersAction) -> None:
     hi = sub.add_parser('facade-history', help='transaction history via the facade')
     hi.add_argument('case'); hi.add_argument('--limit', type=int, default=200)
     hi.set_defaults(func=cmd_history)
+
+    for parser in (fg, fs, op, sn, hi):
+        parser.add_argument(
+            '--leftover', choices=left_work.CHOICES, default=None,
+            help='what to do with unsaved work an earlier session left in '
+                 'the case: recover and save it, or discard it')
 
     ops = sub.add_parser('operations', help='list registered facade operations')
     ops.set_defaults(func=cmd_operations)

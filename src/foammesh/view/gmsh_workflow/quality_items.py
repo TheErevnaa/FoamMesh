@@ -14,8 +14,11 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from foammesh.core.quality.level import LEVEL_STATUS
 from foammesh.view.facade_client import query
 from foammesh.view.theming.metrics import GAP_TIGHT
+from foammesh.view.theming.status_colors import set_status
+from foammesh.view.widgets.enable_in_place import enable_in_place
 from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.view.quality_page import QualityItems
 
@@ -65,6 +68,7 @@ class Su2ReadinessFindings(QGroupBox):
         self._table.setAccessibleName(
             self.tr('SU2 readiness findings and measurements'))
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setTabKeyNavigation(False)
         self._table.verticalHeader().setVisible(False)
         self._table.setWordWrap(True)
         header = self._table.horizontalHeader()
@@ -83,15 +87,30 @@ class Su2ReadinessFindings(QGroupBox):
             payload = query(self._client, 'quality.report',
                             {'check': 'su2-readiness'}).payload or {}
         except Exception:                                    # noqa: BLE001
-            return {}
+            payload = {}
+        self._payload = dict(payload)
         return dict(payload.get('report') or {})
+
+    def judged(self) -> dict:
+        """The mesh's one verdict, as the strip shows it (DP-7375)."""
+        from foammesh.core.quality.verdict import verdict_of_payload
+
+        payload = getattr(self, '_payload', None) or {}
+        if not payload.get('report'):
+            return {}
+        try:
+            coverage = query(self._client, 'mesh.layer_coverage').payload
+        except Exception:                                    # noqa: BLE001
+            coverage = None
+        return verdict_of_payload(payload, coverage)
 
     def refresh(self) -> None:
         from foammesh.core.quality.su2_readiness import su2_readiness_readout
 
         report = self.report()
-        readout = su2_readiness_readout(report)
+        readout = su2_readiness_readout(report, self.judged())
         self._headline.setText(readout.headline)
+        set_status(self._headline, LEVEL_STATUS.get(readout.level) or None)
         # W-O1. Same rule as the checkMesh panel beside it: the verdict is a
         # measurement and stays, and the sentence that says no check has run
         # is said by the panel rather than by a label standing in the column.
@@ -103,7 +122,7 @@ class Su2ReadinessFindings(QGroupBox):
         self._table.setRowCount(len(readout.rows))
         for index, row in enumerate(readout.rows):
             for column, value in enumerate(
-                    (row.name, row.verdict, row.detail)):
+                    (row.name, row.shown, row.detail)):
                 self._table.setItem(index, column,
                                     QTableWidgetItem(str(value)))
         self._table.resizeRowsToContents()
@@ -115,6 +134,7 @@ class GmshQualityItems(QualityItems):
     """What the Gmsh route adds to the Quality page."""
 
     run_stage_label = 'Run the quality check'
+    live_when_locked = ('_runReadiness', '_su2Findings')
 
     def findings_check(self) -> str:
         # Plan 41 GN16: a panel shows its own check's report whatever the
@@ -243,12 +263,14 @@ class GmshQualityItems(QualityItems):
         return field_id not in (OVERRIDES_FIELD, 'gmsh.compute.extra_limits')
 
     def checkmesh_availability(self) -> tuple[bool, str]:
-        return self.page.publication_plan()
+        can_run, reason = self.page.publication_plan()
+        return (can_run, reason) if not can_run else (
+            super().checkmesh_availability())
 
     def set_busy(self, busy: bool) -> None:
         runner = getattr(self.page, '_runReadiness', None)
         if runner is not None:
-            runner.setEnabled(not busy)
+            enable_in_place(runner, not busy)
 
     def refresh(self) -> None:
         page = self.page

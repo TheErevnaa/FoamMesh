@@ -1,7 +1,6 @@
 """Plan 48 GM5: the geometry builder on the local API.
 
-Plain remote control of what the window's geometry build panel does, nothing
-agent-specific:
+Plain remote control of what the window's geometry build panel does:
 
 ``gmsh.geometry.operations``
     The build catalogue: every operation with its fields, the kernels it
@@ -114,9 +113,26 @@ def _builder(session):
 
 def _refusal(error):
     from foammesh.core.gmsh.geometry_build import BuildRefusal
+    if getattr(error, 'code', '') == 'task_locked':
+        raise error                                          # DP-7902
     if isinstance(error, BuildRefusal):
         return ValidationFailedError(str(error))
     return PreconditionFailedError(str(error))
+
+
+def locked_refusal(session, error) -> None:
+    """DP-7902. A panel hands a route its refusal as words. When they are the
+    lock's, raise the lock's own error, which names the step and the way out;
+    else return."""
+    from foammesh.core.facade.domain_operations import TaskLockedError
+    from foammesh.core.gmsh.geometry_build import refuse_while_meshed
+    # The step is asked on two tabs, and the words name one (DP-8092).
+    for changed in ('geometry', 'settings'):
+        try:
+            refuse_while_meshed(getattr(session, 'case_path', None), changed)
+        except TaskLockedError as locked:
+            if str(locked) == str(error):
+                raise locked from error
 
 
 def _field_row(spec) -> dict:
@@ -181,6 +197,10 @@ def _step_row(step) -> dict:
             'kernel': step.kernel}
 
 
+#: DP-8510. A step still running after this is a run with a Cancel.
+LONG_SECONDS = 0.5
+
+
 async def _build(session, command) -> OperationResult:
     op_id = str(command.parameters.get('operation_id') or '').strip()
     if not op_id:
@@ -197,10 +217,26 @@ async def _build(session, command) -> OperationResult:
     def work():
         return controller.build(op_id, values)
 
+    from foammesh.core.facade.plan48.gm7_routes import _recover
+    from foammesh.core.facade.plan48.pa2_routes import begin_session_action
+
+    # DP-8510. The first step on an import reads it into Gmsh: minutes for
+    # millions of triangles, with a Cancel like every other run.
+    running, handle = asyncio.ensure_future(asyncio.to_thread(work)), None
+    if not (await asyncio.wait({running}, timeout=LONG_SECONDS))[0]:
+        handle = begin_session_action(controller, f'Build {op_id}')
     try:
-        step = await asyncio.to_thread(work)
+        step = await running
     except Exception as error:                           # noqa: BLE001
+        if handle is not None and handle.finish(
+                False, str(error)) == 'cancelled':
+            problem = await _recover(controller)
+            raise PreconditionFailedError(
+                'Cancelled. ' + (problem or 'The model is as it was.')
+            ) from error
         raise _refusal(error) from error
+    if handle is not None and handle.finish(True) == 'cancelled':
+        await _recover(controller)
     return _result(session, command, _step_row(step))
 
 
@@ -259,11 +295,15 @@ async def _checkpoint_restore(session, command) -> OperationResult:
     builder = _builder(session)
 
     def work():
+        builder.refuse_if_meshed('checkpoint', built_only=True)
+        _controller(session).refuse_to_lose_the_model('checkpoint')
         done = builder._session_provider().call(
             'session.checkpoint_restore', name=name)
         position = builder._session_provider().call('session.script_position')
         kept = max(0, int(position.get('removable', 0)))
-        del builder.steps[kept:]
+        builder.drop_steps(kept)
+        # DP-7986: the saved surface names are those of the model now
+        builder.take_followed(done.pop('followed', None))
         return done
 
     try:

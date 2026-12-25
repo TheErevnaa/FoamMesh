@@ -23,10 +23,18 @@ the merge itself creates have to be settled in the same step:
 Only the written ``polyMesh`` changes. The canonical mesh, the Gmsh ``.msh``,
 the SU2 file and every patch stay as they were, and a cell never merges across
 a cell zone, a cyclic face or a face the caller protects.
+
+DP-7914. The two patches of a baffle are one set of faces seen from both
+sides. The cells of each side were merged on their own, and combining their
+faces left 37 on one side and 35 on the other. The faces of a baffle are never
+combined now. A tetrahedron no merge can help, which that leaves more of (17 of
+240 on a half baffle in a duct), is divided at its centre instead: one part for each
+of its faces, every part with at least three internal faces, and not one face
+of the cell itself changed.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import itertools
 
 import numpy as np
@@ -54,6 +62,11 @@ class Agglomeration:
     merged_cells: int
     combined_faces: int
     unresolved: int
+    divided: int = 0
+    #: The centres of the divided cells, numbered after the mesh's own points,
+    #: and the unmerged cell each cell after the merged ones is a part of.
+    extra_points: np.ndarray | None = None
+    parts_of: tuple = ()
 
     def to_dict(self) -> dict:
         return {
@@ -61,19 +74,21 @@ class Agglomeration:
             'cells': self.cell_count,
             'combined_boundary_faces': self.combined_faces,
             'unresolved_cells': self.unresolved,
+            **({'divided_cells': self.divided} if self.divided else {}),
         }
 
 
 def agglomerate(points, faces, face_sizes, owner, neighbour, patch_ids,
                 internal_count, cell_count, cell_regions, *,
-                coupled_patches=(), protected_faces=()):
+                coupled_patches=(), protected_faces=(), paired_patches=()):
     """The merged topology, or ``None`` when no cell needs one.
 
     ``faces`` rows are oriented out of their owner; boundary faces are grouped
     by patch after ``internal_count`` internal ones. ``coupled_patches`` are
     the patch ids of cyclic patches (their faces count towards a cell's
     determinant and are never combined); ``protected_faces`` are internal face
-    labels a cell merge may not remove.
+    labels a cell merge may not remove. ``paired_patches`` are the patch ids
+    of the two sides of every baffle, whose faces stay as they are (DP-7914).
     """
     internal = int(internal_count)
     owner = np.asarray(owner)
@@ -90,12 +105,14 @@ def agglomerate(points, faces, face_sizes, owner, neighbour, patch_ids,
     return _Merger(
         points, faces, face_sizes, owner, neighbour, patch_ids, internal,
         cell_count, np.asarray(cell_regions), coupled, set(
-            int(value) for value in protected_faces), solvable).run(flagged)
+            int(value) for value in protected_faces), solvable,
+        np.isin(patch_ids, list(paired_patches))).run(flagged)
 
 
 class _Merger:
     def __init__(self, points, faces, sizes, owner, neighbour, patch_ids,
-                 internal, cell_count, regions, coupled, protected, solvable):
+                 internal, cell_count, regions, coupled, protected, solvable,
+                 paired):
         self.points = np.asarray(points, dtype=float)
         self.faces = faces
         self.sizes = sizes
@@ -108,6 +125,7 @@ class _Merger:
         self.coupled = coupled
         self.protected = protected
         self.solvable = solvable
+        self.paired = paired
         total = len(owner)
         cells = np.concatenate((owner, neighbour))
         ids = np.concatenate((np.arange(total), np.arange(internal)))
@@ -175,7 +193,8 @@ class _Merger:
         patch = self.patch_of(face_a)
         if patch is None or patch != self.patch_of(face_b):
             return False
-        if self.coupled[face_a - self.internal]:
+        if (self.coupled[face_a - self.internal]
+                or self.paired[face_a - self.internal]):
             return False
         loop = self._combined(loop_a, loop_b)
         return loop is not None and self._convex_polygon(loop)
@@ -276,7 +295,87 @@ class _Merger:
             clusters.append(cluster)
             taken.update(cluster)
             removed_faces |= inside
-        return self._rebuild(clusters, removed_faces, flagged_set, still)
+        divided = [cell for cell in still if self._divisible(cell)]
+        return self._divide(self._rebuild(
+            clusters, removed_faces, flagged_set,
+            len(still) - len(divided)), divided)
+
+    def _divisible(self, cell):
+        """A tetrahedron of a mesh, or a cell on a baffle.
+
+        Any other cell stays whole: a block of hexahedra one cell thick was
+        asked for as it is.
+        """
+        faces = self.cell_faces(cell)
+        return (any(face < self.internal for face in faces)
+                and (len(faces) == 4 or any(
+                    face >= self.internal and self.paired[face - self.internal]
+                    for face in faces)))
+
+    def _divide(self, merged, cells):
+        """*merged* with each of *cells* cut into one part for each face.
+
+        The first face keeps the cell's number; the parts of the others are
+        numbered after every other cell, and the centres after every point.
+        """
+        if not cells:
+            return merged
+        internal = merged.internal_count
+        rows = [merged.faces[face, :int(merged.face_sizes[face])].tolist()
+                for face in range(internal)]
+        owner = merged.owner.copy()
+        neighbour = merged.neighbour.copy()
+        added, centres, parts_of = [], [], []
+        count = merged.cell_count
+        for cell in cells:
+            label = int(merged.cell_map[cell])
+            faces = (np.flatnonzero(owner == label).tolist()
+                     + np.flatnonzero(neighbour == label).tolist())
+            centre = len(self.points) + len(centres)
+            edges, corners = {}, set()
+            for number, face in enumerate(faces):
+                part = label if not number else count
+                if number:
+                    count += 1
+                    parts_of.append(cell)
+                loop = (rows[face] if face < internal else
+                        merged.faces[face, :int(merged.face_sizes[face])
+                                     ].tolist())
+                mine = int(owner[face]) == label
+                if mine:
+                    owner[face] = part
+                else:
+                    neighbour[face] = part
+                    loop = loop[::-1]
+                if face < internal and owner[face] > neighbour[face]:
+                    owner[face], neighbour[face] = neighbour[face], owner[face]
+                    rows[face] = rows[face][::-1]
+                corners.update(loop)
+                for a, b in zip(loop, loop[1:] + loop[:1]):
+                    edges[a, b] = part
+            for (a, b), part in edges.items():
+                # Out of the lower part; the edge runs the other way there.
+                if part < edges[b, a]:
+                    added.append((part, edges[b, a], [b, a, centre]))
+            centres.append(self.points[sorted(corners)].mean(axis=0))
+        rows += [loop for _low, _high, loop in added]
+        low = np.concatenate((owner[:internal], [row[0] for row in added]))
+        high = np.concatenate((neighbour, [row[1] for row in added]))
+        order = np.lexsort((high, low))
+        faces = np.full((len(rows), merged.faces.shape[1]), -1,
+                        dtype=merged.faces.dtype)
+        sizes = np.empty(len(rows), dtype=merged.face_sizes.dtype)
+        for place, index in enumerate(order.tolist()):
+            faces[place, :len(rows[index])] = rows[index]
+            sizes[place] = len(rows[index])
+        return replace(
+            merged, faces=np.vstack((faces, merged.faces[internal:])),
+            face_sizes=np.concatenate((sizes, merged.face_sizes[internal:])),
+            owner=np.concatenate((low[order], owner[internal:])).astype(
+                owner.dtype),
+            neighbour=high[order].astype(neighbour.dtype),
+            internal_count=len(rows), cell_count=count, divided=len(cells),
+            extra_points=np.array(centres), parts_of=tuple(parts_of))
 
     def _search_cluster(self, cell, taken):
         ring = set(self.neighbours(cell))
@@ -363,7 +462,7 @@ class _Merger:
             internal_count=len(rows), cell_map=cell_map,
             cell_count=int(kept.sum()), flagged=len(flagged),
             merged_cells=int((~kept).sum()), combined_faces=combined,
-            unresolved=len(unresolved))
+            unresolved=unresolved)
 
     def _combine_boundary(self, merged_cell_set, cell_map):
         """Combine coplanar same-patch boundary faces of the merged cells."""
@@ -372,7 +471,8 @@ class _Merger:
         by_cell: dict = {}
         mapped = cell_map[self.owner[self.internal:]]
         candidates = np.flatnonzero(
-            np.isin(mapped, list(merged_cell_set)) & ~self.coupled)
+            np.isin(mapped, list(merged_cell_set)) & ~self.coupled
+            & ~self.paired)
         for offset in candidates.tolist():
             by_cell.setdefault(
                 (int(mapped[offset]), int(self.patch_ids[offset])), []).append(offset)

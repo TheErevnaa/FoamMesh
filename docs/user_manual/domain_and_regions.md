@@ -127,6 +127,22 @@ Double-click in the ring and the seed is placed.
 Press **Enter** (OK) to keep the region, or **Esc** (Cancel) to leave it as
 it was.
 
+## When the geometry changes afterwards
+
+A body that is added, moved, turned, scaled or removed can leave a seed in
+another space than the one it was set for.
+
+- **A seed you set stays where it is.** If it is now inside another body, the
+  Regions page and the run name that body. Move the seed if that is not meant.
+- **The seed FoamMesh added itself** is placed again when the mesh is made, in
+  the body it was in before, and the run says where it went. Once you edit the
+  region it is yours, and it stays.
+- If a body cuts the space of a seed in two, the parts without a seed are not
+  meshed, and the run says so.
+
+When a run ends with only a handful of cells from a base grid of thousands, it
+says so too: the seed is probably in a small space.
+
 ## Merging seeds already in the table
 
 When the warning line says *Same space as fluid_1: this seed adds nothing*,

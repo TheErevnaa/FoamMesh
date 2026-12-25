@@ -50,6 +50,8 @@ class HistoryPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('historyPanel')
+        self._open = {}
+        self._away = self._held = ''
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self._hint = QLabel(self.tr(
@@ -77,25 +79,35 @@ class HistoryPanel(QWidget):
 
     # -- content ------------------------------------------------------------ #
 
-    def setEntries(self, listing: dict) -> None:
-        """Show ``{'done': [...], 'undone': [...]}`` from ``history.query``."""
+    def setEntries(self, listing: dict, held: str = '') -> None:
+        """Show ``{'done': [...], 'undone': [...]}`` from ``history.query``.
+
+        DP-8182. *held* says why no step at all can be taken now, as while a
+        run goes on; the listing says it of the steps a loaded mesh put away.
+        """
         done = list(listing.get('done') or ())
         undone = list(listing.get('undone') or ())
+        self._open = dict(listing.get('open') or {})
+        self._away = self.tr(listing.get('away_reason') or '')
+        self._held = held
         self._list.clear()
         self._add(self.tr('Before the first step'), ('undo', len(done)), '')
         for index, entry in enumerate(done):
             self._add(entry.get('label') or self.tr('Change'),
                       ('undo', len(done) - 1 - index), entry.get('at', ''),
+                      unlock=bool(entry.get('unlock')),
                       kind=entry.get('kind') or ('stage' if entry.get('stage') else ''))
         now = self._add(self.tr('Now'), None, '', current=True)
         for index, entry in enumerate(undone):
             self._add(entry.get('label') or self.tr('Change'),
                       ('redo', index + 1), entry.get('at', ''),
+                      unlock=bool(entry.get('unlock')),
                       kind=entry.get('kind') or ('stage' if entry.get('stage') else ''), undone=True)
         self._list.setCurrentItem(now)
         self._updateButton()
 
-    def _add(self, text, move, at, *, kind='', undone=False, current=False):
+    def _add(self, text, move, at, *, kind='', undone=False, current=False,
+             unlock=False):
         stamp = local_clock(at)
         item = QListWidgetItem(f'{stamp}  {text}' if stamp else text)
         item.setData(_ROLE, move)
@@ -105,7 +117,10 @@ class HistoryPanel(QWidget):
         if undone:
             font.setItalic(True)
         item.setFont(font)
-        if kind == 'stage':
+        if unlock:                                              # DP-8596
+            item.setToolTip(self.tr('Going back restores the mesh and the '
+                                    'steps from before it'))
+        elif kind == 'stage':
             item.setToolTip(self.tr('A mesh stage run: going back restores the '
                                     'mesh it replaced and that mesh’s task state'))
         elif kind == 'geometry':
@@ -116,6 +131,8 @@ class HistoryPanel(QWidget):
                                     'marks what came after as out of date'))
         if undone:
             item.setToolTip(self.tr('Undone. Going to it applies it again.'))
+        if self._refusal(move):
+            item.setToolTip(self._refusal(move))
         self._list.addItem(item)
         return item
 
@@ -135,13 +152,27 @@ class HistoryPanel(QWidget):
     def selectRow(self, row: int) -> None:
         self._list.setCurrentRow(row)
 
-    def _updateButton(self) -> None:
+    def _refusal(self, move) -> str:
+        """DP-8182. Why *move* cannot be made now; '' when it can."""
+        if not move or move[1] <= 0:
+            return ''
+        if self._held:
+            return self._held
+        return self._away if move[1] > self._open.get(move[0], move[1]) else ''
+
+    def _chosen(self):
+        """The move to the chosen row, or ``None`` when it is none."""
         item = self._list.currentItem()
         move = item.data(_ROLE) if item is not None else None
-        self._goTo.setEnabled(bool(move) and move[1] > 0)
+        return move if move and move[1] > 0 else None
+
+    def _updateButton(self) -> None:
+        move = self._chosen()
+        refusal = self._refusal(move)
+        self._goTo.setEnabled(move is not None and not refusal)
+        self._goTo.setToolTip(refusal)
 
     def _jump(self) -> None:
-        item = self._list.currentItem()
-        move = item.data(_ROLE) if item is not None else None
-        if move and move[1] > 0:
+        move = self._chosen()
+        if move is not None and not self._refusal(move):
             self.jumpRequested.emit(move[0], int(move[1]))

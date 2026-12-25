@@ -28,6 +28,8 @@ IN_PROCESS_KEYS = frozenset({'on_line', 'on_progress'})
 HELPER_KEYS = {
     '_destination': ('destination', True, 'key'),
     '_replacing': ('overwrite', False, None),
+    '_mesh_info_result': ('report', False, None),               # DP-8029
+    '_compute_size_field': ('reuse', False, None),              # DP-8277
 }
 
 

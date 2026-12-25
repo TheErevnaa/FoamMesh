@@ -66,10 +66,16 @@ def prepared(stored: dict, document, matrix=None) -> dict:
     each item knows what it names, and *matrix* (what the mesh was moved by
     after it was made) is applied.
     """
+    from foammesh.core.mesh.zone_names import (
+        cell_zone_names, cell_zone_words)
+
     names = sd.CaseNames(document, stored)
+    words = cell_zone_words(cell_zone_names(document))
     setup = sd.in_frame(stored.get('setup') or {}, matrix)
     for _item_id, section, item in sd.items({'setup': setup}):
         found = sd.links(section, item, names)
+        for link in found:
+            link['zone'] = words.get(link['name'], '')
         lost = sd.unresolved(section, item, names)
         if section == sd.PARTS:
             faces = drawn_zone_faces(document, item)
@@ -144,8 +150,9 @@ class _Mesh:
             for source in zone.get('sources') or ())
             for zone in self.zones) or bool(self._sides(uuid))
 
-    def zone_of(self, uuid: str, name: str) -> dict | None:
-        """The cell zone a body is in the mesh, or ``None``."""
+    def zone_of(self, link: dict) -> dict | None:
+        """The cell zone the body *link* names is in the mesh, or ``None``."""
+        uuid, name = link['uuid'], link['name']
         for relation in self.relations:
             block = relation.get('zoneInterface')
             if uuid and isinstance(block, dict) and str(
@@ -153,6 +160,11 @@ class _Mesh:
                 return self.zone(block.get('region'), _name(
                     block.get('cellZone')))
         names = _spellings(name)
+        # DP-7808. The word the body was written as, when its name alone
+        # does not say which of two zones it is.
+        if any(zone.get('name') == link.get('zone') for zone in self.zones
+               if zone.get('kind') == 'cellZone'):
+            names = (link['zone'],)
         # The zone with cells: every region of a split mesh lists them all.
         return next((zone for zone in sorted(
             self.zones, key=lambda row: -(row.get('size') or 0))
@@ -183,11 +195,11 @@ def _spellings(name) -> tuple:
     """*name* as the mesh may hold it: each mesher writes a name that is no
     OpenFOAM word in its own way."""
     from foammesh.core.export.poly_mesh_writer import _foam_name
-    from foammesh.core.mesh.zone_names import cell_zone_word
+    from foammesh.core.mesh.zone_names import cell_zone_word, region_word
 
     name = str(name or '')
     return (name, v1._foam_word(name), cell_zone_word(name),
-            _foam_name(name)) if name else ()
+            _foam_name(name), region_word(name)) if name else ()
 
 
 def _ref(patch: dict) -> dict:
@@ -244,7 +256,7 @@ def _resolve_part(item: dict, links, mesh: _Mesh) -> None:
     link = links[0]
     zone = region = None
     if not link['gone']:
-        zone = mesh.zone_of(link['uuid'], link['name'])
+        zone = mesh.zone_of(link)
         region = (zone.get('region') if zone is not None
                   else mesh.region_of(link['uuid'], link['name']))
     item['zone'] = ({'region': region,
@@ -263,7 +275,7 @@ def _resolve_region(item: dict, link: dict, mesh: _Mesh) -> None:
     if link['gone']:
         item['region'] = None
         return
-    zone = (mesh.zone_of(link['uuid'], link['name'])
+    zone = (mesh.zone_of(link)
             if item.get('cellZone') else None)
     if zone is not None:
         item['region'] = None
@@ -774,8 +786,11 @@ def body_zones(document) -> dict[str, str]:
              for body in (stored.get('bodies') or {}).values()
              if isinstance(body, dict)}
     from foammesh.core.geometry.zone_bodies import body_purposes
+    from foammesh.core.mesh.zone_names import (
+        cell_zone_names, cell_zone_words)
 
     turning = body_purposes(document)
+    zones: dict[str, str] = {}
     for key, row in (document.get('geometry') or {}).items():
         if not isinstance(row, dict) or not row.get('name') \
                 or sd._text(row.get('gType')) != 'volume':
@@ -788,6 +803,12 @@ def body_zones(document) -> dict[str, str]:
         found.update(dict.fromkeys(
             _spellings(row['name']),
             (purpose or CELLS) if zone else REGION))
+        if zone:
+            zones[sd._text(row['name'])] = purpose or CELLS
+    # DP-7808. Bodies whose names make one word are zones of their own.
+    for name, written in cell_zone_words(cell_zone_names(document)).items():
+        if name in zones:
+            found[written] = zones[name]
     return found
 
 

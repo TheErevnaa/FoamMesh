@@ -25,7 +25,6 @@ import asyncio
 import itertools
 import logging
 import shutil
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -287,8 +286,9 @@ class SectionJobs:
         #: completions whose key is the wanted key.
         self._deliver = deliver
         self._runner = runner or default_runner
-        self._scratch = Path(scratch_root) if scratch_root else Path(
-            tempfile.gettempdir()) / 'foammesh-section'
+        from foammesh.support import temp_folders
+        self._scratch = Path(scratch_root) if scratch_root else (
+            temp_folders.named('section'))
         self._running: dict[str, _Running] = {}
         self._pending: dict[str, SectionRequest] = {}
         self._wanted: dict[str, tuple] = {}
@@ -337,7 +337,9 @@ class SectionJobs:
         job_dir = case_dir / job
         cancel_path = case_dir / f'{job}.cancel'
         args = request.args(case_dir, job, cancel_path)
-        task = asyncio.ensure_future(self._run(request, args))
+        from foammesh.support.being_drawn import drawing
+
+        task = drawing(asyncio.ensure_future(self._run(request, args)))
         self._running[request.case_id] = _Running(request, task, job_dir,
                                                   cancel_path)
 

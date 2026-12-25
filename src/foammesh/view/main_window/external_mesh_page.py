@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from foammesh.core.case import ExternalMeshSummary
+from foammesh.view.main_window.notification_centre import breakable
 
 
 class ExternalMeshPage(QWidget):
@@ -25,11 +26,10 @@ class ExternalMeshPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._summary = None
+        # DP-8074. The head of the settings sheet shows it.
+        self.setWindowTitle(self.tr('External mesh'))
 
         layout = QVBoxLayout(self)
-        title = QLabel(self.tr('External mesh'))
-        title.setObjectName('externalMeshTitle')
-        layout.addWidget(title)
 
         description = QLabel(self.tr(
             'This mesh was opened outside the FoamMesh generation workflow. '
@@ -38,6 +38,10 @@ class ExternalMeshPage(QWidget):
         layout.addWidget(description)
 
         form = QFormLayout()
+        # DP-7906. A value takes the line below its name when the column is
+        # narrow, and a folder path wraps after its separators: one long path
+        # made the page wider than the column and cut every row and button.
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._casePath = self._valueLabel()
         self._meshPath = self._valueLabel()
         self._origin = self._valueLabel()
@@ -75,8 +79,9 @@ class ExternalMeshPage(QWidget):
 
     def setSummary(self, summary: ExternalMeshSummary, *, can_return=False):
         self._summary = summary
-        self._casePath.setText(summary.case_path)
-        self._meshPath.setText(summary.poly_mesh_path or self.tr('No complete polyMesh found'))
+        self._casePath.setText(breakable(summary.case_path))
+        self._meshPath.setText(breakable(summary.poly_mesh_path)
+                               or self.tr('No complete polyMesh found'))
         self._origin.setText(summary.origin)
         self._state.setText(summary.artifact_state)
         self._reason.setText(summary.reason)

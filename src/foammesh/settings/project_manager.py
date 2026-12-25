@@ -8,6 +8,7 @@ import shutil
 from foammesh.db.project import Project
 from foammesh.db.configurations import FILE_NAME as CONFIGURATIONS_FILE
 from foammesh.settings.local_settings import UNREADABLE_FILE_NAME
+from foammesh.core.case import sidecar
 from foammesh.core.case import (
     CaseKind,
     CaseMetadata,
@@ -73,6 +74,7 @@ class ProjectManager(QObject):
         path = Path(path)
         classification = classify_case(path)
         if classification.kind is CaseKind.FOAMMESH_CASE:
+            sidecar.complete(path)      # DP-7757
             if not (path / 'foammesh' / CONFIGURATIONS_FILE).is_file():
                 raise ValueError('cannot open case in place: FoamMesh sidecar configuration is missing')
             project = Project(path, storage_path=path / 'foammesh', event_bus=self._eventBus)

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from foammesh.core import display_unit
+
 from .cell_fields import FIELD_NAMES, WORST_IS_LOW
 
 #: Metric -> (project key of the mesher's limit, project key of the check's
@@ -23,6 +25,18 @@ LIMIT_KEYS = {
     'skewness': ('meshQuality/maxInternalSkewness',
                  'meshCheck/skewThreshold'),
 }
+
+#: DP-7718. The metrics that are the content of a cell: a volume (an area in a
+#: 2D mesh), kept in cubic metres. All others are ratios or angles.
+CONTENT_METRICS = frozenset({'cellVolume', 'gmshVolume', 'gmshMinDetJac'})
+
+
+def shown_as(metric: str, dimension: int = 3) -> tuple:
+    """``(factor, unit)``: a value of *metric* times the factor is what the
+    window shows, in ``mm³`` in a project in mm; ``(1.0, '')`` for a ratio."""
+    return display_unit.power_unit(
+        dimension if str(metric) in CONTENT_METRICS else 0)
+
 
 SOURCE_MESHER = 'mesher'
 SOURCE_CHECK = 'check'

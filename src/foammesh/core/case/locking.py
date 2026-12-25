@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
+
 
 LOCK_INFO_FILE = 'case.lock.info.json'
 
@@ -105,7 +107,7 @@ def write_case_lock_info(storage_path: str | Path, info: CaseLockInfo) -> Path:
             output.write('\n')
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
     finally:
         if temporary.exists():
             temporary.unlink()

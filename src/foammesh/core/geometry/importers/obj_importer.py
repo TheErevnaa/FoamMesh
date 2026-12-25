@@ -17,45 +17,67 @@ from pathlib import Path
 from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkIOGeometry import vtkOBJReader
 
-from .base import ImportedSurface, ImportResult
+from .base import ImportedSurface, ImportResult, empty_note, refuse_unreadable
+from .stl_importer import unique_names
 
 #: More groups than this and the file is a scene, not an assembly.
 _MAX_GROUPS = 64
+NOT_MATCHED = ('The groups in the file could not be matched to its faces, so '
+               'it is one surface.')
 
 
-def group_names(path) -> tuple[list[str], list[int]]:
-    """The ``g``/``o`` group names, and the group index of each face.
-
-    Empty when the file has fewer than two groups. A nameless group is
-    called ``group_<n>``, and a repeated name is suffixed, so the list can
-    key a patch record.
-    """
-    names: list[str] = []
-    seen: dict[str, int] = {}
-    face_groups: list[int] = []
-    current = -1
+def _text(path) -> str:
+    """DP-7431. An OBJ does not say how its letters are written: UTF-8 if
+    they can be read so, else the Western European Windows set."""
     try:
-        text = Path(path).read_text(encoding='utf-8', errors='replace')
+        data = Path(path).read_bytes()
     except OSError:
-        return [], []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        return ''
+    for encoding in ('utf-8-sig', 'cp1252'):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
             continue
-        keyword, _, rest = stripped.partition(' ')
+    return data.decode('latin-1')
+
+
+def group_names(path) -> tuple[list[str], list[int], list[str], list[str]]:
+    """``(names, group index of each face, names as written, left out)``.
+
+    No face has an index when the faces are in fewer than two groups; the
+    name of the one group is given if the file has one. A nameless group
+    is called ``group_<n>``, and a repeated name is suffixed, so the list can
+    key a patch record. DP-7429: a group with no face is no surface; its name
+    is in the last list. Faces before the first group line are in the group
+    the format calls ``default``.
+    """
+    written: list[str] = []
+    faces: list[int] = []
+    current = -1
+    for line in _text(path).splitlines():
+        keyword, _, rest = line.replace('\t', ' ').strip().partition(' ')
         if keyword in ('g', 'o'):
-            name = rest.strip() or f'group_{len(names) + 1}'
-            if name in seen:
-                seen[name] += 1
-                name = f'{name}_{seen[name]}'
-            seen.setdefault(name, 1)
-            names.append(name)
-            current = len(names) - 1
+            written.append(rest.strip())
+            current = len(written) - 1
         elif keyword == 'f':
-            face_groups.append(current)
-    if len(names) < 2 or len(names) > _MAX_GROUPS or any(g < 0 for g in face_groups):
-        return [], []
-    return names, face_groups
+            faces.append(current)
+    ungrouped = -1 in faces
+    if ungrouped:
+        written.insert(0, 'default')
+        faces = [group + 1 for group in faces]
+    used = sorted(set(faces))
+    left_out = [name for index, name in enumerate(written)
+                if name and index not in set(used)]
+    if len(used) == 1:
+        only = [] if ungrouped else [written[used[0]]]
+        only = [name for name in only if name]
+        return only, [], only, left_out
+    if len(used) < 2 or len(used) > _MAX_GROUPS:
+        return [], [], [], []
+    position = {group: index for index, group in enumerate(used)}
+    written = [written[group] for group in used]
+    return (unique_names(written, 'group'),
+            [position[group] for group in faces], written, left_out)
 
 
 def weld_coincident_points(polydata) -> int:
@@ -127,10 +149,18 @@ def read_obj(path) -> ImportResult:
     reader.Update()
     polydata = vtkPolyData()
     polydata.ShallowCopy(reader.GetOutput())
+    refuse_unreadable(polydata, path.name)
+    # Points and lines are no surface, and they come before the faces in the
+    # cell numbering the groups are matched by.
+    if polydata.GetNumberOfPolys() != polydata.GetNumberOfCells():
+        polydata.SetVerts(None)
+        polydata.SetLines(None)
+        polydata.GetCellData().Initialize()
     weld_coincident_points(polydata)
-    names, face_groups = group_names(path)
+    names, face_groups, written, left_out = group_names(path)
+    notes = []
     derived = False
-    if names and len(face_groups) == polydata.GetNumberOfCells():
+    if len(names) > 1 and len(face_groups) == polydata.GetNumberOfCells():
         from vtkmodules.vtkCommonCore import vtkIntArray
 
         from ..cad.surface_split import FACE_ID_ARRAY
@@ -142,9 +172,31 @@ def read_obj(path) -> ImportResult:
         polydata.GetCellData().RemoveArray(FACE_ID_ARRAY)
         polydata.GetCellData().AddArray(face_ids)
         derived = True
-    else:
-        names = []
-    surface = ImportedSurface(name=path.stem, polydata=polydata,
+    elif len(names) > 1:
+        names, written = [], []
+        left_out = []
+        notes.append(NOT_MATCHED)
+    if left_out:
+        notes.append(empty_note(left_out))
+    surface = ImportedSurface(name=path.stem, polydata=_triangles(polydata),
                               source_file=str(path), solid_names=names,
-                              derived_names=derived)
+                              derived_names=derived, written_names=written,
+                              notes=notes)
     return ImportResult(surfaces=[surface], source_format='obj')
+
+
+def _triangles(polydata):
+    """DP-7428. A face of an OBJ may have any number of corners; the file the
+    mesher is handed holds triangles. Each keeps the group of its face."""
+    from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+
+    polys = polydata.GetPolys()
+    if (polydata.GetNumberOfPolys() == polydata.GetNumberOfCells()
+            and polys.GetMaxCellSize() <= 3):
+        return polydata
+    triangulated = vtkTriangleFilter()
+    triangulated.SetInputData(polydata)
+    triangulated.PassVertsOff()
+    triangulated.PassLinesOff()
+    triangulated.Update()
+    return triangulated.GetOutput()

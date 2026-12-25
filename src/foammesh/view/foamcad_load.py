@@ -37,7 +37,9 @@ from widgets import async_message_box as messages
 from widgets.async_message_box import AsyncMessageBox
 
 from foammesh.app import app
+from foammesh.core import display_unit
 from foammesh.core.facade import FacadeError
+from foammesh.core.facade.errors import was_cancelled
 from foammesh.core.import_export import foamcad_apply
 from foammesh.core.import_export.foamcad_file import (
     FoamCadRefusal, open_foamcad)
@@ -184,8 +186,15 @@ async def load(window, path, *, route: str | None = None) -> bool:
         await _refused(window, path, refusal.message)
         return False
     before = None if reimport else saved_case_open()
-    if not reimport and not await _new_case(window, path.stem, chosen):
-        return False
+    hadCase = app.project is not None
+    if not reimport:
+        made = await _new_case(window, path.stem, chosen)
+        if before is None and hadCase:
+            before = kept_case(window)
+        if not made:
+            # The open case was closed for one that could not be made.
+            await _open_again(window, before)
+            return False
     parameters = {'file': str(path)}
     if route:
         parameters['route'] = route
@@ -193,16 +202,22 @@ async def load(window, path, *, route: str | None = None) -> bool:
         # The case was made with this pair; the load states it again so the
         # one transaction that writes the model writes the target with it.
         parameters['target_solver'] = chosen.target_solver
-    report = await _run(window, path, parameters)
+    report, refusal = await _run(parameters)
     if report is not None and report.get('status') == 'conflicts':
         choice = await ask_conflicts(window, path,
                                      report.get('conflicts') or ())
         if choice is None:
             return False
-        report = await _run(window, path, {**parameters, 'resolve': choice})
+        report, refusal = await _run({**parameters, 'resolve': choice})
     if report is None or not report.get('applied'):
-        if not reimport:
-            await _leave_new_case(window, before)
+        try:
+            if not reimport:
+                await _leave_new_case(window, before)
+        finally:
+            # DP-8312. Said last: a case that closes takes the notices over
+            # it with it, and the reason went before anybody read it.
+            if refusal is not None:
+                await _say_not_loaded(window, path, refusal)
         return False
     show_loaded(window)
     announce(window, report)
@@ -243,7 +258,8 @@ def same_model_open(handoff: dict) -> bool:
 
 
 def open_case_is_empty() -> bool:
-    """Whether the open case is an untitled one that holds no geometry.
+    """Whether the open case is an untitled one that holds no geometry and
+    no setting somebody changed (DP-8241).
 
     File → Import makes an untitled case before its dialog opens, so a model
     chosen there arrives with that case open. Nothing was put in it, so it is
@@ -253,6 +269,8 @@ def open_case_is_empty() -> bool:
         return False
     document = _document()
     if document.get('geometry'):
+        return False
+    if app.facadeClient.session().state.can_undo():
         return False
     try:
         from foammesh.core.geometry import GeometryArtifactStore
@@ -267,14 +285,29 @@ def open_case_is_empty() -> bool:
 
 
 def saved_case_open() -> Path | None:
-    """The folder of the open case when it is a saved one, else None.
+    """What opens the open case again when it is a saved one, else None.
+
+    DP-7257: the project file (``.foammesh``) of a case that has one; its
+    folder is the file's working folder, which goes when it is closed.
 
     An untitled case is left out: closing it either discards it or moves it
     to where the person keeps it, so its folder is not a way back.
     """
     if app.project is None or app.isScratchCase():
         return None
-    return Path(app.project.path)
+    from foammesh.core.case import project_files
+    folder = Path(app.project.path)
+    return project_files.file_of(folder) or folder
+
+
+def kept_case(window) -> Path | None:
+    """The project file an untitled case went to when the person chose to
+    keep it at the close, else None."""
+    from foammesh.core.case import project_files
+    closed = getattr(window, '_closedCase', None)
+    if closed and project_files.is_project_file_path(closed):
+        return Path(closed)
+    return None
 
 
 async def _leave_new_case(window, before: Path | None) -> None:
@@ -282,13 +315,18 @@ async def _leave_new_case(window, before: Path | None) -> None:
 
     The case holds nothing (the load is all or nothing), so it is discarded
     without a question. *before* is the saved case that was open when the
-    load began; it is opened again when its folder is still there, and
-    otherwise no case is open.
+    load began; it is opened again when it is still there, and otherwise no
+    case is open.
     """
     if app.project is not None:
         if not await window._closeProject(saveChanges=False):
             return
-    if before is None or not before.is_dir():
+    await _open_again(window, before)
+
+
+async def _open_again(window, before: Path | None) -> None:
+    """Open the saved case *before* when no case is open now."""
+    if app.project is not None or before is None or not before.exists():
         return
     opening = getattr(window, '_openProject', None)
     if not callable(opening):
@@ -301,7 +339,8 @@ async def _leave_new_case(window, before: Path | None) -> None:
 async def _new_case(window, name: str, route=None) -> bool:
     """Make the case the model is loaded into, named from the file, with
     the target and mesher of *route* (Plan 54 R1)."""
-    if open_case_is_empty():
+    typed = getattr(window, '_typedOnPages', bool)            # DP-8241
+    if open_case_is_empty() and not typed():
         # Discard is the answer to "keep this untitled case?": it is empty.
         if not await window._closeProject(saveChanges=False):
             return False
@@ -315,15 +354,24 @@ async def _new_case(window, name: str, route=None) -> bool:
     return made
 
 
-async def _run(window, path: Path, parameters: dict) -> dict | None:
-    """Run the load; its report, or None when it was refused (and said)."""
+async def _run(parameters: dict) -> tuple[dict | None, FacadeError | None]:
+    """Run the load: ``(its report, None)``, or ``(None, why)`` when it was
+    refused or cancelled, for the caller to say."""
     try:
         result = await app.facadeClient.run(foamcad_apply.OPERATION,
                                             parameters)
     except FacadeError as error:
+        return None, error
+    return dict(result.payload or {}), None
+
+
+async def _say_not_loaded(window, path: Path, error) -> None:
+    """Say why a load that had begun gave nothing."""
+    if was_cancelled(error):                                    # DP-8113
+        await AsyncMessageBox().information(
+            window, tr('Load cancelled'), str(error))
+    else:
         await _refused(window, path, str(error))
-        return None
-    return dict(result.payload or {})
 
 
 def file_missing(result) -> bool:
@@ -375,7 +423,7 @@ def conflict_lines(conflicts) -> list[str]:
             # DP-6668. A value of Geometry > Set-up data.
             lines.append(tr('{0} ({1}): mine {2}; FoamCAD {3}').format(
                 item.get('name'), tr(item.get('label') or ''),
-                _worded(mine), _worded(theirs)))
+                _set_up_worded(item, mine), _set_up_worded(item, theirs)))
             continue
         if item.get('field') == 'type':
             mine, theirs = _type_words(mine, theirs)
@@ -387,6 +435,15 @@ def conflict_lines(conflicts) -> list[str]:
              'pair': tr('pair')}.get(item.get('field'), item.get('field')),
             mine, theirs))
     return lines
+
+
+def _set_up_worded(item, value) -> str:
+    """A set-up value as the Set-up data sheet shows it: a length in the
+    project's unit, and the unit named (DP-7718)."""
+    from foammesh.view.geometry.setup_sheet import has_length, shown
+    if value is None or not has_length(item.get('kind')):
+        return _worded(value)
+    return shown({'kind': item['kind'], 'value': value})
 
 
 def _type_words(mine, theirs) -> tuple[str, str]:
@@ -468,7 +525,7 @@ def announce(window, report: dict) -> None:
     if callable(append):
         for line in lines + foamcad_apply.detail_lines(report):
             try:
-                append(window, line)
+                append(window, display_unit.in_text(line))
             except Exception:  # noqa: BLE001 - the Console is not the load
                 logger.debug('the Console did not take a FoamCAD load line',
                              exc_info=True)

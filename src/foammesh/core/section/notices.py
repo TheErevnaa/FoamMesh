@@ -36,7 +36,9 @@ CAP_MISSED = 'missed'
 #: What each notice means, for its tooltip.
 EXPLANATIONS = {
     EXACT: 'The section is cut through the cells that are loaded, or through '
-           'a closed surface as it is.',
+           'a closed surface as it is. The faces of one body are filled '
+           'together: a face you hide leaves the body full, and a body that '
+           'is hidden altogether is not filled.',
     BOUNDARY_ONLY: 'Only the mesh boundary is loaded (the mesh is above the '
                    'preview\'s automatic volume limit), so the cut face is '
                    'filled from the boundary: it shows the outline of the '

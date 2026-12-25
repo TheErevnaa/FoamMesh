@@ -172,6 +172,12 @@ class OverlayLayout:
                 apply(rect)
         return rects
 
+    def apply(self, key: str, rect: Rect) -> None:
+        """Hand *rect* to the one item *key*."""
+        apply = self._items[key].apply
+        if apply is not None:
+            apply(rect)
+
     def _in(self, slot: Slot) -> list:
         return sorted((item for item in self._items.values()
                        if item.slot == slot), key=lambda item: item.order)
@@ -227,3 +233,215 @@ def apply_to_scalar_bar(bar, rect: Rect, width: int, height: int) -> None:
     bar.SetPosition(rect.x / width, (height - rect.bottom) / height)
     bar.SetWidth(rect.w / width)
     bar.SetHeight(rect.h / height)
+
+
+#: The frame of a bar whose words stand to its right: its numbers and its
+#: colours only.
+NAMED_BAR_WIDTH = 100
+#: Pixels VTK leaves between the colours and a number, and before a word.
+NUMBER_GAP, WORD_GAP = 8, 12
+#: Pixels between two names of a legend.
+NAME_GAP = 3
+#: Below this a text is not made smaller.
+SMALLEST_FONT = 5
+
+
+def _names_in(bar, height: int, dpi: int) -> tuple:
+    """``(table, rows, more, line)`` of a legend of names in *height* pixels:
+    the table with every name, the rows of it there is room for, the words
+    for the others ('' when all are there) and the height of a line; ``(None,
+    [], '', 0)`` for another scale.
+
+    DP-8830. As many as can be read, and a last line that says how many more
+    there are.
+    """
+    from foammesh.rendering.label_style import text_size
+
+    table = bar.GetLookupTable()
+    whole, shown = getattr(bar, '_namesOf', (None, None))
+    if table is None or table is not shown:
+        whole = table                                  # a table just set
+    if whole is None or not whole.GetIndexedLookup():
+        return None, [], '', 0
+    count = whole.GetNumberOfAnnotatedValues()
+    title = text_size(bar.GetTitleTextProperty(), bar.GetTitle() or '', dpi)[1]
+    line = int(text_size(bar.GetAnnotationTextProperty(), 'Ag', dpi)[1]
+               + NAME_GAP)
+    # The title takes its height twice: above the frame and in it.
+    lines = max(2, int((height - 2 * title - NAME_GAP) // line))
+    if count <= lines:
+        return whole, list(range(count)), '', line
+    # DP-8834. A shortened one names what is seen best first.
+    first = list(getattr(bar, 'namedFirst', None) or range(count))
+    return (whole, first[:lines - 1], f'and {count - lines + 1:,} more', line)
+
+
+def more_line(bar):
+    """DP-8834. The text of *bar*'s last line, "and 12 more".
+
+    It is about no colour of the model, and VTK draws a coloured box for each
+    name of a scalar bar. It is shown and hidden with the bar.
+    """
+    from vtkmodules.vtkRenderingCore import vtkTextActor
+
+    line = vtkTextActor()
+    line.SetInput('')
+    line.PickableOff()
+    line.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    # One look for both, whatever is done to it.
+    line.SetTextProperty(bar.GetAnnotationTextProperty())
+    line.GetTextProperty().SetJustificationToLeft()
+    line.GetTextProperty().SetVerticalJustificationToCentered()
+
+    def follow(caller, _event):
+        line.SetVisibility(bool(caller.GetVisibility() and line.GetInput()))
+
+    bar.AddObserver('ModifiedEvent', follow)
+    bar.moreLine = line
+    return line
+
+
+def _fit_the_names(bar, height: int, dpi: int) -> int:
+    """DP-8830. VTK writes every name of a legend, over the whole view and out
+    of it. The bar gets a table of the names there is room for; its own is
+    kept, so a longer frame later shows more of them. The answer is the height
+    its last line takes under it.
+    """
+    from vtkmodules.vtkCommonCore import vtkLookupTable
+
+    whole, rows, more, line = _names_in(bar, height, dpi)
+    said = getattr(bar, 'moreLine', None)
+    if whole is None:
+        more = ''
+    else:
+        table = whole
+        if more:
+            table = vtkLookupTable()
+            table.IndexedLookupOn()
+            table.SetNumberOfTableValues(len(rows))
+            for index, row in enumerate(rows):
+                table.SetTableValue(index, whole.GetTableValue(
+                    row % whole.GetNumberOfTableValues()))
+                table.SetAnnotation(index, whole.GetAnnotation(row))
+        if table is not bar.GetLookupTable():
+            bar.SetLookupTable(table)
+        bar._namesOf = (whole, table)
+    if said is not None:
+        said.SetInput(more)
+        said.SetVisibility(bool(more and bar.GetVisibility()))
+    return line if more and said is not None else 0
+
+
+def scalar_bar_words(bar) -> list:
+    """The texts beside the colours that are not its numbers: the names of a
+    legend, a marked value, what the boxes at the ends stand for."""
+    table = bar.GetLookupTable()
+    if table is None or not bar.GetDrawAnnotations():
+        return []
+    words = [str(table.GetAnnotation(index))
+             for index in range(table.GetNumberOfAnnotatedValues())]
+    for name in ('Nan', 'BelowRange', 'AboveRange'):
+        drawn = (bar.GetDrawNanAnnotation() if name == 'Nan'
+                 else getattr(bar, f'GetDraw{name}Swatch')())
+        if drawn:
+            words.append(getattr(bar, f'Get{name}Annotation')() or '')
+    return [word for word in words if word]
+
+
+def _scalar_bar_numbers(bar) -> list:
+    table, count = bar.GetLookupTable(), int(bar.GetNumberOfLabels())
+    if table is None or count < 1 or table.GetIndexedLookup():
+        return []
+    low, high = table.GetRange()
+    form, found = (bar.GetLabelFormat() or '%g').strip(), []
+    for index in range(count):
+        part = index / max(count - 1, 1)
+        values = [low + (high - low) * part]
+        if low > 0 < high:                      # as on a scale of powers
+            values.append(low * (high / low) ** part)
+        for value in values:
+            try:
+                found.append(form % value)
+            except (TypeError, ValueError):
+                found.append(f'{value:g}')
+    return found
+
+
+def _text_width(style, texts, dpi: int) -> int:
+    from foammesh.rendering.label_style import text_size
+
+    return int(max([text_size(style, text, dpi)[0] for text in texts],
+                   default=0) + 0.999)
+
+
+def scalar_bar_extent(bar, dpi: int = 72, frame: int = 190,
+                      height: int = 0) -> tuple:
+    """``(left, frame, right)`` pixels: the frame of *bar*, and how far its
+    texts stand out of it on each side. With a *height* it is that of the names
+    a legend has in it, whatever it shows now."""
+    words = scalar_bar_words(bar)
+    if height:
+        whole, rows, more, _line = _names_in(bar, height, dpi)
+        if whole is not None:
+            words = [whole.GetAnnotation(row) for row in rows] + [more]
+    title = _text_width(bar.GetTitleTextProperty(), [bar.GetTitle()], dpi)
+    numbers = _text_width(bar.GetLabelTextProperty(),
+                          _scalar_bar_numbers(bar), dpi)
+    beside = 1.0 - min(max(float(bar.GetBarRatio()), 0.05), 0.95)
+    if words:
+        frame = NAMED_BAR_WIDTH
+    if numbers:
+        # The gap is two blanks of the text (DP-8711).
+        gap = max(NUMBER_GAP, bar.GetLabelTextProperty().GetFontSize()
+                  * dpi // 72 * 2 // 3)
+        frame = max(frame, int((numbers + gap) / beside) + 1)
+    over = max(0, (title - frame + 1) // 2 + 1)
+    right = WORD_GAP + _text_width(
+        bar.GetAnnotationTextProperty(), words, dpi) if words else 0
+    return over, frame, max(over, right)
+
+
+def _clear_the_numbers(bar) -> None:
+    """DP-8711. The numbers of *bar* stand clear of its colours.
+
+    VTK sets them right on the edge, and its own pad moves them into the
+    colours or off their values. A blank has a width that goes with the text.
+    """
+    form = (bar.GetLabelFormat() or '').strip()
+    if form:
+        bar.SetLabelFormat(
+            form + '  ' if bar.GetTextPosition() == bar.PrecedeScalarBar
+            else ' ' + form)
+
+
+def fit_scalar_bar(bar, rect: Rect, width: int, height: int,
+                   dpi: int = 72, frame: int = 190) -> None:
+    """Place *bar* so that every text of it is whole inside *rect*.
+
+    DP-8592. VTK writes the words on the side the numbers are not on: left of
+    a bar at the left edge, so out of the window. They go to its right, the
+    bar stands clear of its centred title, and only a rectangle too narrow for
+    that makes the texts smaller.
+    """
+    from foammesh.rendering.label_style import text_properties
+
+    under = _fit_the_names(bar, rect.h, dpi)
+    if scalar_bar_words(bar):
+        bar.SetTextPositionToPrecedeScalarBar()
+    _clear_the_numbers(bar)
+    styles = text_properties(bar)
+    parts = scalar_bar_extent(bar, dpi, frame)
+    while sum(parts) > rect.w and any(
+            style.GetFontSize() > SMALLEST_FONT for style in styles):
+        for style in styles:
+            style.SetFontSize(max(SMALLEST_FONT, style.GetFontSize() - 1))
+        parts = scalar_bar_extent(bar, dpi, frame)
+    # VTK draws the title from above the frame's top.
+    head = min(bar.GetTitleTextProperty().GetFontSize(), rect.h // 2)
+    apply_to_scalar_bar(bar, Rect(rect.x + parts[0], rect.y + head,
+                                  parts[1], rect.h - head - under),
+                        width, height)
+    if under and width > 0 and height > 0:
+        bar.moreLine.GetPositionCoordinate().SetValue(
+            (rect.x + parts[0] + parts[1] + WORD_GAP - 2) / width,
+            (height - rect.bottom + under / 2.0) / height)

@@ -14,9 +14,11 @@ Two faults kept this tool from working on the meshes people most often open:
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from pathlib import Path
+from weakref import WeakMethod, WeakSet
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
@@ -28,6 +30,8 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 from vtkmodules.vtkCommonDataModel import vtkPlane
 
 from foammesh.app import app
+from foammesh.core import display_unit
+from foammesh.core.case import mesh_guard
 from foammesh.core.section import (
     frozen_layer, named_sections, section_colour, stage_compare)
 from foammesh.core.quantities import agreeing, count_text
@@ -48,13 +52,19 @@ from foammesh.rendering.actor_info import (
     BoundaryActor, CutMode, GeometryActor, MeshActor)
 from foammesh.rendering import combine_clip
 from foammesh.rendering.cut_cells import cellLayout
+from foammesh.rendering.highlight_cut import WholeCellCut
+from foammesh.rendering.model_cut import ModelCut
 from foammesh.rendering.plane_widget import AXIS_NORMAL, PlaneWidget
 from foammesh.rendering.preview_clip import (
     clearPreviewClipping, setPreviewClipping)
 from foammesh.rendering.section_colour_map import (
     MapperColouring, cellArray, stampCellIdentity)
+from foammesh.rendering.body_skins import (
+    Net, Surface, bodySkins, filledOf, mendedSkin)
 from foammesh.rendering.section_fill import (
-    CAP_APPROXIMATE, CAP_CLOSED, SectionCapActor, sectionCap)
+    capArea,
+    CAP_APPROXIMATE, CAP_CLOSED, CAP_OPEN, SectionCapActor, sectionCap)
+from foammesh.rendering.skin_keeper import SkinKeeper
 from foammesh.rendering.worker_section import (
     WorkerSectionActor, fieldString, readSectionSurface)
 from foammesh.support.mesh import Bounds
@@ -65,6 +75,7 @@ from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
 from . import section_case_fields as case_fields
 from .section_panel import (
     MAX_PLANES, CutType, SectionPanel, SectionPlaneState, _modeFor)
+from foammesh.support.being_drawn import drawing
 from foammesh.support.tasks import spawn
 
 logger = logging.getLogger(__name__)
@@ -124,12 +135,25 @@ def sceneBounds():
     displayed = _mergedBounds('getDisplayedBounds')
     if displayed is not None:
         return displayed
-    return _mergedBounds('getBounds')
+    # DP-7243. Of the model, where the manager can tell it from its markers.
+    return _mergedBounds('getSurfaceBounds')
+
+
+def gmshModelOnScreen():
+    """DP-8594. The drawing of the model of the Gmsh session (what was made
+    with Build solid), while it is in the picture; else ``None``."""
+    view = getattr(getattr(app.window, '_ui', None), 'renderingView', None)
+    held = getattr(view, 'gmshModelView', None)
+    model = held() if callable(held) else None
+    return model if model is not None and model.isInPicture() else None
 
 
 def _mergedBounds(method):
     window = app.window
     merged = None
+    model = gmshModelOnScreen()
+    if model is not None:
+        merged = Bounds(*model.bounds())
     for name in ('geometryManager', 'meshManager'):
         manager = getattr(window, name, None)
         if manager is None:
@@ -294,10 +318,12 @@ class CutTool(QObject):
     _picture = (False, None, ())
     _computing = False
     _followedManager = None
-    _surfaceCache = None
+    _surfaceCache = _bodies = _boundary = None
     # Plan 37 UF7 likewise.
     _savedCamera = None
     _mode = None
+    #: DP-8599. The actors the section on screen was applied to.
+    _sectioned = frozenset()
     _stepCache = None
     _shortcuts = ()
     # Plan 37 UF10 likewise.
@@ -356,6 +382,9 @@ class CutTool(QObject):
         self._picture = (False, None, [])
         self._computing = False
         self._surfaceCache = None
+        #: DP-8674. The skins to fill, of the geometry and of the mesh.
+        self._bodies = SkinKeeper(Net, self._skinsMade)
+        self._boundary = SkinKeeper(Net, self._skinsMade)
         #: Plan 37 UF7. The camera *Look along plane* will put back, the mode
         #: the cut on screen was made in, and the cells the step is read from.
         self._savedCamera = None
@@ -393,6 +422,7 @@ class CutTool(QObject):
         #: admitted preview frame's time in seconds.
         self._moving = None
         self._previewProps = []
+        self._previewVolumes = []
         self._previewSlow = False
         self._previewTimes = []
         #: Plan 37 UF9. What the cut is coloured by (a `section_colour`
@@ -458,6 +488,8 @@ class CutTool(QObject):
         self._mirrors.append(panel)
         panel.setBounds(self._bounds)
         panel.sectionChanged.connect(self._mirrorChanged)
+        panel.positionPulled.connect(self._sliderPulled)
+        panel.positionReleased.connect(self._sliderReleased)
         panel.gizmosChanged.connect(self._mirrorGizmos)
         panel.viewNormalRequested.connect(self._useViewNormal)
         panel.loadVolumeRequested.connect(self._loadVolume)
@@ -522,6 +554,16 @@ class CutTool(QObject):
         self.unfreezeCells()
         self._widget.hide()
 
+    def forgetModel(self):
+        """DP-8594. The case closed: Centre put the first plane of the next
+        one where this model had been."""
+        self._bounds = None
+        for panel in (self._panel, *self._mirrors):
+            panel.setBounds(None)
+        self._surfaceCache = None
+        self._bodies.forget()
+        self._boundary.forget()
+
     def show(self):
         # VI10 (F2e). The Cut group stays the way the user left it for the
         # session; it opens folded only the first time.
@@ -572,12 +614,125 @@ class CutTool(QObject):
         if moved:
             self._apply()
         else:
+            new = self._cutNewcomers()
             # UF6. The scene changed under a standing cut (the full volume
             # came in, a part was hidden): the caps and what the section
             # says about itself follow it.
+            if new:
+                self._followVolumeCuts()
+                self._computing = self._volumeCutting()
+                self._generation += 1
+                self._followWorker()
             self._refreshCaps()
             self._syncGizmos()
+            self._cutGmshModel()
+            if new or self._keepsWholeCells():
+                self._cutHighlights()
+            if new:
+                self.sectionApplied.emit()
         return True
+
+    def _actorsOfTheScene(self) -> list:
+        managers = (getattr(app.window, name, None)
+                    for name in ('geometryManager', 'meshManager'))
+        return [info for manager in managers
+                for info in getattr(manager, '_actorInfos', {}).values()]
+
+    def _cutNewcomers(self) -> bool:
+        """DP-8599. Put what came into the picture since the section was
+        applied (a new mesh, an import) through the same section. Whether
+        there was any."""
+        if self._option is None or self._moving == 'preview':
+            return False
+        new = [info for info in self._actorsOfTheScene()
+               if info not in self._sectioned]
+        cutType, planes = self._option
+        for info in new:
+            if hasattr(info, 'setCutMode'):
+                info.setCutMode(MODE_CUTS[self._mode][1])
+            (info.clip if cutType == CutType.CLIP else info.slice)(planes)
+            self._sectioned.add(info)
+        return bool(new)
+
+    def _cutGmshModel(self) -> None:
+        """DP-8594. Cut the model of the Gmsh session with the rest. It is no
+        actor of the case: its own view cuts all it draws."""
+        model = gmshModelOnScreen()
+        if model is None or self._moving == 'preview':
+            return
+        cutType, planes = self._option or (None, [])
+        bounds = model.bounds()
+        model.cutBy(ModelCut(
+            cutType == CutType.CLIP, planes, self._panel.combine(),
+            math.dist(bounds[::2], bounds[1::2])) if planes else None)
+        model.hiddenChanged = WeakMethod(self.shownPartsChanged)
+
+    def shownPartsChanged(self) -> None:
+        """DP-8736. Parts were hidden or shown: the cut faces, and what is
+        said of the cut, follow. The caller draws the view."""
+        if not self._option or self._moving == 'preview':
+            return
+        if self._keepsWholeCells():
+            self._cutHighlights()
+        self._refreshCaps()
+
+    #: DP-8724. The layers drawn over the mesh that take the section too.
+    _followers = ()
+
+    def followSection(self, layer) -> None:
+        """Put what *layer* (`check_highlights.CheckHighlightLayer`) shows
+        through the section, for as long as there is a layer."""
+        self._followers = WeakSet([*self._followers, layer])
+        self._cutHighlights()
+
+    #: DP-8785. What cuts itself when the section is applied
+    #: (`sectionApplied`), and follows the plane while it is pulled.
+    _pulledAlong = ()
+
+    def followPull(self, layer) -> None:
+        self._pulledAlong = WeakSet([*self._pulledAlong, layer])
+
+    def _cutHighlights(self) -> None:
+        layers = list(self._followers)
+        if not layers or self._moving == 'preview':
+            return
+        cut = self._highlightCut()
+        for layer in layers:
+            layer.cutBy(cut)
+
+    def _keepsWholeCells(self) -> bool:
+        return bool(self._option) and self._mode in (
+            SectionMode.CLIP_WHOLE_CELLS, SectionMode.CUT_CELLS)
+
+    def _highlightCut(self):
+        """The section on screen, for what a check flagged."""
+        if not self._option or self._bounds is None:
+            return None
+        cutType, planes = self._option
+        bounds, chosen = self._bounds.toTuple(), combine_clip.options()
+        size = math.dist(bounds[::2], bounds[1::2])
+        if not self._keepsWholeCells():
+            return ModelCut(cutType == CutType.CLIP, planes, chosen.combine,
+                            size)
+        return WholeCellCut(
+            planes, self._mode is SectionMode.CUT_CELLS, chosen.combine,
+            chosen.rule, size, self._keptCellPoints())
+
+    def _keptCellPoints(self):
+        """The points of the whole cells the section left on screen; None
+        while there are none (only surfaces shown, or still being cut)."""
+        drawn = []
+        if not self._volumeCutting():
+            for info in self._volumeActors():
+                mapper = info.actor().GetMapper()
+                mapper.Update()
+                drawn.append(mapper.GetInput())
+        if self._workerActor is not None and self._workerActor.isShown():
+            drawn.append(self._workerActor.polyData())
+        points = [vtk_to_numpy(data.GetPoints().GetData()).astype(float)
+                  for data in drawn
+                  if data is not None and data.GetNumberOfPoints()]
+        return np.concatenate(points) if points else None
 
     def _placePlanes(self, bounds, previous) -> bool:
         """Put every plane the scene has left behind back through the model.
@@ -596,7 +751,7 @@ class CutTool(QObject):
         """
         changed = (previous is None
                    or tuple(previous.toTuple()) != tuple(bounds.toTuple()))
-        centre = [float(value) for value in bounds.center()]
+        centre = list(display_unit.proposed_centre(bounds.toTuple()))
         moved = False
         for plane in self._panel.planes():
             outside = not _holds(bounds, plane.origin)
@@ -657,7 +812,7 @@ class CutTool(QObject):
         normal[axis] = -1.0 if direction[axis] < 0 else 1.0
         # On the model's middle across the plane, so the plane's own origin
         # handle does not sit under the seed's ball.
-        origin = [float(value) for value in self._bounds.center()]
+        origin = list(display_unit.proposed_centre(self._bounds.toTuple()))
         origin[axis] = float(point[axis])
         planes = [SectionPlaneState()
                   for _ in range(max(len(self._panel.planes()), 1))]
@@ -700,6 +855,8 @@ class CutTool(QObject):
 
     def _connectSignalsSlots(self):
         self._panel.sectionChanged.connect(self._apply)
+        self._panel.positionPulled.connect(self._sliderPulled)
+        self._panel.positionReleased.connect(self._sliderReleased)
         self._panel.loadVolumeRequested.connect(self._loadVolume)
         self._panel.loadCellsRequested.connect(self.loadCellsForCut)
         self._panel.cancelSectionRequested.connect(self.cancelSection)
@@ -805,12 +962,36 @@ class CutTool(QObject):
         self._checkCompareStale()
         if seedPlane:
             self.seedSectionPushed.emit(tuple(origin))
+        self._followMove(self._panel.isLive())
+
+    def _sliderPulled(self):
+        """DP-8739. The Position slider is pulled: the plane follows as when
+        its sheet is dragged, and the cut is made when the slider is let go.
+        """
+        source = self.sender()
+        if source in self._mirrors:
+            self._panel.adoptFrom(source)
+        index = self._panel.activeIndex()
+        plane = self._panel.planes()[index]
+        if self._seedSection is not None or not plane.enabled:
+            self._apply()
+            return
+        self._holdStep(True)
+        self._checkCompareStale()
+        self._planeWidgets[index].setOrigin(plane.origin)
+        self._followMove(True)
+
+    def _sliderReleased(self):
+        if self._dragging:
+            self._dragFinished(True)
+
+    def _followMove(self, live):
         if not self._dragging:
             # UF9. The legend holds still while the plane moves.
             self._colourRange.freeze()
         self._dragging = True
         self._syncPanels()
-        if self._panel.isLive():
+        if live:
             if self._liveFits():
                 self._panel.setDegradedNote('')
                 started = time.perf_counter()
@@ -821,7 +1002,11 @@ class CutTool(QObject):
                     self._liveSlow = True
             else:
                 self._panel.setDegradedNote(
-                    self.tr('Large mesh — cutting when you let go'))
+                    self.tr('Slow to cut — cutting when you let go') if
+                    self._liveSlow else
+                    self.tr('Large mesh — cutting when you let go') if
+                    self._meshIsCut() else
+                    self.tr('Large geometry — cutting when you let go'))
                 self._computing = True
                 # UF8. A clip follows the mouse on the preview, clipped by
                 # the renderer; anything else moves the outline only.
@@ -833,7 +1018,7 @@ class CutTool(QObject):
                 self._followWorker()
                 self._publishStatus()
 
-    def _dragFinished(self):
+    def _dragFinished(self, cut=False):
         # VI14 (LIVEV). A press and release on the plane's sheet that never
         # moved it leaves the cut on screen exactly as it was; re-cutting
         # every part of a multi-million-cell mesh for it is what hung a
@@ -844,7 +1029,7 @@ class CutTool(QObject):
         self._previewSlow = False
         self._liveSlow = False
         self._colourRange.thaw()
-        if self._panel.isLive():
+        if cut or self._panel.isLive():
             if moved or self._option is None:
                 self._apply()
         elif self._computing:
@@ -876,6 +1061,10 @@ class CutTool(QObject):
             return False
         return self._surfaceFaces() <= LIVE_FACE_BUDGET
 
+    def _meshIsCut(self) -> bool:
+        manager = getattr(app.window, 'meshManager', None)
+        return manager is not None and bool(self._shown(manager))
+
     def _surfaceFaces(self) -> int:
         """Faces of the surfaces on screen a cut re-cuts and caps (the
         boundary preview, geometry); a volume is counted in cells."""
@@ -892,7 +1081,10 @@ class CutTool(QObject):
                     faces += int(data.GetNumberOfCells()) if data else 0
                 except Exception:                       # noqa: BLE001
                     continue
-        return faces
+        model = gmshModelOnScreen()
+        if model is not None:                               # DP-8594
+            faces += model.faces()
+        return faces + sum(layer.faces() for layer in self._followers)
 
     def _displayedCells(self):
         manager = getattr(app.window, 'meshManager', None)
@@ -977,12 +1169,15 @@ class CutTool(QObject):
                 if manager is not None:
                     manager.slice(planes)
 
+        self._sectioned = WeakSet(self._actorsOfTheScene())     # DP-8599
         # Plan 39 VI2. A volume's cut is worked out off this thread.
         self._followVolumeCuts()
         self._computing = self._volumeCutting()
         # UF10. Every applied cut is a new generation of the section.
         self._generation += 1
         self._followWorker()
+        self._cutGmshModel()
+        self._cutHighlights()
         self._refreshCaps()
         self._syncGizmos()
         self.sectionApplied.emit()
@@ -1056,6 +1251,8 @@ class CutTool(QObject):
         if busy:
             self._publishStatus()
             return
+        if self._keepsWholeCells():
+            self._cutHighlights()
         self._refreshCaps()
         self._view.refresh()
 
@@ -1066,13 +1263,17 @@ class CutTool(QObject):
         return list(self._caps)
 
     @staticmethod
+    def _infos(manager) -> list:
+        return list((getattr(manager, '_actorInfos', None) or {}).values())
+
+    @staticmethod
     def _shown(manager):
         """The actors of *manager* that are on screen and take a cut."""
-        infos = getattr(manager, '_actorInfos', None) or {}
+        infos = CutTool._infos(manager)
         isShown = getattr(getattr(app.window, 'displayControl', None),
                           'isShown', None)
         shown = []
-        for info in list(infos.values()):
+        for info in infos:
             try:
                 if not info.isVisible():
                     continue
@@ -1112,13 +1313,65 @@ class CutTool(QObject):
         if boundary:
             # Together the patches are the closed boundary; cut one by one
             # they are open sheets and every cap would be refused.
-            surfaces.append((self._merged(boundary), kind == 'decimated'))
+            skin = (self._merged(boundary) if kind == 'decimated' else
+                    self._boundarySkin(mesh, meshActors, boundary))
+            if skin is not None:
+                surfaces.append((skin, kind == 'decimated'))
         if geometry is not None:
-            for info in self._shown(geometry):
-                if isinstance(info, GeometryActor) \
-                        and info.dataSet() is not None:
-                    surfaces.append((info.dataSet(), False))
+            surfaces += [(skin, False) for skin in self._bodySkins(geometry)]
         return hasVolume, kind, surfaces
+
+    def _boundarySkin(self, mesh, shown, boundary):
+        """DP-8735. The shown patches as one surface, with the hidden ones
+        that close it: a patch out of sight leaves the body full. ``None``
+        while it is being made."""
+        shown = {id(info) for info in shown}
+        patches = [info for info in self._infos(mesh)
+                   if isinstance(info, BoundaryActor)
+                   and info.dataSet() is not None]
+        seen = tuple(number for number, info in enumerate(patches)
+                     if id(info) in shown)
+        if len(seen) == len(patches):
+            return self._merged(boundary)
+        # A closed boundary, and one that cannot be closed, as it is shown.
+        skin = self._boundary.take(
+            [info.dataSet() for info in patches], seen,
+            lambda net: mendedSkin(net, seen) or False, False)
+        return self._merged(boundary) if skin is False else skin
+
+    def _bodySkins(self, geometry) -> list:
+        """DP-8735. The skin of each body of the geometry on screen: its
+        faces are parts of their own, and some may be hidden."""
+        shown = {id(info) for info in self._shown(geometry)}
+        faces = [info for info in self._infos(geometry)
+                 if isinstance(info, GeometryActor)
+                 and info.dataSet() is not None]
+        # What a build step made in place of a body is filled itself.
+        replaced = getattr(geometry, '_replaced', ())
+        gone = {info.body for info in faces
+                if info.body and info.id() in replaced}
+        apart = any(any(prop.GetPosition()) for info in faces
+                    for prop in info.renderProps()[:1])
+        faces = [Surface(info.dataSet(),
+                         # Pulled apart, a body is its faces.
+                         f'part {info.id()}' if apart else info.body,
+                         id(info) in shown)
+                 for info in faces if info.id() not in replaced
+                 and info.body not in gone]
+        faces = filledOf(faces)
+        if len(faces) < 2:
+            return bodySkins(faces)
+        return self._bodies.take(
+            [face.data for face in faces],
+            tuple((face.body, face.shown) for face in faces),
+            lambda net: bodySkins(faces, net),
+            [face.data for face in faces if face.shown]) or []
+
+    def _skinsMade(self):
+        """DP-8674. The skins were made beside the window: fill the cut."""
+        if self._option:
+            self._refreshCaps()
+            self._view.refresh()
 
     def _merged(self, dataSets):
         key = tuple((id(data), data.GetMTime()) for data in dataSets)
@@ -1136,13 +1389,23 @@ class CutTool(QObject):
     def _capActor(self, index):
         caps = list(self._caps)
         while len(caps) <= index:
-            cap = SectionCapActor()
-            add = getattr(self._view, 'addActor', None)
-            if callable(add):
-                add(cap.actor())
-            caps.append(cap)
+            caps.append(SectionCapActor())
         self._caps = caps
+        self._keepInView(caps[index].actor())
         return caps[index]
+
+    def _keepInView(self, actor):
+        """DP-8734. Put *actor* in the view unless it is there. Not only when
+        it is made: a case that closes empties the view, and what was made in
+        the first case was not seen in the next one."""
+        renderer = getattr(self._view, 'renderer', None)
+        renderer = renderer() if callable(renderer) else None
+        there = getattr(renderer, 'HasViewProp', None)
+        if there is not None and there(actor):
+            return
+        add = getattr(self._view, 'addActor', None)
+        if callable(add):
+            add(actor)
 
     def _refreshCaps(self):
         """Cap every cut face that has no cells behind it, and say so.
@@ -1165,14 +1428,34 @@ class CutTool(QObject):
             if self._mode is SectionMode.CUT_CELLS:
                 # Whole cells either side: there is no cut face to cap.
                 surfaces = []
+            solids = []
+            model = gmshModelOnScreen()
+            if model is not None and not hasVolume \
+                    and self._workerState != WORKER_CURRENT \
+                    and self._mode is not SectionMode.CUT_CELLS:
+                solids = model.volumes()                    # DP-8594
             for index, plane in enumerate(planes):
                 trims = ([other for position, other in enumerate(planes)
                           if position != index]
-                         if cutType == CutType.CLIP else [])
-                for surface, approximate in surfaces:
-                    results.append(sectionCap(
-                        surface, plane.GetOrigin(), plane.GetNormal(),
-                        trims, approximate))
+                         if cutType == CutType.CLIP
+                         # DP-8672. Each piece has the whole of its cut face.
+                         and self._panel.combine() is not Combine.EACH else [])
+
+                def cap(surface, approximate=False):
+                    return sectionCap(surface, plane.GetOrigin(),
+                                      plane.GetNormal(), trims, approximate)
+
+                parts = [cap(*surface) for surface in surfaces]
+                mine = [cap(solid) for solid in solids]
+                if not math.isclose(capArea(mine), capArea(parts),
+                                    rel_tol=0.01):
+                    # Not the imported parts over again, which it lies on.
+                    parts += mine
+                else:
+                    # DP-8730. A body that stays open is said, not dropped.
+                    parts += [part for part in mine
+                              if part.status == CAP_OPEN]
+                results += parts
         drawn = [result for result in results
                  if result.status in (CAP_CLOSED, CAP_APPROXIMATE)]
         for index, result in enumerate(drawn):
@@ -1187,9 +1470,14 @@ class CutTool(QObject):
     def _publishStatus(self):
         hasVolume, kind, caps = self._picture
         running = self._workerRunning()
+        filling = any(keeper is not None and keeper.busy()
+                      for keeper in (self._bodies, self._boundary))
+        if filling:
+            caps = []                   # those on screen are of before
         notices = (sectionNotices(hasVolume=hasVolume, previewKind=kind,
                                   caps=caps,
-                                  computing=self._computing or running,
+                                  computing=(self._computing or running
+                                             or filling),
                                   worker=self._workerState,
                                   moving=self._moving == 'preview',
                                   previous=self._moving == 'outline')
@@ -1276,7 +1564,7 @@ class CutTool(QObject):
             if close is not None:
                 close()
             return
-        spawn(work, what='Drawing the cut')
+        drawing(spawn(work, what='Drawing the cut'))
 
     # -- Plan 37 UF8: a large drag ------------------------------------------ #
 
@@ -1300,6 +1588,11 @@ class CutTool(QObject):
                  if prop is not None]
         if self._workerActor is not None and self._workerActor.isShown():
             props.append(self._workerActor.actor())
+        model = gmshModelOnScreen()
+        if model is not None:
+            props.extend(model.cutProps())
+        for layer in self._followers:                           # DP-8724
+            props.extend(layer.cutProps())
         return infos, props
 
     def _previewMove(self) -> bool:
@@ -1327,11 +1620,21 @@ class CutTool(QObject):
             for info in infos:
                 if not isinstance(info, MeshActor):
                     info.clip([])
+                else:                                           # DP-8746
+                    info.outlineOfDrag(True)
+                    self._previewVolumes.append(info)
+            model = gmshModelOnScreen()
+            if model is not None:
+                model.cutBy(None)
+            for layer in self._followers:
+                layer.cutBy(None)
             for cap in self._caps:
                 cap.clear()
             self._previewProps = props
             self._moving = 'preview'
         setPreviewClipping(self._dragTargets(), planes)
+        for layer in (*self._followers, *self._pulledAlong):
+            layer.previewCut(planes)
         # Plan 39 VI14d. A handle being dragged draws the frame itself, right
         # after this slot; asking for another paint drew every move twice.
         if not getattr(self._view, '_handleDragHeld', False):
@@ -1389,6 +1692,9 @@ class CutTool(QObject):
         clearPreviewClipping(self._previewStandIns)
         self._previewStandIns = []
         self._previewProps = []
+        for info in self._previewVolumes:
+            info.outlineOfDrag(False)
+        self._previewVolumes = []
         self._moving = None
         if restore and self._option:
             cutType, planes = self._option
@@ -1400,6 +1706,10 @@ class CutTool(QObject):
                     manager.clip(planes)
                 else:
                     manager.slice(planes)
+            self._cutGmshModel()
+            self._cutHighlights()
+            for layer in self._pulledAlong:
+                layer.cutAgain()
             self._refreshCaps()
             self._view.refresh()
 
@@ -1424,7 +1734,8 @@ class CutTool(QObject):
                 and not self._workerHas(item):
             # The worker's section has no such array: ask it again.
             self._followWorker()
-        if item.key.startswith(section_colour.QUALITY_PREFIX) \
+        if (item.key.startswith(section_colour.QUALITY_PREFIX)
+                or item.array in dict(section_colour.GMSH_QUALITY_FIELDS)) \
                 and self._colourSource() == section_colour.SOURCE_VOLUME:
             self._ensureQuality()
         self._recolour()
@@ -1480,7 +1791,7 @@ class CutTool(QObject):
             self._recolour()
             self._view.refresh()
 
-        spawn(_compute(), what='Colouring the cut')
+        drawing(spawn(_compute(), what='Colouring the cut'))
 
     def _volumeActors(self):
         manager = getattr(app.window, 'meshManager', None)
@@ -1544,6 +1855,8 @@ class CutTool(QObject):
         gmshQuality = bool(getattr(manager, 'hasGmshQuality', None)
                            and manager.hasGmshQuality())
         native = self._isNative()
+        # DP-8029. A Gmsh file is measured when one of them is chosen.
+        gmshQuality = gmshQuality or native
         for panel in [self._panel, *self._mirrors]:
             setGmsh = getattr(panel, 'setCompareGmsh', None)
             if setGmsh is not None:
@@ -1767,7 +2080,7 @@ class CutTool(QObject):
                     self._recolour()
                     self._view.refresh()
 
-            spawn(run(), what='Colouring the cut')
+            drawing(spawn(run(), what='Colouring the cut'))
         return kept[1] if kept is not None else None
 
     def _gmshFieldState(self, key, wanted):
@@ -1829,7 +2142,7 @@ class CutTool(QObject):
                 self._recolour()
                 self._view.refresh()
 
-        spawn(_read(), what='Reading the cut field')
+        drawing(spawn(_read(), what='Reading the cut field'))
 
     def _readCaseField(self, meshDir, key):
         """Read *key* from *meshDir*: off the GUI thread when an event
@@ -1847,8 +2160,11 @@ class CutTool(QObject):
 
         async def _read():
             try:
-                field = await asyncio.to_thread(case_fields.read_case_field,
-                                                meshDir, key)
+                field = await asyncio.to_thread(
+                    mesh_guard.read_aside, Path(meshDir).parents[1],
+                    lambda: case_fields.read_case_field(meshDir, key))
+            except mesh_guard.MeshReplaced:             # DP-8162
+                return              # the cut is drawn anew in the next mesh
             except Exception as error:                     # noqa: BLE001
                 logger.debug('case field for the section', exc_info=True)
                 field = case_fields.CaseCellField(
@@ -1861,7 +2177,7 @@ class CutTool(QObject):
                 self._recolour()
                 self._view.refresh()
 
-        spawn(_read(), what='Reading the cut field')
+        drawing(spawn(_read(), what='Reading the cut field'))
 
     # -- Plan 37 UF10: the section worker ------------------------------- #
 
@@ -2139,7 +2455,7 @@ class CutTool(QObject):
                 self._takeSides(keeps)
 
             self._keepStarted()
-            spawn(run(), what='Keeping the chosen sides')
+            drawing(spawn(run(), what='Keeping the chosen sides'))
             return True
         case, _why = self._workerTarget()
         if case is None or self._jobs is None:
@@ -2321,7 +2637,8 @@ class CutTool(QObject):
             self._takeSides({int(index): keep
                              for index, keep in chosen.items()})
             return
-        spawn(self._drawDelivered(completion), what='Drawing the cut')
+        drawing(spawn(self._drawDelivered(completion),
+                      what='Drawing the cut'))
 
     async def _drawDelivered(self, completion):
         manifest = completion.manifest
@@ -2359,15 +2676,15 @@ class CutTool(QObject):
         empty = manifest.get('empty')
         self._workerMessage = (empty.get('message', '')
                                if isinstance(empty, dict) else '')
+        if self._keepsWholeCells():
+            self._cutHighlights()
         self._refreshCaps()
         self._view.refresh()
 
     def _workerSectionActor(self):
         if self._workerActor is None:
             self._workerActor = WorkerSectionActor()
-            add = getattr(self._view, 'addActor', None)
-            if callable(add):
-                add(self._workerActor.actor())
+        self._keepInView(self._workerActor.actor())
         return self._workerActor
 
     def _dropWorkerSection(self):
@@ -2470,8 +2787,8 @@ class CutTool(QObject):
             return None
         if self._compareTask is not None and not self._compareTask.done():
             return self._compareTask
-        self._compareTask = asyncio.ensure_future(
-            self.compareStages(list(stages)))
+        self._compareTask = drawing(asyncio.ensure_future(
+            self.compareStages(list(stages))))
         return self._compareTask
 
     async def compareStages(self, stages):
@@ -2571,9 +2888,10 @@ class CutTool(QObject):
         lines = [section.note for section in result.sections]
         if len(drawn) > 1:
             lines.append(self.tr(
-                'Shown side by side, each moved {0:.4g} along the plane from '
+                'Shown side by side, each moved {0} along the plane from '
                 'the one before; every stage was cut at the same place.')
-                .format(self._compareView.spacing()))
+                .format(display_unit.format_length(
+                    self._compareView.spacing())))
         self._compareMapping = mapped
         self._comparePanels(lines, legend, shown=bool(drawn))
         refresh = getattr(self._view, 'refresh', None)
@@ -2689,7 +3007,8 @@ class CutTool(QObject):
         self._frozenSeen = seen
         if self._frozenTask is not None and not self._frozenTask.done():
             self._frozenTask.cancel()
-        self._frozenTask = asyncio.ensure_future(self.showFrozen())
+        self._frozenTask = drawing(
+            asyncio.ensure_future(self.showFrozen()))
         return self._frozenTask
 
     async def showFrozen(self):
@@ -2756,9 +3075,7 @@ class CutTool(QObject):
         if self._frozenActor is None:
             self._frozenActor = WorkerSectionActor(self.FROZEN_COLOUR)
             self._frozenActor.actor().SetObjectName('frozenCells')
-            add = getattr(self._view, 'addActor', None)
-            if callable(add):
-                add(self._frozenActor.actor())
+        self._keepInView(self._frozenActor.actor())
         return self._frozenActor
 
     def clearStageCompare(self):
@@ -2774,6 +3091,12 @@ class CutTool(QObject):
         self._compareAt = None
         self._checkCompareStale()
         self._comparePanels([])
+
+    def meshChanged(self, shown: bool) -> None:
+        """DP-8779. The stages stood side by side over the geometry once
+        their mesh had gone."""
+        if not shown and self._compare is not None:
+            self.clearStageCompare()
 
     # -- Plan 37 UF7: the step, the keys, the camera ------------------------ #
 

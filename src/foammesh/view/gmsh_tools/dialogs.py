@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit,
 )
 
+from foammesh.core.gmsh.import_formats import WATCH_EXAMPLE
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
 from widgets import async_dialog
 
@@ -29,7 +30,7 @@ def ask_watch(parent, pattern: str = '', interval: float = 1.0, *, then):
     form.addRow(note)
     edit = QLineEdit(pattern, dialog)
     edit.setObjectName('gmshWatchPattern')
-    edit.setPlaceholderText(dialog.tr('results/*.pos'))
+    edit.setPlaceholderText(WATCH_EXAMPLE)
     form.addRow(dialog.tr('Pattern'), edit)
     seconds = CompactDoubleSpinBox(dialog)
     seconds.setObjectName('gmshWatchInterval')

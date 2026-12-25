@@ -20,18 +20,22 @@ from PySide6.QtCore import QTimer
 from shiboken6 import isValid
 
 from PySide6.QtWidgets import (
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from widgets.fit_to_text import FlowLayout, fit_to_text
+from widgets.typed_number import NumberEdit
 
+from foammesh.core import display_unit
 from foammesh.core.quality.layer_report import coverage_rows
 from foammesh.core.quality.readout import absent
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.workflow_controls.task_page import EngineTaskPage
 from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import UnitLabel
 from foammesh.view.widgets.folder_header import FolderHeader
+from foammesh.view.widgets.table_filling import filling
 
 
 #: Task states that mean a prerequisite is settled. Same set the task page uses
@@ -140,6 +144,7 @@ class QualificationTaskPage(EngineTaskPage):
         self._evidenceTable.setAccessibleName(
             self.tr('Measured evidence for this task'))
         self._evidenceTable.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._evidenceTable.setTabKeyNavigation(False)
         self._evidenceTable.verticalHeader().setVisible(False)
         self._evidenceTable.setWordWrap(True)
         header = self._evidenceTable.horizontalHeader()
@@ -279,7 +284,7 @@ class QualificationTaskPage(EngineTaskPage):
         if self._rowResizePending:
             return
         self._rowResizePending = True
-        QTimer.singleShot(0, self._applyRowResize)
+        QTimer.singleShot(0, self, weak_slot(self._applyRowResize))
 
     def _applyRowResize(self) -> None:
         self._rowResizePending = False
@@ -308,8 +313,8 @@ class QualificationTaskPage(EngineTaskPage):
         self._evidenceCaveat.setVisible(bool(caveat))
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            for column, value in enumerate((row.get('name'), row.get('verdict'),
-                                            row.get('detail'))):
+            for column, value in enumerate((row.get('name'), row.get('shown') or row.get('verdict'),
+                                            display_unit.in_text(row.get('detail') or ''))):
                 item = QTableWidgetItem(str(value or ''))
                 # R190. A measured reading that is cut off mid-sentence is
                 # worse than no reading, because it looks complete. The cell
@@ -495,7 +500,7 @@ class ReferenceReadinessPage(QualificationTaskPage):
         if waiting:
             text += ' ' + self.tr('Until you do, {0} stays locked.').format(
                 ', '.join(waiting))
-        note.setText(text)
+        note.setText(display_unit.in_text(text))
         self.showReadinessGate(text)
 
     def showReadinessGate(self, said: str) -> None:
@@ -533,15 +538,14 @@ class ReferenceReadinessPage(QualificationTaskPage):
         # entry keeps its own line, and the buttons wrap onto the next one
         # rather than squeezing each other.
         row = QHBoxLayout()
-        self._tolerance = QLineEdit(self)
+        self._tolerance = NumberEdit(self, empty_ok=True)
         self._tolerance.setObjectName('qualificationTolerance')
         self._tolerance.setAccessibleName(
-            self.tr('Project fidelity tolerance in metres'))
+            self.tr('Project fidelity tolerance'))
         # DP-164. This one row named its unit three times and spelled it
         # three ways: `Tolerance (m)` on the label, `metres` as the
         # placeholder inside the box, `in metres` in the accessible name.
-        # The unit is said once, beside the box, as `m`.
-        self._tolerance.setPlaceholderText(self.tr('0.001'))
+        # The unit is said once, beside the box: the project's (DP-7926).
         self._tolerance.setMinimumWidth(
             self._tolerance.fontMetrics().horizontalAdvance(
                 '0.0000001') + 32)
@@ -556,7 +560,11 @@ class ReferenceReadinessPage(QualificationTaskPage):
         name.setBuddy(self._tolerance)
         row.addWidget(name)
         row.addWidget(self._tolerance, 1)
-        row.addWidget(UnitLabel('m'))
+        self._toleranceUnit = UnitLabel(display_unit.current())
+        row.addWidget(self._toleranceUnit)
+        self._shownTolerance = (None, 0.0)
+        self._toleranceUnitChanged()
+        display_unit.subscribe(self._toleranceUnitChanged)
         inner.addLayout(row)
 
         buttons = FlowLayout()
@@ -580,6 +588,17 @@ class ReferenceReadinessPage(QualificationTaskPage):
         self._apply.clicked.connect(self.applyTolerance)
         return box
 
+    def forgetCase(self) -> None:
+        """DP-8670. The number in the box was typed in, or stored for, the
+        case that closed. A re-read keeps what is in the box, so the next case
+        had it there, to be set with one press."""
+        if getattr(self, '_tolerance', None) is None:
+            return
+        self._tolerance.clear()
+        self._shownTolerance = (None, 0.0)
+        self._toleranceNote.clear()
+        self._toleranceNote.setVisible(False)
+
     def toleranceState(self) -> dict:
         """What the project stores, and what it would be offered instead."""
         try:
@@ -597,14 +616,14 @@ class ReferenceReadinessPage(QualificationTaskPage):
         if keepEntry and self._tolerance.text().strip():
             pass
         elif stored:
-            self._tolerance.setText(f'{float(stored):.6g}')
+            self._showTolerance(float(stored))
         else:
             self._tolerance.clear()
         if suggested > 0:
             diagonal = float(state.get('diagonal_m') or 0.0)
-            offer = self.tr(
+            offer = display_unit.in_text(self.tr(
                 'Suggested {0:.6g} m, a thousandth of the {1:.6g} m prepared '
-                'bounding-box diagonal.').format(suggested, diagonal)
+                'bounding-box diagonal.').format(suggested, diagonal))
         else:
             offer = self.tr(
                 'No geometry is prepared yet, so there is nothing to base a '
@@ -637,15 +656,33 @@ class ReferenceReadinessPage(QualificationTaskPage):
     def useSuggestedTolerance(self) -> None:
         suggested = float(self.toleranceState().get('suggested_m') or 0.0)
         if suggested > 0:
-            self._tolerance.setText(f'{suggested:.6g}')
+            self._showTolerance(suggested)
+
+    def _showTolerance(self, metres: float) -> None:
+        self._tolerance.setText(f'{display_unit.to_display(metres):.6g}')
+        self._shownTolerance = (self._tolerance.text(), metres)
+
+    def _toleranceUnitChanged(self) -> None:
+        """The same tolerance in another unit; a half-typed one is kept."""
+        shown, metres = self._shownTolerance
+        self._toleranceUnit.setText(display_unit.current())
+        self._tolerance.setPlaceholderText(
+            f'{display_unit.to_display(0.001):g}')
+        if shown is not None and self._tolerance.text() == shown:
+            self._showTolerance(metres)
 
     def applyTolerance(self) -> None:
         """Record what is in the box. Empty clears it, which is a real choice."""
         text = self._tolerance.text().strip()
         try:
-            value = 0.0 if not text else float(text)
+            # DP-7326. The box shows six figures; left as shown it stands for
+            # the whole number.
+            shown, exact = getattr(self, '_shownTolerance', (None, 0.0))
+            value = (exact if text == shown
+                     else 0.0 if not text
+                     else display_unit.from_display(float(text)))
         except ValueError:
-            self.showToleranceNote(self.tr('That is not a number of metres.'))
+            self.showToleranceNote(self.tr('That is not a number.'))
             return
 
         # C31-12. Scheduled rather than blocking. Everything the press used to
@@ -873,6 +910,7 @@ class QualificationSummaryPage(QualificationTaskPage):
             tuple(self.tr(column) for column in self._DETAIL_COLUMNS))
         table.setAccessibleName(self.tr('Measured evidence for this check'))
         table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setTabKeyNavigation(False)
         table.verticalHeader().setVisible(False)
         table.setWordWrap(True)
         header = table.horizontalHeader()
@@ -903,6 +941,7 @@ class QualificationSummaryPage(QualificationTaskPage):
         self._layerTable.setAccessibleName(
             self.tr('Layers requested against layers achieved, per patch'))
         self._layerTable.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._layerTable.setTabKeyNavigation(False)
         self._layerTable.verticalHeader().setVisible(False)
         self._layerTable.setWordWrap(True)
         header = self._layerTable.horizontalHeader()
@@ -983,8 +1022,8 @@ class QualificationSummaryPage(QualificationTaskPage):
             table.setRowCount(len(rows))
             for index, row in enumerate(rows):
                 for column, value in enumerate(
-                        (row.get('name'), row.get('verdict'),
-                         row.get('detail'))):
+                        (row.get('name'), row.get('shown') or row.get('verdict'),
+                         display_unit.in_text(row.get('detail') or ''))):
                     item = QTableWidgetItem(str(value or ''))
                     item.setToolTip(str(value or ''))
                     table.setItem(index, column, item)
@@ -1031,21 +1070,23 @@ class QualificationSummaryPage(QualificationTaskPage):
                 box.setToolTip(note.text())
                 box.setAccessibleDescription(note.text())
             return
-        table.setRowCount(len(rows))
-        for index, row in enumerate(rows):
-            values = (row['patch'], str(row['faces']), row['requested_text'],
-                      row['achieved_text'], row['thickness_text'],
-                      row['coverage_text'], row['verdict'])
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                item.setToolTip(str(value))
-                table.setItem(index, column, item)
+        with filling(table):
+            table.setRowCount(len(rows))
+            for index, row in enumerate(rows):
+                values = (row['patch'], str(row['faces']), row['requested_text'],
+                          row['achieved_text'],
+                          display_unit.in_text(row['thickness_text']),
+                          row['coverage_text'], row['verdict'])
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    item.setToolTip(str(value))
+                    table.setItem(index, column, item)
         table.resizeRowsToContents()
         table.setVisible(True)
         warnings = [str(line) for line in (document.get('warnings') or ())]
         measured = self.tr(
             'Read from the layer coverage this run wrote. Overall thickness '
-            'is a length in metres; the share beside it is a percentage of '
+            'is a length; the share beside it is a percentage of '
             'the thickness that was asked for.')
         # W-O1. The sentence about where the numbers come from and what
         # their units are describes the grid, so it goes on the grid's box.
@@ -1055,8 +1096,12 @@ class QualificationSummaryPage(QualificationTaskPage):
         if box is not None:
             box.setToolTip(measured)
             box.setAccessibleDescription(measured)
-        note.setText(' '.join(warnings) if warnings else measured)
-        note.setVisible(bool(warnings))
+        # DP-7885. A wall that carries no layer for a reason of its own is a
+        # note of the run, not a warning, and is said here too.
+        said = [display_unit.in_text(line) for line in
+                (*warnings, *(document.get('notes') or ()))]
+        note.setText(' '.join(said) if said else measured)
+        note.setVisible(bool(said))
 
     def refresh_status(self) -> None:
         super().refresh_status()

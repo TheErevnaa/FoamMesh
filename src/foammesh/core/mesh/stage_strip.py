@@ -17,14 +17,16 @@ import os
 import re
 from pathlib import Path
 
-__all__ = ['mesh_counts', 'native_counts', 'record', 'forget', 'load', 'headline', 'detail', 'change',
+from foammesh.support.utils import replace_retrying
+
+__all__ = ['path_of', 'mesh_counts', 'native_counts', 'record', 'forget', 'replace', 'load', 'headline', 'detail', 'change',
            'tooltip', 'short_cells']
 
 _NOTE = re.compile(r'(nPoints|nCells|nFaces|nInternalFaces)\s*:\s*(\d+)')
 _PATCH_FACES = re.compile(r'\bnFaces\s+(\d+)\s*;')
 
 
-def _path(case_path, engine_id: str) -> Path:
+def path_of(case_path, engine_id: str) -> Path:
     return (Path(case_path) / 'foammesh' / 'workflow'
             / f'{engine_id}-stage-strips.json')
 
@@ -109,7 +111,7 @@ def load(case_path, engine_id: str) -> dict:
     """``{task_id: record}``; empty when nothing was recorded or readable."""
     try:
         document = json.loads(
-            _path(case_path, engine_id).read_text(encoding='utf-8'))
+            path_of(case_path, engine_id).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
     records = document.get('steps') if isinstance(document, dict) else None
@@ -125,7 +127,7 @@ def record(case_path, engine_id: str, task_id: str, counts: dict,
     """
     if not counts or not task_id:
         return
-    path = _path(case_path, engine_id)
+    path = path_of(case_path, engine_id)
     try:
         steps = load(case_path, engine_id)
         entry = dict(counts)
@@ -137,7 +139,23 @@ def record(case_path, engine_id: str, task_id: str, counts: dict,
         temporary.write_text(
             json.dumps({'schema_version': 1, 'steps': steps}, indent=2,
                        sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
+    except OSError:
+        return
+
+
+def replace(case_path, engine_id: str, steps: dict) -> None:
+    """Keep *steps* and nothing else (DP-7974). Never raises."""
+    path = path_of(case_path, engine_id)
+    if not steps and not path.exists():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
+        temporary.write_text(
+            json.dumps({'schema_version': 1, 'steps': steps}, indent=2,
+                       sort_keys=True) + '\n', encoding='utf-8')
+        replace_retrying(temporary, path)
     except OSError:
         return
 
@@ -145,7 +163,7 @@ def record(case_path, engine_id: str, task_id: str, counts: dict,
 def forget(case_path, engine_id: str, task_id: str) -> None:
     """Drop *task_id*'s strip, so an earlier run's counts are not shown for
     a run whose mesh cannot be read yet (DP-6116). Never raises."""
-    path = _path(case_path, engine_id)
+    path = path_of(case_path, engine_id)
     try:
         steps = load(case_path, engine_id)
         if steps.pop(str(task_id), None) is None:
@@ -154,7 +172,7 @@ def forget(case_path, engine_id: str, task_id: str) -> None:
         temporary.write_text(
             json.dumps({'schema_version': 1, 'steps': steps}, indent=2,
                        sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     except OSError:
         return
 

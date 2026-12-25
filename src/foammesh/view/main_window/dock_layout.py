@@ -401,6 +401,7 @@ class DockLayout(QObject):
             return False
         for name, is_closed in closed.items():
             dock = self._docks[name]
+            is_closed = is_closed or name in self._retired
             if dock.isClosed() != is_closed:
                 dock.toggleView(not is_closed)
         _apply_sizes(top, root)
@@ -413,8 +414,14 @@ class DockLayout(QObject):
             container.deleteLater()
 
     def reset(self) -> None:
-        """Back to the default arrangement."""
-        self._manager.restoreState(self._default)
+        """Back to the default arrangement.
+
+        DP-8973. Docks that still stand where they were built only need their
+        sizes: built again they held the window for 1.8 to 2.5 s, as every
+        widget in them was given its style anew.
+        """
+        if not self._restore_in_place(bytes(self._default.data())):
+            self._manager.restoreState(self._default)
         for name, dock in self._docks.items():
             if dock.isClosed() and name not in self._retired:
                 dock.toggleView(True)

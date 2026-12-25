@@ -5,7 +5,8 @@ from vtkmodules.util.misc import calldata_type
 from vtkmodules.vtkCommonCore import vtkCommand, VTK_INT
 from vtkmodules.vtkInteractionWidgets import vtkDistanceWidget, vtkDistanceRepresentation
 from vtkmodules.vtkRenderingCore import vtkPropPicker, vtkRenderer
-from foammesh.rendering.pick_alone import pick_prop
+from foammesh.core import display_unit
+from foammesh.rendering.pick_alone import model_in_reach, pick_prop
 from foammesh.view.theming.vtk_theme import rgb
 
 
@@ -24,7 +25,19 @@ class RulerWidget:
         self._widget.AddObserver(vtkCommand.EndInteractionEvent, self._pointMoved)
 
         self._representation: vtkDistanceRepresentation = self._widget.GetRepresentation()
-        self._representation.SetLabelFormat('%6g')
+        self._sayUnit()
+        display_unit.subscribe(self._unitChanged)
+
+    def _sayUnit(self):
+        """The label in the project's unit, and named (DP-8101): it was a
+        bare number of metres."""
+        self._representation.SetScale(1.0 / display_unit.metres_per_unit())
+        self._representation.SetLabelFormat(f'%.6g {display_unit.current()}')
+
+    def _unitChanged(self):
+        self._sayUnit()
+        if self._widget.GetEnabled():
+            self._widget.GetInteractor().Render()
 
     def applyTheme(self, tokens):
         foreground = rgb(tokens.value('foreground.primary'))
@@ -86,7 +99,9 @@ class RulerWidget:
 
     def _pickActorPoint(self, dpx, dpy):
         picker = vtkPropPicker()
-        rv = pick_prop(picker, dpx, dpy, self._renderer, self._renderer.GetActors())
+        with model_in_reach(self._renderer):
+            rv = pick_prop(picker, dpx, dpy, self._renderer,
+                           self._renderer.GetActors())
         if rv == 0:  # No Prop picker
             return None
 

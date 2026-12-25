@@ -40,8 +40,11 @@ from pathlib import Path
 
 import numpy as np
 
+from .bent_faces import turn
 from .census import (
-    MSH_HIGHER_ORDER_VOLUME_TYPES, MSH_SURFACE_TYPES, MSH_VOLUME_TYPES,
+    MSH_HIGHER_ORDER_FAMILIES, MSH_HIGHER_ORDER_SURFACE_TYPES,
+    MSH_HIGHER_ORDER_VOLUME_TYPES, MSH_LINE_TYPES, MSH_SURFACE_TYPES,
+    MSH_VOLUME_TYPES,
 )
 
 
@@ -50,25 +53,23 @@ class MshSceneError(ValueError):
 
 
 #: MSH element type -> (VTK cell type, node count) for the first-order volume
-#: elements. The node orders agree between Gmsh and VTK for all four, which is
-#: why no permutation table appears here.
+#: elements. The node orders agree between Gmsh and VTK but for the prism,
+#: see :data:`VTK_PRISM`.
 VOLUME_TYPES = {
     4: (10, 4),     # tetrahedron
     5: (12, 8),     # hexahedron
     6: (13, 6),     # prism / wedge
     7: (14, 5),     # pyramid
 }
+#: DP-7488. Gmsh numbers the first triangle of a prism so that it faces into
+#: the cell, VTK so that it faces out. The corners of one in the order of the
+#: other, either way round; without it a prism has a negative volume.
+VTK_PRISM = (0, 2, 1, 3, 5, 4)
 #: The surface elements that become boundary faces.
 SURFACE_TYPES = {
     2: (5, 3),      # triangle
     3: (9, 4),      # quadrilateral
 }
-#: Volume types above order 1, mapped to their order, named so a refusal can
-#: say what it found rather than reporting an empty mesh. The publisher's
-#: ``build_canonical`` keeps the same table for the same reason (Plan 30 F-36,
-#: widened past order 2 by Plan 31 FC-D).
-QUADRATIC_VOLUME_TYPES = MSH_HIGHER_ORDER_VOLUME_TYPES
-
 #: DP-7100. The VTK linear cell each element family is drawn as.
 _FAMILY_VTK = {
     'tetrahedron': 10, 'hexahedron': 12, 'prism': 13, 'pyramid': 14,
@@ -97,9 +98,54 @@ _CORNERS = {'tetrahedron': 4, 'hexahedron': 8, 'prism': 6, 'pyramid': 5,
 #: DP-7100. Second-order types drawn from their corner nodes.
 SECOND_ORDER_VOLUME_TYPES = _corner_table(MSH_VOLUME_TYPES)
 SECOND_ORDER_SURFACE_TYPES = _corner_table(MSH_SURFACE_TYPES)
+#: DP-8290. The orders above 2 in the same way: the run was read back as no
+#: mesh at all.
+_ABOVE_TWO = {code: (_FAMILY_VTK[family], _CORNERS[family])
+              for code, family in MSH_HIGHER_ORDER_FAMILIES.items()}
 #: Every volume and surface type this viewport draws.
-DRAWN_VOLUME_TYPES = {**VOLUME_TYPES, **SECOND_ORDER_VOLUME_TYPES}
-DRAWN_SURFACE_TYPES = {**SURFACE_TYPES, **SECOND_ORDER_SURFACE_TYPES}
+DRAWN_VOLUME_TYPES = {
+    **VOLUME_TYPES, **SECOND_ORDER_VOLUME_TYPES,
+    **{code: row for code, row in _ABOVE_TWO.items()
+       if code in MSH_HIGHER_ORDER_VOLUME_TYPES}}
+DRAWN_SURFACE_TYPES = {
+    **SURFACE_TYPES, **SECOND_ORDER_SURFACE_TYPES,
+    **{code: row for code, row in _ABOVE_TWO.items()
+       if code in MSH_HIGHER_ORDER_SURFACE_TYPES}}
+
+
+#: DP-7490. Every second-order element with all its nodes: MSH type -> (VTK
+#: type, for each VTK node the MSH node). Gmsh and VTK list the edges, and the
+#: middles of the faces, in orders of their own. VTK's second-order prisms
+#: are not turned as its first-order one is: measured on the faces it gives
+#: them. It has no pyramid of 14 nodes, so the middle of the base is left out.
+_HEXAHEDRON_20 = (*range(8), 8, 11, 13, 9, 16, 18, 19, 17, 10, 12, 14, 15)
+_PRISM_15 = (*range(6), 6, 9, 7, 12, 14, 13, 8, 10, 11)
+_PYRAMID_13 = (*range(5), 5, 8, 10, 6, 7, 9, 11, 12)
+CURVED_TYPES = {
+    11: (24, (*range(8), 9, 8)),
+    17: (25, _HEXAHEDRON_20),
+    12: (29, (*_HEXAHEDRON_20, 22, 23, 21, 24, 20, 25, 26)),
+    18: (26, _PRISM_15),
+    13: (32, (*_PRISM_15, 15, 17, 16)),
+    19: (27, _PYRAMID_13),
+    14: (27, _PYRAMID_13),
+    9: (22, tuple(range(6))),
+    16: (23, tuple(range(8))),
+    10: (28, tuple(range(9))),
+}
+
+
+def _taken(drawn: dict, curved: bool) -> dict:
+    """MSH type -> (VTK type, the MSH nodes in VTK's order) for *drawn*."""
+    table = {code: (vtk_type, VTK_PRISM if vtk_type == 13 else range(size))
+             for code, (vtk_type, size) in drawn.items()}
+    if curved:
+        table = {code: row for code, row in table.items()
+                 if code not in _ABOVE_TWO}
+        table.update((code, row) for code, row in CURVED_TYPES.items()
+                     if code in table)
+    return table
+
 
 #: Physical-group dimensions.
 _SURFACE_DIMENSION = 2
@@ -142,46 +188,69 @@ def _group_name(names: dict, dimension: int, tag: int) -> str:
     return f'{prefix}{int(tag)}'
 
 
-def _collect(document):
+def _collect(document, *, curved: bool = False):
     """Sort the parsed elements into volume and surface groups.
+
+    An element above order 1 is taken by its corners. With *curved* one of
+    order 2 is taken whole, and one above is refused.
 
     One pass over the element list, because that list is the expensive thing
     in a 200,000-element mesh and the file has already been read once.
     """
     lookup = document.node_index
+    volume_types = _taken(DRAWN_VOLUME_TYPES, curved)
+    surface_types = _taken(DRAWN_SURFACE_TYPES, curved)
     volume: dict[int, list] = {}
     volume_tags: list[int] = []
-    volume_types: list[int] = []
     surfaces: dict[int, dict[int, list]] = {}
-    quadratic = 0
-    higher_orders: set[int] = set()
 
     for element_type, physical, nodes in document.elements:
-        if element_type in DRAWN_VOLUME_TYPES:
-            vtk_type, size = DRAWN_VOLUME_TYPES[element_type]
+        if element_type in volume_types:
+            vtk_type, taken = volume_types[element_type]
             try:
-                row = [lookup[node] for node in nodes[:size]]
+                row = [lookup[nodes[at]] for at in taken]
             except KeyError as error:
                 raise MshSceneError(
                     f'an element references undefined node {error}') from error
             volume.setdefault(vtk_type, []).append(row)
-            volume_types.append(vtk_type)
             volume_tags.append(int(physical))
-        elif element_type in DRAWN_SURFACE_TYPES:
-            vtk_type, size = DRAWN_SURFACE_TYPES[element_type]
+        elif element_type in surface_types:
+            vtk_type, taken = surface_types[element_type]
             try:
-                row = [lookup[node] for node in nodes[:size]]
+                row = [lookup[nodes[at]] for at in taken]
             except KeyError as error:
                 raise MshSceneError(
                     f'a face references undefined node {error}') from error
             surfaces.setdefault(int(physical), {}).setdefault(
                 vtk_type, []).append(row)
-        elif element_type in QUADRATIC_VOLUME_TYPES:
-            # Order 3 and above: no corner table here, so named in the refusal.
-            quadratic += 1
-            higher_orders.add(QUADRATIC_VOLUME_TYPES[element_type])
+        elif element_type in _ABOVE_TWO:
+            order = (MSH_HIGHER_ORDER_VOLUME_TYPES.get(element_type)
+                     or MSH_HIGHER_ORDER_SURFACE_TYPES[element_type])
+            raise MshSceneError(
+                f'the mesh is of element order {order}, and a VTK file is '
+                'written here up to order 2. Write another format, or mesh at '
+                'order 2')
 
-    return volume, volume_tags, surfaces, quadratic, sorted(higher_orders)
+    return volume, volume_tags, surfaces
+
+
+def volume_cells(document) -> dict:
+    """``{VTK type: rows of point numbers}``: the volume cells of a mesh.
+
+    By their corners, in VTK's node order and in the order of the file.
+    """
+    lookup = document.lookup()
+    parts: dict[int, list] = {}
+    for chunk in document.chunks:
+        if int(chunk.element_type) not in DRAWN_VOLUME_TYPES:
+            continue
+        vtk_type, size = DRAWN_VOLUME_TYPES[int(chunk.element_type)]
+        rows = lookup(chunk.nodes[:, :size])
+        if (rows < 0).any():
+            raise MshSceneError('an element references an undefined node')
+        parts.setdefault(vtk_type, []).append(
+            rows[:, VTK_PRISM] if vtk_type == 13 else rows)
+    return {kind: np.concatenate(rows) for kind, rows in parts.items()}
 
 
 def _vtk_points(coordinates):
@@ -250,6 +319,74 @@ def _grid(points, rows_by_type):
     return grid
 
 
+def _carry_identity(grid, document, rows_by_type, physical=None,
+                    drawn_types=DRAWN_VOLUME_TYPES):
+    """DP-8029. What each cell is in the file: its number, its type, the
+    entity it lies on and its group, named as the session's mesh names them.
+
+    What Gmsh measures on the same file is put on the cells by the number
+    (:func:`foammesh.core.gmsh.element_quality.attach_quality_by_tag`).
+    *rows_by_type* is what *grid* was built from; *physical* keeps the cells
+    of one group. A file whose numbers were not read leaves the grid as it is.
+    """
+    found: dict[int, list] = {}
+    for chunk in document.chunks:
+        drawn = drawn_types.get(int(chunk.element_type))
+        if drawn is None:
+            continue
+        if chunk.numbers is None:
+            return
+        kept = (slice(None) if physical is None
+                else chunk.physical == physical)
+        numbers = chunk.numbers[kept]
+        found.setdefault(drawn[0], []).append((
+            numbers, np.full(len(numbers), chunk.element_type),
+            np.zeros(len(numbers)) if chunk.entities is None
+            else chunk.entities[kept], chunk.physical[kept]))
+    parts = [part for kind in rows_by_type for part in found.get(kind, ())]
+    if not parts or sum(len(part[0]) for part in parts) != \
+            grid.GetNumberOfCells():
+        return
+    for name, dtype, columns in zip(
+            ('gmshElementTag', 'gmshElementType', 'gmshEntityTag',
+             'gmshPhysical'),
+            (np.int64, np.uint8, np.int32, np.int32), zip(*parts)):
+        grid.GetCellData().AddArray(
+            _array(name, np.concatenate(columns).astype(dtype)))
+
+
+def _array(name, values):
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+
+    array = numpy_to_vtk(values, deep=True)
+    array.SetName(name)
+    return array
+
+
+def _carry_node_tags(grid, document) -> None:
+    """DP-8029. The number of each node in the file, as ``gmshNodeTag``."""
+    tags = np.zeros(len(document.points), dtype=np.int64)
+    index = document.node_index
+    tags[np.fromiter(index.values(), np.int64, len(index))] = np.fromiter(
+        index.keys(), np.int64, len(index))
+    grid.GetPointData().AddArray(_array('gmshNodeTag', tags))
+
+
+def _carry_group_names(grid, names) -> None:
+    """The name of each volume group at its number, as ``gmshGroupNames``."""
+    from vtkmodules.vtkCommonCore import vtkStringArray
+
+    known = {int(tag): str(name) for (dim, tag), name in names.items()
+             if dim == _VOLUME_DIMENSION and 0 <= int(tag) < 100000}
+    if not known:
+        return
+    held = vtkStringArray()
+    held.SetName('gmshGroupNames')
+    for tag in range(max(known) + 1):
+        held.InsertNextValue(known.get(tag, ''))
+    grid.GetFieldData().AddArray(held)
+
+
 def _poly_data(points, rows_by_type):
     from vtkmodules.vtkCommonDataModel import vtkPolyData
 
@@ -257,6 +394,7 @@ def _poly_data(points, rows_by_type):
     surface = vtkPolyData()
     surface.SetPoints(points)
     surface.SetPolys(polys)
+    turn(surface)                                               # DP-8665
     return surface
 
 
@@ -268,7 +406,7 @@ def _curves(document) -> dict:
     index = document.node_index
     rows, tags = [], []
     for element_type, physical, nodes in document.elements:
-        if element_type == 1:
+        if element_type in MSH_LINE_TYPES:
             rows.append([index[nodes[0]], index[nodes[1]]])
             tags.append(int(physical))
     if not rows:
@@ -280,12 +418,12 @@ def _curves(document) -> dict:
             for tag, chains in found.items()}
 
 
-def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
+def read_msh_scene(path, *, surface_only: bool = False,
+                   file_unit: bool = False) -> MshScene:
     """Read a native Gmsh ``.msh`` into datasets the viewport can draw.
 
     Raises :class:`MshSceneError` with the actual reason on a file that cannot
-    be drawn -- a version this parser does not implement, a mesh above order 2
-    (DP-7100: order 2 is drawn from its corner nodes),
+    be drawn -- a version this parser does not implement,
     a surface mesh with no volume. A viewport that shows nothing and says
     nothing is the defect this replaces (R95/R156), so every refusal here
     carries a sentence a user can act on.
@@ -298,7 +436,13 @@ def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
     for a surface pass, and knows it did, gets one drawn. The scene then
     carries no ``internalMesh``: a surface mesh has no volume, and inventing
     an empty grid for one would put a pickable nothing in the tree.
+
+    DP-7364. The scene is in metres, as the geometry beside it, also when the
+    run wrote its file in another unit. ``file_unit`` is for an export: the
+    coordinates of the file, and second-order cells with all their nodes
+    (DP-7490).
     """
+    from foammesh.core.gmsh.manifest import metres_per_file_unit
     from foammesh.core.gmsh.publish import PublishError, read_msh
 
     path = Path(path)
@@ -306,33 +450,36 @@ def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
         document = read_msh(path)
     except PublishError as error:
         raise MshSceneError(f'{path.name}: {error}') from error
+    metres = 1.0 if file_unit else metres_per_file_unit(path)
+    if metres != 1.0:
+        document.points = np.asarray(document.points,
+                                     dtype=np.float64) * metres
 
-    volume, volume_tags, surfaces, quadratic, higher_orders = _collect(document)
+    volume, volume_tags, surfaces = _collect(document, curved=file_unit)
     if surface_only:
         return _surface_scene(path, document, surfaces)
     if not volume:
-        if quadratic:
-            plural = '' if quadratic == 1 else 's'
-            if higher_orders == [2]:
-                described = f'second-order volume element{plural}'
-            else:
-                named = ' and '.join(str(order) for order in higher_orders)
-                described = (f'volume element{plural} at element order {named}')
-            raise MshSceneError(
-                f'{path.name} holds {quadratic} {described}; this viewport '
-                'draws first-order meshes')
         raise MshSceneError(
             f'{path.name} holds no volume elements to display')
 
     points = _vtk_points(document.points)
     names = document.physical_names
     internal = _grid(points, volume)
+    if not file_unit:
+        _carry_identity(internal, document, volume)
+        _carry_node_tags(internal, document)
+        _carry_group_names(internal, names)
 
     boundary = {}
     patches = {}
     for tag, rows_by_type in surfaces.items():
         name = _group_name(names, _SURFACE_DIMENSION, tag)
         boundary[name] = _poly_data(points, rows_by_type)
+        if not file_unit:
+            _carry_identity(boundary[name], document, rows_by_type, tag,
+                            DRAWN_SURFACE_TYPES)
+            boundary[name].GetPointData().ShallowCopy(
+                internal.GetPointData())
         patches[name] = sum(len(rows) for rows in rows_by_type.values())
 
     tags = np.asarray(volume_tags, dtype=np.int64)
@@ -349,7 +496,8 @@ def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
         # cells doubles the memory of a 200,000-cell draw to say nothing new.
         # The published polyMesh writes exactly these as cellZones, so a
         # native draw and a published draw show the same parts.
-        zones['cellZones'] = _volume_zones(points, document, tags)
+        zones['cellZones'] = _volume_zones(points, document, tags,
+                                           numbered=not file_unit)
 
     return MshScene(
         vtk_mesh={'': {'boundary': boundary, 'internalMesh': internal,
@@ -358,6 +506,29 @@ def read_msh_scene(path, *, surface_only: bool = False) -> MshScene:
         points=int(len(document.points)),
         cells=int(len(volume_tags)),
         patches=patches, volumes=volumes)
+
+
+def section_grid(path):
+    """DP-7361. The faces of a two-dimensional ``.msh`` as one grid of cells.
+
+    For a mesh known to be a section; :func:`read_msh_scene` refuses a file
+    without volume cells, because in a 3D run that is a failed mesh.
+    """
+    from foammesh.core.gmsh.publish import PublishError, read_msh
+
+    path = Path(path)
+    try:
+        document = read_msh(path)
+    except PublishError as error:
+        raise MshSceneError(f'{path.name}: {error}') from error
+    surfaces = _collect(document, curved=True)[2]
+    rows: dict[int, list] = {}
+    for rows_by_type in surfaces.values():
+        for vtk_type, found in rows_by_type.items():
+            rows.setdefault(vtk_type, []).extend(found)
+    if not rows:
+        raise MshSceneError(f'{path.name} holds no surface elements to export')
+    return _grid(_vtk_points(document.points), rows)
 
 
 def _surface_scene(path, document, surfaces) -> MshScene:
@@ -381,6 +552,9 @@ def _surface_scene(path, document, surfaces) -> MshScene:
     for tag, rows_by_type in surfaces.items():
         name = _group_name(names, _SURFACE_DIMENSION, tag)
         boundary[name] = _poly_data(points, rows_by_type)
+        _carry_identity(boundary[name], document, rows_by_type, tag,
+                        DRAWN_SURFACE_TYPES)
+        _carry_node_tags(boundary[name], document)
         patches[name] = sum(len(rows) for rows in rows_by_type.values())
 
     return MshScene(
@@ -392,16 +566,17 @@ def _surface_scene(path, document, surfaces) -> MshScene:
         patches=patches, volumes={})
 
 
-def _volume_zones(points, document, tags):
+def _volume_zones(points, document, tags, *, numbered=True):
     """One grid per named volume group, in the order the tags appear."""
     lookup = document.node_index
+    volume_types = _taken(DRAWN_VOLUME_TYPES, False)
     per_tag: dict[int, dict[int, list]] = {}
     for element_type, physical, nodes in document.elements:
-        if element_type not in DRAWN_VOLUME_TYPES:
+        if element_type not in volume_types:
             continue
-        vtk_type, size = DRAWN_VOLUME_TYPES[element_type]
+        vtk_type, taken = volume_types[element_type]
         per_tag.setdefault(int(physical), {}).setdefault(vtk_type, []).append(
-            [lookup[node] for node in nodes[:size]])
+            [lookup[nodes[at]] for at in taken])
 
     zones = {}
     for tag in np.unique(tags):
@@ -411,4 +586,7 @@ def _volume_zones(points, document, tags):
         name = _group_name(document.physical_names, _VOLUME_DIMENSION,
                            int(tag))
         zones[name] = _grid(points, rows_by_type)
+        if numbered:
+            _carry_identity(zones[name], document, rows_by_type,
+                            physical=int(tag))
     return zones

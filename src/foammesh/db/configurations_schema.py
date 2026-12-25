@@ -10,6 +10,10 @@ from foammesh.support.simple_db.simple_schema import ErrorType, ValidationError
 
 CURRENT_CONFIGURATIONS_VERSION = 14
 CONFIGURATIONS_VERSION_KEY = 'version'
+#: DP-7411. FoamMesh's own note, as the version is: no field shows it.
+DEFAULT_LAYER_PATTERN_KEY = 'defaultLayerPattern'
+#: DP-8118. The same for the default refinement group.
+DEFAULT_WALLS_GROUP_KEY = 'defaultWallsGroup'
 
 
 class Step(IntEnum):
@@ -282,11 +286,9 @@ class GmshCellShape(Enum):
     SICN was 0.307 and it passed. The derivation says so when hexahedra are
     asked for.
 
-    Gmsh's 3D *recombination* (``Mesh.RecombineAll``) is deliberately absent.
-    It produces tet/pyramid meshes that Gmsh reports as sound -- zero inverted
-    elements -- and OpenFOAM rejects: negative cell volumes, open cells and
-    non-orthogonality above 145 degrees on every geometry tried, and one that
-    would not publish at all.
+    Gmsh's surface recombination (``Mesh.RecombineAll``) is a setting of its
+    own (``recombine``). It gives tetrahedra and pyramids; DP-7675: OpenFOAM
+    takes them on a box or a cylinder, and the mesh is judged once made.
 
     Plan 31 CP-08 item 3 measured Gmsh's other two subdivisions on duct.step:
     ``Mesh.SubdivisionAlgorithm`` 1 ("all quadrangles") left the mesh as it
@@ -637,7 +639,8 @@ class PhysicsPreset(Enum):
     """Plan 54 R1 (R0 decision 2): the physics preset chosen for the case.
 
     The keys of ``core.presets.PRESETS`` and ``none``. Storing the choice
-    writes nothing else: Apply preset fills the untouched fields, as before.
+    writes nothing else: Apply preset fills the untouched fields, and so does
+    the making of a project with a preset chosen (DP-7645).
     """
     NONE = 'none'
     INTERNAL_FLOW = 'internal_flow'
@@ -1228,12 +1231,12 @@ region = {
     'point': VectorComposite().schema()
 }
 
-#: Plan 37 UF16. One ``outsidePoints`` entry: a point, in metres, whose
-#: connected space snappyHexMesh removes at castellation. Foundation 13
-#: (``refinementParameters.C``) reads the list with ``dimLength`` and keeps a
-#: space that also holds a region seed -- the seed wins -- so an exclude
-#: point is a statement about a space, checked before the run rather than
-#: left for OpenFOAM to ignore (``core/mesh/exclude_points.py``).
+#: Plan 37 UF16. A point, in metres, whose connected space is to stay out of
+#: the mesh: a statement about a space, checked before the run
+#: (``core/mesh/exclude_points.py``), and the mesh is tested for it after the
+#: run (``core/quality/excluded_spaces.py``). It is an ``outsidePoints`` entry
+#: (``refinementParameters.C``, ``dimLength``) only in a case with no region
+#: seed: with one the seeds alone say what is kept (DP-7983).
 excludePoint = {
     'name': TextType(),
     'point': VectorComposite().schema(),
@@ -1864,6 +1867,14 @@ schema = {
         'modelVersion': IntType().setOptional().setDefault(None),
         'conversionReport': TextType().setOptional().setDefault(''),
     },
+    # DP-7411. The wall names FoamMesh last wrote into the default layer
+    # group. The group follows the walls only while it holds exactly these;
+    # nobody types it and it is not a field of the local API.
+    DEFAULT_LAYER_PATTERN_KEY: TextType().setOptional().setDefault(''),
+    # DP-8118. Which refinement group FoamMesh made, with which values, and
+    # what each surface was to it (JSON, `core/facade/default_walls`). A new
+    # wall joins the group while nobody has changed it.
+    DEFAULT_WALLS_GROUP_KEY: TextType().setOptional().setDefault(''),
     'region': IntKeyList(region),
     # FoamCAD hand-off (R10). What a loaded model said about the set-up, in
     # metres: region names and types, rotating parts' centre and axis, fan
@@ -1966,8 +1977,8 @@ schema = {
             # Plan 30 WP12. Gmsh's recombination: quads on the surfaces and
             # the hex/prism family that follows from them. Off by default.
             # Honoured for every target (Plan 41 GN2): derive_algorithms
-            # passes it through as chosen, and the export that cannot read
-            # the family declines it (Plan 48 DP-3010).
+            # passes it through as chosen (Plan 48 DP-3010), and OpenFOAM's
+            # publisher judges the mesh that was made (DP-7675).
             'recombine': BoolType(False),
             # Plan 31 CP-08 item 3. Which recombiner. The runner wrote 1
             # (blossom) and nothing could choose otherwise, while the four
@@ -2059,8 +2070,7 @@ schema = {
             # The hexahedra are recombination, not structure: called with
             # `recombine=False` the same box came back as 2058 tetrahedra
             # behind 588 triangles -- structured, and not one hexahedron in
-            # it. So it carries the same SU2-only guard recombination does,
-            # for the same reason. (That third reading comes from
+            # it. (That third reading comes from
             # plans/evidence/plan31/fcc-structured/structuring-recombine.json,
             # which meshes the fixture directly and so counts more elements
             # than the runner, whose size and algorithm options differ.)
@@ -2135,7 +2145,9 @@ schema = {
             # default of four asked for threads the shipped configuration could
             # never use -- and reported nothing. Raising this is worthwhile
             # once the volume algorithm is hxt, which is the threaded one.
-            'threads': IntType().setLowLimit(0).setDefault(1),
+            # DP-8915. 0 is "nobody asked": the cores of the header decide,
+            # as they did for a stored 1. A 1 a person types is one thread.
+            'threads': IntType().setLowLimit(0).setDefault(0),
             # Plan 48 ST (DP-4605). Gmsh 4.15.2 with more than one thread can
             # mesh one model into a different element count each run (2047
             # against 2068 tetrahedra). Ticked, a run uses one thread in every
@@ -2235,9 +2247,14 @@ schema = {
             # This is the boolean; `netgenPasses` below is the single pass
             # control, and it drives the explicit optimize('Netgen') loop.
             'netgen': BoolType(True),
-            # Three Netgen passes lift mean gamma from about 0.65 to 0.85 and
-            # bring median maximum non-orthogonality to 50.1.
-            'netgenPasses': IntType().setRange(0, 10).setDefault(3),
+            # DP-8311. One, where it was three. MEASURED (Gmsh 4.15.2, OpenFOAM
+            # 13, 11 shapes and settings, 47,000 to 233,000 cells): the first
+            # pass takes the last cells above 70 degrees out of a box with
+            # layers (75.8 to 66.9) and mean non-orthogonality from 18.6 to
+            # 13.8 with HXT; a second and a third move no mean by more than
+            # 1 % and the worst angle by 2.3 degrees at most (up or down), for
+            # up to 26 s, and checkMesh passes either way.
+            'netgenPasses': IntType().setRange(0, 10).setDefault(1),
             # `Mesh.Smoothing`: Laplacian smoothing steps applied to the
             # surface mesh. Gmsh's own default is 1.
             'smoothing': IntType().setRange(0, 100).setDefault(1),
@@ -2263,8 +2280,8 @@ schema = {
             # against minQuality, so three bad elements out of 141,486 read
             # exactly like thirty thousand and the mesh was discarded either
             # way. These say how much of the distribution may sit below the
-            # limit before the mesh is refused. Defaults stay strict -- 0 and 0
-            # reproduce the old behaviour exactly -- so no shipped mesh changes.
+            # limit before the mesh is refused. DP-7376: a limit still at these
+            # starting values lowers the level of the mesh and refuses nothing.
             'allowedFraction': FloatType().setRange(0, 1).setDefault(0.0),
             'allowedCount': IntType().setLowLimit(0, True).setDefault(0),
             # Below this the mesh is invalid whatever the allowance says: a
@@ -2691,8 +2708,11 @@ schema = {
         # one patch. Three states because v13 reads three
         # (layerParameters.C:117-126): absent merges only on patches that are
         # being given layers, true merges everywhere, false nowhere.
+        # DP-8160: OFF. The snap stage has merged the flat faces already, so
+        # what is left to merge here, up to ``featureAngle`` (100), is the
+        # faces round an edge or a corner: a plain box lost its 8 corners.
         'mergeFaces': EnumType(OptionalToggle).setDefault(
-            OptionalToggle.DEFAULT),
+            OptionalToggle.OFF),
         # ``nOuterIter`` is an ESI key; Foundation 13 does not read it, so
         # there is no control for it here.
         'meshShrinker': EnumType(MeshShrinker).setDefault(

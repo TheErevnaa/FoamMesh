@@ -26,11 +26,12 @@ the runner and in the resident session.
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
-import sys
 from dataclasses import dataclass
+
+from foammesh.core.quantities import agreeing, count_text
+from foammesh.support import resource_module
 
 FIELD_ID = 'gmsh.structure.rows'
 STORED_ID = 'gmsh/structure/rows'
@@ -84,8 +85,8 @@ class Kind:
 _CURVE_ELEMENTS = Param(
     'curve_elements', 'int', 0,
     'Elements along every edge of the block that no other control has set '
-    '(setTransfiniteCurve). 0: the edges are set elsewhere, on the Curve '
-    'controls step.', low=0, high=10000)
+    '(setTransfiniteCurve). 0: the edges are set elsewhere, under '
+    'Edge/curve controls on the Sizing page.', low=0, high=10000)
 
 #: ``setTransfiniteCurve`` meshTypes, in the order the parameter counts.
 LAWS = ((0, 'Progression'), (1, 'Bump'), (2, 'Beta'))
@@ -384,7 +385,12 @@ def describe(row: dict) -> str:
     kind = KINDS.get(row.get('kind'))
     if kind is None:
         return str(row.get('kind') or '')
-    tags = ', '.join(str(t) for t in parse_tags(row.get('tags') or []))
+    tags = row.get('tags') or []
+    try:
+        tags = parse_tags(tags)
+    except StructureRefusal:
+        pass                    # DP-8562: shown as typed; validate refuses it
+    tags = ', '.join(str(t) for t in tags)
     dimension = ('point', 'curve', 'surface', 'volume')[
         int(row.get('dim', kind.dims[-1]))]
     where = f'{dimension} {tags}' if tags else 'every entity'
@@ -416,18 +422,8 @@ def block_surfaces(ops, boundary_faces) -> list:
 
 def runtime_module():
     """``resources/gmsh/structure_v1.py``, loaded once per process."""
-    module = sys.modules.get('foammesh._structure_v1')
-    if module is not None:
-        return module
-    from resources import resource
-
-    location = resource.file('gmsh/structure_v1.py')
-    spec = importlib.util.spec_from_file_location(
-        'foammesh._structure_v1', str(location))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resource_module.load('foammesh._structure_v1',
+                                'gmsh/structure_v1.py')
 
 
 class RemoteGmsh:
@@ -460,6 +456,18 @@ def apply_to_session(call, ops) -> dict:
                         in result['applied']]}
 
 
+def _rows_now(call, ops) -> list:
+    """*ops* with the entities that stand for theirs once the boundary layers
+    are grown (DP-8133)."""
+    now = call('session.structure_now', list(ops or ()))
+    return now if isinstance(now, list) else list(ops or ())
+
+
+def measure_on_session(call, ops) -> list:
+    """What Gmsh made of each row (``structure_v1.measure``)."""
+    return runtime_module().measure(RemoteGmsh(call), _rows_now(call, ops))
+
+
 def preview_on_session(call, ops) -> dict:
     """The block grid of the enabled rows, drawn from the 1D mesh of the
     session; the mesh is cleared again.  Refused when a mesh is present."""
@@ -472,7 +480,7 @@ def preview_on_session(call, ops) -> dict:
             'mesh) before previewing the block grid, so the preview does '
             'not throw away a mesh you meant to keep')
     surfaces = block_surfaces(
-        ops, lambda volume: runtime.boundary_faces(remote, int(volume)))
+        _rows_now(call, ops), lambda volume: runtime.boundary_faces(remote, int(volume)))
     if not surfaces:
         return {'surfaces': [], 'skipped': []}
     return runtime.block_grid(remote, surfaces)
@@ -515,11 +523,35 @@ def make_structured_on_session(call, dim=3, tags=(),
     entity tag to the RGB the preview paints it."""
     runtime = runtime_module()
     try:
-        return runtime.make_structured(RemoteGmsh(call), int(dim), tags,
+        done = runtime.make_structured(RemoteGmsh(call), int(dim), tags,
                                        float(corner_angle), bool(recombine),
                                        bool(apply))
     except runtime.BuildError as error:
         raise ValueError(str(error)) from error
+    if done.get('applied'):
+        # DP-8133. For the layers grown after this to carry, or to name.
+        call('session.stage_structure', [{
+            'name': 'Make structured where possible', 'enabled': True,
+            'kind': 'transfiniteAutomatic', 'dim': int(dim),
+            'tags': list(done['qualifies']), 'corners': [],
+            'params': [['corner_angle', float(corner_angle)],
+                       ['recombine', int(bool(recombine))]]}], more=True)
+    return done
+
+
+def open_faces_note(count) -> str:
+    """DP-8925. What *count* open faces inside the volume mean."""
+    if not count:
+        return ''
+    return (f'The mesh is non-conforming: {count_text(count, "face")} inside '
+            f'the volume {agreeing(count, "fits", "fit")} no face of the next '
+            'cell, and a solver needs every one closed.')
+
+
+#: DP-7937. Said beside a measurement of a mesh made by other rows.
+ROWS_CHANGED = ('The rows changed after they were applied to the model, and '
+                'this mesh was made before that. Apply them and mesh again to '
+                'measure what they make.')
 
 
 def hex_dominant_on_session(call, level=1, conformity=0,
@@ -546,27 +578,35 @@ def hex_dominant_on_session(call, level=1, conformity=0,
             kwargs.setdefault('timeout', seconds)
         return call(op, *args, **kwargs)
 
-    try:
-        algorithm = call('option.getNumber', 'Mesh.Algorithm3D')
-    except Exception:                                  # noqa: BLE001
-        algorithm = None
+    before = {}
+    for name in ('Mesh.Algorithm3D', 'Mesh.MaxNumThreads1D',
+                 'Mesh.MaxNumThreads2D'):
+        try:
+            before[name] = call('option.getNumber', name)
+        except Exception:                              # noqa: BLE001
+            pass
 
     def refuse():
         restarted = actions.restart_after_limit(owner)
-        # DP-4217: the action meshes with Mesh.Algorithm3D = 9; the restarted
-        # session replays that from its log, so the person's choice is put
-        # back here
-        if algorithm is not None:
+        # DP-4217: the action meshes with Mesh.Algorithm3D = 9, and some
+        # surface passes on one thread (DP-7728); the restarted session
+        # replays that from its log, so the person's choices are put back here
+        for name, value in before.items():
             try:
-                call('option.setNumber', 'Mesh.Algorithm3D', algorithm)
+                call('option.setNumber', name, value)
             except Exception:                          # noqa: BLE001
                 pass
         return actions.TimeLimitRefusal(
             actions.LIMIT_WHAT['recombine3d'], seconds, restarted)
 
     try:
-        return runtime.hex_dominant(RemoteGmsh(limited), int(level),
+        done = runtime.hex_dominant(RemoteGmsh(limited), int(level),
                                     int(conformity))
+        left = call('session.open_faces')
+        if isinstance(left, int) and left:
+            done = dict(done, open_faces=left, note=' '.join(filter(
+                None, (done.get('note'), open_faces_note(left)))))
+        return done
     except runtime.BuildError as error:
         # BuildError wraps the crash that ended the 3D mesh.
         cause = error.__cause__

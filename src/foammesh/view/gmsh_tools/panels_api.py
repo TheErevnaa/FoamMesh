@@ -53,7 +53,12 @@ class PanelsApi:
 
     def _script(self):
         from foammesh.view.gmsh_workflow.script_panel import GmshScriptPanel
-        return self._panel(GmshScriptPanel, 'Script panel')
+        panel = self._panel(GmshScriptPanel, 'Script panel')
+        # DP-8686. It is asked while its page is hidden as well, and showed
+        # the case before until the next look at that page.
+        if panel.followCase():
+            panel.refresh()
+        return panel
 
     def _statistics(self):
         from foammesh.view.gmsh_workflow.statistics_panel import (
@@ -66,7 +71,12 @@ class PanelsApi:
 
     # -- waiting for a worker --------------------------------------------- #
 
-    def _drive(self, panel, start, timeout=600.0) -> dict:
+    #: Seconds between two looks at whether the run is still under way.
+    LOOK_EVERY = 0.5
+
+    def _drive(self, panel, start, timeout=600.0,
+               busy='a script action is still running; wait for it to '
+                    'finish') -> dict:
         """Call *start* on the GUI thread and wait for the panel's answer.
 
         ``{'finished': (what, outcome)}`` or ``{'failed': sentence}``.
@@ -86,8 +96,7 @@ class PanelsApi:
 
         def go():
             if panel.isBusy():
-                raise ValueError('a script action is still running; wait '
-                                 'for it to finish')
+                raise ValueError(busy)
             panel.finished.connect(on_finished)
             panel.failed.connect(on_failed)
             start()
@@ -102,15 +111,25 @@ class PanelsApi:
                 except (RuntimeError, TypeError):
                     pass
 
+        def look():
+            # DP-8686. A run may end with its case, or without a word.
+            getattr(panel, 'endIfClosed', lambda: None)()
+            if not panel.isBusy():
+                done.set()
+
         on_gui_thread(go)
         try:
             application = QCoreApplication.instance()
             on_gui = (application is not None
                       and QThread.currentThread() is application.thread())
             deadline = time.monotonic() + timeout
+            next_look = time.monotonic() + self.LOOK_EVERY
             while not done.wait(0.01 if on_gui else 0.1):
                 if on_gui:
                     application.processEvents()
+                if time.monotonic() > next_look:
+                    on_gui_thread(look)
+                    next_look = time.monotonic() + self.LOOK_EVERY
                 if time.monotonic() > deadline:
                     raise ValueError('the window did not answer in time')
         finally:
@@ -198,9 +217,19 @@ class PanelsApi:
             return panel
         panel = on_gui_thread(prepare)
         if path:
+            opened = self._finish_script(
+                panel, lambda: panel.openGeo(str(path)))
+            if not values:
+                return opened
+            # DP-7828. What the script offers is known once it was read.
+            try:
+                on_gui_thread(lambda: panel.checkParameters(dict(values)))
+            except ValueError as error:
+                raise ValueError(
+                    f'{error}. The script is open with its own values.'
+                    ) from error
             return self._finish_script(
-                panel, lambda: panel.openGeo(str(path), dict(values or {})
-                                             or None))
+                panel, lambda: panel.openGeo(str(path), dict(values)))
         if values:
             return self._finish_script(
                 panel, lambda: panel.setParameters(dict(values)))
@@ -241,13 +270,17 @@ class PanelsApi:
                 if isinstance(outcome, dict):
                     payload['outcome'] = _plain({
                         k: v for k, v in outcome.items()
-                        if k in ('entities', 'parameters')})
+                        if k in ('entities', 'parameters', 'printed',
+                                 'note')})
             if 'failed' in box:
                 payload['error'] = box['failed']
             return payload
         payload = on_gui_thread(state)
         if 'error' in payload and 'finished' not in payload:
             raise ValueError(payload['error'])
+        if not box:
+            raise ValueError('the script ended without an answer; read the '
+                             'model to see what it made')
         return payload
 
     # -- Statistics panel ------------------------------------------------- #
@@ -338,8 +371,9 @@ class PanelsApi:
         return on_gui_thread(run)
 
     def plugins_run(self, name, options=None, view=None) -> dict:
-        def run():
-            panel = self._plugins()
+        panel = on_gui_thread(self._plugins)
+
+        def start():
             if not panel.choosePlugin(name):
                 raise ValueError('%r is not a plugin of the panel' % name)
             panel.resetDefaults()
@@ -352,10 +386,18 @@ class PanelsApi:
             if view is not None and not panel.chooseInputView(view):
                 raise ValueError('view %s is not an input view of the '
                                  'session' % view)
-            result = panel.run()
-            if not result and panel.noteText():
-                raise ValueError(panel.noteText())
+            panel.start()
+
+        # DP-4309. The time limit of the plugin ends it, not a wait here.
+        box = self._drive(panel, start, timeout=24 * 3600.0,
+                          busy='a plugin is still running; wait for it to '
+                               'finish')
+        if 'finished' not in box:
+            raise ValueError(box.get('failed') or 'the plugin did not finish')
+        result = box['finished'][1]
+
+        def answer():
             state = self._plugins_state(panel)
             state['views'] = _plain(result.get('views') or [])
             return state
-        return on_gui_thread(run)
+        return on_gui_thread(answer)

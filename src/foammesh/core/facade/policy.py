@@ -20,7 +20,7 @@ class ImpactClass(str, Enum):
 
 class ConfirmationClass(str, Enum):
     NONE = 'none'
-    BATCH = 'batch'                 # reversible agent-plan edits, batch confirmed
+    BATCH = 'batch'                 # reversible edits, confirmed as one batch
     DESTINATION = 'destination'     # confirm destination/overwrite for file output
     ESTIMATE = 'estimate'           # confirm plan + cost for an expensive job
     RECOVERY_POINT = 'recovery_point'  # confirm with a recovery point for a mutation

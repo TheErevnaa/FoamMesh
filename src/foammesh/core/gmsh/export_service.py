@@ -28,6 +28,11 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from foammesh.core.quantities import names_text
+from foammesh.support.error_words import without_class
+from foammesh.support.utils import replace_retrying
+from foammesh.support.whole_files import Part, full_disk, whole
+
 from . import export_verify
 from . import export_writers as writers
 from . import option_catalogue as catalogue
@@ -69,11 +74,45 @@ class ExportResult:
                 'ok': self.ok, **self.extra}
 
 
+#: What the session says of a call that Cancel ended (``session.py``).
+CANCELLED = 'the Gmsh session was cancelled'
+
+
+def _unharmed(there) -> str:
+    """DP-7971. What a write that did not come to its end left behind."""
+    there = [Path(item) for item in there]
+    if not there:
+        return 'No file was written.'
+    if len(there) == 1:
+        return f'{there[0].name} is as it was before.'
+    return f'The {len(there)} files that were there are as they were before.'
+
+
+def _stopped(item, session, error, there) -> ExportRefused:
+    """The refusal for a write that *error* ended."""
+    if not session.alive and getattr(session, '_cancelled', False):
+        error = RuntimeError(CANCELLED)
+    elif isinstance(error, ExportRefused) or (
+            isinstance(error, PermissionError) and error.errno is None):
+        return ExportRefused(str(error))                     # said in words
+    return ExportRefused(f'{plain_error(item, error)} {_unharmed(there)}')
+
+
+def _session_held(session) -> None:
+    """Refuse when the session was stopped after it wrote: a write that was
+    cancelled puts nothing in place (DP-7971)."""
+    if not session.alive:
+        ended = getattr(session, '_ended', None)
+        raise RuntimeError(str(ended[0]) if ended else CANCELLED)
+
+
 def plain_error(item, error) -> str:
     """A raw Gmsh exception as a sentence (WALK-2 SG15)."""
     text = str(error).strip()
     if 'OpenCASCADE' in text and 'CAD' in text:
         return f'{item.label}: {writers.NO_CAD}'
+    if text == CANCELLED:
+        return f'{item.label}: the write was cancelled.'
     if 'segmentation' in text.lower() or 'crashed' in text.lower():
         return (f'{item.label}: Gmsh crashed while writing this file. '
                 'Choose another format.')
@@ -90,12 +129,20 @@ def _split_options(raw: dict | None) -> tuple[dict, dict]:
 class MeshExporter:
     """Exports the mesh a :class:`GmshSession` holds."""
 
-    def __init__(self, session_getter, *, profile=None, overrides=None):
+    def __init__(self, session_getter, *, profile=None, overrides=None,
+                 kinds=None, doubt=None, section=None):
         self._session_getter = session_getter
+        #: ``() -> str``: why the mesh may fail its check, or ``''``
+        #: (``GenerateController.surface_doubt``, DP-8002).
+        self._doubt = doubt
         self._profile = profile
         #: ``() -> {option: value}``: the project's stored Gmsh options. The
         #: unit pins (D2) are read from it; without it they are locked.
         self._overrides = overrides
+        #: ``{volume: 'fluid' or 'solid'}``, for the Fluent file (DP-7845).
+        self._kinds = dict(kinds or {})
+        #: The mesh dimension settings of the project (DP-8894).
+        self._section = dict(section or {})
 
     def unit_scaling(self) -> float:
         """Metres in one unit of the user's files, from the unit pins (1 when
@@ -107,6 +154,16 @@ class MeshExporter:
             stored = {}
         factor = writers.metres_per_unit(stored)
         return float(factor) if factor else 1.0
+
+    def _nastran_field(self) -> float:
+        """The project's ``Mesh.BdfFieldFormat``, or 2, the long field."""
+        try:
+            stored = dict(self._overrides() or {}) if self._overrides else {}
+            return float({catalogue.canonical_name(name): value for
+                          name, value in stored.items()}
+                         ['Mesh.BdfFieldFormat'])
+        except Exception:                                    # noqa: BLE001
+            return 2.0
 
     def stored_options(self, writer_id: str) -> dict:
         """DP-7136. The project's stored Gmsh options *writer_id* reads."""
@@ -185,31 +242,69 @@ class MeshExporter:
         reason = writers.refusal(writer_id, facts, options, convert=chosen)
         if reason:
             raise ExportRefused(reason)
+        if item.id == 'su2':
+            # DP-8893. One zone holds no solid beside the fluid.
+            from .manifest import su2_rules
+            reason = su2_rules().solid_problem(
+                [name for name, kind in self._kinds.items()
+                 if kind == 'solid'],
+                [name for dim, _tag, name in facts.group_names or ()
+                 if dim == 3])
+            if not reason and facts.dimension == 2:
+                from .plan_derivation import _enum
+                reason = su2_rules().section_problem(
+                    facts.bounds, _enum(self._section.get('mode'), 'three_d'),
+                    _enum(self._section.get('wedgeAxis'), 'x'))
+            if reason:
+                raise ExportRefused(reason)
         stated = writers.stated_drops(item, facts, options)
+        doubt = self._doubt() if self._doubt else ''
+        if doubt and item.kind != writers.GEOMETRY:
+            stated = [*stated, doubt]
+        gaps = self._gaps(facts) if item.kind != writers.GEOMETRY else ''
+        if gaps:
+            stated = [*stated, gaps]
         try:
             write_options, read_options = _split_options(
                 writers.option_values(writer_id, options))
         except catalogue.OptionRefusal as error:
             raise ExportRefused(str(error)) from error
         if item.kind == writers.FOAM:
-            result = self._write_openfoam(
-                item, Path(destination), facts, overwrite,
-                check_mesh=check_mesh, convert=chosen, extrusion=extrusion)
+            try:
+                result = self._write_openfoam(
+                    item, Path(destination), facts, overwrite,
+                    check_mesh=check_mesh, convert=chosen,
+                    extrusion=extrusion)
+            except Exception as error:                       # noqa: BLE001
+                self._refuse_gaps(gaps, error)
+                raise
             result.notes += stated
             return result
         if item.kind == writers.FLUENT:
-            result = self._write_fluent(item, Path(destination), facts,
-                                        overwrite, convert=chosen,
-                                        extrusion=extrusion)
+            session, path = self.session(), self._named(
+                item, Path(destination))
+            older = (path,) if path.exists() else ()
+            try:
+                result = self._write_fluent(item, Path(destination), facts,
+                                            overwrite, convert=chosen,
+                                            extrusion=extrusion)
+            except Exception as error:                       # noqa: BLE001
+                self._refuse_gaps(gaps, error)
+                raise _stopped(item, session, error, older) from error
             result.notes += stated
             return result
         path = self._named(item, Path(destination))
-        outputs = writers.output_paths(item.id, path)
+        outputs = writers.output_paths(item.id, path, write_options,
+                                       facts.partitions)
         existing = [Path(out) for out in outputs if Path(out).exists()]
         if existing and not overwrite:
             raise ExportRefused(f'{existing[0]} already exists; choose '
                                 'another name or allow overwriting')
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if item.id in ('bdf', 'nas'):
+            # DP-7492. Gmsh starts at 8 characters a coordinate; the long
+            # field is used unless the project's own Gmsh option says other.
+            write_options.setdefault('Mesh.BdfFieldFormat',
+                                     self._nastran_field())
         scale_note = ''
         metres = self.unit_scaling()
         if (metres != 1.0 and item.id != 'su2'
@@ -222,40 +317,113 @@ class MeshExporter:
             scale_note = (f'the unit pins ask for files in units of '
                           f'{metres:g} m: the file is scaled by '
                           f'{1.0 / metres:g} from the metres it was meshed in')
+        else:
+            metres = 1.0
+        # DP-7971. Gmsh writes beside the file, and what it wrote goes into
+        # place when it is whole: until then the older file is untouched.
+        session = self.session()
         try:
-            answer = self._session_write(
-                path, write_options, item, outputs, chosen)
-        except ExportRefused:
-            raise
+            with Part(path) as part:
+                result, answer = self._write_beside(
+                    part, item, write_options, read_options, chosen, facts,
+                    verify, metres, existing, overwrite)
         except Exception as error:                           # noqa: BLE001
-            raise ExportRefused(plain_error(item, error)) from error
-        if (verify and item.verify == 'gmsh' and path.is_file()
-                and path.stat().st_size):
-            answer['found'] = self.read_back(path, read_options)
-        result = self._judge(item, path, outputs, answer, facts, verify)
+            raise _stopped(item, session, error, existing) from error
         if 'first_order_copy' in chosen:
             result.notes.append(
                 f'{item.label} holds the corner nodes of the order '
                 f'{facts.order} mesh (a first-order copy); the mesh in the '
                 'session is unchanged')
+        if item.id in writers.SHORT_COORDINATES and not answer.get(
+                'full_coordinates', True):
+            result.notes.append(writers.SHORT_COORDINATES[item.id])
         if scale_note:
             result.notes.append(scale_note)
         result.notes += stated
         return result
 
+    def _gaps(self, facts) -> str:
+        """DP-8925. What is open inside the mesh, in words. Only hexahedra
+        among tetrahedra are looked at: others are not made so."""
+        if not {'hexahedron', 'tetrahedron'} <= set(facts.volume_families()):
+            return ''
+        from .structure import open_faces_note
+        count = self.session().call('session.open_faces')
+        return open_faces_note(count if isinstance(count, int) else 0)
+
+    @staticmethod
+    def _refuse_gaps(gaps, error) -> None:
+        """Those faces are no patch without a name, as the refusal said.
+        MEASURED (4.15.2, a box): every choice of conformity left about a
+        thousand of them, so none is advised."""
+        if gaps and 'named by a physical group' in str(error):
+            raise ExportRefused(
+                f'{gaps} Mesh the volume again without Hex-dominant, or make '
+                'it structured.') from error
+
+    def _write_beside(self, part, item, write_options, read_options, chosen,
+                      facts, verify, metres, existing, overwrite):
+        """Write into *part*, check it, and put it in place when it may be."""
+        session = self.session()
+        to_runtime = getattr(session, 'runtime_path', None)
+        path = part.path
+        outputs = writers.output_paths(item.id, path, write_options,
+                                       facts.partitions)
+        answer = self._session_write(
+            path, write_options, item, outputs, chosen, metres=metres)
+        if full_disk(part.folder):
+            raise OSError('the disk is full')
+        written = all(Path(out).is_file() and Path(out).stat().st_size
+                      for out in outputs)
+        if verify and item.verify == 'gmsh' and written:
+            answer['found'] = _together(
+                [self.read_back(Path(out), read_options) for out in outputs])
+        result = self._judge(item, path, outputs, answer, facts, verify)
+        _session_held(session)
+        if result.problems and (existing or not written):
+            # Never over a good file. Under a new name a file that is
+            # finished, and is not what was asked for, is there to look at.
+            result.files, result.bytes = [], 0
+            result.problems.append(_unharmed(existing))
+        else:
+            beside = [item.name for item in part.unasked(outputs)]
+            if beside and not overwrite:
+                # The X3D writer makes an index.html, whatever stood there.
+                raise ExportRefused(
+                    f'{beside[0]} already exists in {part.target.parent}, '
+                    f'and {item.label} writes a file of that name beside the '
+                    'one you named; choose another folder or allow '
+                    'overwriting')
+            part.name_inside(outputs, to_runtime)
+            for entry in result.files:
+                file = Path(entry.get('host_path') or entry['path'])
+                if file.is_file():
+                    entry['bytes'] = file.stat().st_size
+            result.bytes = sum(int(entry.get('bytes') or 0)
+                               for entry in result.files)
+            part.place()
+        names = part.named(
+            {key: getattr(result, key) for key in (
+                'path', 'files', 'problems', 'notes', 'found')},
+            to_runtime)
+        for key, value in names.items():
+            setattr(result, key, value)
+        return result, answer
+
     def _session_write(self, path, write_options, item, outputs, chosen,
-                       timeout=None) -> dict:
+                       timeout=None, metres: float = 1.0) -> dict:
         """Write through the session, on a first-order copy when chosen."""
         session = self.session()
         kind = 'geometry' if item.kind == writers.GEOMETRY else 'mesh'
+        unit = {} if metres == 1.0 else {'metres_per_unit': metres}
         if 'first_order_copy' not in chosen:
             return session.export_file(path, write_options, kind=kind,
-                                       outputs=outputs)
+                                       outputs=outputs, **unit)
         result = session.call(
             'session.export_converted', session.runtime_path(path),
             options=dict(write_options), kind=kind,
             outputs=[session.runtime_path(out) for out in outputs],
-            convert='first_order_copy', timeout=timeout)
+            convert='first_order_copy', timeout=timeout, **unit)
         root = Path(path).parent
         for entry in result.get('files', ()):
             entry['host_path'] = str(root / Path(entry['path']).name)
@@ -289,7 +457,7 @@ class MeshExporter:
             for entry in result.files)]
         if missing:
             result.problems.append(
-                f'{item.label}: Gmsh did not create {", ".join(missing)} '
+                f'{item.label}: Gmsh did not create {names_text(missing)} '
                 'or wrote it empty')
         expected = dict(answer.get('expected') or {})
         result.expected = expected
@@ -299,7 +467,8 @@ class MeshExporter:
             found['elements'] = found.get('elements')
         result.found = found
         if found.get('error'):
-            result.problems.append(f'{item.label}: {found["error"]}')
+            result.problems.append(
+                f'{item.label}: {without_class(found["error"])}')
         elif verify and not missing and item.verify != 'file':
             if item.kind == writers.SURFACE:
                 # A surface writer stores the boundary: compare the surface
@@ -309,6 +478,21 @@ class MeshExporter:
             result.verified = not result.problems
         elif item.verify == 'file':
             result.verified = not missing
+        unusable = (answer.get('su2_check') or {}).get('problems') or ()
+        if unusable:
+            # DP-7812, DP-7813. The count is right and SU2 cannot use it.
+            result.problems.append(f'{item.label}: ' + '; '.join(unusable))
+            result.verified = False
+        left_out = int(expected.get('ungrouped') or 0)
+        if left_out and item.kind == writers.MESH and (
+                item.id not in writers.WRITES_EVERY_CELL):
+            # DP-7811. The count of the file agrees with what the writer was
+            # given, and the writer was not given these.
+            result.problems.append(
+                f'{item.label}: {left_out} cells of the mesh are in no '
+                'physical group and are not in the file. Put them in a '
+                'group, or set Mesh.SaveAll to 1 in the Gmsh options')
+            result.verified = False
         if item.kind == writers.SURFACE and facts.order > 1:
             result.notes.append(
                 f'{item.label} stores a first order surface: the order '
@@ -378,14 +562,48 @@ class MeshExporter:
     def _write_openfoam(self, item, destination: Path, facts, overwrite,
                         check_mesh=False, convert=(), extrusion=None
                         ) -> ExportResult:
-        from . import publish
+        from foammesh.core.import_export import overwrite as replacement
 
-        if destination.exists() and any(destination.iterdir()) and not overwrite:
+        if destination.exists() and not destination.is_dir():
+            raise ExportRefused(f'{destination} is a file; name a folder')
+        there = destination.is_dir() and any(destination.iterdir())
+        if there and not overwrite:
             raise ExportRefused(f'{destination} is not empty; choose another '
                                 'folder or allow overwriting')
-        if destination.exists() and overwrite:
-            shutil.rmtree(destination)
-        destination.mkdir(parents=True)
+        session = self.session()
+        case_path = getattr(session, 'case_path', None)
+        protected = (case_path,) if case_path is not None else ()
+        try:
+            if there:
+                replacement.require_replaceable(
+                    destination, replacement.FOLDER, protected)
+            # DP-7971. The case is made beside the folder and takes its place
+            # when it is whole. The folder was emptied first, with the fields
+            # and results a person had in it, and a Cancel left nothing.
+            with Part(destination) as part:
+                result = self._openfoam_beside(
+                    part, item, facts, there, protected, convert, extrusion)
+        except replacement.OverwriteRefused as error:
+            raise ExportRefused(str(error)) from error
+        except Exception as error:                           # noqa: BLE001
+            raise _stopped(item, session, error,
+                           (destination,) if there else ()) from error
+        if check_mesh and result.files:
+            outcome = run_check_mesh(destination, self._profile)
+            result.extra['check_mesh'] = outcome
+            if not outcome.get('ok'):
+                result.problems.append('checkMesh: ' +
+                                       str(outcome.get('summary')))
+        return result
+
+    def _openfoam_beside(self, part, item, facts, there, protected, convert,
+                         extrusion) -> ExportResult:
+        """Make the case in *part*, and put it in place when it is whole."""
+        from . import publish
+
+        session, destination = self.session(), part.path
+        to_runtime = getattr(session, 'runtime_path', None)
+        destination.mkdir()
         with tempfile.TemporaryDirectory(prefix='foammesh-gmsh-',
                                          dir=destination) as work:
             msh = self._msh_for_openfoam(Path(work), facts, convert)
@@ -424,20 +642,42 @@ class MeshExporter:
                 'the Gmsh mesh')
         result.verified = not result.problems
         result.notes += list(report.warnings)
-        if check_mesh:
-            outcome = run_check_mesh(destination, self._profile)
-            result.extra['check_mesh'] = outcome
-            if not outcome.get('ok'):
-                result.problems.append('checkMesh: ' +
-                                       str(outcome.get('summary')))
+        if full_disk(part.folder):
+            raise OSError('the disk is full')
+        _session_held(session)
+        if result.problems and there:
+            result.files, result.bytes = [], 0
+            result.problems.append(f'{destination.name} is as it was before.')
+        else:
+            self._put_case(part, there, protected, result.notes)
+        for key in ('path', 'files', 'problems', 'notes'):
+            setattr(result, key, part.named(getattr(result, key),
+                                            to_runtime))
         return result
+
+    @staticmethod
+    def _put_case(part, there, protected, said) -> None:
+        """The case in *part* takes the place of the folder that is there;
+        what a person has in that one beside the mesh goes with it."""
+        from foammesh.core.import_export import overwrite as replacement
+
+        final = part.target
+        with replacement.replacing(
+                final, replacement.FOLDER, overwrite=there,
+                protected=protected, said=said):
+            if final.is_dir():
+                final.rmdir()                                 # it is empty
+            replace_retrying(part.path, final)
 
     def _write_fluent(self, item, destination: Path, facts,
                       overwrite, convert=(), extrusion=None) -> ExportResult:
         path = self._named(item, destination)
         if path.exists() and not overwrite:
             raise ExportRefused(f'{path} already exists')
-        with tempfile.TemporaryDirectory(prefix='foammesh-fluent-') as work:
+        session = self.session()
+        from foammesh.support import temp_folders
+        with tempfile.TemporaryDirectory(
+                prefix='fluent-', dir=temp_folders.session_folder()) as work:
             case = Path(work) / 'case'
             self._write_openfoam(writers.writer('openfoam'), case, facts,
                                  False, convert=convert, extrusion=extrusion)
@@ -446,12 +686,24 @@ class MeshExporter:
             if not outcome['ok'] or not produced.is_file():
                 raise ExportRefused('foamMeshToFluent failed: ' +
                                     outcome.get('tail', ''))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(produced, path)
+            from foammesh.core.import_export.fluent_zones import (
+                FluentZonesError, write_cell_zones)
+            try:                                             # DP-7845
+                notes = write_cell_zones(
+                    produced, case / 'constant' / 'polyMesh',
+                    self._kinds)
+            except (OSError, ValueError, FluentZonesError) as error:
+                raise ExportRefused(
+                    'the volumes could not be written into the Fluent file: '
+                    f'{error}') from error
+            with whole(path) as part:                        # DP-7971
+                shutil.copy2(produced, part.path)
+                _session_held(session)
         result = ExportResult(writer=item.id, path=str(path),
                               bytes=path.stat().st_size,
                               files=[{'path': str(path),
                                       'bytes': path.stat().st_size}])
+        result.notes += notes
         result.verified = result.bytes > 0
         return result
 
@@ -467,6 +719,22 @@ class MeshExporter:
         target.parent.mkdir(parents=True, exist_ok=True)
         catalogue.write_opt_file(target, values)
         return target
+
+
+def _together(parts: list) -> dict:
+    """One census of the files of one write (DP-7816: one per partition)."""
+    if len(parts) == 1 or any(part.get('error') for part in parts):
+        return next((part for part in parts if part.get('error')), parts[0])
+    total = dict(parts[0], by_type={}, nodes=0, elements=0, surface_elements=0)
+    for part in parts:
+        for name in ('nodes', 'elements', 'surface_elements'):
+            total[name] += int(part.get(name) or 0)
+        for element_type, count in (part.get('by_type') or {}).items():
+            total['by_type'][element_type] = (
+                total['by_type'].get(element_type, 0) + int(count))
+    total['groups'] = sorted({name for part in parts
+                              for name in part.get('groups') or ()})
+    return total
 
 
 def read_back(path, read_options=None, profile=None) -> dict:
@@ -504,6 +772,7 @@ def facts_family_counts(session) -> dict:
     return dict(session.export_facts().get('family_counts') or {})
 
 
+# DP-7493. OpenFOAM prints 6 digits a coordinate unless it is told more.
 _CONTROL_DICT = '''FoamFile
 {
     format      ascii;
@@ -518,6 +787,7 @@ endTime         1;
 deltaT          1;
 writeControl    timeStep;
 writeInterval   1;
+writePrecision  16;
 '''
 
 _FV_SCHEMES = '''FoamFile
@@ -566,8 +836,12 @@ def run_foam_utility(case: Path, utility: str, profile=None, *,
     # Plan 56. The bashrc the solver environment names, not a fixed path.
     from foammesh.core import solver_environment
     bashrc = solver_environment.resolve().bashrc
+    from foammesh.core.openfoam_runtime import fluent_pipe
+    run = (fluent_pipe.command_line(Path(case).name)                 # DP-8985
+           if utility == fluent_pipe.UTILITY and not arguments
+           else f'{utility} {arguments}')
     script = (f'source {shlex.quote(bashrc)} >/dev/null 2>&1; '
-              f'cd {shlex.quote(runtime_case)} && {utility} {arguments}')
+              f'cd {shlex.quote(runtime_case)} && {run}')
     argv = (*profile._wsl_prefix(), 'bash', '-c', script)
     try:
         # Plan 45: no console window from a console-less build.

@@ -8,15 +8,19 @@ commits the change — never leaving an implicit, undocumented edit behind.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from foammesh.core.case import (
-    ArtifactState, CaseMetadataError, classify_case, fingerprint_poly_mesh,
-    load_case_metadata, record_artifact_event, save_case_metadata,
+    ArtifactState, CaseMetadataError, adopt_unrecorded_workflow_mesh,
+    classify_case, fingerprint_poly_mesh, load_case_metadata, record_artifact_event, save_case_metadata,
 )
-from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
+from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
+from foammesh.core.jobs import (
+    JobManager, JobRequest, JobResult, JobStatus, pipeline_cancel)
+from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
 from foammesh.core.mesh import MeshRecoveryPoint, MeshRecoveryService
 
 
@@ -86,20 +90,32 @@ class FoamFormatConvertService:
         self._utility = utility
         self._launcher = launcher
 
+    @replaces_case_mesh(first_case)
     async def run(self, case_path: str | Path, *, write_format: str,
                   compression: bool = False, commit_settings: bool = False,
-                  on_line=None) -> FormatConvertRun:
+                  timeout: float | None = None,
+                  on_line=None, run=None) -> FormatConvertRun:
+        """*run* is the :class:`pipeline_cancel.PipelineToken` this belongs
+        to: a Cancel up to the end of the program gives the files back."""
         if not self._utility:
             raise ValueError('foamFormatConvert is not available')
         case = Path(case_path).resolve()
         control_dict = case / 'system' / 'controlDict'
         if not control_dict.is_file():
             raise ValueError('this case has no system/controlDict to define write settings')
-        original_text = control_dict.read_text(encoding='utf-8')
-        modified_text = set_write_settings(original_text, write_format, compression)
+        original = control_dict.read_bytes()
+        modified_text = set_write_settings(
+            control_dict.read_text(encoding='utf-8'), write_format, compression)
 
-        before = fingerprint_poly_mesh(case / 'constant' / 'polyMesh').digest
-        recovery = self._recovery.snapshot(case, operation=f'format_convert:{write_format}')
+        def kept():
+            # DP-7744. While the files are still the ones its run published.
+            adopt_unrecorded_workflow_mesh(case)
+            return (
+                fingerprint_poly_mesh(case / 'constant' / 'polyMesh').digest,
+                self._recovery.snapshot(
+                    case, operation=f'format_convert:{write_format}'))
+        # DP-8821. The whole mesh is read and copied: beside the window.
+        before, recovery = await asyncio.to_thread(kept)
         control_dict.write_text(modified_text, encoding='utf-8', newline='\n')
         if self._launcher is not None:
             launch = self._launcher('foamFormatConvert', (), cwd=case)
@@ -111,28 +127,39 @@ class FoamFormatConvertService:
         job_request = JobRequest(
             name=f'foamFormatConvert {write_format}', argv=command, cwd=case,
             mutation=True, log_path=case / 'foammesh' / 'logs' / 'foamFormatConvert.log',
-            timeout=600.0, cleanup_argv=cleanup_argv)
+            timeout=timeout, cleanup_argv=cleanup_argv,
+            **({} if run is None else {'cancelled': lambda: run.cancelled}))
         job = (await self._jobs.run(job_request) if on_line is None else
                await self._jobs.run(job_request, on_line=on_line))
+        pipeline_cancel.program_stopped(job, case)                   # DP-8458
+        stopped = False
+        if run is not None and job.status is JobStatus.DONE:
+            try:
+                run.commit()
+            except PipelineCancelled:
+                stopped = True
 
-        if job.status is not JobStatus.DONE:
-            control_dict.write_text(original_text, encoding='utf-8', newline='\n')
-            self._recovery.restore(case, recovery)
+        if stopped or job.status is not JobStatus.DONE:
+            control_dict.write_bytes(original)
+            await asyncio.to_thread(self._recovery.restore, case, recovery)
             record_artifact_event(
                 case, operation=f'export:openfoam_format:{write_format}',
-                status=job.status.value, command=command,
+                status='cancelled' if stopped else job.status.value,
+                command=command,
                 before_fingerprint=before, after_fingerprint=before,
                 recovery_id=recovery.recovery_id, recovery_status='restored')
             return FormatConvertRun(job, recovery, True, write_format, compression,
                                     False, before)
         try:
-            classification = classify_case(case)
-            if classification.poly_mesh_path is None:
-                raise ValueError('conversion completed without a complete constant/polyMesh')
-            after = fingerprint_poly_mesh(classification.poly_mesh_path)
+            def converted():
+                classification = classify_case(case)
+                if classification.poly_mesh_path is None:
+                    raise ValueError('conversion completed without a complete constant/polyMesh')
+                return fingerprint_poly_mesh(classification.poly_mesh_path)
+            after = await asyncio.to_thread(converted)
         except (OSError, ValueError) as error:
-            control_dict.write_text(original_text, encoding='utf-8', newline='\n')
-            self._recovery.restore(case, recovery)
+            control_dict.write_bytes(original)
+            await asyncio.to_thread(self._recovery.restore, case, recovery)
             record_artifact_event(
                 case, operation=f'export:openfoam_format:{write_format}',
                 status='validation_failed', command=command,
@@ -142,7 +169,7 @@ class FoamFormatConvertService:
             return FormatConvertRun(job, recovery, True, write_format, compression,
                                     False, before, validation_error=str(error))
         if not commit_settings:
-            control_dict.write_text(original_text, encoding='utf-8', newline='\n')
+            control_dict.write_bytes(original)
         self._refresh_metadata(case, after, write_format)
         self._recovery.mark_available(recovery)
         record_artifact_event(

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QLabel, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from foammesh.core.mesh.mesh_stage import step_name
 from foammesh.view.workflow_controls.warning_text import format_warnings
 
 
@@ -37,9 +38,9 @@ class EffectiveSetupPage(QWidget):
             f"Target: {payload.get('target', '')}",
             f"Configuration: {payload.get('configuration_sha256', '')}",
             f"Last run: {payload.get('last_run_configuration_sha256') or 'none'}",
-            f"Stale since last run: {payload.get('stale_since_last_run', False)}",
-            'Stale stages: ' + ', '.join(
-                name for name, stale in
+            f"Changed since last run: {'yes' if payload.get('stale_since_last_run') else 'no'}",
+            'Steps out of date: ' + ', '.join(
+                step_name(name) for name, stale in
                 (payload.get('stale_stages') or {}).items() if stale),
             '', 'Source fields:',
             *(f"{section}: {', '.join(fields)}"

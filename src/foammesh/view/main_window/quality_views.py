@@ -19,10 +19,15 @@ from datetime import date
 
 import numpy as np
 from PySide6.QtCore import QObject
+from vtkmodules.util.numpy_support import vtk_to_numpy
 
+from foammesh.core.case.project_files import case_name
 from foammesh.core.quality import worst_values as wv
 from foammesh.core.quality.verdict import verdict_source
+from foammesh.rendering.gmsh_plugin_view import shown_in
+from foammesh.rendering.highlight_cut import MarkedCell
 from foammesh.rendering.worst_labels import WorstLabelLayer
+from foammesh.view.display_control import view_modes
 from foammesh.view.main_window.mesh_quality_tab import (
     LAYOUT_MODES, LAYOUT_NAMES)
 
@@ -124,6 +129,12 @@ class MeshQualityViews(QObject):
             feed = getattr(self._window, 'feedClearRect', None)
             if callable(feed):
                 feed(self._layer)
+            tool = getattr(getattr(self._window, '_displayControl', None),
+                           'cutTool', None)
+            follow = getattr(tool() if callable(tool) else None,
+                             'followSection', None)
+            if callable(follow):                                # DP-8773
+                follow(self._layer)
             try:
                 from foammesh.app import app
                 if app.themeManager is not None:
@@ -191,11 +202,31 @@ class MeshQualityViews(QObject):
             value = element.get('value')
             text = ('#{0}'.format(element.get('tag'))
                     + ('' if value is None
-                       else '  ' + wv.format_value(float(value))))
+                       else '  ' + wv.element_text(element)))
         except (TypeError, ValueError):
             layer.set_selected(None)
             return
-        layer.set_selected((centroid, text))
+        layer.set_selected((centroid, text,
+                            self._marked(centroid, element.get('tag'))))
+
+    def _marked(self, centre, tag) -> MarkedCell:
+        """DP-8773. The cell a list names by *tag*, or its middle alone when
+        the mesh on screen has no such cell there."""
+        try:
+            volume = self._window._meshManager.actorInfo('internalMesh')
+            data = volume.dataSet()
+            tags = data.GetCellData().GetArray('gmshElementTag')
+            number = int(tag)
+            if tags is not None:
+                number = int(np.flatnonzero(vtk_to_numpy(tags) == number)[0])
+            if 0 <= number < data.GetNumberOfCells():
+                box = data.GetCell(number).GetBounds()
+                if all(box[2 * n] <= centre[n] <= box[2 * n + 1]
+                       for n in range(3)):
+                    return MarkedCell(data, number)
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
+        return MarkedCell(at=centre)
 
     def clear(self) -> None:
         self._beyond = None
@@ -210,19 +241,41 @@ class MeshQualityViews(QObject):
             logger.debug('worst values not drawn', exc_info=True)
             self.clear()
 
+    #: The parts drawn when the cells of a quality colouring were marked.
+    _parts = None
+
+    def follow_parts(self) -> None:
+        """DP-8850. A part was hidden or shown: the outlines and the labels
+        of its cells go and come with it."""
+        if self._parts is not None and self._parts != _parts_drawn(
+                self._window._meshManager):
+            self.refresh()
+
     def _case_name(self) -> str:
         try:
             root = self._window._captureManager.caseRoot()
-            return root.name if root is not None else ''
+            # DP-8172. The working folder has the first letters only.
+            return case_name(root) if root is not None else ''
         except Exception:                                     # noqa: BLE001
             return ''
 
     def _refresh(self) -> None:
+        self._parts = None
         manager = getattr(self._window, '_meshManager', None)
-        readout = getattr(manager, 'deviationReadout', None)
-        readout = readout() if readout is not None else None
         stamp = '{0} {1} {2}'.format(
             date.today().day, date.today().strftime('%b'), date.today().year)
+        views = shown_in(self._window._ui.renderingView)
+        away = getattr(manager, 'showsNoMesh', None)
+        if callable(away) and away():
+            # DP-8380. The geometry is shown alone; DP-8782: or with a view
+            # of Gmsh or a size field on it, which the caption names.
+            if views:
+                self._show_views(views, stamp)
+            else:
+                self._show_colours(stamp)
+            return
+        readout = getattr(manager, 'deviationReadout', None)
+        readout = readout() if readout is not None else None
         if readout is not None and readout.fields:
             self._show_deviation(manager, readout, stamp)
             return
@@ -230,7 +283,52 @@ class MeshQualityViews(QObject):
         if info.isHighlighting():
             self._show_quality(manager, info, stamp)
             return
+        if views:
+            self._show_views(views, stamp)
+            return
+        if getattr(self._window, '_viewMode', '') == view_modes.GEOMETRY:
+            self._show_colours(stamp)   # DP-8690. No cell is on the screen.
+            return
         self._show_verdict(stamp)
+
+    def _show_views(self, views, stamp) -> None:
+        """DP-8742. The views of Gmsh on the model: the caption names them,
+        and the lowest and the highest value of the one in front are marked."""
+        self._set_beyond(None, None)
+        front = views[0]
+        ends = ([(front.lowest, 'value')] if front.lowest[0] == front.highest[0]
+                else [(front.lowest, 'lowest'), (front.highest, 'highest')])
+        layer = self.layer()
+        layer.set_targets([(place, wv.format_value(value), word)
+                           for (value, place), word in ends])
+        layer.set_caption(wv.view_caption(
+            views, case=self._case_name(), scale_name=self.scale_name(),
+            version=_version(), stamp=stamp))
+
+    def _show_colours(self, stamp) -> None:
+        """DP-8782. No mesh in the picture: the caption names what colours
+        the model, and there is none when nothing does."""
+        colours = self._colours()
+        self.clear()
+        if colours:
+            self.layer().set_caption(wv.plain_caption(
+                case=self._case_name(), shown=' · '.join(colours),
+                scale_name=self.scale_name(), version=_version(),
+                stamp=stamp))
+
+    def _colours(self) -> list:
+        titles = getattr(self._window._ui.renderingView, 'legendTitles', None)
+        return list(titles() or ()) if callable(titles) else []
+
+    def _view_shown(self) -> str:
+        """What the picture shows, in the words of the View mode box."""
+        tool = getattr(self._window, '_renderingTool', None)
+        shown = (tool.currentViewMode() if hasattr(tool, 'currentViewMode')
+                 else getattr(self._window, '_viewMode', ''))
+        words = ([view_modes.mode(shown).label]
+                 if shown in view_modes.MODE_IDS else [])
+        # DP-8677. What colours the model.
+        return ' · '.join(words + self._colours())
 
     def _show_verdict(self, stamp) -> None:
         """A mesh shown plainly (no quality colouring): the three worst cells
@@ -238,6 +336,9 @@ class MeshQualityViews(QObject):
         judged hardest, so the labels show on every tab (section 3)."""
         tab = self._tab
         verdict = tab.verdict()
+        if verdict.get('stale'):
+            self.clear()                # DP-8140. Of another mesh than this.
+            return
         metric = wv.headline_metric(verdict.get('metrics'))
         targets = []
         for element in tab.listed_elements():
@@ -249,8 +350,9 @@ class MeshQualityViews(QObject):
             if len(centre) != 3 or value != value:
                 continue
             tag = element.get('tag')
-            targets.append((centre, wv.format_value(value),
-                            _suffix('cell', tag, not targets)))
+            targets.append((centre, wv.element_text(element),
+                            _suffix('cell', tag, not targets),
+                            self._marked(centre, tag)))
             if len(targets) >= wv.LABEL_COUNT:
                 break
         self._set_beyond(None, None)
@@ -263,12 +365,13 @@ class MeshQualityViews(QObject):
             layer.set_caption(())
             return
         layer.set_caption(wv.verdict_caption(
-            case=self._case_name(), metric=metric,
+            case=self._case_name(), metric=metric, shown=self._view_shown(),
             source=verdict_source(verdict), scale_name=self._scale_name,
             version=_version(), stamp=stamp))
 
     def _show_quality(self, manager, info, stamp) -> None:
-        from foammesh.rendering.actor_info import QUALITY_WORST_IS_LOW
+        from foammesh.rendering.actor_info import (
+            MeshQualityIndex, QUALITY_WORST_IS_LOW)
 
         index = info.activeIndex()
         values = info.metricValues(index)
@@ -279,24 +382,50 @@ class MeshQualityViews(QObject):
         high = index not in QUALITY_WORST_IS_LOW
         data = volume.dataSet()
         picks = wv.pick_worst(values, worst_is_high=high)
+        drawn = getattr(manager, 'cellsDrawn', None)
+        drawn = drawn() if callable(drawn) else None
+        self._parts = _parts_drawn(manager)
+        # DP-7718. A cell volume in the project's unit.
+        factor, unit = info.shownAs(index)
+        size = '' if unit == '°' else unit
+        # DP-8153. A cell of a Gmsh mesh goes by its number in the mesh, as
+        # in the list of the worst cells.
+        tags = data.GetCellData().GetArray('gmshElementTag')
         targets = []
-        for pick in picks:
+        for place, pick in enumerate(picks):
+            if drawn is not None and not drawn[pick.index]:
+                continue
             bounds = data.GetCell(pick.index).GetBounds()
             centre = ((bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2,
                       (bounds[4] + bounds[5]) / 2)
-            targets.append((centre, wv.label_for(pick, deviation=False),
-                            _suffix('cell', pick.index, not targets)))
+            targets.append((centre, f'{wv.format_value(pick.value * factor)} '
+                                    f'{size}'.rstrip(),
+                            _suffix('cell', pick.index if tags is None else
+                                    int(tags.GetTuple1(pick.index)),
+                                    not place),
+                            MarkedCell(data, pick.index)))
         limit = info.limitFor(index)
-        self._set_beyond(data, None if limit is None else np.nonzero(
+        beyond = None if limit is None else (
             (np.asarray(values) > float(limit)) if high
-            else (np.asarray(values) < float(limit)))[0])
+            else (np.asarray(values) < float(limit)))
+        if beyond is not None and drawn is not None:
+            beyond = beyond & drawn
+        self._set_beyond(data, None if beyond is None
+                         else np.nonzero(beyond)[0])
         label = info.METRIC_LABELS.get(index, index.value)
         layer = self.layer()
         layer.set_targets(targets)
+        # DP-8729. Gmsh measures its own; the others FoamMesh works out from
+        # the mesh, checked or not, and no report holds them for each cell.
+        gmsh, version = index in MeshQualityIndex.gmsh(), _version()
         layer.set_caption(wv.quality_caption(
-            case=self._case_name(), metric_label=str(label), values=values,
-            worst_is_high=high, limit=limit, source='checkMesh report',
-            scale_name=self.scale_name(), version=_version(), stamp=stamp))
+            case=self._case_name(), metric_label=str(label),
+            values=np.asarray(values) * factor, unit=size,
+            worst_is_high=high,
+            limit=None if limit is None else float(limit) * factor,
+            source='Gmsh' if gmsh else f'FoamMesh {version}'.strip(),
+            scale_name=self.scale_name(), version=version if gmsh else '',
+            stamp=stamp))
 
     def _show_deviation(self, manager, readout, stamp) -> None:
         names, arrays = [], []
@@ -313,13 +442,19 @@ class MeshQualityViews(QObject):
             data = info.dataSet() if info is not None else None
             if data is None:
                 continue
-            bounds = data.GetCell(pick.index - int(offsets[which])).GetBounds()
+            face = pick.index - int(offsets[which])
+            tags = data.GetCellData().GetArray('gmshElementTag')
+            bounds = data.GetCell(face).GetBounds()
             centre = ((bounds[0] + bounds[1]) / 2,
                       (bounds[2] + bounds[3]) / 2,
                       (bounds[4] + bounds[5]) / 2)
             targets.append((centre, wv.label_for(pick, deviation=True),
-                            _suffix('face', pick.index - int(offsets[which]),
-                                    not targets)))
+                            # DP-8770: a face of Gmsh is an element with a
+                            # tag, which the hover card says.
+                            _suffix(*(('face', face) if tags is None else
+                                      ('element', int(tags.GetTuple1(face)))),
+                                    not targets),
+                            MarkedCell(data, face)))
         self._set_beyond(None, None)
         layer = self.layer()
         layer.set_targets(targets)
@@ -420,6 +555,11 @@ class MeshQualityViews(QObject):
         elif key == 'labels.caption':
             if self._caption_on != value:
                 self.set_caption(value)
+
+
+def _parts_drawn(manager):
+    drawn = getattr(manager, 'partsDrawn', None)
+    return drawn() if callable(drawn) else None
 
 
 def _suffix(kind: str, ident, first: bool) -> str:

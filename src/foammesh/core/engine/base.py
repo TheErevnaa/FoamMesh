@@ -190,7 +190,8 @@ class MeshingEngine(Protocol):
 
     def snapshot(self, case_path, target: str = '') -> dict: ...
 
-    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None): ...
+    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None,
+                            case_path=None): ...
 
 
 # --------------------------------------------------------------------------- #

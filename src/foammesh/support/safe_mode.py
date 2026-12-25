@@ -23,6 +23,9 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
+from foammesh.support.utils import (
+    WINDOW_RETRY_SECONDS, replace_retrying)
+
 FLAG = '--safe-mode'
 STATE_FILE = 'safe_mode.json'
 RENDER_OP_PREFIX = 'render:'
@@ -164,7 +167,7 @@ def save_state(directory, state: dict) -> None:
     try:
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(state, indent=1), encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path, seconds=WINDOW_RETRY_SECONDS)
     except OSError:
         pass
 

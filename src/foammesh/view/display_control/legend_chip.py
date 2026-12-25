@@ -95,49 +95,49 @@ class LegendChip(QAbstractButton):
     # -- painting ------------------------------------------------------------ #
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        sw, sh = self.SWATCH
-        swatch = QRectF(self.PAD, (self.height() - sh) / 2.0, sw, sh)
-        if self._stops:
-            gradient = QLinearGradient(swatch.left(), 0, swatch.right(), 0)
-            last = max(1, len(self._stops) - 1)
-            if len(self._stops) == 1:
-                gradient.setColorAt(0.0, self._stops[0])
-                gradient.setColorAt(1.0, self._stops[0])
-            else:
-                for i, colour in enumerate(self._stops):
-                    gradient.setColorAt(i / last, colour)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            sw, sh = self.SWATCH
+            swatch = QRectF(self.PAD, (self.height() - sh) / 2.0, sw, sh)
+            if self._stops:
+                gradient = QLinearGradient(swatch.left(), 0, swatch.right(), 0)
+                last = max(1, len(self._stops) - 1)
+                if len(self._stops) == 1:
+                    gradient.setColorAt(0.0, self._stops[0])
+                    gradient.setColorAt(1.0, self._stops[0])
+                else:
+                    for i, colour in enumerate(self._stops):
+                        gradient.setColorAt(i / last, colour)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(gradient)
+                painter.drawRoundedRect(swatch, 2, 2)
+            text = ink('foreground.legend', '#c9ced6')
+            font = self.font()
+            font.setPixelSize(12)
+            painter.setFont(font)
+            painter.setPen(text)
+            left = swatch.right() + self.GAP
+            arrow = 8
+            painter.drawText(
+                QRectF(left, 0, self.width() - left - self.GAP - arrow - self.PAD,
+                       self.height()),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                self.text())
+            # The drop arrow: a small filled triangle.
+            cx = self.width() - self.PAD - arrow / 2.0
+            cy = self.height() / 2.0
+            path = QPainterPath()
+            path.moveTo(cx - 3.5, cy - 1.5)
+            path.lineTo(cx + 3.5, cy - 1.5)
+            path.lineTo(cx, cy + 2.5)
+            path.closeSubpath()
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(gradient)
-            painter.drawRoundedRect(swatch, 2, 2)
-        text = ink('foreground.legend', '#c9ced6')
-        font = self.font()
-        font.setPixelSize(12)
-        painter.setFont(font)
-        painter.setPen(text)
-        left = swatch.right() + self.GAP
-        arrow = 8
-        painter.drawText(
-            QRectF(left, 0, self.width() - left - self.GAP - arrow - self.PAD,
-                   self.height()),
-            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-            self.text())
-        # The drop arrow: a small filled triangle.
-        cx = self.width() - self.PAD - arrow / 2.0
-        cy = self.height() / 2.0
-        path = QPainterPath()
-        path.moveTo(cx - 3.5, cy - 1.5)
-        path.lineTo(cx + 3.5, cy - 1.5)
-        path.lineTo(cx, cy + 2.5)
-        path.closeSubpath()
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(ink('foreground.sub', '#9aa2ae'))
-        painter.drawPath(path)
-        if self.hasFocus():
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+            painter.setBrush(ink('foreground.sub', '#9aa2ae'))
+            painter.drawPath(path)
+            if self.hasFocus():
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
 
 
 class _SegButton(QPushButton):
@@ -160,38 +160,38 @@ class _SegButton(QPushButton):
         return QSize(QFontMetrics(font).horizontalAdvance(self.text()) + 12, 20)
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        parent = self.parentWidget()
-        if not self.isEnabled():
-            painter.setOpacity(0.4)
-        # Fill: clipped to the segment's rounded inner shape.
-        clip = QPainterPath()
-        if parent is not None:
-            clip.addRoundedRect(QRectF(parent.rect()).adjusted(1, 1, -1, -1), 3, 3)
-            clip.translate(-self.x(), -self.y())
-            painter.setClipPath(clip)
-        ground = None
-        if self.isChecked():
-            ground = ink('selection.background', '#2f5ca8')
-        elif self.underMouse() and self.isEnabled():
-            ground = ink('background.control', '#2a2f37')
-        if ground is not None:
-            painter.fillRect(self.rect(), ground)
-        painter.setClipping(False)
-        if not self._last:
-            painter.setPen(ink('border.default', '#3a3f48'))
-            painter.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
-        font = self.font()
-        font.setPixelSize(11)
-        painter.setFont(font)
-        painter.setPen(text_on(ground) if self.isChecked()
-                       else ink('foreground.sub', '#aab0b8'))
-        painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.text())
-        if self.hasFocus():
-            painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            parent = self.parentWidget()
+            if not self.isEnabled():
+                painter.setOpacity(0.4)
+            # Fill: clipped to the segment's rounded inner shape.
+            clip = QPainterPath()
+            if parent is not None:
+                clip.addRoundedRect(QRectF(parent.rect()).adjusted(1, 1, -1, -1), 3, 3)
+                clip.translate(-self.x(), -self.y())
+                painter.setClipPath(clip)
+            ground = None
+            if self.isChecked():
+                ground = ink('selection.background', '#2f5ca8')
+            elif self.underMouse() and self.isEnabled():
+                ground = ink('background.control', '#2a2f37')
+            if ground is not None:
+                painter.fillRect(self.rect(), ground)
+            painter.setClipping(False)
+            if not self._last:
+                painter.setPen(ink('border.default', '#3a3f48'))
+                painter.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
+            font = self.font()
+            font.setPixelSize(11)
+            painter.setFont(font)
+            painter.setPen(text_on(ground) if self.isChecked()
+                           else ink('foreground.sub', '#aab0b8'))
+            painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.text())
+            if self.hasFocus():
+                painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
 
     def enterEvent(self, event):                     # noqa: N802 - Qt naming
         self.update()
@@ -259,8 +259,8 @@ class Segment(QWidget):
         return None
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(ink('border.default', '#3a3f48'))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(ink('border.default', '#3a3f48'))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)

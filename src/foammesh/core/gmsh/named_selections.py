@@ -12,9 +12,10 @@ replaces it (the caller asks first).
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 __all__ = ['SelectionError', 'path', 'load', 'names', 'save', 'delete',
            'get', 'ENTITY', 'ELEMENT', 'GMSH', 'OPENFOAM', 'origin_notice',
@@ -63,13 +64,14 @@ def _write(case_path, items: dict) -> None:
     scratch = target.with_suffix('.json.tmp')
     scratch.write_text(json.dumps({'schema_version': 1, 'selections': items},
                                   indent=2), encoding='utf-8')
-    os.replace(scratch, target)
+    replace_retrying(scratch, target)
 
 
 def save(case_path, name: str, *, entities=None, elements=None,
-         mesh: dict | None = None) -> dict:
+         mesh: dict | None = None, picked_on: dict | None = None) -> dict:
     """Keep a selection of *entities* (``[(dim, tag), ...]``) or *elements*
-    (tags) under *name*; returns the record."""
+    (tags) under *name*; returns the record. *picked_on* is the geometry the
+    entities are numbered in (``picked_bodies.DrawnFrom.mark_of``)."""
     name = str(name or '').strip()
     if not name:
         raise SelectionError('a selection needs a name')
@@ -82,6 +84,8 @@ def save(case_path, name: str, *, entities=None, elements=None,
         if any(d not in (0, 1, 2, 3) or t < 1 for d, t in pairs):
             raise SelectionError('an entity is [dimension 0-3, tag >= 1]')
         record = {'kind': ENTITY, 'entities': [list(p) for p in pairs]}
+        if picked_on:
+            record['picked_on'] = picked_on
     else:
         tags = sorted({int(t) for t in elements})
         if tags[0] < 1:

@@ -254,37 +254,37 @@ class ResourceMeters(QWidget):
     def paintEvent(self, event) -> None:
         if self._level == 2:
             return
-        painter = QPainter(self)
-        painter.setFont(self.font())
-        painter.setPen(self._text)
-        middle = Qt.AlignmentFlag.AlignVCenter
-        held = self._reading
-        if held is not None and held.source == 'wsl_off':
-            painter.drawText(self.rect(), middle | Qt.AlignmentFlag.AlignRight,
-                             self.text())
-            return
-        label, cell = self._cell(self._level == 0)
-        height = self.height()
-        ram = {'normal': None, 'amber': self._amber,
-               'red': self._red}[self.state()]
-        for left, name, value, colour in (
-                (0, 'CPU', held.cpu if held else None, None),
-                (cell + GAP_SECTION, 'RAM', held.ram if held else None, ram)):
+        with QPainter(self) as painter:
+            painter.setFont(self.font())
             painter.setPen(self._text)
-            painter.drawText(QRect(left, 0, label, height), middle, name)
-            x = left + label + GAP
-            if self._level == 0:
-                track = QRect(x, (height - BAR_HEIGHT) // 2, BAR_WIDTH,
-                              BAR_HEIGHT)
-                painter.fillRect(track, self._track)
-                if value:
-                    track.setWidth(max(1, round(BAR_WIDTH * value / 100.0)))
-                    painter.fillRect(track, colour or self._fill)
-                x += BAR_WIDTH + GAP
-            painter.setPen(colour or self._text)
-            painter.drawText(QRect(x, 0, left + cell - x, height),
-                             middle | Qt.AlignmentFlag.AlignRight,
-                             _share(value))
+            middle = Qt.AlignmentFlag.AlignVCenter
+            held = self._reading
+            if held is not None and held.source == 'wsl_off':
+                painter.drawText(self.rect(), middle | Qt.AlignmentFlag.AlignRight,
+                                 self.text())
+                return
+            label, cell = self._cell(self._level == 0)
+            height = self.height()
+            ram = {'normal': None, 'amber': self._amber,
+                   'red': self._red}[self.state()]
+            for left, name, value, colour in (
+                    (0, 'CPU', held.cpu if held else None, None),
+                    (cell + GAP_SECTION, 'RAM', held.ram if held else None, ram)):
+                painter.setPen(self._text)
+                painter.drawText(QRect(left, 0, label, height), middle, name)
+                x = left + label + GAP
+                if self._level == 0:
+                    track = QRect(x, (height - BAR_HEIGHT) // 2, BAR_WIDTH,
+                                  BAR_HEIGHT)
+                    painter.fillRect(track, self._track)
+                    if value:
+                        track.setWidth(max(1, round(BAR_WIDTH * value / 100.0)))
+                        painter.fillRect(track, colour or self._fill)
+                    x += BAR_WIDTH + GAP
+                painter.setPen(colour or self._text)
+                painter.drawText(QRect(x, 0, left + cell - x, height),
+                                 middle | Qt.AlignmentFlag.AlignRight,
+                                 _share(value))
 
 
 class ResourceMetersMixin:

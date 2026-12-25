@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+from contextlib import contextmanager
 from enum import Enum, auto
 from typing import Optional
 
 from PySide6.QtCore import QObject
+from PySide6.QtGui import QColor
 
 from foammesh.rendering.actor_info import ActorInfo, RegionMarkerActor
 from foammesh.support import disposal
@@ -54,6 +56,10 @@ class ActorGroup(Enum):
 
 
 class ActorManager(QObject):
+    #: DP-7854. ``(id, name) -> colour`` of the parts taken down with a colour
+    #: chosen by hand, for the same part when it is read again.
+    _pickedColors = {}
+
     def __init__(self):
         super().__init__()
 
@@ -94,6 +100,10 @@ class ActorManager(QObject):
             actorInfo.applyTheme(app.themeManager.tokens)
         shown = self._displayControl.add(actorInfo)
         self._actorInfos[actorInfo.id()] = shown
+        if isinstance(shown, ActorInfo) and self._pickedColors:
+            colour = self._pickedColors.get((shown.id(), shown.name()))
+            if colour is not None:
+                shown.pickColor(colour)
         if isinstance(shown, ActorInfo) and shown is not actorInfo:
             # Display Control kept the actor it already had for this id and
             # took only the data from this one, which never reached a
@@ -105,11 +115,22 @@ class ActorManager(QObject):
 
     def remove(self, key):
         if actorInfo := self._actorInfos.pop(key, None):
+            self._rememberPickedColor(actorInfo)
             self._displayControl.remove(actorInfo)
             # Plan 35 CR3 step 6. Released here, on the GUI thread, against
             # the window it was drawn in -- not by a destructor the cyclic
             # collector runs on whichever thread trips it.
             _dispose(actorInfo, self._renderWindow())
+
+    def _rememberPickedColor(self, actorInfo):
+        """DP-7854. Reading a mesh or the geometry again makes every actor
+        anew, and the colour a person gave a part went with the old one."""
+        picked = getattr(actorInfo, 'pickedColor', None)
+        colour = picked() if callable(picked) else None
+        if isinstance(colour, QColor):
+            self._pickedColors = {
+                **self._pickedColors,
+                (actorInfo.id(), actorInfo.name()): colour}
 
     def _renderWindow(self):
         """The VTK render window this manager's actors are drawn in, if any."""
@@ -124,8 +145,17 @@ class ActorManager(QObject):
         """
         if self._disposed:
             return
-        for key in tuple(self._actorInfos):
-            self.remove(key)
+        if hasattr(type(self._displayControl), 'removeAll'):
+            actorInfos = tuple(self._actorInfos.values())
+            self._actorInfos.clear()
+            self._displayControl.removeAll(actorInfos)
+            renderWindow = self._renderWindow()
+            for actorInfo in actorInfos:
+                _dispose(actorInfo, renderWindow)
+            disposal.let_go(actorInfos)
+        else:
+            for key in tuple(self._actorInfos):
+                self.remove(key)
         self._visibility = False
         self._framed = False
         self._disposed = True
@@ -196,7 +226,9 @@ class ActorManager(QObject):
         distance from the centre, which is enough to separate a conjugate case
         without throwing the parts out of frame.
         """
-        bounds = self.getBounds()
+        # DP-7243. The centre of the model: a seed marker beside it is not one
+        # of its parts.
+        bounds = getattr(self, 'getSurfaceBounds', self.getBounds)()
         if bounds is None:
             return
 
@@ -264,8 +296,9 @@ class ActorManager(QObject):
             self._show()
             return True
         changed = False
-        for actorInfo in self._actorInfos.values():
-            changed = bool(reveal(actorInfo)) or changed
+        with self._partsToldOnce():
+            for actorInfo in self._actorInfos.values():
+                changed = bool(reveal(actorInfo)) or changed
         if changed:
             self.applyToDisplay()
         self._visibility = True
@@ -283,9 +316,26 @@ class ActorManager(QObject):
 
         self._displayControl.refreshView()
 
+    @contextmanager
+    def _partsToldOnce(self):
+        """DP-8314. The window reads the whole scene again at each word of a
+        changed part, so all the parts of one model are one word."""
+        from foammesh.view.main_window.mesh_manager import _QuietParts
+
+        control, parts = self._displayControl, _QuietParts(self._displayControl)
+        parts.quiet()
+        held = parts._was is not None
+        try:
+            yield
+        finally:
+            parts.release()
+            if held and self._actorInfos and not control.signalsBlocked():
+                control.partsChanged.emit()
+
     def _show(self):
-        for actorInfo in self._actorInfos.values():
-            self._displayControl.add(actorInfo)
+        with self._partsToldOnce():
+            for actorInfo in self._actorInfos.values():
+                self._displayControl.add(actorInfo)
 
         self._displayControl.refreshView()
         self._visibility = True

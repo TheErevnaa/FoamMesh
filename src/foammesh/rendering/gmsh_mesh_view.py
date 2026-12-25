@@ -11,12 +11,22 @@ the Voronoi diagram.  It touches the scene through the viewport widget only
 """
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 
 from foammesh.core.gmsh import session_display as sd
+from foammesh.core.mesh.bent_faces import turn
 from foammesh.core.selection import mesh_on_screen as _on_screen
+from foammesh.rendering import click_turn
+from foammesh.rendering.label_sight import kept_by, on_the_cut
+from foammesh.rendering.pick_ray import PickRay
+from foammesh.rendering.preview_clip import setPreviewClipping
+
+logger = logging.getLogger(__name__)
 
 _PICK_PRIORITY = 1.6        # ahead of the geometry picker (1.5)
+_PICK_BEHIND = click_turn.BEHIND_HANDLES + 0.05     # and ahead of it there
 
 _FACE_GREY = (0.72, 0.75, 0.8)
 _EDGE = (0.1, 0.12, 0.15)
@@ -85,41 +95,9 @@ def options_of(settings, base: 'sd.DisplayOptions') -> 'sd.DisplayOptions':
     return base.with_(**changes)
 
 
-def node_labels(arrays, cells, label_type: int) -> tuple:
-    """``sd.node_label_rows`` without a loop over the cells: the node numbers
-    (an integer array) or the coordinates."""
-    used = sd.nodes_used(arrays, cells)
-    if label_type == 4:
-        return arrays.points[used], ['%.4g, %.4g, %.4g' % tuple(t)
-                                     for t in arrays.points[used].tolist()]
-    return arrays.points[used], used.astype(np.int64) + 1
-
-
-def element_labels(arrays, cells, label_type: int, names=None) -> tuple:
-    """``sd.element_label_rows`` with numpy columns instead of a Python loop
-    over the elements (the texts of one label type are built in bulk)."""
-    cells = np.asarray(cells, dtype=np.int64)
-    centre = arrays.centres()[cells]
-    if label_type == 0:
-        return centre, arrays.column('gmshElementTag')[cells].astype(np.int64)
-    if label_type == 3:
-        return centre, arrays.column('gmshPartition')[cells].astype(np.int64)
-    if label_type == 1:
-        dim = arrays.column('gmshEntityDim')[cells].astype(np.int64)
-        entity = arrays.column('gmshEntityTag')[cells].astype(np.int64)
-        letters = np.array(list('PCSV'))[dim]
-        return centre, np.char.add(letters, entity.astype(str)).tolist()
-    if label_type == 2:
-        names = names or {}
-        codes, inverse = np.unique(
-            arrays.column('gmshPhysical')[cells].astype(np.int64),
-            return_inverse=True)
-        words = np.array([names.get(int(c)) or (str(int(c)) if c else '-')
-                          for c in codes], dtype=object)
-        return centre, words[inverse].tolist()
-    if label_type == 4:
-        return centre, ['%.4g, %.4g, %.4g' % tuple(t) for t in centre.tolist()]
-    raise ValueError('unknown label type')
+#: The texts of the labels, built in bulk (Plan 48 GM11a).
+node_labels = sd.node_labels
+element_labels = sd.element_labels
 
 
 def type_colours(types: np.ndarray, settings) -> np.ndarray:
@@ -269,6 +247,7 @@ def _poly(points: np.ndarray, polys=(), lines=(), verts=()):
 
     if len(polys):
         data.SetPolys(cells(polys))
+        turn(data)                                              # DP-8665
     if len(lines):
         data.SetLines(cells(lines))
     if len(verts):
@@ -284,6 +263,10 @@ def _paint(data, rgb: np.ndarray) -> None:
     data.GetCellData().SetScalars(array)
 
 
+#: What the Section tool leaves whole with its lines and points switched off.
+_CURVES = ('gmshMeshLines', 'gmshMeshLinesCurved', 'gmshMeshPoints')
+
+
 def clip_plane_of(plane) -> 'sd.ClipPlane':
     """A ``vtkPlane`` (normal into the kept half) as ``a x + b y + c z + d``."""
     normal = np.array(plane.GetNormal(), dtype=float)
@@ -291,6 +274,106 @@ def clip_plane_of(plane) -> 'sd.ClipPlane':
     origin = np.array(plane.GetOrigin(), dtype=float)
     return sd.ClipPlane(float(normal[0]), float(normal[1]), float(normal[2]),
                         float(-normal @ origin), True)
+
+
+def _opened_faces(found: dict, label: str, drawn, cut, left=None) -> tuple:
+    """``(nodes, owner, elements on both sides)`` of the faces that can be
+    seen of the elements *drawn* once a plane goes through those of *cut*:
+    their skin, and every face of the elements it goes through. DP-8831. A
+    face between an element that is cut away and one of *left*, as each in
+    the plane is, belongs to the second."""
+    owner, other = found[label + '_owner'], found[label + '_owner2']
+    first = drawn[owner]
+    second = (other >= 0) & drawn[np.maximum(other, 0)]
+    keep = np.flatnonzero(
+        (first ^ second) | (first & cut[owner])
+        | (second & cut[np.maximum(other, 0)]))
+    owner, other = owner[keep], other[keep]
+    first, second = first[keep], second[keep]
+    mine = np.where(first, owner, other)
+    if left is not None:
+        mine = np.where(first & second & ~left[owner] & left[other],
+                        other, mine)
+    return (found[label][keep], mine,
+            np.stack([np.where(first, owner, -1),
+                      np.where(second, other, -1)], axis=1))
+
+
+def _outlines(arrays, found: dict, distance, through) -> tuple:
+    """The corners of the polygon in which a plane cuts each element of
+    *through*, in no order: ``(points, elements, which of these each corner
+    is of, corners of each, points of the corners)``; *distance* is that of
+    each node from the plane."""
+    ends, owners = [], []
+    for width in found['widths']:
+        label = sd.face_label(width)
+        faces = np.asarray(found[label])
+        for owner in (found[label + '_owner'], found[label + '_owner2']):
+            mine = np.flatnonzero((owner >= 0)
+                                  & through[np.maximum(owner, 0)])
+            one = faces[mine]
+            two = np.roll(one, -1, axis=1)
+            crosses = (distance[one] >= 0.0) != (distance[two] >= 0.0)
+            ends.append(np.stack([np.minimum(one, two)[crosses],
+                                  np.maximum(one, two)[crosses]], axis=1))
+            owners.append(np.repeat(owner[mine], crosses.sum(axis=1)))
+    ends = np.concatenate(ends).astype(np.int64)
+    owners = np.concatenate(owners).astype(np.int64)
+    first, last = distance[ends[:, 0]], distance[ends[:, 1]]
+    part = first / (first - last)
+    # a plane through a node meets all its edges in one point
+    ends[part < 1e-6, 1] = ends[part < 1e-6, 0]
+    ends[part > 1 - 1e-6, 0] = ends[part > 1 - 1e-6, 1]
+    ends, where = np.unique(ends, axis=0, return_inverse=True)
+    corners = np.unique(np.stack([owners, where.ravel()], axis=1), axis=0)
+    first, last = distance[ends[:, 0]], distance[ends[:, 1]]
+    same = ends[:, 0] == ends[:, 1]
+    part = np.where(same, 0.0, first / np.where(same, 1.0, first - last))
+    nodes = np.asarray(arrays.points, dtype=float)
+    points = (nodes[ends[:, 0]]
+              + part[:, None] * (nodes[ends[:, 1]] - nodes[ends[:, 0]]))
+    _cells, group, count = np.unique(corners[:, 0], return_inverse=True,
+                                     return_counts=True)
+    corners = corners[count[group.ravel()] >= 3]
+    cells, group, count = np.unique(corners[:, 0], return_inverse=True,
+                                    return_counts=True)
+    return points, cells, group.ravel(), count, corners[:, 1]
+
+
+def _covered(points, faces, on_top) -> np.ndarray:
+    """Which of *faces* lie under one of the blocks of faces *on_top*, told by
+    the places of their nodes: a patch may have nodes of its own there."""
+    if not on_top or not len(faces):
+        return np.zeros(len(faces), dtype=bool)
+    every = np.unique(np.concatenate([block.ravel() for block in on_top]))
+    used, at = np.unique(faces, return_inverse=True)
+    where = np.ascontiguousarray(
+        points[np.concatenate([every, used])], dtype=np.float32) + 0.0
+    ids = np.unique(where.view([('', np.float32)] * 3).ravel(),
+                    return_inverse=True)[1]
+    under = np.isin(ids[len(every):], ids[:len(every)])
+    return under[at.reshape(faces.shape)].all(axis=1)
+
+
+def _half_sizes(arrays, cells, faced=None) -> np.ndarray:
+    """Half the size of each element along x, y and z, for what hides its
+    label. A volume element with no face of its own to be seen has none (its
+    label is inside, or a surface element lies on it), a face next to none (its label is on it)."""
+    first, count = arrays.offsets[cells], arrays.sizes()[cells]
+    ends = np.stack([first, first + count], axis=1).ravel()
+    table = arrays.points[np.append(arrays.connectivity, 0)]
+    half = 0.5 * (np.maximum.reduceat(table, ends)[::2]
+                  - np.minimum.reduceat(table, ends)[::2])
+    solid = arrays.column('gmshEntityDim')[cells] == 3
+    if faced is not None:
+        # DP-8831. The label is at the mean of the corners, which is nearer
+        # to the side with more of them.
+        centre = np.add.reduceat(table, ends)[::2] / count[:, None]
+        half = np.maximum(np.maximum.reduceat(table, ends)[::2] - centre,
+                          centre - np.minimum.reduceat(table, ends)[::2])
+        half[solid & ~faced[cells]] = 0.0
+    half[~solid] *= 0.05
+    return half
 
 
 class GmshMeshView:
@@ -309,6 +392,9 @@ class GmshMeshView:
         self.clip_curves = True
         self.group_names: dict = {}
         self._actors: dict = {}
+        #: DP-8765. Which labels are drawn, and who is told after a frame.
+        self._sight = None
+        self.labels_told = None
         self.report: dict = {}
         self.source = None
         #: Plan 42 SG9. The shared section: ``(is_clip, [vtkPlane])``.
@@ -423,6 +509,28 @@ class GmshMeshView:
             return {}
         return self.rebuild()
 
+    def previewCut(self, planes, first: bool) -> None:
+        """DP-8785. While a plane is pulled the renderer cuts what is drawn.
+        At the *first* step that is drawn whole, and without its labels: they
+        are chosen for a cut that is made."""
+        if self.arrays is None:
+            return
+        kept = self.options, self.planes, self.section
+        try:
+            if first:
+                self.options = self.options.with_(element_labels=False,
+                                                  node_labels=False)
+                self.planes, self.section = [], None
+                self.rebuild()
+            self.planes = [clip_plane_of(plane) for plane in planes]
+            on = self.effective_planes()
+        finally:
+            self.options, self.planes, self.section = kept
+        setPreviewClipping(
+            [actor for name, actor in self._actors.items()
+             if self.clip_curves or name not in _CURVES],
+            [plane for plane, one in zip(planes, on) if one.on])
+
     def setSection(self, section) -> dict:
         """The shared section on the producer's actors (Plan 42 SG9).
 
@@ -445,6 +553,9 @@ class GmshMeshView:
         for actor in self._actors.values():
             self._view.removeActor(actor)
         self._actors = {}
+        if self._sight is not None:
+            sight, self._sight = self._sight, None
+            sight.stop()
 
     def _put(self, name: str, actor) -> None:
         actor.SetObjectName(name) if hasattr(actor, 'SetObjectName') else None
@@ -459,10 +570,13 @@ class GmshMeshView:
             return sd.planes_with_mask(self.planes, settings.get('Mesh.Clip'))
         return self.planes
 
+    def _wanted(self) -> np.ndarray:
+        """The elements asked for, before a clip plane takes any away."""
+        return (sd.kind_mask(self.arrays, self.options.kinds)
+                & sd.cells_visible(self.arrays, self.hidden))
+
     def _selected(self) -> np.ndarray:
-        arrays, options = self.arrays, self.options
-        keep = (sd.kind_mask(arrays, options.kinds)
-                & sd.cells_visible(arrays, self.hidden))
+        arrays, keep = self.arrays, self._wanted()
         planes = self.effective_planes()
         if planes and self.whole_elements:
             keep &= sd.keep_whole_elements(
@@ -555,6 +669,11 @@ class GmshMeshView:
         explode = options.explode
         report = {'cells': int(len(cells)), 'hidden_entities': len(self.hidden),
                   'faces': 0, 'segments': 0}
+        # DP-8267. Coloured by patch (or entity), a surface element is seen
+        # before the volume's face at the same place: with the same offset the
+        # volume, drawn last, covered every patch with its one colour. In the
+        # other colourings the cells have what is asked for.
+        volume_offset = -1.0 if options.colour_mode == 1 else -2.0
 
         def actor_of(data, *, colour_cells=True):
             mapper = vtkPolyDataMapper()
@@ -581,6 +700,7 @@ class GmshMeshView:
 
         # -- surface elements (2D) --------------------------------------- #
         surface = cells[dims == 2]
+        on_top = []              # faces that lie on the volume elements
         if len(surface) and (options.surface_faces or options.surface_edges):
             types = arrays.column('gmshElementType')[surface]
             for width, label in ((3, 'Surface'), (4, 'SurfaceQuads')):
@@ -590,10 +710,13 @@ class GmshMeshView:
                 block = np.stack([arrays.connectivity[arrays.offsets[chosen] + i]
                                   for i in range(width)], axis=1)
                 self._pick_parts.append(('surface', block, chosen))
+                if options.surface_faces and explode >= 1.0:
+                    on_top.append(block)
                 data = explode_block(block, chosen)
                 _paint(data, rgb_all[chosen])
                 actor = actor_of(data)
-                # Surface elements win over the coincident skin of the volume.
+                # Surface elements and the coincident skin of the volume:
+                # see volume_offset.
                 actor.GetMapper().SetResolveCoincidentTopologyToPolygonOffset()
                 actor.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0)
                 self._style_faces(actor, options.surface_faces,
@@ -603,6 +726,8 @@ class GmshMeshView:
 
         # -- volume elements (3D) ---------------------------------------- #
         volumes = cells[dims == 3]
+        cut_past = None
+        faced = np.zeros(arrays.cell_count, dtype=bool)
         if len(volumes) and (options.volume_faces or options.volume_edges):
             found = self._face_table()
             selected = np.zeros(arrays.cell_count, dtype=bool)
@@ -610,16 +735,44 @@ class GmshMeshView:
             everything = len(volumes) == self._built['volume_cells']
             # A plane that cuts through elements opens the model up, so
             # the faces inside it are drawn whatever 'skin only' says.
-            cutting = (not self.whole_elements
-                       and any(p.on for p in self.effective_planes()))
+            # DP-8785. Of those only the ones of the elements it goes
+            # through can be seen: all the others lie behind them.
+            planes = [p for p in self.effective_planes() if p.on]
+            cutting = not self.whole_elements and bool(planes)
+            opened = left = None
+            if cutting:
+                through = self._gone_through(planes)
+                opened = through if options.draw_skin_only else selected
+                flat = [(plane.normal(), plane.d) for plane in planes]
+                left = kept_by(self._centres(), flat)
+                cut_past = on_the_cut(arrays, self._centres(),
+                                      np.flatnonzero(selected & through), flat)
+                left[cut_past[0]] = True
+                # DP-8774. The cut of these is seen, closed by the mesh.
+                faced[selected & through & left] = True
             skin_only = bool(options.draw_skin_only and not cutting)
             for width in found['widths']:
                 label = sd.face_label(width)
-                block, owner = sd.select_faces(found, label, selected,
-                                               skin_only, everything)
+                if opened is None:
+                    block, owner = sd.select_faces(
+                        found, label, selected, skin_only, everything)
+                else:
+                    block, owner, sides = _opened_faces(
+                        found, label, selected, opened, left)
                 if not len(block):
                     continue
                 block = np.asarray(block, dtype=np.int64)
+                if options.element_labels:
+                    if cutting:
+                        # what lies between two that are left is behind the cut
+                        rim = ~(left[sides] & (sides >= 0)).all(axis=1)
+                        rim, whose = block[rim], owner[rim]
+                    else:
+                        rim, whose = (
+                            (block, owner) if skin_only else
+                            sd.select_faces(found, label, selected, True,
+                                            everything))
+                    faced[whose[~_covered(arrays.points, rim, on_top)]] = True
                 self._pick_parts.append(('volume', block, np.asarray(owner)))
                 data = explode_block(block, owner)
                 _paint(data, rgb_all[owner])
@@ -627,7 +780,8 @@ class GmshMeshView:
                 # The standard mesh is not hidden any more (Plan 42 SG9), so
                 # these faces win over its coincident skin.
                 actor.GetMapper().SetResolveCoincidentTopologyToPolygonOffset()
-                actor.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0)
+                actor.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(
+                    volume_offset, volume_offset)
                 self._style_faces(actor, options.volume_faces,
                                   options.volume_edges)
                 # An actor key, not a screen name: the face label joins
@@ -688,12 +842,14 @@ class GmshMeshView:
         self._draw_vectors(cells, report)
         self._draw_dual(cells, report)
         self._smooth(report)
-        self._draw_labels(cells, report)
+        self._draw_labels(cells, report, faced, cut_past)
         renderer = getattr(self._view, 'renderer', None)
         if callable(renderer):
             renderer().SetTwoSidedLighting(bool(options.light_two_side))
+        self._note_whole()
         self._cut(report)
         self._shared_section(report)
+        self._cut_face(rgb_all, report, actor_of, volume_offset)
         self.report = report
         self._view.refresh()
         return report
@@ -794,6 +950,23 @@ class GmshMeshView:
             actor.SetVisibility(False)
         prop.SetLineWidth(max(self.options.line_width, 1.0))
 
+    def _note_whole(self) -> None:
+        """DP-8193. The axes box measures the mesh, not the elements that the
+        clip planes keep."""
+        if not (self.whole_elements
+                and any(p.on for p in self.effective_planes())):
+            return
+        arrays = self.arrays
+        used = sd.nodes_used(arrays, np.flatnonzero(self._wanted()))
+        if not len(used):
+            return
+        at = np.asarray(arrays.points)[used]
+        whole = tuple(np.stack([at.min(axis=0), at.max(axis=0)], 1).ravel()
+                      .tolist())
+        for actor in self._actors.values():
+            if not actor.IsA('vtkActor2D'):
+                actor.__dict__['uncut'] = whole
+
     def _cut(self, report: dict) -> None:
         """Clip planes with 'keep whole elements' off: the faces are cut."""
         active = [p for p in self.effective_planes() if p.on]
@@ -805,9 +978,7 @@ class GmshMeshView:
         for name, actor in list(self._actors.items()):
             if actor.IsA('vtkActor2D'):               # labels are not cut
                 continue
-            if not self.clip_curves and name in ('gmshMeshLines',
-                                                 'gmshMeshLinesCurved',
-                                                 'gmshMeshPoints'):
+            if not self.clip_curves and name in _CURVES:
                 continue
             mapper = actor.GetMapper()
             data = mapper.GetInput()
@@ -815,6 +986,7 @@ class GmshMeshView:
                                     or data.GetNumberOfLines()
                                     or data.GetNumberOfVerts()):
                 continue
+            actor.__dict__.setdefault('uncut', data.GetBounds())  # DP-8193
             for plane in active:
                 implicit = vtkPlane()
                 normal = plane.normal() / np.linalg.norm(plane.normal())
@@ -847,6 +1019,7 @@ class GmshMeshView:
                                     or data.GetNumberOfLines()
                                     or data.GetNumberOfVerts()):
                 continue
+            actor.__dict__.setdefault('uncut', data.GetBounds())
             if is_clip:
                 for plane in planes:
                     clip = vtkClipPolyData()
@@ -869,6 +1042,100 @@ class GmshMeshView:
                 data = union.GetOutput()
             mapper.SetInputData(data)
         report['section'] = 'clip' if is_clip else 'slice'
+
+    def _cut_face(self, rgb_all, report: dict, actor_of, offset) -> None:
+        """DP-8833. The section of each volume element, in the plane and in
+        its colour. Without it one looks into the elements the plane goes
+        through, and what is seen is the plain cut face of the mesh."""
+        options = self.options
+        clip = self.section is None
+        if clip:
+            planes = [] if self.whole_elements else [
+                plane for plane in self.effective_planes() if plane.on]
+        else:
+            planes = [clip_plane_of(plane) for plane in self.section[1]]
+        if not planes or not (options.volume_faces or options.volume_edges):
+            return
+        arrays = self.arrays
+        drawn = np.zeros(arrays.cell_count, dtype=bool)
+        drawn[self._selected()] = True
+        drawn &= arrays.column('gmshEntityDim') == 3
+        if not drawn.any():
+            return
+        from vtkmodules.util.numpy_support import numpy_to_vtkIdTypeArray
+        from vtkmodules.vtkCommonDataModel import (
+            vtkCellArray, vtkPlane, vtkPolyData)
+        from vtkmodules.vtkFiltersCore import (
+            vtkAppendPolyData, vtkClipPolyData)
+
+        found = self._face_table()
+        nodes = np.asarray(arrays.points, dtype=float)
+        least = 1e-9 * float(np.ptp(nodes, axis=0).max())
+        union, count = vtkAppendPolyData(), 0
+        for index, plane in enumerate(planes):
+            # A plane on faces of the mesh cuts the elements on the side that
+            # is kept, as the section does.
+            length = float(np.linalg.norm(plane.normal()))
+            distance = plane.distance(nodes) / length - 2 * least
+            of_cells = distance[arrays.connectivity]
+            through = (
+                drawn
+                & (np.maximum.reduceat(of_cells, arrays.offsets[:-1]) > least)
+                & (np.minimum.reduceat(of_cells, arrays.offsets[:-1])
+                   < -least))
+            if not through.any():
+                continue
+            points, cells, group, sizes, corners = _outlines(
+                arrays, found, distance, through)
+            if not len(cells):
+                continue
+            at = points[corners]
+            middle = np.stack([np.bincount(group, at[:, axis])
+                               for axis in range(3)], axis=1) / sizes[:, None]
+            arm = at - middle[group]
+            normal = plane.normal() / length
+            along = np.cross(normal, np.eye(3)[np.argmin(np.abs(normal))])
+            order = np.lexsort((np.arctan2(
+                arm @ np.cross(normal, along), arm @ along), group))
+            if options.explode < 1.0:
+                points = middle[group] + arm * options.explode
+                corners = np.arange(len(points))
+            polygons = vtkCellArray()
+            polygons.SetData(
+                numpy_to_vtkIdTypeArray(
+                    np.append(0, np.cumsum(sizes)).astype(np.int64),
+                    deep=True),
+                numpy_to_vtkIdTypeArray(
+                    corners[order].astype(np.int64), deep=True))
+            data = vtkPolyData()
+            data.SetPoints(_poly(points).GetPoints())
+            data.SetPolys(polygons)
+            _paint(data, rgb_all[cells])
+            for other in planes[:index] + planes[index + 1:] if clip else ():
+                normal = other.normal() / np.linalg.norm(other.normal())
+                implicit = vtkPlane()
+                implicit.SetNormal(*normal)
+                implicit.SetOrigin(
+                    *(-other.d / np.linalg.norm(other.normal()) * normal))
+                cut = vtkClipPolyData()
+                cut.SetInputData(data)
+                cut.SetClipFunction(implicit)
+                cut.GenerateClipScalarsOff()
+                cut.Update()
+                data = cut.GetOutput()
+            union.AddInputData(data)
+            count += data.GetNumberOfPolys()
+        if not count:
+            return
+        union.Update()
+        actor = actor_of(union.GetOutput())
+        # ahead of the cut face of the mesh, which lies in the same plane
+        actor.GetMapper().SetResolveCoincidentTopologyToPolygonOffset()
+        actor.GetMapper().SetRelativeCoincidentTopologyPolygonOffsetParameters(
+            offset, offset)
+        self._style_faces(actor, options.volume_faces, options.volume_edges)
+        self._put('gmshMeshVolumeCut', actor)
+        report['cut_faces'] = count
 
     def _draw_vectors(self, cells: np.ndarray, report: dict) -> None:
         arrays, options = self.arrays, self.options
@@ -979,57 +1246,112 @@ class GmshMeshView:
         actor.PickableOff()
         return actor
 
-    def _draw_labels(self, cells: np.ndarray, report: dict) -> None:
+    def _draw_labels(self, cells: np.ndarray, report: dict,
+                     faced: np.ndarray, cut_past=None) -> None:
+        """The labels of the elements *cells* and of their nodes. DP-8765: as
+        many as can be seen and read (:mod:`.label_sight`); the report counts
+        all there are. *faced*: the volume elements with a
+        drawn face no surface element lies on. *cut_past*: those a clip
+        leaves less than half of, and where the label of each is."""
         arrays, options = self.arrays, self.options
+        if not options.element_labels and not options.node_labels:
+            return
+        cells, places = self._left_by_the_section(cells), self._centres()
+        if cut_past is not None and len(cut_past[0]):
+            cells = np.sort(np.concatenate([cells, cut_past[0]]))
+            places = places.copy()
+            places[cut_past[0]] = cut_past[1]
         if not len(cells):
             return
+        step, names = int(options.label_sampling), self.group_names
+        kind = options.label_type
         if options.element_labels:
             labelled = cells[sd.kind_mask(arrays, options.label_kinds)[cells]]
-            labelled = labelled[::int(options.label_sampling)]
+            labelled = labelled[::step]
             if len(labelled):
-                where, texts = element_labels(
-                    arrays, labelled, options.label_type, self.group_names)
-                self._put('gmshMeshElementLabels', self._labels(where, texts))
-                report['element_labels'] = len(texts)
+                source = self.source
+                foam = (source is not None and source.arrays is arrays
+                        and source.kind == 'foam')
+                centres = self._centres()[labelled]
+
+                def of_elements(rows):
+                    return sd.element_labels(
+                        arrays, labelled[rows], kind, names, foam=foam,
+                        centres=centres[rows])[1]
+
+                self._put_labels('gmshMeshElementLabels', places[labelled],
+                                 of_elements,
+                                 _half_sizes(arrays, labelled, faced))
+                report['element_labels'] = len(labelled)
         if options.node_labels:
-            where, texts = node_labels(arrays, cells, options.label_type)
-            where = where[::int(options.label_sampling)]
-            texts = texts[::int(options.label_sampling)]
-            if len(texts):
-                self._put('gmshMeshNodeLabels', self._labels(where, texts))
-                report['node_labels'] = len(texts)
+            used, numbers = sd.labelled_nodes(arrays, cells, kind)
+            keep = self._nodes_left(used)
+            used, numbers = used[keep], numbers[keep]
+            used, numbers = used[::step], numbers[::step]
+            if len(used):
+                self._put_labels(
+                    'gmshMeshNodeLabels', arrays.points[used],
+                    lambda rows: sd.node_texts(arrays, used[rows],
+                                               numbers[rows], kind, names))
+                report['node_labels'] = len(used)
 
-    def _labels(self, where: np.ndarray, texts):
-        from vtkmodules.util.numpy_support import numpy_to_vtk
-        from vtkmodules.vtkCommonCore import vtkStringArray
-        from vtkmodules.vtkRenderingCore import vtkActor2D
-        from vtkmodules.vtkRenderingLabel import vtkLabeledDataMapper
+    def _nodes_left(self, used: np.ndarray) -> np.ndarray:
+        """DP-8774. Which of the nodes *used* a clip leaves; those in the
+        plane it does."""
+        planes = ([] if self.whole_elements else
+                  [plane for plane in self.effective_planes() if plane.on])
+        points = self.arrays.points[used]
+        if not planes or not len(used):
+            return np.ones(len(used), dtype=bool)
+        near = 1e-6 * np.ptp(points, axis=0).max()
+        return np.logical_and.reduce(
+            [plane.distance(points) >= -near for plane in planes])
 
-        data = _poly(where, verts=np.arange(len(where)))
-        if isinstance(texts, np.ndarray) and texts.dtype.kind in 'iu':
-            # numbers go to VTK as one array (the mapper formats them)
-            labels = numpy_to_vtk(np.ascontiguousarray(texts, dtype=np.int64),
-                                  deep=True)
-        else:
-            labels = vtkStringArray()
-            for text in texts:
-                labels.InsertNextValue(text)
-        labels.SetName('gmshLabel')
-        data.GetPointData().AddArray(labels)
-        mapper = vtkLabeledDataMapper()
-        mapper.SetInputData(data)
-        mapper.SetLabelModeToLabelFieldData()
-        mapper.SetFieldDataName('gmshLabel')
-        prop = mapper.GetLabelTextProperty()
-        prop.SetFontSize(11)
-        prop.SetColor(*_LABEL)
-        prop.SetBackgroundColor(0.1, 0.12, 0.15)
-        prop.SetBackgroundOpacity(0.7)
-        prop.SetJustificationToCentered()
-        actor = vtkActor2D()
-        actor.SetMapper(mapper)
-        return actor
+    def _left_by_the_section(self, cells: np.ndarray) -> np.ndarray:
+        """DP-8771. Those of *cells* the section leaves in the picture: the
+        labels of the part cut away hung in the air."""
+        section = self.section
+        active = ([] if self.whole_elements else
+                  [plane for plane in self.effective_planes() if plane.on])
+        if section is None and not active:
+            return cells
+        arrays = self.arrays
+        centre = self._centres()[cells]
+        flat = [(plane.normal(), plane.d) for plane in active]
+        keep = kept_by(centre, flat)
+        if section is not None:
+            is_clip, planes = section
+            flat = [(np.array(plane.GetNormal()),
+                     -float(np.dot(plane.GetNormal(), plane.GetOrigin())))
+                    for plane in planes]
+            keep &= kept_by(centre, flat, None if is_clip else
+                            _half_sizes(arrays, cells))
+        return cells[keep]
 
+    def _centres(self) -> np.ndarray:
+        if 'centres' not in self._built:
+            self._built['centres'] = self.arrays.centres()
+        return self._built['centres']
+
+    def _put_labels(self, name, where, texts, extent=None) -> None:
+        from foammesh.rendering.label_sight import Labels, LabelSight
+
+        if self._sight is None:
+            self._sight = LabelSight(self._view, self._labels_drawn)
+            self._put('gmshMeshLabelSight', self._sight.prop)
+            self._sight.start()
+        labels = Labels(where, texts, extent=extent, colour=_LABEL)
+        self._sight.sets.append(labels)
+        self._put(name, labels.actor)
+
+    def _labels_drawn(self) -> None:
+        if self.labels_told is not None:
+            self.labels_told()
+
+    def labels_left_out(self) -> tuple | None:
+        """``(drawn, in sight)`` when there is no room for every label that
+        can be seen, else ``None``."""
+        return self._sight.left_out() if self._sight is not None else None
 
     # -- picking mesh elements (Plan 48 PK, DP-4503) ------------------------- #
 
@@ -1067,60 +1389,172 @@ class GmshMeshView:
     def has_element(self, tag: int) -> bool:
         return self.cell_of_element(tag) is not None
 
+    def _cuts_elements(self) -> bool:
+        """Whether a section goes through elements, and shows them cut."""
+        return self.section is not None or (
+            not self.whole_elements
+            and any(plane.on for plane in self.effective_planes()))
+
     def _locators(self) -> list:
-        """``(kind, polydata, locator, rows)`` over what is drawn."""
+        """``(kind, polydata, locator, rows)`` over what is drawn; *rows* has
+        the element of each cell and, where a section opens the volume, the
+        one across the face (-1: none)."""
         if self._pick_locators is None:
             from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
 
-            built = []
+            parts, built = list(self._pick_parts), []
+            if self._cuts_elements() and any(
+                    kind == 'volume' for kind, _block, _rows in parts):
+                parts = [part for part in parts if part[0] != 'volume']
+                parts += self._open_faces()
             # A polyMesh scene (no Gmsh tags) draws its patch faces as 2D
             # rows; those are not cells, so only volume cells are hit there.
             gmsh_tags = 'gmshElementTag' in self.arrays.columns
-            for kind, block, rows in self._pick_parts:
+            for kind, block, rows in parts:
                 if not len(block) or (kind != 'volume' and not gmsh_tags):
                     continue
                 data = (_poly(self._points(), lines=block) if kind == 'line'
                         else _poly(self._points(), polys=block))
+                rows = np.asarray(rows)
+                if (kind != 'volume' and self.section is not None
+                        and not self.section[0]):
+                    data, rows = self._sliced(data, rows)
+                    if not data.GetNumberOfCells():
+                        continue
                 locator = vtkStaticCellLocator()
                 locator.SetDataSet(data)
                 locator.BuildLocator()
-                built.append((kind, data, locator, np.asarray(rows)))
+                built.append((kind, data, locator, rows))
             self._pick_locators = built
         return self._pick_locators
+
+    def _open_faces(self) -> list:
+        """The pick parts of the drawn volume elements: their skin, and every
+        face of the elements a section goes through, each with the elements
+        on both sides of it."""
+        found, parts, arrays = self._face_table(), [], self.arrays
+        drawn = np.zeros(arrays.cell_count, dtype=bool)
+        drawn[self._selected()] = True
+        planes = [plane for plane in self.effective_planes() if plane.on]
+        if self.section is not None:
+            planes += [clip_plane_of(plane) for plane in self.section[1]]
+        cut = self._gone_through(planes)
+        for width in found['widths']:
+            block, _owner, sides = _opened_faces(
+                found, sd.face_label(width), drawn, cut)
+            parts.append(('volume', np.asarray(block, dtype=np.int64), sides))
+        return parts
+
+    def _gone_through(self, planes) -> np.ndarray:
+        """Per element: it has nodes on both sides of one of *planes*."""
+        arrays = self.arrays
+        cut = np.zeros(arrays.cell_count, dtype=bool)
+        if len(arrays.connectivity):
+            for plane in planes:
+                side = (plane.distance(arrays.points) >= 0.0)[
+                    arrays.connectivity]
+                kept = np.add.reduceat(side, arrays.offsets[:-1], dtype=int)
+                cut |= (kept > 0) & (kept < arrays.sizes())
+        return cut
+
+    def _sliced(self, data, rows) -> tuple:
+        """The lines a slice leaves of *data*, and the row of each."""
+        from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+        from vtkmodules.vtkFiltersCore import vtkAppendPolyData, vtkCutter
+
+        cells = numpy_to_vtk(np.arange(len(rows), dtype=np.int64), deep=True)
+        cells.SetName('row')
+        data.GetCellData().AddArray(cells)
+        union = vtkAppendPolyData()
+        for plane in self.section[1]:
+            cutter = vtkCutter()
+            cutter.SetCutFunction(plane)
+            cutter.SetInputData(data)
+            cutter.Update()
+            union.AddInputData(cutter.GetOutput())
+        union.Update()
+        data = union.GetOutput()
+        cells = data.GetCellData().GetArray('row')
+        return data, (rows if cells is None else rows[vtk_to_numpy(cells)])
+
+    def _element_at(self, start, data, face: int, sides):
+        """Of the elements on both *sides* of a face, the one with *start*, a
+        point with no other face between; ``(row, whether start is in it)``."""
+        points = np.array([data.GetCell(face).GetPoints().GetPoint(i)
+                           for i in range(3)])
+        normal = np.cross(points[1] - points[0], points[2] - points[0])
+        side = float(normal @ (start - points[0]))
+        arrays = self.arrays
+        for row in (int(one) for one in sides if one >= 0):
+            middle = arrays.points[arrays.nodes_of(row)].mean(axis=0)
+            if float(normal @ (middle - points[0])) * side >= 0.0:
+                return row, True
+        return int(max(sides)), False
 
     def pickElement(self, x: float, y: float):
         """The element tag under a display point, or None.
 
         A surface element wins over the face of the volume element behind it
         (they are drawn in the same place); otherwise the nearest drawn face
-        decides, and its owner is the element picked."""
-        from vtkmodules.vtkCommonCore import mutable
-
+        decides, and its owner is the element picked. DP-7635. Of a section
+        only what is left on screen is picked; on the cut itself that is the
+        element it goes through."""
         renderer = getattr(self._view, 'renderer', None)
         renderer = renderer() if callable(renderer) else None
         if renderer is None or self.arrays is None:
             return None
-        ends = []
-        for depth in (0.0, 1.0):
-            renderer.SetDisplayPoint(float(x), float(y), depth)
-            renderer.DisplayToWorld()
-            w = renderer.GetWorldPoint()
-            ends.append([w[i] / (w[3] or 1.0) for i in range(3)])
-        best = None
+        hits = []                                   # (depth, row)
         for kind, data, locator, rows in self._locators():
-            tolerance = data.GetLength() * (0.004 if kind == 'line' else 0.0)
-            t, point, pcoords = mutable(0.0), [0.0] * 3, [0.0] * 3
-            sub, cell = mutable(0), mutable(0)
-            if not locator.IntersectWithLine(ends[0], ends[1], tolerance, t,
-                                             point, pcoords, sub, cell):
+            ray = PickRay(renderer, x, y)
+            slices = []
+            if self.section is not None and kind == 'volume':
+                planes = [clip_plane_of(plane) for plane in self.section[1]]
+                if self.section[0]:
+                    ray.kept(planes)
+                else:
+                    slices = planes
+            if not self.whole_elements and (self.clip_curves
+                                            or kind != 'line'):
+                ray.kept([plane for plane in self.effective_planes()
+                          if plane.on])
+            if not data.GetNumberOfPolys():
+                hit = ray.meet_line(locator, data, 5.0)
+            elif slices:
+                hits += self._in_slices(ray, slices, data, locator, rows)
                 continue
-            # coincident surface elements and lines win a tie with the skin
-            depth = float(t) - (2e-3 if kind != 'volume' else 0.0)
-            if best is None or depth < best[0]:
-                best = (depth, int(rows[int(cell)]))
-        if best is None:
-            return None
-        return self.element_ids([best[1]])[0]
+            else:
+                hit = ray.meet(locator)
+            if hit is None:
+                continue
+            depth, _point, cell = hit
+            if kind != 'volume':
+                # coincident surface elements and lines win a tie with the skin
+                hits.append((depth - ray.pixels_deep(depth, 4.0),
+                             int(rows[cell])))
+            elif rows.ndim == 1:
+                hits.append((depth, int(rows[cell])))
+            else:
+                row, within = self._element_at(ray.at(ray.first), data, cell,
+                                               rows[cell])
+                hits.append((ray.first if within else depth, row))
+        return self.element_ids([min(hits)[1]])[0] if hits else None
+
+    def _in_slices(self, ray, planes, data, locator, rows) -> list:
+        """The elements that slice *planes* go through under the ray."""
+        found = []
+        for plane in planes:
+            start, end = plane.distance(np.array([ray.near, ray.far]))
+            if start * end > 0.0 or start == end:
+                continue
+            ray.first = float(start / (start - end))
+            hit = ray.meet(locator)
+            if hit is None:
+                continue
+            row, within = self._element_at(ray.at(ray.first), data, hit[2],
+                                           rows[hit[2]])
+            if within:
+                found.append((ray.first, row))
+        return found
 
     # -- the picker that is fed ----------------------------------------------- #
 
@@ -1136,10 +1570,12 @@ class GmshMeshView:
         if interactor is None or not hasattr(interactor, 'AddObserver'):
             return
         for event, callback in (('MouseMoveEvent', self._pick_moved),
-                                ('LeftButtonPressEvent', self._pick_pressed),
                                 ('KeyPressEvent', self._pick_key)):
             self._pick_observers.append((interactor, interactor.AddObserver(
                 event, callback, _PICK_PRIORITY)))
+        self._pick_observers += [
+            (interactor, tag) for tag in click_turn.hear_press(
+                interactor, self._pick_pressed, _PICK_PRIORITY, _PICK_BEHIND)]
 
     def detach_picker(self) -> None:
         for subject, tag in self._pick_observers:
@@ -1208,8 +1644,11 @@ class GmshMeshView:
         """The mesh viewport serves Cells requests itself when no geometry
         panel has registered as the Pick tool (the snappy route)."""
         service = self._selection_service()
-        if service is None or service.has_pick_driver() or \
-                self._fallback is not None:
+        if service is None or service.has_pick_driver():
+            return
+        if self._fallback is not None:
+            # DP-8628. The panel that had taken over is gone.
+            service.set_pick_driver(self._serve_cells, source=self)
             return
         from foammesh.core.gmsh import session_entities as entities
 
@@ -1239,16 +1678,30 @@ class GmshMeshView:
         try:
             from foammesh.app import app
 
-            return app.selectionService()
+            return app.selectionService
         except Exception:                                     # noqa: BLE001
+            logger.warning('no selection service for the mesh on screen',
+                           exc_info=True)
             return None
 
     def pick_service(self):
         """The service the Pick tool runs on, or None."""
+        if self.arrays is not None:
+            # DP-8628. The Gmsh pages went when the case was given to snappy,
+            # and the Pick tool with them.
+            self._install_fallback_driver()
         return self._selection_service()
 
-    def hasModel(self) -> bool:                    # the SharedPick contract
+    # What the pages ask of the Pick tool: this one has no Gmsh model.
+
+    def hasModel(self) -> bool:
         return False
+
+    def picker(self):
+        return None
+
+    def pickedEntities(self) -> tuple:
+        return ()
 
     def _serve_cells(self, request) -> bool:
         service, picker = self._fallback
@@ -1260,6 +1713,7 @@ class GmshMeshView:
             service.refuse('There is no mesh on screen to pick cells in.')
             return False
         picker.abort()
+        click_turn.take(self._view, picker.abort, picker.abort)
         picker.begin('Cells', on_accept=service.accept_pick,
                      on_abort=service.cancel_pick)
         self.attach_picker(picker)

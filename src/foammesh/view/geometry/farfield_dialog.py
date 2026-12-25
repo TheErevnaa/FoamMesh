@@ -24,6 +24,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                QHBoxLayout, QLabel, QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.mesh import farfield_spec
 from foammesh.view.theming.metrics import align_unit_column, apply_form_metrics
 from foammesh.view.workflow_controls.field_widgets import (
@@ -110,6 +111,10 @@ def lock_text(error) -> str:
                 f'{"it was" if len(titles) <= 1 else "they were"} finished '
                 'with Proceed. Unlock the step (press the padlock on its tab) '
                 'to change it; the results after it are discarded.')
+    if details.get('reason') == 'no_mesh':                       # DP-8033
+        return (f'Not saved: {what} {verb} locked, because a run used this '
+                'outer domain. There is no mesh any more. Unlock the step '
+                '(press the padlock on its tab) to change it.')
     return (f'Not saved: {what} {verb} locked, because the mesh on disk was '
             'made with this outer domain. Unlock the step (press the padlock '
             'on its tab) to change it; the results after it are discarded.')
@@ -300,9 +305,11 @@ class FarfieldDialog(QDialog):
                     spec, self._bounds)):
             return
         sized = farfield_spec.fitted(spec, self._bounds)
-        self._editors[PREFIX + 'radius'].set_value(sized.radius)
+        radius, length = display_unit.proposed(             # DP-8478
+            (sized.radius, sized.length), self._bounds[:3], self._bounds[3:])
+        self._editors[PREFIX + 'radius'].set_value(radius)
         if spec.shape == 'cylinder':
-            self._editors[PREFIX + 'length'].set_value(sized.length)
+            self._editors[PREFIX + 'length'].set_value(length)
         self._fitNote.setText(self.tr(
             'Sized to hold the geometry with room around it; change it if you '
             'need a different size.'))

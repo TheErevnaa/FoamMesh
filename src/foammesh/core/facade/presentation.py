@@ -867,12 +867,22 @@ class PresentationOperations:
     @staticmethod
     def _snapshot(state: PresentationState, parameters: dict) -> dict:
         from foammesh.core import snapshot as snapshot_core
+        # DP-8651. A `path` was dropped, and the picture went elsewhere.
+        unknown = sorted(set(parameters)
+                         - {'name', 'format', 'scale', 'includes'})
+        if unknown:
+            raise ValidationFailedError(
+                'presentation.snapshot takes name, format, scale and '
+                f'includes, not {", ".join(map(str, unknown))}',
+                details={'unknown': unknown})
         name = parameters.get('name', '')
         if (not isinstance(name, str) or any(c in name for c in '/\\:')
                 or name in ('.', '..')):
             raise ValidationFailedError(
                 'name is a plain file name; the snapshot goes into the '
-                "case's captures folder", details={'name': name})
+                "captures folder of the case, or of the project's exports "
+                'folder for a case with a project file',
+                details={'name': name})
         fmt = str(parameters.get('format', 'PNG')).upper()
         fmt = 'JPEG' if fmt == 'JPG' else fmt
         if fmt not in snapshot_core.FORMATS:

@@ -18,6 +18,8 @@ on the page where the user is already reasoning about what encloses what.
 """
 from __future__ import annotations
 
+import asyncio
+
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
@@ -30,12 +32,14 @@ from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
 from foammesh.core import display_unit
 from foammesh.core.mesh.domain_box import domain_box
 from foammesh.core.mesh.presentation import count_text
+from foammesh.core.quantities import names_text, names_tip
 from foammesh.db.configurations_schema import Step
 from foammesh.rendering.domain_box_actor import domainBoxActor
 from foammesh.rendering.farfield_actor import farfieldActor, farfieldLabelActor
 from foammesh.rendering.region_labels import regionLabelActors
-from foammesh.view.facade_client import query
-from foammesh.view.region.seed_feedback import MESSAGES as SEED_MESSAGES, SeedFeedback
+from foammesh.view.facade_client import query, query_async
+from foammesh.view.region.seed_feedback import (
+    MESSAGES as SEED_MESSAGES, WORKING, SeedFeedback)
 from foammesh.view.theming.metrics import MARGIN_TIGHT
 from foammesh.view.theming.patch_palette import region_zone_colours
 from foammesh.view.theming.status_colors import set_status
@@ -45,6 +49,7 @@ from foammesh.view.workflow_controls.field_widgets import _is_length
 from .base import SnappyTaskPage
 from .region_detection_panel import (
     RegionDetectionPanel, chip_icon, format_volume, offer_detection)
+from widgets.layout_widgets import cells, widgets_in
 
 
 #: The coordinates a seed is typed into, in the order of a point.
@@ -54,7 +59,8 @@ _POINT_KEYS = ('point.x', 'point.y', 'point.z')
 def _point_cell_text(panel, key: str, value):
     """One seed coordinate as its table cell shows it, or None.
 
-    DP-920: six significant figures, the stored value in the tooltip.
+    DP-920: six significant figures, the stored value in the tooltip. One
+    that was typed is shown whole (DP-8373).
     DP-2637: the coordinate is stored in metres and the column heading
     names the project display unit (`ChildControlPanel._heading` writes
     ``X (mm)`` for a length), so the cell shows it in that unit too. It
@@ -71,7 +77,7 @@ def _point_cell_text(panel, key: str, value):
     descriptor = getattr(panel, '_descriptors', {}).get(key)
     length = descriptor is None or _is_length(descriptor)
     shown = display_unit.to_display(number) if length else number
-    text = format(shown, f'.{panel.POINT_DIGITS}g')
+    text = display_unit.typed(shown, panel.POINT_DIGITS)
     stored = str(value)
     if stored == text:
         return text, ''
@@ -167,6 +173,14 @@ class _PlacementKeys(QObject):
         return True
 
 
+def _openedOn(panel) -> tuple:
+    """What the form *panel* opens now writes: ``('add', None)`` or
+    ``('edit', key)`` (DP-7943)."""
+    target = panel._openingTarget or panel._finishingTarget
+    panel._openingTarget = None
+    return target or ('edit', panel.selected_key())
+
+
 class RegionSeedPanel(ChildControlPanel):
     """The regions table, whose editor says where the seed it holds is.
 
@@ -212,6 +226,8 @@ class RegionSeedPanel(ChildControlPanel):
     another row's seed is in the same space, and otherwise says why not.
     """
 
+    NAMES_ARE_READ = True           # DP-8950
+
     #: Plan 36 RP10. The shortcuts the buttons here take; the tooltips name
     #: them, and none shadows a menu mnemonic.
     DETECT_SHORTCUT = 'Alt+T'
@@ -248,6 +264,8 @@ class RegionSeedPanel(ChildControlPanel):
     #: the stored rows may have changed, or the case is being switched.
     _changedElsewhere = Signal()
     _caseSwitched = Signal()
+    #: A mesh step was made or undone: a step of the one history as well.
+    _meshStepMoved = Signal()
 
     def __init__(self, facade_client, collection_id: str, title: str,
                  *args, **kwargs):
@@ -330,6 +348,10 @@ class RegionSeedPanel(ChildControlPanel):
             else layout.indexOf(self._dock), detectRow)
         # Plan 36 RP8. Two seeds in one space, said under the table.
         self._seedSpaces = {}
+        #: DP-8091. The spaces of a large geometry are being worked out, and
+        #: the rows on the page wait to be told theirs.
+        self._asked = {}
+        self._spacesWanted = False
         self._seedWarning = QLabel(self)
         self._seedWarning.setObjectName('regionSeedWarning')
         self._seedWarning.setWordWrap(True)
@@ -351,6 +373,8 @@ class RegionSeedPanel(ChildControlPanel):
         self._changedElsewhere.connect(self._onChangedElsewhere,
                                        Qt.ConnectionType.QueuedConnection)
         self._caseSwitched.connect(self._onCaseSwitched)
+        self._meshStepMoved.connect(self._dropStaleNote,
+                                    Qt.ConnectionType.QueuedConnection)
         self._subscribeToCase()
         self._describe()
         self._decorateRows()
@@ -383,12 +407,22 @@ class RegionSeedPanel(ChildControlPanel):
         """What Merge or Detect last said under the table, or ``''``."""
         return '' if self._note.isHidden() else self._note.text()
 
-    def _say(self, text: str, status=None) -> None:
+    def _say(self, text: str, status=None, undoes: bool = False) -> None:
+        """*undoes*: the note says what Ctrl+Z takes back (DP-7921)."""
+        text = display_unit.in_text(text)
         self._note.setText(text)
         set_status(self._note, status)
         self._note.setVisible(bool(text))
         # DP-7164. A note speaks of the rows as they are when it is said.
         self._noteRows = self._rowSignature() if text else None
+        self._noteUndo = self._undoLabel() if text and undoes else None
+
+    def _undoLabel(self) -> str | None:
+        """What Ctrl+Z would take back now; None when that is not known."""
+        try:
+            return self._client.history_status()['undo_label']
+        except Exception:  # noqa: BLE001 - no case, or a client without one
+            return None
 
     def _rowSignature(self) -> str:
         return repr(getattr(self, '_rows', None) or ())
@@ -402,6 +436,11 @@ class RegionSeedPanel(ChildControlPanel):
         """
         said = getattr(self, '_noteRows', None)
         if said is not None and said != self._rowSignature():
+            self._say('')
+        # DP-7921. The rows stood, but a later step was made: Ctrl+Z would
+        # take that one back, and not what the note says.
+        undo = getattr(self, '_noteUndo', None)
+        if undo is not None and undo != self._undoLabel():
             self._say('')
 
     def seedPoint(self):
@@ -837,8 +876,14 @@ class RegionSeedPanel(ChildControlPanel):
         return box if len(box) == 6 else None
 
     def _sayBounds(self) -> None:
-        """M6. The geometry's extent, in the unit the fields are shown in."""
-        box = self._box()
+        """M6. The geometry's extent, in the unit the fields are shown in.
+
+        DP-8390. Of the surfaces themselves: the box a point may stand in is
+        the base grid's, which is wider than they are."""
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        box = model_bounds()
         if box is None:
             self.boundsHint.setText('')
             self.boundsHint.setVisible(False)
@@ -903,6 +948,11 @@ class RegionSeedPanel(ChildControlPanel):
     def _suggestedPoint(self):
         if getattr(self, '_freshPoint', None) is None:
             self._freshPoint = ()
+            if not self._answered('suggest'):
+                self._ask('suggest', 'geometry.fluid_seed.suggest',
+                          self._placeSuggested)
+                self._say(self.tr(WORKING), 'info')
+                return None
             try:
                 payload = query(self._client, 'geometry.fluid_seed.suggest',
                                 {}).payload or {}
@@ -912,6 +962,22 @@ class RegionSeedPanel(ChildControlPanel):
             if payload.get('inside') and point and len(point) == 3:
                 self._freshPoint = tuple(float(value) for value in point)
         return self._freshPoint or None
+
+    def _placeSuggested(self) -> None:
+        """DP-8091. The point of a large geometry comes after the form is
+        open: it is put in while the one the form opened on still stands."""
+        if (self._openDialog is None or self._placingRegion is not None
+                or self._adjusting is not None or self._freshPoint != ()
+                or self._placements != [self.seedPoint()]
+                or not self._answered('suggest')):
+            return
+        self._freshPoint = None
+        point = self._suggestedPoint()
+        if point is not None:
+            self._placements = [point]
+            self._restorePlacement()
+            now = self._formValues()
+            self._openValues.update((key, now[key]) for key in _POINT_KEYS)
 
     def open_edit_dialog(self, *args) -> None:
         if (self.isEditing() or self.isDetecting()
@@ -937,6 +1003,7 @@ class RegionSeedPanel(ChildControlPanel):
         """
         self._editorAccepted = accepted
         self._openDialog = dialog
+        self._openedOn = _openedOn(self)                  # DP-7943
         # RP13 #8: what the form opened on, and in which case.
         self._editCase = self._caseId()
         self._openValues = self._formValues()
@@ -963,11 +1030,25 @@ class RegionSeedPanel(ChildControlPanel):
             raise
 
     def _finishEditor(self, result) -> None:
-        accepted = self._editorAccepted
+        accepted, before = self._editorAccepted, self._openValues
+        reviewed = self._adjusting is not None
         self._closeEditor()
         if (result == QDialog.DialogCode.Accepted
                 and accepted is not None):
-            accepted()
+            if reviewed:
+                accepted()                # back to the review; no row written
+            else:
+                self._finishEdit(self._openedOn, accepted, before)
+        self._formClosed()
+
+    def _mayOpenAgain(self) -> bool:
+        return (super()._mayOpenAgain() and self.isEnabled()
+                and not self.isDetecting())
+
+    def _restoreForm(self, form) -> None:
+        super()._restoreForm(form)
+        kind, key = form['target']
+        self._placingRegion = key if kind == 'edit' else None
 
     def _editorDestroyed(self, *_args) -> None:
         self._openDialog = None
@@ -1008,12 +1089,6 @@ class RegionSeedPanel(ChildControlPanel):
             return
         self._setEditing(False)
 
-    def cancelEditor(self) -> None:
-        """Close an open editor as Cancel would, if one is open."""
-        dialog = self._openDialog
-        if dialog is not None:
-            dialog.reject()
-
     #: Why the editor did not open for the local API (dialog review
     #: 2026-12-04): what Add or Edit would have answered by staying shut.
     EDITOR_REFUSED = ('The region editor could not open: another editor or '
@@ -1050,19 +1125,32 @@ class RegionSeedPanel(ChildControlPanel):
         except Exception:  # noqa: BLE001 - no case open
             return None
 
-    def _formValues(self) -> dict:
-        values = {}
-        for key, editor in self._editors.items():
-            try:
-                values[key] = editor.value()
-            except Exception:  # noqa: BLE001 - an unreadable field is a value
-                values[key] = None
-        return values
+    def _formOpenNow(self):
+        return self._openDialog
 
-    def hasUnsavedEdit(self) -> bool:
-        """The open editor holds something its OK has not written yet."""
-        return (self.isEditing()
-                and self._formValues() != (self._openValues or {}))
+    def formPending(self) -> bool:
+        """DP-7852. Also the first region being added: it is on screen with
+        its point, and there is no other to mesh."""
+        return super().formPending() or (
+            self.isEditing() and self._placingRegion is None
+            and self._adjusting is None and not self._rows)
+
+    def _storeOpenRow(self) -> str:
+        """DP-7835. OK on the open form. One that adjusts a row of the review
+        gives it back to the review, which is written next."""
+        dialog = self._openDialog
+        if not self.formPending():
+            if self._adjusting is not None and self.reviewPending():
+                self.cancelEditor()       # nothing typed: the row as it was
+            return ''
+        if self.changedElsewhere():
+            return self.tr('{0}: press Reload or Keep mine first.').format(
+                self.changedElsewhere())
+        if self._adjusting is None:
+            return super()._storeOpenRow()
+        self._lastTold = ''
+        dialog.accept()
+        return self._whyFormStays(dialog) if self.isEditing() else ''
 
     def _subscribeToCase(self) -> None:
         """Hear every write to the stored rows, and every case switch."""
@@ -1082,9 +1170,14 @@ class RegionSeedPanel(ChildControlPanel):
 
         changed = emitter(self._changedElsewhere)
         switched = emitter(self._caseSwitched)
+        stepped = emitter(self._meshStepMoved)
         unsubscribes = [subscribe(event, changed) for event in (
             Event.TRANSACTION_APPLIED, Event.UNDONE, Event.REDONE,
-            Event.ARTIFACT_RESTORED)]
+            Event.ARTIFACT_RESTORED,
+            # DP-8320. A point confirmed at the figures it had is no change
+            # of a setting: this is all that is heard of it.
+            Event.PROJECT_UNSAVED)]
+        unsubscribes.append(subscribe(Event.ARTIFACT_MESH_CHANGED, stepped))
         unsubscribes += [subscribe(event, switched) for event in (
             Event.PROJECT_CLOSING, Event.PROJECT_OPENED)]
         self.destroyed.connect(
@@ -1092,7 +1185,9 @@ class RegionSeedPanel(ChildControlPanel):
 
     def _onCaseSwitched(self) -> None:
         """Another case: the edit belonged to the one closing, so it goes."""
-        self.cancelEditor()
+        self.dropForms()
+        if self._detection is not None and self._caseId() != self._reviewCase:
+            self.cancelDetection()
 
     def _onChangedElsewhere(self) -> None:
         if self.isEditing() and self._caseId() != self._editCase:
@@ -1152,6 +1247,12 @@ class RegionSeedPanel(ChildControlPanel):
         """Keep mine: go on editing over the rows the form opened on."""
         self._keptRows = self._storedRows()
         self._elsewhere.setVisible(False)
+
+    def _settingClashes(self) -> list:
+        # DP-7776. Keep mine has said it: OK writes this region as it is.
+        if self._keptRows is not None and self._keptRows == self._storedRows():
+            return []
+        return super()._settingClashes()
 
     def _storedRows(self):
         try:
@@ -1272,8 +1373,8 @@ class RegionSeedPanel(ChildControlPanel):
 
     def _buttonRow(self):
         layout = self.layout()
-        for index in range(layout.count()):
-            row = layout.itemAt(index).layout()
+        for cell in cells(layout):
+            row = cell.layout()
             if row is not None and row.indexOf(self._add) >= 0:
                 return row
         return None
@@ -1299,14 +1400,51 @@ class RegionSeedPanel(ChildControlPanel):
         layout.insertWidget(layout.indexOf(self._dock), panel)
         panel.show()
         self._detection = panel
+        self._reviewCase = self._caseId()
         self._setEditing(True)
-        panel.start()
+        # DP-7712. With an outer domain the flow is around the bodies; the
+        # box stood unticked and the inside of the body was proposed.
+        panel.start(external=True if self._hasOuterDomain() else None)
         return panel
+
+    def _hasOuterDomain(self) -> bool:
+        from foammesh.core.mesh import snappy_farfield
+        try:
+            return snappy_farfield.active(
+                configuration_view(self._client)) is not None
+        except Exception:  # noqa: BLE001 - no case, or a record not readable
+            return False
 
     def cancelDetection(self) -> None:
         """Close an open panel as Cancel would, if one is open."""
         if self._detection is not None:
             self._detection.cancel()
+
+    def leaveDetection(self) -> None:
+        """DP-7713. The page is left: a review with rows ticked stays open.
+
+        It is there on the way back, and Proceed or a run writes it. Only a
+        panel that holds nothing yet is closed.
+        """
+        if self.reviewPending():
+            self._detection.showCandidates(False)
+        else:
+            self.cancelDetection()
+
+    def reviewPending(self) -> bool:
+        """DP-7713. Whether an open review holds rows Accept all would write."""
+        panel = self._detection
+        return bool(panel is not None and panel.step() == panel.REVIEW
+                    and panel.ticked())
+
+    async def settle_writes(self) -> bool:
+        """DP-7713. The open review's ticked rows are writes of this table."""
+        # A form over the review gives its row back to it first.
+        if not await super().settle_writes():
+            return False
+        if self._detection is not None:
+            self.last_write_refusal = await self._detection.writeTicked()
+        return not self.last_write_refusal
 
     def _detectionAccepted(self, written) -> None:
         self.refresh()
@@ -1329,14 +1467,14 @@ class RegionSeedPanel(ChildControlPanel):
                 'Replaced the regions with %s. Ctrl+Z '
                 '(Edit → Undo create fluid '
                 'regions) brings the old ones back.')
-                % count_text(count, 'region', 'regions'))
+                % count_text(count, 'region', 'regions'), undoes=True)
             return
         # DP-135/DP-217: the menu path is spelled with the one arrow, bound
         # to its names by no-break spaces so it never wraps on the arrow.
         self._say(self.tr(
             'Added %s. Ctrl+Z (Edit → Undo create fluid '
             'regions) takes them all back.')
-            % count_text(count, 'region', 'regions'))
+            % count_text(count, 'region', 'regions'), undoes=True)
 
     # -- Plan 36 RP10: Adjust and Merge ------------------------------------- #
 
@@ -1394,6 +1532,9 @@ class RegionSeedPanel(ChildControlPanel):
             self._say(self.tr('Select the region to merge away.'), 'warning')
             return False
         key = str(key)
+        if not self._spacesKnown():
+            self._say(self.tr(WORKING), 'info')
+            return False
         spaces = self._readSeedSpaces() or self.seedSpaces()
         mine = (spaces.get(key) or {}).get('space')
         name = (spaces.get(key) or {}).get('name') or key
@@ -1424,6 +1565,7 @@ class RegionSeedPanel(ChildControlPanel):
         panel.deleteLater()
         self._setEditing(False)
         self.refresh()
+        self._openWaiting()                               # DP-7978
 
     def _highlightCandidates(self, candidates) -> None:
         """RP6's region volumes draw the spaces the panel lists."""
@@ -1460,9 +1602,13 @@ class RegionSeedPanel(ChildControlPanel):
         review publishes ``[]`` as it closes, which took every label down
         with nothing put up in their place. The saved regions are labelled
         the same way, "fluid_1 · 0.0094 m³", while the page is up.
+
+        DP-8148. That volume is an estimate made before the mesh, so once
+        there is a mesh in the view the label is the name alone.
         """
         if not getattr(self, '_regionLabelsShown', False):
             return []
+        self._labelsOnMesh = meshed = self._regionsMeshed()
         spaces = getattr(self, '_seedSpaces', None) or {}
         listed = []
         for row in self._rows:
@@ -1473,9 +1619,25 @@ class RegionSeedPanel(ChildControlPanel):
                 continue
             space = spaces.get(key) or {}
             listed.append({'name': str(row.get('name') or key),
-                           'volume': space.get('volume'), 'seed': seed,
-                           'ticked': True})
+                           'volume': (None if meshed
+                                      else space.get('volume')),
+                           'seed': seed, 'ticked': True})
         return listed
+
+    def _regionsMeshed(self) -> bool:
+        from foammesh.core.mesh import mesh_stage
+
+        try:
+            return mesh_stage.regions_cut(self._client.case_root)
+        except Exception:  # noqa: BLE001 - no case open, so no mesh
+            return False
+
+    def followMesh(self) -> None:
+        """DP-8148. A mesh was made, or taken away, under this page."""
+        if (getattr(self, '_regionLabelsShown', False)
+                and self._regionsMeshed() != getattr(
+                    self, '_labelsOnMesh', None)):
+            self._showSavedLabels()
 
     def _showSavedLabels(self) -> None:
         """DP-925. The saved regions' labels, unless a review lists its own."""
@@ -1543,9 +1705,75 @@ class RegionSeedPanel(ChildControlPanel):
         """What is said under the table about shared spaces, or ``''``."""
         return '' if self._seedWarning.isHidden() else self._seedWarning.text()
 
+    # -- DP-8091: a large geometry is measured off the window's thread ------- #
+
+    def _answered(self, name: str) -> bool:
+        """Whether *name* can be read here and now. Always, when there is no
+        loop to wait on, or a stand-in answers."""
+        ready = getattr(self._client, 'region_answers_ready', None)
+        if ready is None:
+            return True
+        try:
+            asyncio.get_running_loop()
+            return bool(ready(name))
+        except Exception:  # noqa: BLE001 - no case open, or no loop
+            return True
+
+    def _ask(self, name: str, operation: str, then) -> None:
+        """Have *operation* worked out, once at a time, and then *then*."""
+        if name in self._asked:
+            return
+
+        async def wait():
+            answered = False
+            try:
+                await query_async(self._client, operation, {})
+                answered = True
+            except Exception:  # noqa: BLE001 - the case went, or no answer
+                pass
+            finally:
+                if self._asked.get(name) is task:
+                    del self._asked[name]
+            loop.call_soon(told, answered)
+
+        def told(answered):
+            try:
+                if self.note() == self.tr(WORKING) and not self._asked:
+                    self._say('')
+                if answered:
+                    then()      # read again, as the rows and the case are now
+                elif name == 'seeds':
+                    text = self._seedWarning.text().rpartition('\n')[0]
+                    self._seedWarning.setText(text)
+                    self._seedWarning.setVisible(bool(text))
+            except RuntimeError:                      # the page has gone
+                pass
+
+        loop = asyncio.get_running_loop()
+        task = self._asked[name] = loop.create_task(wait())
+
+    def _spacesKnown(self) -> bool:
+        """Whether the spaces are there to read. Worked out for a page that
+        is shown; a hidden one waits until it is."""
+        self._spacesWanted = bool(self._rows) and not self._answered('seeds')
+        if self._spacesWanted and self.isVisible():
+            self._ask('seeds', 'geometry.fluid_regions.seeds',
+                      self._spacesAnswered)
+        elif self._spacesWanted and 'seeds' in self._asked:
+            self._asked.pop('seeds').cancel()       # of rows that changed
+        return not self._spacesWanted
+
+    def _spacesAnswered(self) -> None:
+        if self._spacesWanted:
+            self._decorateRows()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if getattr(self, '_spacesWanted', False):
+            self._decorateRows()
+
     def _readSeedSpaces(self) -> dict:
-        if not self._rows:
-            return {}
+        # DP-8995. Asked without a region too: an interface needs two.
         try:
             result = query(self._client, 'geometry.fluid_regions.seeds', {})
         except Exception:  # noqa: BLE001 - no case open, nothing to say
@@ -1553,18 +1781,21 @@ class RegionSeedPanel(ChildControlPanel):
         if getattr(result, 'status', '') != 'accepted':
             return {}
         payload = getattr(result, 'payload', None) or {}
+        from foammesh.core.engine.surface_capabilities import (
+            interfaces_said_once)
         # Plan 37 #1 / #2: the flush-box, both-sides and duct warnings the
         # launch will carry, read with the same answer.
-        self._placementWarnings = [
-            str(one.get('message')) for one in payload.get('warnings') or ()
-            if isinstance(one, dict) and one.get('message')]
+        self._placementWarnings = interfaces_said_once(
+            one.get('message') for one in payload.get('warnings') or ()
+            if isinstance(one, dict) and one.get('message'))
         regions = payload.get('regions')
         return {str(key): dict(row)
                 for key, row in dict(regions or {}).items()
                 if isinstance(row, dict)}
 
-    def _seedProblem(self, row, seed) -> str:
-        """M4. Why a saved seed is not a material point, or ``''``."""
+    def _seedProblem(self, row, seed, known=True) -> str:
+        """M4. Why a saved seed is not a material point, or ``''``; as far
+        as it can be told before the spaces are *known*."""
         try:
             point = tuple(float(row[key]) for key in self.POINT_KEYS)
         except (KeyError, TypeError, ValueError):
@@ -1575,6 +1806,8 @@ class RegionSeedPanel(ChildControlPanel):
         if seed.get('space') is not None:
             if seed.get('outside'):
                 return self.tr(SEED_MESSAGES['outside'])
+            return ''
+        if not known:
             return ''
         try:
             payload = query(self._client, 'geometry.fluid_seed.check',
@@ -1605,10 +1838,14 @@ class RegionSeedPanel(ChildControlPanel):
             'types': [str(row.get('type')) for row in members],
             'outside': bool(seed.get('outside'))})
 
+    #: Where a cell keeps the tooltip the table gave it.
+    _OWN_TIP = Qt.ItemDataRole.UserRole + 1
+
     def _decorateRows(self) -> None:
         """The colour chip, the space's volume, and a shared space."""
         self._placementWarnings = []
-        self._seedSpaces = self._readSeedSpaces()
+        known = self._spacesKnown()
+        self._seedSpaces = self._readSeedSpaces() if known else {}
         colours = region_zone_colours(
             [str(row.get('__key__')) for row in self._rows])
         lines, clashed = [], set()
@@ -1619,7 +1856,11 @@ class RegionSeedPanel(ChildControlPanel):
                 continue
             item.setIcon(chip_icon(colours.get(key)))
             seed = self._seedSpaces.get(key) or {}
-            notes = [item.toolTip()] if item.toolTip() else []
+            own = item.data(self._OWN_TIP)      # without what is said here
+            if own is None:
+                own = item.toolTip()
+                item.setData(self._OWN_TIP, own)
+            notes = [own] if own else []
             if seed.get('volume') is not None:
                 notes.append(self.tr('Its space: %s')
                              % format_volume(seed['volume']))
@@ -1639,7 +1880,7 @@ class RegionSeedPanel(ChildControlPanel):
             if not warning:
                 # M4. The saved seed keeps its own warning, as the legacy
                 # card did: outside the box, on a surface, outside the body.
-                warning = self._seedProblem(row, seed)
+                warning = self._seedProblem(row, seed, known)
                 if warning:
                     name = seed.get('name') or row.get('name') or key
                     lines.append('%s — %s' % (name, warning))
@@ -1650,27 +1891,32 @@ class RegionSeedPanel(ChildControlPanel):
                 item.setToolTip('\n'.join(notes))
         lines.extend(self.tr('Warning: %s') % text
                      for text in getattr(self, '_placementWarnings', ()))
+        set_status(self._seedWarning, 'warning' if lines or known else 'info')
+        if not known:
+            lines.append(self.tr(WORKING))
         self._seedWarning.setText('\n'.join(lines))
         self._seedWarning.setVisible(bool(lines))
         self._showSavedLabels()
 
 
 class ExcludePointPanel(ChildControlPanel):
-    """Plan 37 UF16. The exclude points: spaces snappyHexMesh removes.
+    """Plan 37 UF16. The exclude points: spaces to leave out of the mesh.
 
-    Each row is one ``outsidePoints`` entry, in metres. The editor is docked
+    Each row is one point, in metres: an ``outsidePoints`` entry of a case
+    with no region point, and else a space the mesh is tested for. The editor is docked
     under the table and not modal, like a region's, because the point is
     placed in the viewport: while it is open the point is drawn as the
     exclude handle (`SeedGizmo` role ``exclude`` -- a cube in the warning
     colour whose readout says "Exclude"), typing X, Y or Z moves it, and
     dragging it writes them.
 
-    Under the table the preflight says what v13 would do with the points
-    held (``core/mesh/exclude_points``): one off the domain, on its wall or
-    on a region seed is an error, because v13 skips it silently and keeps
-    everything; with region seeds present it warns that every space nobody
-    seeded is kept too (live S1).
+    Under the table the preflight says what is wrong with the points held
+    (``core/mesh/exclude_points``): one off the domain, on its wall or on a
+    region seed is an error, because it names no space that can be left out;
+    with region seeds present it warns that the seeds decide (DP-7983).
     """
+
+    NAMES_ARE_READ = True           # DP-8950
 
     #: True while the editor is open, False when it closes.
     editingChanged = Signal(bool)
@@ -1682,27 +1928,28 @@ class ExcludePointPanel(ChildControlPanel):
 
     #: DP-6634. What the line under the point says, by where it is.
     VERDICTS = {
-        'off_domain': ('Off the domain — OpenFOAM 13 would skip this point '
-                       'and keep every space. Move it inside the background '
-                       'box.'),
-        'at_seed': ('On a region seed — the seed wins, so nothing would be '
-                    'removed.'),
-        'space': 'In {name} — this space will be removed.',
+        'off_domain': ('Off the domain — there is no space here to leave '
+                       'out. Move the point inside the background box.'),
+        'at_seed': ('On a region seed — the seed wins, so this space cannot '
+                    'be left out.'),
+        'space': 'In {name} — this space is to be left out.',
         'outside_space': ('In the space outside the surfaces — this space '
-                          'will be removed.'),
-        'inside': ('Inside the geometry — the space this point is in will '
-                   'be removed.'),
+                          'is to be left out.'),
+        'inside': ('Inside the geometry — the space this point is in is to '
+                   'be left out.'),
         'outside': ('Outside the geometry — the space outside the surfaces '
-                    'will be removed.'),
-        'on_surface': ('On the surface — move the point off the wall; '
-                       'OpenFOAM 13 cannot tell which side is meant.'),
+                    'is to be left out.'),
+        'on_surface': ('On the surface — move the point off the wall; it '
+                       'cannot be told which side is meant.'),
         'unknown': ('Cannot tell which space this point is in yet — the '
                     'surfaces are not loaded or not closed.'),
+        'working': WORKING,                                   # DP-8152
     }
     VERDICT_STATUSES = {
         'off_domain': 'error', 'at_seed': 'error', 'space': 'success',
         'outside_space': 'success', 'inside': 'success',
         'outside': 'success', 'on_surface': 'error', 'unknown': 'warning',
+        'working': 'info',
     }
     #: The rule said under the form while OK is grey.
     OFF_DOMAIN_RULE = 'OK is off until the point is inside the background box.'
@@ -1757,12 +2004,13 @@ class ExcludePointPanel(ChildControlPanel):
         self._dock.setVisible(False)
         layout.addWidget(self._dock)
         described = self.tr(
-            'Points in spaces to remove from the mesh. Every space holding '
-            'one is removed, unless a region seed is in the same space.')
+            'Points in spaces to leave out of the mesh. Only the spaces that '
+            'hold a region seed are meshed, and the run fails if the space '
+            'of an exclude point is in the mesh after all.')
         self.table.setToolTip(described)
         self._add.setAccessibleName(self.tr('Add exclude point'))
         self._add.setToolTip(self.tr(
-            'Place a point in a space the mesh should remove — a closed '
+            'Place a point in a space the mesh should leave out — a closed '
             'pocket, or the outside of an internal-flow part'))
         self._edit.setAccessibleName(self.tr('Edit exclude point'))
         self._remove.setAccessibleName(self.tr('Remove exclude point'))
@@ -1854,6 +2102,12 @@ class ExcludePointPanel(ChildControlPanel):
                     'Proceed. Unlock the step (right-click it in the '
                     'workflow) to change these points; the results after it '
                     'are discarded.').format(what, verb))
+            elif details.get('reason') == 'no_mesh':             # DP-8033
+                self._lockNotice.setText(self.tr(
+                    'Not saved: {0} {1} locked, because a run used these '
+                    'points. There is no mesh any more. Unlock the step '
+                    '(right-click it in the workflow) to change them.').format(
+                        what, verb))
             else:
                 self._lockNotice.setText(self.tr(
                     'Not saved: {0} {1} locked, because the mesh on disk was '
@@ -1862,6 +2116,7 @@ class ExcludePointPanel(ChildControlPanel):
                     'are discarded.').format(what, verb))
             self._lockNotice.setAccessibleDescription(self._lockNotice.text())
             self._lockNotice.setVisible(True)
+            self._openAgain(write.get('form'), self._lockNotice.text())
             super()._close_write(write, False, None)
             return
         if ok:
@@ -1923,6 +2178,9 @@ class ExcludePointPanel(ChildControlPanel):
     def isEditing(self) -> bool:
         return self._openDialog is not None
 
+    def _formOpenNow(self):
+        return self._openDialog
+
     def excludeGizmo(self):
         """The handle the open editor's point is dragged by, or ``None``."""
         return self._gizmo
@@ -1975,9 +2233,8 @@ class ExcludePointPanel(ChildControlPanel):
                     box = None
             if box is not None and len(box) == 6 and all(
                     box[2 * axis] <= box[2 * axis + 1] for axis in range(3)):
-                self._freshPoint = tuple(
-                    (box[2 * axis] + box[2 * axis + 1]) / 2.0
-                    for axis in range(3))
+                self._freshPoint = display_unit.proposed_centre(  # DP-8478
+                    box)
         return self._freshPoint or None
 
     def _domainNow(self):
@@ -2016,7 +2273,7 @@ class ExcludePointPanel(ChildControlPanel):
             verdict, name = self._spaceVerdict(point)
         self._verdict = verdict
         text = self.tr(self.VERDICTS[verdict]).format(name=name)
-        self.pointFeedback.setText(text)
+        self.pointFeedback.setText(display_unit.in_text(text))
         self.pointFeedback.setAccessibleDescription(text)
         set_status(self.pointFeedback, self.VERDICT_STATUSES[verdict])
         return verdict
@@ -2042,7 +2299,7 @@ class ExcludePointPanel(ChildControlPanel):
             verdict = classify(point) if classify is not None else 'unknown'
         except Exception:  # noqa: BLE001 - no classifier yet
             verdict = 'unknown'
-        if verdict not in ('inside', 'outside', 'on_surface'):
+        if verdict not in ('inside', 'outside', 'on_surface', 'working'):
             verdict = 'unknown'
         return verdict, ''
 
@@ -2059,6 +2316,8 @@ class ExcludePointPanel(ChildControlPanel):
     def _run_editor(self, dialog, accepted) -> None:
         self._editorAccepted = accepted
         self._openDialog = dialog
+        self._openedOn = _openedOn(self)                  # DP-7943
+        self._openValues = self._formValues()
         dialog.finished.connect(self._finishEditor)
         self._setEditing(True)
         try:
@@ -2067,6 +2326,7 @@ class ExcludePointPanel(ChildControlPanel):
                 if editor is not None:
                     editor.valueChanged.connect(self._placePoint)
                     self._watched.append(editor)
+            self._listen(True)
             self._placePoint()
             if self.width() >= self.DOCK_MIN_WIDTH:
                 dialog.showDocked(self._dock)
@@ -2078,19 +2338,18 @@ class ExcludePointPanel(ChildControlPanel):
             raise
 
     def _finishEditor(self, result) -> None:
-        accepted = self._editorAccepted
+        accepted, before = self._editorAccepted, self._openValues
         self._closeEditor()
         if result == QDialog.DialogCode.Accepted and accepted is not None:
-            accepted()
+            self._finishEdit(self._openedOn, accepted, before)
+        self._formClosed()
 
-    def cancelEditor(self) -> None:
-        dialog = self._openDialog
-        if dialog is not None:
-            dialog.reject()
+    def _mayOpenAgain(self) -> bool:
+        return super()._mayOpenAgain() and self.isEnabled()
 
     def _closeEditor(self) -> None:
         dialog, self._openDialog = self._openDialog, None
-        self._editorAccepted = None
+        self._editorAccepted = self._openValues = None
         if dialog is not None:
             try:
                 dialog.finished.disconnect(self._finishEditor)
@@ -2102,6 +2361,7 @@ class ExcludePointPanel(ChildControlPanel):
             except (RuntimeError, TypeError):
                 pass
         self._watched = []
+        self._listen(False)
         self._unlinkGizmo()
         preview = getattr(_geometryManager(), 'previewExclude', None)
         if preview is not None:
@@ -2116,8 +2376,7 @@ class ExcludePointPanel(ChildControlPanel):
         for widget in (self.table, self._add, self._edit, self._remove):
             widget.setEnabled(not editing)
         if not editing:
-            self._edit.setEnabled(bool(self._rows))
-            self._remove.setEnabled(bool(self._rows))
+            self._syncRowButtons()
         self.editingChanged.emit(bool(editing))
 
     def _point(self):
@@ -2141,6 +2400,17 @@ class ExcludePointPanel(ChildControlPanel):
             except RuntimeError:
                 pass
         self.judgePoint()
+
+    def _listen(self, on: bool) -> None:
+        """DP-8152. Of a large geometry the answer comes later."""
+        changed = getattr(_geometryManager(), 'seedSpaceChanged', None)
+        try:
+            if on:
+                changed.connect(self._placePoint)
+            else:
+                changed.disconnect(self._placePoint)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
 
     def _placePoint(self, *_args) -> None:
         # DP-6634: judged as it is typed, before the handle moves.
@@ -2244,9 +2514,9 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         'a region in each one you keep; one Undo takes them all back. A '
         'seed can be dragged in the view, nudged with Alt and an arrow key '
         'and cut to on a Section plane (Alt+O); Ctrl+Z undoes a placement '
-        'while the editor is open. Exclude points name spaces to remove: '
-        'every space holding one is taken out of the mesh, unless a region '
-        'seed is in the same space.')
+        'while the editor is open. Only the spaces that hold a region '
+        'seed are meshed. Exclude points name spaces that must stay out: '
+        'the run fails if one of them is in the mesh after all.')
 
     def build_sections(self, layout) -> None:
         # Plan 33 OF-02. The table opens the column. The two sentences that
@@ -2266,7 +2536,7 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         # Plan 36 RP3. A dragged seed stays in the box drawn around it (RP1).
         self.panel.setSeedBoundsProvider(self._seedBounds)
         layout.insertWidget(0, self.panel)
-        # Plan 37 UF16. The spaces to remove, under the seeds that keep.
+        # Plan 37 UF16. The spaces to leave out, under the seeds that keep.
         self.excludePanel = ExcludePointPanel(
             self._client, 'meshing.castellation.exclude_points',
             self.tr('Exclude points'), columns=self.COLUMNS[:1] + self.COLUMNS[2:],
@@ -2331,9 +2601,8 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
     def _pageControls(self, editing=None):
         editing = self.panel if editing is None else editing
         layout = self._body_layout
-        for index in range(layout.count()):
-            widget = layout.itemAt(index).widget()
-            if widget is not None and widget is not editing:
+        for _index, widget in widgets_in(layout):
+            if widget is not editing:
                 yield widget
         yield from (self._preview, self._update, self._revert, self._runStage)
 
@@ -2491,7 +2760,7 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
             text = ' '.join((text, self.tr(
                 'It is changed from Edit outer domain… on the Geometry '
                 'step.')))
-        note.setText(text)
+        note.setText(display_unit.in_text(text))
         note.setVisible(bool(text))
 
     def _regionPoints(self) -> list:
@@ -2569,7 +2838,7 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         if note is None:
             return
         text = self.interfaceWarning()
-        note.setText(text)
+        note.setText(display_unit.in_text(text))
         # DP-2636: the Split prompt below says it with the walls named.
         prompt = getattr(self, 'splitPrompt', None)
         note.setVisible(bool(text) and not (
@@ -2586,7 +2855,7 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         the page names it beside the one the user sees on the Geometry step.
         """
         from foammesh.db.configurations_schema import CFDType
-        from foammesh.core.mesh.zone_names import cell_zone_word
+        from foammesh.core.mesh.zone_names import cell_zone_words
 
         try:
             volumes = configuration_view(self._client).getElements(
@@ -2594,16 +2863,15 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
                 and item.get('cfdType') == CFDType.CELL_ZONE.value)
         except Exception:  # noqa: BLE001 - no case open yet
             return []
-        pairs = []
-        for _key, volume in sorted(volumes.items()):
+        names = []
+        for _key, volume in sorted(volumes.items(), key=lambda item: (
+                len(str(item[0])), str(item[0]))):
             try:
-                name = str(volume.value('name') or '')
+                names.append(str(volume.value('name') or ''))
             except Exception:  # noqa: BLE001 - a row without a name
                 continue
-            written = cell_zone_word(name)
-            if name and written != name:
-                pairs.append((name, written))
-        return pairs
+        return [(name, written) for name, written
+                in cell_zone_words(names).items() if name and written != name]
 
     def _sayWrittenNames(self) -> None:
         note = getattr(self, 'writtenNamesNote', None)
@@ -2612,9 +2880,9 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         pairs = self.writtenNames()
         if pairs:
             note.setText(self.tr(
-                'Written to the mesh as {0}. An OpenFOAM name cannot start '
-                'with a digit, so checkMesh and the solver show these '
-                'names.').format('; '.join(
+                'Written to the mesh as {0}. A name there starts with a '
+                'letter and holds letters, digits, _ and . only, so checkMesh '
+                'and the solver show these names.').format('; '.join(
                     f'{name} \u2192 {written}' for name, written in pairs)))
         note.setVisible(bool(pairs))
 
@@ -2651,10 +2919,14 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
             entries = store.entries() if store is not None else []
         except Exception:  # noqa: BLE001 - no case, nothing to offer
             entries = []
-        if len(entries) < 2:
+        bodies = self._bodiesInFiles()
+        if len(entries) < 2 and max(map(len, bodies.values()), default=0) < 2:
             self._showSplitPrompt([])
             return
-        key = tuple(str(entry.get('artifact')) for entry in entries)
+        key = tuple((str(entry.get('artifact')), tuple(
+            (body['name'], tuple(body['patches'])) for body in
+            bodies.get(str(entry.get('geometry_id')), ())))
+            for entry in entries)
         if key == self._sharedWallsKey:
             self._showSplitPrompt(self._sharedWallsNames)
             return
@@ -2663,15 +2935,26 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         self._sharedWallsBusy = key
         import threading
 
-        threading.Thread(target=self._measureSharedWalls, args=(store, key),
+        threading.Thread(target=self._measureSharedWalls,
+                         args=(store, key, bodies),
                          name='shared-walls', daemon=True).start()
 
-    def _measureSharedWalls(self, store, key) -> None:
-        """Worker: the interfaces `split_interfaces` would cut."""
+    def _bodiesInFiles(self) -> dict:
+        """The bodies of each file: two in one file can touch (DP-7693)."""
+        from foammesh.core.geometry.interface_split import bodies_by_file
+
         try:
-            found = store.split_interfaces(None, preview=True)
-            names = [str(item.get('name'))
-                     for item in found.get('interfaces') or ()]
+            return bodies_by_file(
+                configuration_view(self._client).data().get('geometry'))
+        except Exception:  # noqa: BLE001 - no case, or a stand-in without one
+            return {}
+
+    def _measureSharedWalls(self, store, key, bodies=None) -> None:
+        """Worker: the interfaces `split_interfaces` would cut."""
+        from foammesh.core.facade.region_answers import shared_walls
+
+        try:
+            names = shared_walls(store, bodies)                  # DP-8091
         except Exception:  # noqa: BLE001 - what cannot be cut offers nothing
             names = []
         try:
@@ -2700,7 +2983,8 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
                 'shared wall and choose Region interface (Pairing Automatic) '
                 'to couple the two regions. Nothing is paired until you '
                 'do.').format(
-                    count_text(len(names), 'wall'), ', '.join(names)))
+                    count_text(len(names), 'wall'), names_text(names)))
+            self.splitPromptText.setToolTip(names_tip(names))
         prompt.setVisible(bool(names))
         self._sayInterface()
 
@@ -2746,10 +3030,23 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
             self._showDomainBox(True)
             # DP-925. The saved regions carry their labels on this page.
             self.panel.setRegionLabelsShown(True)
+            self.panel._dropStaleNote()                         # DP-7921
             self.panel.setFloatingEditorShown(True)
+            if self.panel.isDetecting():
+                self.panel.detectionPanel().showCandidates(True)
             self._offerDetection()
             # DP-2636. Bodies sharing walls are offered the cut, here.
             self._checkSharedWalls()
+
+    @property
+    def save_pending(self) -> bool:
+        """DP-7713. Spaces ticked in the open review are not in the case yet,
+        so Save, a close and a run write them or ask, like a typed value."""
+        return bool(super().save_pending) or self.panel.reviewPending()
+
+    def forgetTypedValues(self) -> None:
+        super().forgetTypedValues()
+        self.panel.cancelDetection()     # DP-7713: a review of a closed case
 
     def _offerDetection(self) -> None:
         """Plan 36 RP7 (D7). Ask once per case, while it has no regions.
@@ -2758,7 +3055,8 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
         so leaving the page and coming back does not ask again.
         """
         panel = self.panel
-        if panel.rows() or panel.isEditing() or panel.isDetecting():
+        if (panel.rows() or panel.isEditing() or panel.isDetecting()
+                or panel.typedForms()):                         # DP-7949
             return
         if offer_detection(self._client):
             panel.openDetection()
@@ -2771,10 +3069,16 @@ class SnappyDomainRegionsPage(SnappyTaskPage):
             # drag it had not placed yet goes back to where it started.
             self.panel.revertDrag()
             self.panel.setFloatingEditorShown(False)
-            self.panel.cancelDetection()
+            self.panel.leaveDetection()
             self._showSeedMarkers(False)
             self._showDomainBox(False)
             self.panel.setRegionLabelsShown(False)
+
+    def refresh_status(self) -> None:
+        super().refresh_status()
+        panel = getattr(self, 'panel', None)     # not while it is built
+        if panel is not None:
+            panel.followMesh()
 
     def refresh(self) -> None:
         super().refresh()

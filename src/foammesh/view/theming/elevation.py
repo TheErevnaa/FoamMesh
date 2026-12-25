@@ -320,19 +320,18 @@ class _WindowRing(QObject):
         if event.type() == QEvent.Type.Paint and watched.isWidgetType():
             left, top, right, bottom = self._margins
             panel = QRectF(watched.rect()).adjusted(left, top, -right, -bottom)
-            painter = QPainter(watched)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            paint_ring(painter, self._level, panel, watched.devicePixelRatioF())
-            if self._panel:
-                fill = parse_colour(token('overlay.popover', None)) \
-                    or watched.palette().window().color()
-                edge = parse_colour(token('border.default', None)) \
-                    or watched.palette().mid().color()
-                painter.setBrush(fill)
-                painter.setPen(edge)
-                radius = level_radius(self._level)
-                painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-            painter.end()
+            with QPainter(watched) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                paint_ring(painter, self._level, panel, watched.devicePixelRatioF())
+                if self._panel:
+                    fill = parse_colour(token('overlay.popover', None)) \
+                        or watched.palette().window().color()
+                    edge = parse_colour(token('border.default', None)) \
+                        or watched.palette().mid().color()
+                    painter.setBrush(fill)
+                    painter.setPen(edge)
+                    radius = level_radius(self._level)
+                    painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         return False
 
 
@@ -367,9 +366,8 @@ class _RingBehind(QWidget):
     def paintEvent(self, _event):
         left, top, right, bottom = self._m
         panel = QRectF(self.rect()).adjusted(left, top, -right, -bottom)
-        painter = QPainter(self)
-        paint_ring(painter, self._level, panel, self.devicePixelRatioF())
-        painter.end()
+        with QPainter(self) as painter:
+            paint_ring(painter, self._level, panel, self.devicePixelRatioF())
 
 
 def elevate(widget: QWidget, level: str, *, paint_panel: bool = True) -> Elevation:

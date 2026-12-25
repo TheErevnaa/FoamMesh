@@ -25,10 +25,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Iterable, Mapping
 import uuid as _uuid
+
+from foammesh.support.utils import replace_retrying
 
 FEATURE_SCHEMA_VERSION = 1
 MANIFEST_NAME = 'feature-manifest.json'
@@ -277,5 +278,5 @@ class FeatureManifestStore:
         temporary.write_text(
             json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
         return path

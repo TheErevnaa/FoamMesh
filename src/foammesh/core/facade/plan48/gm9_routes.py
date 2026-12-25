@@ -1,6 +1,6 @@
 """Plan 48 GM9 local-API routes: the Gmsh mesh plugins.
 
-Plain remote control of the Plugins panel, nothing agent-specific:
+Plain remote control of the Plugins panel:
 
 ``gmsh.plugins.catalogue``
     Every plugin the panel lists with each option, its kind and Gmsh's own
@@ -143,12 +143,25 @@ async def _run(session, command) -> OperationResult:
             controller, name, options, view=parameters.get('view'),
             other_view=parameters.get('other_view'))
 
+    # DP-4309. A run like the others, so Cancel (``job.cancel_active`` too)
+    # can stop a plugin that never returns.
+    from foammesh.core.facade.plan48.gm7_routes import _recover
+    from foammesh.core.facade.plan48.pa2_routes import begin_session_action
+    handle = begin_session_action(controller, f'Plugin {name}')
     try:
         answer = await asyncio.to_thread(work)
-    except ActionRefusal as error:
-        raise PreconditionFailedError(str(error)) from error
-    except RuntimeError as error:
-        raise PreconditionFailedError(str(error)) from error
+    except Exception as error:                           # noqa: BLE001
+        reason = str(error)
+        if handle is not None and handle.finish(
+                False, reason) == 'cancelled':
+            reason = (await _recover(controller)
+                      or f'The {name} plugin was stopped. The mesh is as it '
+                         'was.')
+        if not isinstance(error, (ActionRefusal, RuntimeError)):
+            raise
+        raise PreconditionFailedError(reason) from error
+    if handle is not None and handle.finish(True) == 'cancelled':
+        await _recover(controller)
     return _result(session, command, answer)
 
 

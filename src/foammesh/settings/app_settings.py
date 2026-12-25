@@ -2,18 +2,34 @@
 # -*- coding: utf-8 -*-
 
 import contextlib
+import copy
 from enum import Enum
+import functools
+import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 
 import yaml
 from PySide6.QtCore import QLocale, QRect
 
+from foammesh.support import shares
+
 #: libyaml's emitter when PyYAML was built with it (same output, faster).
 _DUMPER = getattr(yaml, 'CDumper', yaml.Dumper)
+#: And its parser: the same values, read in a tenth of the time.
+_LOADER = getattr(yaml, 'CFullLoader', yaml.FullLoader)
 
+logger = logging.getLogger(__name__)
+
+SETTINGS_FILE_NAME = 'foammesh.settings.yaml'
+#: DP-7236. Where a damaged file is kept when the defaults take its place.
+UNREADABLE_FILE_NAME = SETTINGS_FILE_NAME + '.unreadable'
+#: How long a write waits for another FoamMesh window's; both take a few ms.
+LOCK_WAIT_SECONDS = 1.0
 
 FORMAT_VERSION = 1
 #: Plan 43 LY3. Raised from 1 (1.1) when the settings column became a sheet.
@@ -23,6 +39,8 @@ LAYOUT_VERSION = 2
 SHEET_MINIMUM = 280
 SHEET_MAXIMUM = 960
 RECENT_PROJECTS_NUMBER = 50
+#: The theme names ``ThemeMode`` has.
+THEMES = ('system', 'light', 'dark')
 
 
 class SettingKey(Enum):
@@ -68,6 +86,9 @@ class SettingKey(Enum):
     # Plan 57 TB3. View > Show resource usage: the CPU and RAM meters in the
     # title bar. A key of its own: the panel's was stored off by default.
     RESOURCE_METERS = 'resource_meters'
+    # Plan 60. View > Show steps made by a connected program: the seconds
+    # each step is held on screen (0 off, 0.25-10, default 1).
+    SHOW_STEPS = 'show_steps'
     # Plan 58 GL. The base grid's lines in the viewport: {slices, axis}.
     GRID_LINES = 'grid_lines'
     # Plan 40 UXE1. Keys the user rebound: {command id: [keys]}.
@@ -131,31 +152,79 @@ DEFAULT_APP_NAME = 'FoamMesh'
 _SETTINGS_CACHE: dict = {}
 
 
-def _read_settings_file(path):
-    import copy
+def _file_stamp(path):
+    """What tells one version of the file from the next, or None: no file.
+
+    Every write is a new file (DP-7236), so its number differs even when the
+    size and the clock do not.
+    """
     try:
         st = os.stat(path)
-        key = (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
     except OSError:
-        key = None
-    if key is not None and key in _SETTINGS_CACHE:
-        return copy.deepcopy(_SETTINGS_CACHE[key])
-    with open(path) as file:
-        loaded = yaml.load(file, Loader=yaml.FullLoader)
+        return None
+    return (os.path.normcase(os.path.abspath(path)), st.st_size,
+            st.st_mtime_ns, st.st_ino)
+
+
+def _patiently(action):
+    """*action*, tried again for a moment while Windows says the file is in
+    use: another window or a virus scanner has it open."""
+    for seconds in (0.01, 0.02, 0.05, 0.1, 0.2):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(seconds)
+    return action()
+
+
+def _read_settings_file(path):
+    key = _file_stamp(path)
+    held = _SETTINGS_CACHE.get(key)
+    if held is not None:
+        return copy.deepcopy(held)
+
+    def read():
+        with open(path) as file:
+            return file.read()
+
+    loaded = yaml.load(_patiently(read), Loader=_LOADER)
     if key is not None:
         _SETTINGS_CACHE.clear()
         _SETTINGS_CACHE[key] = copy.deepcopy(loaded)
     return loaded
 
 
+def _from_the_file(method):
+    """DP-7236. The method works out a value from the stored one (the recent
+    cases, a part of a record): it starts from the file as it is now, and no
+    other window writes until the new value is in it."""
+    @functools.wraps(method)
+    def changing(self, *args, **kwargs):
+        self._ensureLoaded()
+        if self._settingsFile is None:                  # held in memory only
+            return method(self, *args, **kwargs)
+        with self._locked():
+            self._refresh()
+            return method(self, *args, **kwargs)
+    return changing
+
+
 class AppSettings:
+    _settingsFile = None
+
     def __init__(self):
         self._settings = None
 
         self._settingsPath = None
         self._settingsFile = None
-        # self._lockFile = None
-        self._lock = None
+        #: DP-7236. What the file held when this store last read or wrote it,
+        #: and its stamp then: what differs from it is this store's change.
+        self._base = {}
+        self._stamp = None
+        self._baseFile = None
+        self._busy = threading.RLock()
+        self._lockDepth = 0
+        self._fileProblem = ''
 
     def _ensureLoaded(self):
         """Load the shared store on first access outside the GUI bootstrap."""
@@ -164,13 +233,130 @@ class AppSettings:
 
     def load(self, name=DEFAULT_APP_NAME):
         self._settingsPath = Path.home() / f'.{name}'
-        self._settingsFile = self._settingsPath / 'foammesh.settings.yaml'
+        self._settingsFile = self._settingsPath / SETTINGS_FILE_NAME
 
-        if self._settingsFile.is_file():
-            self._settings = _read_settings_file(self._settingsFile)
-        else:
+        # DP-7236. A damaged file never stops a start: it is set aside and
+        # the defaults are used. One that cannot be read is left alone, and
+        # not written over either (see _refresh).
+        stored, stamp = None, None
+        try:
+            stored, stamp = self._readStored()
+        except OSError as error:
+            logger.warning('%s could not be read: %s', self._settingsFile, error)
+            self._fileProblem = (
+                'The preferences file could not be read, so the standard '
+                'preferences are used and changes to them are not kept: '
+                f'{self._settingsFile}')
+        self._baseFile = self._settingsFile
+        self._stamp = stamp
+        self._base = copy.deepcopy(stored) if stored is not None else {}
+        if stored is None:
             self._settingsPath.mkdir(exist_ok=True)
-            self._settings = {SettingKey.FORMAT_VERSION.value: FORMAT_VERSION}
+            stored = {SettingKey.FORMAT_VERSION.value: FORMAT_VERSION}
+        self._settings = stored
+
+    def takeFileProblem(self) -> str:
+        """DP-7236. Why the defaults took the place of the stored
+        preferences, for the window to say; '' the next time, and when all
+        is well."""
+        problem, self._fileProblem = self._fileProblem, ''
+        return problem
+
+    def _readStored(self):
+        """The file's settings and its stamp; ``(None, None)`` for none.
+
+        A damaged file (not YAML, or not a mapping) is set aside. It is read
+        again first: an older FoamMesh writes over the file in place, and may
+        be halfway. OSError: the file is there and cannot be read.
+        """
+        for seconds in (0.05, 0.1, None):
+            stamp = _file_stamp(self._settingsFile)
+            if stamp is None:
+                return None, None
+            try:
+                stored = _read_settings_file(self._settingsFile)
+                if isinstance(stored, dict):
+                    return stored, stamp
+                reason = 'it holds no named settings'
+            except FileNotFoundError:
+                return None, None
+            except OSError:
+                raise
+            except Exception as error:  # noqa: BLE001 - PyYAML raises many kinds
+                reason = ' '.join(str(error).split())
+            if seconds is not None:
+                time.sleep(seconds)
+        with self._locked():
+            if _file_stamp(self._settingsFile) != stamp:
+                return self._readStored()       # another window wrote it
+            aside = Path(self._settingsFile).with_name(UNREADABLE_FILE_NAME)
+            _patiently(lambda: os.replace(self._settingsFile, aside))
+        logger.warning('%s is damaged (%s); it is kept as %s',
+                       self._settingsFile, reason, aside.name)
+        self._fileProblem = (
+            'The preferences file was damaged, so the standard preferences '
+            f'are used. The damaged file is kept as {aside}')
+        return None, None
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Hold the file against every other FoamMesh window and thread.
+
+        A folder that cannot be locked, or a lock held too long, does not
+        lose the choice: the write goes ahead, and is still whole.
+        """
+        with self._busy:
+            lock = None
+            if not self._lockDepth:
+                from filelock import FileLock, Timeout
+                lock = FileLock(f'{self._settingsFile}.lock')
+                try:
+                    lock.acquire(timeout=LOCK_WAIT_SECONDS, poll_interval=0.01)
+                except (OSError, NotImplementedError, Timeout) as error:
+                    logger.warning('the preferences are written without a '
+                                   'lock: %s', error)
+                    lock = None
+            self._lockDepth += 1
+            try:
+                yield
+            finally:
+                self._lockDepth -= 1
+                if lock is not None:
+                    lock.release()
+
+    def _refresh(self) -> bool:
+        """Take in what another window (or another store of this program)
+        wrote since; what this store changed and has not written yet stays.
+
+        False when the file is there and cannot be read: it must not be
+        written over then.
+        """
+        if self._settingsFile is None:                  # held in memory only
+            return True
+        if self._baseFile != self._settingsFile:
+            self._baseFile, self._base, self._stamp = self._settingsFile, {}, None
+        stamp = _file_stamp(self._settingsFile)
+        if stamp is not None and stamp == self._stamp:
+            return True
+        try:
+            stored, stamp = self._readStored()
+        except OSError as error:
+            logger.warning('%s could not be read, so it is not changed: %s',
+                           self._settingsFile, error)
+            return False
+        if stored is None:
+            # Gone, or damaged since: what is held here is written whole.
+            self._base, self._stamp, self._fileProblem = {}, None, ''
+            return True
+        merged = copy.deepcopy(stored)
+        for name in self._base:
+            if name not in self._settings:
+                merged.pop(name, None)
+        for name, value in self._settings.items():
+            if name not in self._base or self._base[name] != value:
+                merged[name] = value
+        self._settings, self._base, self._stamp = merged, stored, stamp
+        return True
 
     def settingsPath(self) -> Path:
         assert self._settingsPath is not None, 'AppSettings.load() must be called first'
@@ -184,19 +370,28 @@ class AppSettings:
         host = project.host_project()
         if host is not None:
             return str(host)
-        return str(project.project_root(
-            self._get(SettingKey.RECENT_DIRECTORY, str(Path.home()))))
+        held = self._get(SettingKey.RECENT_DIRECTORY) or str(Path.home())
+        # DP-7472. A share is not asked here; who needs to know what the
+        # folder holds asks on a worker thread.
+        return held if shares.on_share(held) \
+            else str(project.project_root(held))
 
     def getRecentProjects(self):
         return [item['path'] for item in self.getRecentCases()]
 
     def getRecentCases(self):
-        """Return validated structured recent-project records."""
+        """Return validated structured recent-project records. The working
+        folder of a project file is none: up to 1.1.18 one could be listed,
+        and it cannot be opened (DP-8547)."""
+        from foammesh.core.case.project import is_working_folder
         records = []
-        for item in self._get(SettingKey.RECENT_CASES, []):
+        stored = self._get(SettingKey.RECENT_CASES, [])
+        for item in stored if isinstance(stored, list) else ():
             if isinstance(item, dict) and isinstance(item.get('path'), str):
                 path = item['path']
                 opened = item.get('last_opened')
+                if is_working_folder(path):
+                    continue
             else:
                 continue
             records.append({
@@ -207,8 +402,11 @@ class AppSettings:
             })
         return records[:RECENT_PROJECTS_NUMBER]
 
+    @_from_the_file
     def updateRecents(self, path, new=False):
-        path = Path(path).expanduser().resolve()
+        # DP-7472. The cases listed already are compared by their text: one
+        # on a share that is gone held the window 21 seconds for each look.
+        path = Path(shares.full_path(path))
         if new:
             from foammesh.core.case.project import project_of_version
             self._settings[SettingKey.RECENT_DIRECTORY.value] = str(
@@ -216,7 +414,7 @@ class AppSettings:
 
         p = str(path)
         recentCases = [item for item in self.getRecentCases()
-                       if str(Path(item['path']).expanduser().resolve()).casefold() != p.casefold()]
+                       if shares.same_text(item['path']) != shares.same_text(p)]
         recentCases.insert(0, {
             'path': p,
             'display_name': path.name or p,
@@ -225,19 +423,23 @@ class AppSettings:
         self._settings[SettingKey.RECENT_CASES.value] = recentCases[:RECENT_PROJECTS_NUMBER]
         self._save()
 
+    @_from_the_file
     def clearRecents(self):
         self._settings[SettingKey.RECENT_CASES.value] = []
         self._save()
 
+    @_from_the_file
     def removeRecent(self, path):
-        target = str(Path(path).expanduser().resolve()).casefold()
+        targets = {shares.same_text(path),
+                   shares.same_text(shares.full_path(path))}      # DP-7472
         self._settings[SettingKey.RECENT_CASES.value] = [
             item for item in self.getRecentCases()
-            if str(Path(item['path']).expanduser().resolve()).casefold() != target]
+            if shares.same_text(item['path']) not in targets]
         self._save()
 
     def getRecentImportDirectory(self):
-        return self._get(SettingKey.RECENT_IMPORT_DIRECTORY, str(Path.home()))
+        return (self._get(SettingKey.RECENT_IMPORT_DIRECTORY)
+                or str(Path.home()))
 
     def updateRecentImportDirectory(self, path):
         self._set(SettingKey.RECENT_IMPORT_DIRECTORY, str(path))
@@ -284,6 +486,7 @@ class AppSettings:
         value = held.get(app_id, '') if isinstance(held, dict) else ''
         return value if isinstance(value, str) else ''
 
+    @_from_the_file
     def setFlowProgram(self, app_id: str, path) -> None:
         held = self._get(SettingKey.FLOW_PROGRAMS, {})
         held = dict(held) if isinstance(held, dict) else {}
@@ -324,7 +527,11 @@ class AppSettings:
         return self._set(SettingKey.SHOW_MESH_SETTINGS_ON_OPEN, bool(shown))
 
     def getLastMainWindowGeometry(self) -> QRect:
-        x, y, width, height = self._get(SettingKey.LAST_MAIN_WINDOW_GEOMETRY, [200, 100, 1280, 770])
+        try:
+            x, y, width, height = map(int, self._get(
+                SettingKey.LAST_MAIN_WINDOW_GEOMETRY, ()))
+        except (TypeError, ValueError):                 # none yet, or damaged
+            x, y, width, height = 200, 100, 1280, 770
         return QRect(x, y, width, height)
 
     def updateLastMainWindowGeometry(self, geometry: QRect):
@@ -359,6 +566,7 @@ class AppSettings:
             'active_output': active_output,
         }
 
+    @_from_the_file
     def updateThreeRegionLayout(self, *, sizes, active_output: str):
         """Record the layout.  ``sizes`` is ``None`` unless a drag chose them.
 
@@ -400,6 +608,7 @@ class AppSettings:
         console = value.get('console') if isinstance(value, dict) else None
         return dict(console) if isinstance(console, dict) else {}
 
+    @_from_the_file
     def updateConsoleLayout(self, console: dict):
         value = self._get(SettingKey.THREE_REGION_LAYOUT, {})
         record = dict(value) if isinstance(value, dict) else {}
@@ -431,6 +640,7 @@ class AppSettings:
             'caption': bool(value.get('caption', True)),
         }
 
+    @_from_the_file
     def updateMeshQualityViews(self, **changes):
         whole = self._get(SettingKey.THREE_REGION_LAYOUT, {})
         record = dict(whole) if isinstance(whole, dict) else {}
@@ -473,6 +683,7 @@ class AppSettings:
                         for k, v in dict(record.get('screens') or {}).items()},
         })
 
+    @_from_the_file
     def migrateLayout(self) -> bool:
         """Plan 43 LY3. Raise the saved-layout version; True when a note is due.
 
@@ -566,6 +777,21 @@ class AppSettings:
     def updateResourceMeters(self, shown):
         return self._set(SettingKey.RESOURCE_METERS, bool(shown))
 
+    def getShowSteps(self) -> float:
+        """Plan 60. Seconds each step a connected program takes is held on
+        screen: 0 is off, at most 10, default 1."""
+        value = self._get(SettingKey.SHOW_STEPS, 1.0)
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return 1.0
+        if seconds != seconds or seconds < 0:
+            return 1.0
+        return min(seconds, 10.0)
+
+    def updateShowSteps(self, seconds):
+        return self._set(SettingKey.SHOW_STEPS, float(seconds))
+
     def getGridLines(self) -> dict:
         """How many slices the base grid is drawn on (0, 1 or 3), and the
         axis of the one slice."""
@@ -633,6 +859,7 @@ class AppSettings:
                 if isinstance(value.get(key), str)
                 and re.fullmatch(r'#[0-9a-fA-F]{6}', value[key])}
 
+    @_from_the_file
     def updateViewportBackground(self, *, bottom: str | None = None,
                                  top: str | None = None):
         value = dict(self.getViewportBackground())
@@ -656,6 +883,7 @@ class AppSettings:
         record = {k: v for k, v in value.items() if k != 'labels'}
         return record or None
 
+    @_from_the_file
     def updateColourStandard(self, record):
         from foammesh.support import colour_standard
         stored = self._get(SettingKey.COLOUR_STANDARD, None)
@@ -664,6 +892,7 @@ class AppSettings:
             merged['labels'] = stored['labels']
         return self._set(SettingKey.COLOUR_STANDARD, merged)
 
+    @_from_the_file
     def clearColourStandard(self):
         """Remove the user's entry: the app standard shows again."""
         self._ensureLoaded()
@@ -690,6 +919,11 @@ class AppSettings:
                          render_style.quality(name).name)
 
     def getOpenFoamRuntime(self):
+        try:
+            stage_timeout = max(0, int(
+                self._get(SettingKey.OPENFOAM_STAGE_TIMEOUT, 0)))
+        except (TypeError, ValueError):                 # damaged: no limit
+            stage_timeout = 0
         return {
             'profile_id': self._get(
                 SettingKey.OPENFOAM_PROFILE_ID,
@@ -703,8 +937,7 @@ class AppSettings:
                 SettingKey.OPENFOAM_BASHRC) or '/opt/openfoam13/etc/bashrc',
             # Plan 50 IP2 (DP-6230): no limit unless the user sets one. An
             # hour was a hidden cell cap on a large far field.
-            'stage_timeout': int(self._get(
-                SettingKey.OPENFOAM_STAGE_TIMEOUT, 0)),
+            'stage_timeout': stage_timeout,
         }
 
     def hasOpenFoamRuntime(self) -> bool:
@@ -730,6 +963,7 @@ class AppSettings:
         return {name: value for name, value in found.items()
                 if value not in (None, '')}
 
+    @_from_the_file
     def updateSolverEnvironment(self, values: dict) -> bool:
         """Store the given keys; an empty value forgets the key. Keys not
         given keep their value. Checking them is the caller's
@@ -747,6 +981,7 @@ class AppSettings:
         self._save()
         return True
 
+    @_from_the_file
     def updateOpenFoamRuntime(self, *, profile_id: str, wsl_distro: str,
                               wsl_user: str, bashrc: str,
                               stage_timeout: int = 0):
@@ -860,6 +1095,7 @@ class AppSettings:
             style['size'] = labels['size']
         return style
 
+    @_from_the_file
     def updateLabelStyle(self, *, font: str, size: str) -> bool:
         """Write the labels font and size without touching the rest of the standard."""
         standard = self._get(COLOUR_STANDARD_KEY, {})
@@ -867,6 +1103,7 @@ class AppSettings:
         standard['labels'] = {'font': str(font), 'size': str(size)}
         return self._set(COLOUR_STANDARD_KEY, standard)
 
+    @_from_the_file
     def clearLabelStyle(self) -> bool:
         standard = self._get(COLOUR_STANDARD_KEY, {})
         if not isinstance(standard, dict) or 'labels' not in standard:
@@ -907,6 +1144,7 @@ class AppSettings:
         record = value.get('view_menu') if isinstance(value, dict) else None
         return dict(record) if isinstance(record, dict) else {}
 
+    @_from_the_file
     def updateViewMenu(self, values) -> bool:
         value = self._get(SettingKey.THREE_REGION_LAYOUT, {})
         record = dict(value) if isinstance(value, dict) else {}
@@ -935,7 +1173,10 @@ class AppSettings:
         })
 
     def getTheme(self):
-        return self._get(SettingKey.THEME, 'system')
+        """One of :data:`THEMES`; anything else stored reads as the default
+        (a name cut short, or ``12345``, stopped the window being made)."""
+        theme = self._get(SettingKey.THEME, 'system')
+        return theme if theme in THEMES else 'system'
 
     def setTheme(self, theme):
         return self._set(SettingKey.THEME, theme)
@@ -956,8 +1197,25 @@ class AppSettings:
         # GUI thread: a sheet pin wrote it twice, 8.5 ms each live with the
         # pure-Python emitter. libyaml's emitter writes the same text
         # (same representer, same layout) in a sixth of the time.
-        with open(self._settingsFile, 'w') as file:
-            yaml.dump(self._settings, file, Dumper=_DUMPER)
+        # DP-7236. What another window wrote since is taken in first, and the
+        # file is replaced by a whole one, so a crash leaves the old or the new.
+        if self._settingsFile is None:                  # held in memory only
+            return
+        with self._locked():
+            if not self._refresh():
+                return
+            text = yaml.dump(self._settings, Dumper=_DUMPER)
+            temporary = Path(f'{self._settingsFile}.{os.getpid()}.tmp')
+            try:
+                with open(temporary, 'w') as file:
+                    file.write(text)
+                    file.flush()
+                    os.fsync(file.fileno())
+                _patiently(lambda: os.replace(temporary, self._settingsFile))
+            finally:
+                temporary.unlink(missing_ok=True)
+            self._stamp = _file_stamp(self._settingsFile)
+            self._base = copy.deepcopy(self._settings)
 
     def _get(self, key, default=None):
         self._ensureLoaded()
@@ -965,14 +1223,18 @@ class AppSettings:
 
     def _set(self, key, value):
         self._ensureLoaded()
-        if key.value in self._settings and self._settings[key.value] == value:
-            return False
+        with self._busy:
+            # DP-7236. Compared with the file as it is, not with a copy that
+            # another window has made old.
+            readable = self._refresh()
+            if key.value in self._settings and self._settings[key.value] == value:
+                return False
 
-        self._settings[key.value] = value
-        if getattr(self, '_batchDepth', 0):
-            self._batchDue = True
-        else:
-            self._save()
+            self._settings[key.value] = value
+            if getattr(self, '_batchDepth', 0):
+                self._batchDue = True
+            elif readable:
+                self._save()
 
         return True
 
@@ -989,6 +1251,24 @@ class AppSettings:
             if not self._batchDepth and getattr(self, '_batchDue', False):
                 self._batchDue = False
                 self._save()
+
+    def storedValues(self) -> dict:
+        """DP-7283. Everything stored, by name, as the file is now."""
+        self._ensureLoaded()
+        with self._busy:
+            self._refresh()
+            return copy.deepcopy(self._settings)
+
+    @_from_the_file
+    def storeValues(self, values: dict) -> None:
+        """DP-7283. Store these (checked) values by name in one write;
+        ``None`` forgets one, so its default counts again."""
+        for name, value in values.items():
+            if value is None:
+                self._settings.pop(name, None)
+            else:
+                self._settings[name] = value
+        self._save()
 
     def removeProject(self, num):
         project = self.getRecentProjects()

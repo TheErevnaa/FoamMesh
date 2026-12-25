@@ -1106,7 +1106,7 @@ def _unmoved(stored: dict, document):
 
 def reimport_conflicts(previous: dict, document, setup: dict) -> list:
     """The values a person set that the file's *setup* states differently:
-    ``{'id', 'setup', 'name', 'field', 'label', 'mine', 'theirs'}``."""
+    ``{'id', 'setup', 'name', 'field', 'label', 'kind', 'mine', 'theirs'}``."""
     before = _unmoved(previous, document)
     sent = {item_id: item
             for item_id, _section, item in items({'setup': setup})}
@@ -1122,7 +1122,8 @@ def reimport_conflicts(previous: dict, document, setup: dict) -> list:
             conflicts.append({
                 'id': f'setup:{item_id}:{key}', 'setup': item_id,
                 'name': title(section, item, names), 'field': 'setup',
-                'label': entry.label, 'mine': mine, 'theirs': other})
+                'label': entry.label, 'kind': entry.kind,
+                'mine': mine, 'theirs': other})
     return conflicts
 
 

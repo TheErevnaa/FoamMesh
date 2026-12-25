@@ -94,17 +94,17 @@ class ScalePopover(QWidget):
         return QRectF(self.rect()).adjusted(left, top, -right, -bottom)
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        if getattr(self, '_corners', None) is not None:
-            # Opaque: square, all in the fill; the mask and the corner
-            # patches make the 6 px outline (no edge line, DP-6587).
-            painter.fillRect(self.rect(), self._fill())
-            return
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(self._fill())
-        painter.setPen(ink('border.default', '#3a3f48'))
-        painter.drawRoundedRect(self.panelRect().adjusted(0.5, 0.5, -0.5, -0.5),
-                                RADIUS, RADIUS)
+        with QPainter(self) as painter:
+            if getattr(self, '_corners', None) is not None:
+                # Opaque: square, all in the fill; the mask and the corner
+                # patches make the 6 px outline (no edge line, DP-6587).
+                painter.fillRect(self.rect(), self._fill())
+                return
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setBrush(self._fill())
+            painter.setPen(ink('border.default', '#3a3f48'))
+            painter.drawRoundedRect(self.panelRect().adjusted(0.5, 0.5, -0.5, -0.5),
+                                    RADIUS, RADIUS)
 
     # -- opening and closing -------------------------------------------------- #
 

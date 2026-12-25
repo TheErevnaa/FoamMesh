@@ -250,6 +250,7 @@ class MeasureReadout(QFrame):
     """The Measure tool's answer, a few lines and Clear, in the bottom right."""
 
     clearRequested = Signal()
+    linesChanged = Signal()
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -272,13 +273,21 @@ class MeasureReadout(QFrame):
     def text(self) -> str:
         return self._label.text()
 
+    def linesHeight(self) -> int:
+        """How high this must be for every line to be read."""
+        margins = self.layout().contentsMargins()
+        return (self._label.sizeHint().height() + margins.top()
+                + margins.bottom() + self.height() - self.contentsRect().height())
+
     def show_lines(self, lines) -> None:
         lines = list(lines or ())
         if not lines:
             self.hide()
             self._label.clear()
+            self.linesChanged.emit()
             return
         self._label.setText(chr(10).join(lines))
         self.adjustSize()
         self.show()
         self.raise_()
+        self.linesChanged.emit()

@@ -31,6 +31,11 @@ class ImportedSurface:
     #: in that case, so the names survive the next read: a byte-for-byte copy
     #: of a binary STL cannot say what its pieces are called.
     derived_names: bool = False
+    #: DP-7430. The names as the file writes them, one per ``solid_names``;
+    #: ``''`` for a piece the file does not name.
+    written_names: list[str] = field(default_factory=list)
+    #: What the person should know about how the file was read.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def bbox(self) -> BBox:
@@ -55,7 +60,39 @@ class ImportResult:
         return BBox.union(s.bbox for s in self.surfaces)
 
 
+def empty_note(names) -> str:
+    """DP-7429. The sentence for pieces of a file that hold no triangle."""
+    shown = ', '.join(name or 'one with no name' for name in names)
+    return (f'Left out, because the file gives it no triangle: {shown}.'
+            if len(names) == 1 else
+            f'Left out, because the file gives them no triangle: {shown}.')
+
+
 SUPPORTED_SUFFIXES = core_geometry_suffixes()
+
+
+def refuse_unreadable(polydata, name: str) -> None:
+    """DP-8864. Refuse a surface that VTK read and nothing can work with: a
+    corner that is no number, or a face with a corner the file does not have.
+    The checks after it stopped with a message of the library they use."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    points = polydata.GetPoints()
+    count = points.GetNumberOfPoints() if points is not None else 0
+    polys = polydata.GetPolys()
+    if polys is not None and polys.GetNumberOfCells():
+        corners = vtk_to_numpy(polys.GetConnectivityArray())
+        if corners.size and (corners.min() < 0 or corners.max() >= count):
+            raise ValueError(
+                f'{name} cannot be read, because a face in it uses a point '
+                f'that is not in the file, which holds {count:,}. Export it '
+                'again, or get a correct copy of it.')
+    if count and not np.isfinite(vtk_to_numpy(points.GetData())).all():
+        raise ValueError(
+            f'{name} cannot be read, because a corner of a triangle in it is '
+            'not a number (nan or inf). Export it again, or get a correct '
+            'copy of it.')
 
 
 def import_surface(path) -> ImportResult:

@@ -22,23 +22,31 @@ from datetime import datetime, timezone
 
 from foammesh.view.theming.metrics import (
     FORM_MARGIN, GAP, GAP_TIGHT, CompactSpinBox)
+from foammesh.core import display_unit
+from foammesh.core.quality.inspector import shown_as
 from foammesh.core.quantities import aligned
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
-from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea, QStackedWidget,
     QStyle, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from foammesh.core.quality.phrasing import NO_MESH_YET
+from foammesh.core.quality.level import (
+    GOOD, LEVEL_MARKS, LEVEL_STATUS, UNUSABLE, level_word, metric_level,
+    with_level)
+from foammesh.core.quality.phrasing import NO_MESH_YET, NOT_CHECKED_YET
 from foammesh.core.quality.policy import tier_name
+from foammesh.core.quality.quality_report import rows_with_layers
 from foammesh.core.quality.verdict import verdict_source, verdict_tier_line
 
 from .flow_layout import FlowLayout
 from .quality_histogram import QualityHistogram
 from foammesh.view.main_window.surface_rows import SurfaceRowsBox
 from foammesh.view.widgets.info_hint import InfoHint
+from foammesh.view.widgets.table_filling import filling
+from widgets.layout_widgets import widgets_in
+from widgets.typed_number import NumberEdit
 
 _ELEMENT_ROLE = int(Qt.ItemDataRole.UserRole)
 
@@ -67,7 +75,7 @@ _RANK_METRICS = (
     ('cellVolume', 'Volume'),
 )
 _OFFENDING_TITLE = 'Offending elements'
-_NOT_CHECKED = 'This mesh has not been checked yet.'
+_NOT_CHECKED = NOT_CHECKED_YET
 
 #: Plan 43 LY10 (section 3). The three arrangements of one set of controls.
 #: B is the default: the metrics table, the distribution with its limit and
@@ -240,13 +248,17 @@ class MeshQualityTab(QWidget):
         inspector.addLayout(metric_row)
 
         limit_row = FlowLayout()
-        limit_label = QLabel(self.tr('Limit'), self._rank_bar)
-        self._limit_field = QLineEdit(self._rank_bar)
+        limit_label = self._limit_label = QLabel(self.tr('Limit'),
+                                                 self._rank_bar)
+        self._limit_field = NumberEdit(self._rank_bar)
+        self._shown_limit = ('', None)      # the text written, its number
+        # What the inspector was last told, to say it again in another unit.
+        self._told = {}
+        self._content_dimension = 3
         self._limit_field.setObjectName('meshQualityLimit')
         self._limit_field.setAccessibleName(
             self.tr('Limit for the chosen metric'))
         self._limit_field.setPlaceholderText(self.tr('none'))
-        self._limit_field.setValidator(QDoubleValidator(self._limit_field))
         self._limit_field.setToolTip(self.tr(
             'Cells beyond this value count as failing. Type one, drag the '
             'line on the distribution, or take the limit of the mesher or '
@@ -338,8 +350,9 @@ class MeshQualityTab(QWidget):
                                        self._rank_bar)
         self._pick_element.setObjectName('meshQualityPickElement')
         self._pick_element.setToolTip(self.tr(
-            'Click a cell of the Gmsh mesh in the viewport to read its tag, '
-            'type, nodes, entity, partition and quality measures'))
+            'Click a cell of the mesh in the viewport to read its number, '
+            'where it is and its quality measures; of a Gmsh mesh also its '
+            'type, nodes, entity and partition'))
         self._pick_element.toggled.connect(self.pickElementToggled)
         self._element_readout = QLabel(self._rank_bar)
         self._element_readout.setObjectName('meshQualityElementReadout')
@@ -396,6 +409,7 @@ class MeshQualityTab(QWidget):
 
         self._elements = _table(_ELEMENT_COLUMNS, self,
                                 'Elements below the requested limit')
+        display_unit.subscribe(self._on_display_unit)
         self._elements.itemSelectionChanged.connect(self._on_element_selected)
         self._elements.itemSelectionChanged.connect(
             self._emit_inspector_changed)
@@ -512,6 +526,16 @@ class MeshQualityTab(QWidget):
         footer_layout.addLayout(buttons)
         self.set_layout_mode(DEFAULT_LAYOUT)
         self.clear()
+
+    def forgetCase(self) -> None:
+        """DP-8168. The metric, the count, the name typed for a selection and
+        the click on a cell were for the mesh of the case that closed."""
+        self._rank_metric.setCurrentIndex(0)
+        self._rank_count.setValue(100)
+        self._selection_name.clear()
+        self.set_picking_element(False)
+        self.show_inspection([])                                # DP-8728
+        self._beyond_button.setChecked(False)
 
     # -- Plan 43 LY10: the three layouts ------------------------------------ #
 
@@ -655,11 +679,9 @@ class MeshQualityTab(QWidget):
     def card_texts(self) -> list:
         """The text of each metric card (layout A), for the tests."""
         texts = []
-        for position in range(self._cards_layout.count()):
-            card = self._cards_layout.itemAt(position).widget()
-            if card is not None:
-                texts.append(' | '.join(
-                    label.text() for label in card.findChildren(QLabel)))
+        for _position, card in widgets_in(self._cards_layout):
+            texts.append(' | '.join(
+                label.text() for label in card.findChildren(QLabel)))
         return texts
 
     def _populate_cards(self, rows) -> None:
@@ -680,11 +702,14 @@ class MeshQualityTab(QWidget):
             font = name.font()
             font.setBold(True)
             name.setFont(font)
-            verdict = str(metric.get('verdict') or '')
-            state = _hold(QLabel, verdict, card)
+            state = _hold(QLabel, '', card)
             state.setObjectName('meshQualityCardVerdict')
-            state.setProperty('foammeshStatus', {
-                'fail': 'error', 'blemish': 'warning'}.get(verdict))
+            if metric.get('judged') is not False:
+                level = metric_level(metric, self._verdict)
+                state.setText('{0} {1}'.format(
+                    LEVEL_MARKS[level], self.tr(level_word(level))))
+                state.setProperty('foammeshStatus',
+                                  LEVEL_STATUS[level] or None)
             tier = tier_name(str(metric.get('tier') or ''))
             limit = _number(metric.get('requestedMinimum'))
             if tier:
@@ -696,8 +721,8 @@ class MeshQualityTab(QWidget):
             for line in (
                     str(self.tr('Limit {0}')).format(limit),
                     str(self.tr('Worst {0}, mean {1}')).format(
-                        _number(metric.get('achievedMinimum')),
-                        _number(metric.get('achievedMean'))),
+                        _row_figure(metric, 'achievedMinimum'),
+                        _row_figure(metric, 'achievedMean')),
                     str(self.tr('Below {0}, allowance {1}')).format(
                         _count(metric.get('belowThreshold'),
                                metric.get('total')),
@@ -763,18 +788,17 @@ class MeshQualityTab(QWidget):
     def clear(self) -> None:
         self._verdict = {}
         self._headline.setText(self.tr(NO_MESH_YET))
+        self._set_status(self._headline, '')
         self._metrics.setRowCount(0)
         self._elements.setRowCount(0)
-        self._populate_findings((), ())
+        self._populate_findings({})
         self._tier_line.setVisible(False)
         self._tier_line.setText('')
         self._metrics_box.setVisible(False)
         self._elements_box.setVisible(False)
         self._elements_box.setTitle(self.tr(_OFFENDING_TITLE))
         self._rank_bar.setVisible(self._inspector_available)
-        self._beyond_label.setText('')
-        self._distribution.clear()
-        self._distribution_box.setVisible(False)
+        self._forget_figures()
         self._claim_body_space()
         self._set_accept(False, '')
         self._show_accept(False)
@@ -783,31 +807,30 @@ class MeshQualityTab(QWidget):
             self._headline.setText(self.tr(_NOT_CHECKED))
         self.verdictChanged.emit()
 
+    def _forget_figures(self) -> None:
+        """DP-8728. The count and the bars were of a mesh that is not judged
+        any more. What was told is dropped with them: a new length unit says
+        it again, and the next case brings its own."""
+        self._beyond_label.setText('')
+        self._distribution.clear()
+        self._distribution_box.setVisible(False)
+        for told in ('beyond', 'bars'):
+            self._told.pop(told, None)
+
     def show_verdict(self, verdict: dict) -> None:
-        self._verdict = dict(verdict or {})
+        verdict = dict(verdict or {})
+        self._verdict = verdict if verdict.get('level') else with_level(verdict)
         if not self._verdict:
             self.clear()
             return
-        # D9. The verdict strip a few pixels above already states the
-        # verdict. What this line adds is the reason behind it -- and, when
-        # there is no reason because nothing was wrong, what the limits were
-        # and what they are *not* (F14: checkMesh judges a different thing,
-        # and the two disagreeing without explanation reads as a bug).
-        headline = str(self._verdict.get('reason')
-                       or self.tr('Every requested quality limit was met. '
-                                  'checkMesh runs its own separate checks; '
-                                  'the Quality task reports those.'))
-        if self._verdict.get('stale'):
-            headline = str(self.tr(
-                'This check was run against a different mesh than the one now '
-                'loaded. Re-run Mesh → Mesh check. ')) + headline
-        elif self._verdict.get('checkedAt'):
-            headline += ' ({0}, {1})'.format(
-                verdict_source(self._verdict),
-                local_time_text(self._verdict['checkedAt']))
-        self._headline.setText(headline)
-        self._populate_findings(self._verdict.get('blocking') or (),
-                                self._verdict.get('advisory') or ())
+        # D9, DP-7375. The strip a few pixels above states the level and one
+        # figure. This is the whole sentence: the level, the one thing that
+        # matters most and what to do about it.
+        self._headline.setText(self._headline_text())
+        self._set_status(self._headline, '' if self._verdict.get('stale')
+                         or self._verdict.get('settingsMovedOn')
+                         else LEVEL_STATUS[self._verdict['level']])
+        self._populate_findings(self._verdict)
         tier_line = verdict_tier_line(self._verdict)
         if tier_line and self._gmsh_route():
             # 2026-12-15 GUI audit: the strict and relaxed gates are
@@ -1007,56 +1030,93 @@ class MeshQualityTab(QWidget):
             self._headline.setText(self.tr(
                 _NOT_CHECKED if available else NO_MESH_YET))
         if not available:
-            self._beyond_label.setText('')
+            self._forget_figures()
             self._beyond_button.blockSignals(True)
             self._beyond_button.setChecked(False)
             self._beyond_button.blockSignals(False)
             self.beyondFollowed.emit(False)
-            self._distribution.clear()
-            self._distribution_box.setVisible(False)
         self._claim_body_space()
 
     def rank_count(self) -> int:
         return int(self._rank_count.value())
 
     def limit(self) -> float | None:
-        """The limit in the field, or None when it is empty."""
-        return _parse_limit(self._limit_field.text())
+        """The limit in the field, or None when it is empty.
+
+        DP-7326. The field shows six figures; left as shown it stands for the
+        whole number it was given.
+        """
+        text, value = self._shown_limit
+        if self._limit_field.text() == text:
+            return value
+        value = _parse_limit(self._limit_field.text())
+        return None if value is None else value / self._metric_unit()[0]
+
+    def set_content_dimension(self, dimension: int) -> None:
+        """3 for a volume mesh; 2 where the size of a cell is an area."""
+        self._content_dimension = int(dimension)
+
+    def _metric_unit(self) -> tuple:
+        """``(factor, unit)`` of the chosen metric as shown and typed here.
+
+        DP-7718. A cell volume is kept in m³; the field took it, and every
+        figure gave it, in m³ in a project in mm.
+        """
+        return shown_as(self.rank_metric(), self._content_dimension)
+
+    def _in_unit(self, value) -> str:
+        factor, unit = self._metric_unit()
+        return f'{value * factor:g} {unit}'.rstrip()
+
+    def _show_limit(self, value) -> None:
+        value = None if value is None else float(value)
+        factor, unit = self._metric_unit()
+        self._limit_label.setText(
+            str(self.tr('Limit ({0})')).format(unit) if unit
+            else str(self.tr('Limit')))
+        self._limit_field.blockSignals(True)
+        self._limit_field.setText('' if value is None
+                                  else f'{value * factor:.6g}')
+        self._limit_field.blockSignals(False)
+        self._shown_limit = (self._limit_field.text(), value)
 
     def set_limit(self, value) -> None:
         """Show *value* as the limit without announcing it as a user edit."""
-        self._limit_field.blockSignals(True)
-        self._limit_field.setText('' if value is None else f'{float(value):.6g}')
-        self._limit_field.blockSignals(False)
-        if self._distribution.limit() != (None if value is None
-                                          else float(value)):
-            self._distribution.set_limit(value)
+        self._show_limit(value)
+        shown = self._limit_on_bars(value)
+        if self._distribution.limit() != shown:
+            self._distribution.set_limit(shown)
+
+    def _limit_on_bars(self, value):
+        return None if value is None else float(value) * self._metric_unit()[0]
 
     def set_limit_sources(self, mesher, check) -> None:
         """Say which limits the buttons would take, and disable a missing one."""
+        self._told['sources'] = (mesher, check)
         for button, value, noun in ((self._use_mesher, mesher, 'mesher'),
                                     (self._use_check, check, 'check')):
             button.setEnabled(value is not None)
             button.setToolTip(
-                str(self.tr('Take the {0} limit of {1:g} for this metric.'))
-                .format(noun, value) if value is not None else str(self.tr(
+                str(self.tr('Take the {0} limit of {1} for this metric.'))
+                .format(noun, self._in_unit(value)) if value is not None else str(self.tr(
                     'The {0} has no limit for this metric.')).format(noun))
         self._emit_inspector_changed()
 
     def set_beyond_count(self, counts, limit) -> None:
         """``(beyond, total)`` for the limit, or None where there is none."""
+        self._told['beyond'] = (counts, limit)
         if limit is None:
             self._beyond_label.setText(str(self.tr(
                 'Set a limit to count the cells beyond it.')))
         elif counts is None:
             self._beyond_label.setText(str(self.tr(
-                'Press Measure to count the cells beyond {0:g}.')).format(
-                    limit))
+                'Press Measure to count the cells beyond {0}.')).format(
+                    self._in_unit(limit)))
         else:
             beyond, total = counts
             self._beyond_label.setText(str(self.tr(
-                '{0:,} of {1:,} cells are beyond {2:g}.')).format(
-                    beyond, total, limit))
+                '{0:,} of {1:,} cells are beyond {2}.')).format(
+                    beyond, total, self._in_unit(limit)))
         self._emit_inspector_changed()
 
     def beyond_text(self) -> str:
@@ -1102,6 +1162,7 @@ class MeshQualityTab(QWidget):
         return {
             'metric': self._rank_metric.currentText(),
             'limit': self._limit_field.text(),
+            'limit_label': self._limit_label.text(),
             'mesher_enabled': self._use_mesher.isEnabled(),
             'check_enabled': self._use_check.isEnabled(),
             'beyond': self._beyond_button.isChecked(),
@@ -1168,44 +1229,79 @@ class MeshQualityTab(QWidget):
 
     def _on_limit_typed(self) -> None:
         value = self.limit()
-        self._distribution.set_limit(value)
+        self._show_limit(value)
+        self._distribution.set_limit(self._limit_on_bars(value))
         self.limitChanged.emit(value)
 
     def _on_limit_dragged(self, value: float) -> None:
-        self._limit_field.blockSignals(True)
-        self._limit_field.setText(f'{value:.6g}')
-        self._limit_field.blockSignals(False)
+        value = value / self._metric_unit()[0]
+        self._show_limit(value)
         self.limitChanged.emit(float(value))
 
     def set_distribution(self, metric: str, histogram: dict, *,
                          limit: float | None = None,
                          beyond_is_above: bool = True) -> None:
         """Show one metric's distribution beside the numbers that summarise it."""
+        self._told['bars'] = (metric, histogram, limit, beyond_is_above)
+        factor, unit = self._metric_unit()
+        if unit and histogram:
+            metric = f'{metric} ({unit})'
+            histogram = dict(histogram, edges=[
+                edge * factor for edge in histogram.get('edges') or ()])
         self._distribution.set_distribution(
-            metric, histogram, limit=limit, beyond_is_above=beyond_is_above)
+            metric, histogram, limit=self._limit_on_bars(limit),
+            beyond_is_above=beyond_is_above)
         self._distribution_box.setVisible(bool(histogram))
         self._claim_body_space()
 
     # -- rendering --------------------------------------------------------- #
 
-    def _populate_findings(self, blocking, advisory) -> None:
-        """The findings checkMesh classified, worst first, as it worded them.
+    @staticmethod
+    def _set_status(label, role: str) -> None:
+        label.setProperty('foammeshStatus', role or None)
+        label.style().unpolish(label)
+        label.style().polish(label)
 
-        A finding is a sentence the run recorded, not a number this panel may
-        summarise: "Concave cells (using face planes) found, number of cells:
-        1747" is the whole of what was measured about those cells. Blocking
-        leads because it is what stops a solver; advisory follows because it
-        is what a user still has to decide about.
+    def _populate_findings(self, verdict: dict) -> None:
+        """What else is worth reading, then the log's own words.
+
+        DP-7375. The headline has said the level and the main reason, so these
+        are details in the ordinary text colour. The findings and the tally of
+        failed checks stay word for word (R143, DP-542): "Concave cells (using
+        face planes) found, number of cells: 1747" lowers nothing, and a
+        reader who has seen it in the log must find it here.
         """
-        lines = [str(self.tr('BLOCKING: %s')) % str(item) for item in blocking]
-        lines += [str(self.tr('Advisory: %s')) % str(item)
-                  for item in advisory]
+        lines = [f'{note}.' for note in verdict.get('levelNotes') or ()]
+        log = [str(item).strip().rstrip('.') for item in
+               (*(verdict.get('blocking') or ()),
+                *(verdict.get('advisory') or ())) if item]
+        if verdict.get('failedCheckLine'):
+            log.insert(0, str(verdict['failedCheckLine']).rstrip('.'))
+        if log:
+            lines.append(str(self.tr('In the {0} log: {1}.')).format(
+                verdict_source(verdict), '; '.join(log)))
         self._findings.setText('\n'.join(lines))
-        self._findings.setProperty(
-            'foammeshStatus', ('error' if blocking else 'warning')
-            if lines else None)
+        self._findings.setProperty('foammeshTone', 'secondary')
         self._findings.setVisible(bool(lines))
         self._findings.setAccessibleDescription('\n'.join(lines))
+
+    def _headline_text(self) -> str:
+        """The level line and where it comes from, in the project's unit."""
+        headline = str(self._verdict.get('levelLine') or '')
+        if self._verdict.get('stale'):
+            headline = str(self.tr(
+                'This check was run against a different mesh than the one now '
+                'loaded. Re-run Mesh → Mesh check. ')) + headline
+        elif self._verdict.get('settingsMovedOn'):          # DP-8317
+            headline = str(self.tr(
+                'This mesh is out of date: the settings or the geometry '
+                'changed after it was made. Mesh again, or press Redo if you '
+                'undid them. The check of this mesh said: ')) + headline
+        elif self._verdict.get('checkedAt'):
+            headline += ' ({0}, {1})'.format(
+                verdict_source(self._verdict),
+                local_time_text(self._verdict['checkedAt']))
+        return display_unit.in_text(headline)
 
     def _claim_body_space(self) -> None:
         """Either a table takes the body of the panel, or the filler does.
@@ -1224,7 +1320,7 @@ class MeshQualityTab(QWidget):
         self._sync_columns()
 
     def _populate_metrics(self, metrics) -> None:
-        rows = list(metrics)
+        rows = rows_with_layers(metrics)
         self._populate_cards(rows)
         # DP-108. No rows, no table. The heading row of an empty grid states
         # nothing the sentence at the top of the panel has not already said.
@@ -1239,11 +1335,12 @@ class MeshQualityTab(QWidget):
             values = (
                 str(metric.get('measure') or ''),
                 limit,
-                _number(metric.get('achievedMinimum')),
-                _number(metric.get('achievedMean')),
+                _row_figure(metric, 'achievedMinimum'),
+                _row_figure(metric, 'achievedMean'),
                 _count(metric.get('belowThreshold'), metric.get('total')),
                 _allowance(metric.get('allowance')),
-                str(metric.get('verdict') or ''),
+                '—' if metric.get('judged') is False else
+                str(self.tr(level_word(metric_level(metric, self._verdict)))),
             )
             for column, value in enumerate(values):
                 self._metrics.setItem(row, column, QTableWidgetItem(value))
@@ -1258,40 +1355,95 @@ class MeshQualityTab(QWidget):
             self._metrics.setColumnHidden(column, blank and optional)
             if blank and optional:
                 empty.append(name)
-        self._columns_note.setVisible(bool(empty))
-        self._columns_note.setText(str(self.tr(
-            'Not reported by the {0}: {1}.')).format(
-                verdict_source(self._verdict), ', '.join(
-                    str(self.tr(name)).lower() for name in empty))
-            if empty else '')
+        # DP-7603. In a sentence: "Not reported by the checkMesh: below,
+        # allowance." said nothing to who does not know the columns.
+        source = verdict_source(self._verdict)
+        others = [name for name in empty if name in ('Worst', 'Mean') or (
+            name == 'Allowance' and 'Below' not in empty)]
+        said = []
+        if others:
+            said.append(str(self.tr('{0} does not report: {1}.')).format(
+                source, ', '.join(
+                    str(self.tr(name)).lower() for name in others)))
+        if 'Below' in empty:
+            said.append(str(self.tr('{0} does not say how many cells are '
+                                    'beyond a limit.')).format(source))
+        self._columns_note.setVisible(bool(said))
+        self._columns_note.setText(' '.join(said))
 
     def _populate_elements(self, offending) -> None:
         rows = list(offending)
         self._elements_box.setVisible(bool(rows))
+        self._elements.horizontalHeaderItem(2).setText(
+            self._position_heading())
         # The zone column is only worth its width where some cell has one.
         self._elements.setColumnHidden(
             3, not any(element.get('zone') for element in rows))
-        self._elements.setRowCount(len(rows))
-        for row, element in enumerate(rows):
-            centroid = element.get('centroid') or (0.0, 0.0, 0.0)
-            values = (
-                str(element.get('tag') or ''),
-                _number(element.get('value')),
-                # DP-165. One point, so one precision: `0.1, 4, 0.006`
-                # reads as three unrelated numbers.
-                ', '.join(aligned(centroid)),
-                str(element.get('zone') or ''),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0:
-                    item.setData(_ELEMENT_ROLE, dict(element))
-                self._elements.setItem(row, column, item)
+        with filling(self._elements):
+            self._elements.setRowCount(len(rows))
+            for row, element in enumerate(rows):
+                centroid = element.get('centroid') or (0.0, 0.0, 0.0)
+                values = (
+                    str(element.get('tag') or ''),
+                    _element_value(element),
+                    # DP-165. One point, so one precision: `0.1, 4, 0.006`
+                    # reads as three unrelated numbers.
+                    self._position_text(centroid),
+                    str(element.get('zone') or ''),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 0:
+                        item.setData(_ELEMENT_ROLE, dict(element))
+                    self._elements.setItem(row, column, item)
+
+    def _on_display_unit(self) -> None:
+        """The project's length unit changed: say the places in it. The rows
+        and the selected one stay as they are."""
+        self._elements.horizontalHeaderItem(2).setText(
+            self._position_heading())
+        for row in range(self._elements.rowCount()):
+            element = self._elements.item(row, 0).data(_ELEMENT_ROLE) or {}
+            self._elements.item(row, 1).setText(_element_value(element))
+            self._elements.item(row, 2).setText(self._position_text(
+                element.get('centroid') or (0.0, 0.0, 0.0)))
+        if self._verdict:
+            self._headline.setText(self._headline_text())
+            self._populate_metrics(self._verdict.get('metrics') or ())
+        # The limit is kept in m³: the same limit, said in the new unit.
+        self._show_limit(self._shown_limit[1])
+        if 'sources' in self._told:
+            self.set_limit_sources(*self._told['sources'])
+        if 'beyond' in self._told:
+            self.set_beyond_count(*self._told['beyond'])
+        if self._told.get('bars'):
+            metric, histogram, _limit, above = self._told['bars']
+            if histogram and self._distribution.counts():
+                self.set_distribution(metric, histogram,
+                                      limit=self._shown_limit[1],
+                                      beyond_is_above=above)
+
+    def _position_heading(self) -> str:
+        return str(self.tr('Position ({0})')).format(display_unit.current())
+
+    @staticmethod
+    def _position_text(centroid) -> str:
+        # DP-7721. In the project's unit, which the heading says: 0.003 stood
+        # here beside fields in mm.
+        return ', '.join(aligned(display_unit.to_display(value)
+                                 for value in centroid))
 
     def _update_accept(self) -> None:
         verdict = str(self._verdict.get('verdict') or '')
         source = verdict_source(self._verdict)
-        if verdict in ('', 'pass'):
+        level = str(self._verdict.get('level') or '')
+        if self._verdict.get('waived'):
+            # DP-7604. "Met the limits" stood beside "It was kept although it
+            # missed a quality limit".
+            self._set_accept(False, self.tr(
+                'This mesh has been accepted; there is nothing more to '
+                'accept.'))
+        elif verdict in ('', 'pass') or level == GOOD:
             # DP-761. A pass is only as wide as what was measured: a Gmsh
             # gate pass over checkMesh metrics that were never run said
             # "met its limits" about limits nothing had checked.
@@ -1301,8 +1453,8 @@ class MeshQualityTab(QWidget):
                              if str(item.get('verdict') or '') == 'unrated')
             if unmeasured:
                 self._set_accept(False, str(self.tr(
-                    '{0} passed, but {1} of {2} metrics were not measured; '
-                    'there is nothing to accept.')).format(
+                    'There is nothing to accept: {0} passed. {1} of {2} '
+                    'metrics were not measured.')).format(
                         source, unmeasured, len(metrics)))
             else:
                 self._set_accept(False, str(self.tr(
@@ -1312,6 +1464,18 @@ class MeshQualityTab(QWidget):
             self._set_accept(False, self.tr(
                 'This mesh has not been measured, so there is no verdict to '
                 'accept. Press Run mesh check first.'))
+        elif verdict == 'blemish' and (
+                self._verdict.get('accepted')
+                or (self._verdict.get('source')
+                    and not self._verdict.get('overridable'))):
+            # DP-7375. Nothing refused this mesh, so nothing is asked of the
+            # reader; the headline says what is worth improving.
+            self._set_accept(False, self.tr(
+                'Nothing refused this mesh, so there is nothing to accept.'))
+        elif level == UNUSABLE and self._verdict.get('source'):
+            self._set_accept(False, self.tr(
+                'A solver cannot run on this mesh, so it cannot be accepted. '
+                'Mesh again instead.'))
         elif not self._verdict.get('overridable') \
                 and self._verdict.get('source'):
             # An opened mesh has no run behind it to re-publish, so there is
@@ -1324,6 +1488,11 @@ class MeshQualityTab(QWidget):
         elif self._verdict.get('overridable') and verdict in OVERRIDABLE_VERDICTS:
             self._set_accept(True, self.tr(
                 'Publish this mesh and record the decision against it.'))
+        elif level != UNUSABLE:
+            self._set_accept(False, self.tr(
+                'Cells are below the hard floor set on the Quality '
+                'step, so this mesh cannot be accepted. Lower the floor, or '
+                'mesh again.'))
         else:
             self._set_accept(False, self.tr(
                 'This mesh contains inverted or zero-volume cells. A solver '
@@ -1337,6 +1506,7 @@ class MeshQualityTab(QWidget):
             self._accept_reason.setVisible(False)
 
     def _set_accept(self, enabled: bool, reason: str) -> None:
+        reason = display_unit.in_text(reason or '')
         self._accept.setEnabled(enabled)
         self._accept.setToolTip(reason)
         self._accept.setAccessibleDescription(reason)
@@ -1375,6 +1545,7 @@ def _table(columns, parent, accessible: str) -> QTableWidget:
     table.setHorizontalHeaderLabels([str(name) for name in columns])
     table.setAccessibleName(accessible)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setTabKeyNavigation(False)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.horizontalHeader().setSectionResizeMode(
         QHeaderView.ResizeMode.ResizeToContents)
@@ -1386,6 +1557,25 @@ def _table(columns, parent, accessible: str) -> QTableWidget:
         + _VISIBLE_ROWS * rows
         + 2 * table.frameWidth())
     return table
+
+
+def _row_figure(metric: dict, key: str) -> str:
+    """A figure of a report row; a volume in the project's unit (DP-7718)."""
+    factor, unit = shown_as(
+        'cellVolume' if metric.get('units') == 'm3' else '')
+    return _figure(metric.get(key), factor, unit)
+
+
+def _element_value(element: dict) -> str:
+    return _figure(element.get('value'),
+                   *shown_as(str(element.get('metric') or '')))
+
+
+def _figure(value, factor: float, unit: str) -> str:
+    try:
+        return f'{_number(float(value) * factor)} {unit}'.rstrip()
+    except (TypeError, ValueError):
+        return _number(value)
 
 
 def _parse_limit(text) -> float | None:

@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import math
 
+from foammesh.core import display_unit
+from foammesh.rendering import click_turn
+
 AXES = ('x', 'y', 'z')
 #: The work planes: the axis the plane is perpendicular to.
 PLANES = {'XY': 2, 'XZ': 1, 'YZ': 0}
@@ -150,12 +153,16 @@ def world_on_model(renderer, x: float, y: float, actors):
     """Where the pick ray meets one of *actors*, or ``None``."""
     from vtkmodules.vtkRenderingCore import vtkCellPicker
 
+    from foammesh.rendering.pick_alone import model_in_reach
+
     picker = vtkCellPicker()
     picker.SetTolerance(0.0005)
     for actor in actors:
         picker.AddPickList(actor)
     picker.PickFromListOn()
-    if not picker.Pick(float(x), float(y), 0.0, renderer):
+    with model_in_reach(renderer):                          # DP-8671
+        hit = picker.Pick(float(x), float(y), 0.0, renderer)
+    if not hit:
         return None
     return tuple(picker.GetPickPosition())
 
@@ -194,6 +201,7 @@ class PlacementTool:
         return list(self._placed)
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status = text
         for listener in list(self.changed):
             listener()
@@ -205,11 +213,11 @@ class PlacementTool:
             return False
         if self._active:
             return True
+        click_turn.take(view, self.stop, self.stop)
         interactor = view.interactor()
         if interactor is not None:
             self._observers = [
-                interactor.AddObserver('LeftButtonPressEvent', self._pressed,
-                                       10.0),
+                *click_turn.hear_press(interactor, self._pressed, 10.0),
                 interactor.AddObserver('MouseMoveEvent', self._moved, 10.0),
                 interactor.AddObserver('KeyPressEvent', self._key, 10.0)]
         self._active = True
@@ -263,8 +271,10 @@ class PlacementTool:
             self._say(str(error))
             return None
         self._placed.append(values)
-        self._say('Placed a point at (%g, %g, %g).' % (
-            values['x'], values['y'], values['z']))
+        self._say('Placed a point at ({0}) {1}.'.format(
+            ', '.join(display_unit.significant(
+                display_unit.to_display(values[axis]), 6) for axis in 'xyz'),
+            display_unit.current()))
         return account
 
     def key(self, name: str, shift: bool = False) -> bool:
@@ -287,7 +297,7 @@ class PlacementTool:
     def _pressed(self, interactor, _event) -> None:
         x, y = interactor.GetEventPosition()
         self.click_at(x, y)
-        self._abort(interactor, 0)
+        self._abort(interactor)
 
     def _moved(self, interactor, _event) -> None:
         x, y = interactor.GetEventPosition()
@@ -303,13 +313,13 @@ class PlacementTool:
         symbol = interactor.GetKeySym() or ''
         shift = bool(interactor.GetShiftKey())
         if self.key(symbol, shift):
-            self._abort(interactor, 2)
+            self._abort(interactor)
 
-    def _abort(self, interactor, which: int) -> None:
-        # Our observers run first (priority 10); the camera must not also see
-        # the press, so the event stops here.
-        if which < len(self._observers):
-            command = interactor.GetCommand(self._observers[which])
+    def _abort(self, interactor) -> None:
+        # Our observers run before the camera, which must not also see the
+        # press, so the event stops here.
+        for tag in self._observers:
+            command = interactor.GetCommand(tag)
             if command is not None:
                 command.SetAbortFlag(1)
 

@@ -22,11 +22,14 @@ reject -- raises :class:`Irregular`, and the caller reads that list with the
 tolerant parser instead. This module can make a read faster; it cannot change
 what a read returns.
 
-Nothing here imports the rest of FoamMesh.
+Nothing here imports the rest of FoamMesh, but for the way to stop a read.
 """
 from __future__ import annotations
 
 import numpy as np
+
+from foammesh.support.stoppable_read import (  # noqa: F401 - used from here
+    ReadStopped, go_on as _go_on, stop_when)
 
 #: Bytes per scanned piece. Measured on a 93 MB ``faces``: 16 KiB 0.40 s,
 #: 64 KiB 0.33 s, 1 MiB 1.2 s -- past the cache, every numpy temporary is a
@@ -115,6 +118,7 @@ def _split(data: bytes):
     size = len(data)
     position = 0
     while position < size:
+        _go_on()
         end = position + PIECE
         if end >= size:
             yield data[position:]

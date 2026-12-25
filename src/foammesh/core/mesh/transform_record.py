@@ -83,6 +83,21 @@ def load(case_path) -> np.ndarray:
     return parse(text) if text else identity()
 
 
+def moved_point(matrix, point) -> tuple[float, ...]:
+    """Where ``point`` of the geometry lies in a mesh moved by ``matrix``.
+
+    DP-7740. Whatever names a place in the mesh by a typed point (a region's
+    inside point) reads it through this: the points stay where the geometry
+    is when the mesh is scaled, moved or turned.
+    """
+    matrix = np.asarray(matrix, dtype=np.float64)
+    if is_identity(matrix):
+        return tuple(float(value) for value in point)
+    placed = matrix[:3, :3] @ np.asarray(
+        [float(value) for value in point], dtype=np.float64) + matrix[:3, 3]
+    return tuple(float(value) for value in placed)
+
+
 def is_identity(matrix, tolerance: float = 1e-12) -> bool:
     return bool(np.allclose(matrix, identity(), atol=tolerance))
 

@@ -23,11 +23,14 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QBoxLayout, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy,
-    QSpinBox, QVBoxLayout, QWidget,
+    QSpinBox, QVBoxLayout, QWidget, QWidgetItem,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.gmsh import fields as _gmsh_fields
+from foammesh.core.meshing.layers import THICKNESSES_READ
 from widgets import async_message_box as messages
+from widgets.layout_widgets import widgets_in
 from foammesh.view.theming.status_colors import set_status
 from foammesh.db.configurations_schema import (
     GmshPeriodicTransform, InterfaceTransform, ThicknessModel,
@@ -188,19 +191,9 @@ RELEVANCE: dict = {
 #: the mesh never saw. A row is shown only when every rule naming it agrees.
 ALSO_RELEVANT: dict = {
     'meshing.layers.groups': (('thickness_model', {
-        ThicknessModel.FIRST_AND_OVERALL.value: frozenset({
-            'first_layer_thickness', 'thickness'}),
-        ThicknessModel.FIRST_AND_EXPANSION.value: frozenset({
-            'first_layer_thickness', 'expansion_ratio'}),
-        ThicknessModel.FINAL_AND_OVERALL.value: frozenset({
-            'final_layer_thickness', 'thickness'}),
-        ThicknessModel.FINAL_AND_EXPANSION.value: frozenset({
-            'final_layer_thickness', 'expansion_ratio'}),
-        ThicknessModel.OVERALL_AND_EXPANSION.value: frozenset({
-            'thickness', 'expansion_ratio'}),
-        ThicknessModel.FIRST_AND_RELATIVE_FINAL.value: frozenset({
-            'first_layer_thickness', 'final_layer_thickness'}),
-    }),),
+        model: frozenset(read) | (
+            {'expansion_ratio'} if model.endswith('Expansion') else set())
+        for model, read in THICKNESSES_READ.items()}),),
 }
 # Plan 43 LY13 D1. `firstAndRelativeFinal` is itself the relative form, so
 # the legacy thickness form hid the relative-sizes flag under it
@@ -400,6 +393,9 @@ class ChildEditorDialog(QDialog):
         self.liveGuard = None
         #: DP-7027. As ``liveGuard``, for what every panel asks: a name.
         self.missingGuard = None
+        #: DP-7776. ``rowGuard()`` returns what this form would undo of the
+        #: row as it is stored now (or ``''``); asked once OK is pressed.
+        self.rowGuard = None
         self._liveProblem = ''
         self._guardSources: list = []
         self.setWindowTitle(title)
@@ -422,6 +418,8 @@ class ChildEditorDialog(QDialog):
         self._hiddenByRules: set = set()
         #: DP-922. The x/y/z row of each vector, stacked when docked.
         self._vectorRows: list = []
+        #: The boxes of X, Y and Z with the width each starts from.
+        self._coordinateBoxes: list = []
         #: DP-6633. The X, Y and Z captions of each vector row.
         self._vectorCaptions: list = []
         #: DP-6633. The scroller viewports whose width decides stacking.
@@ -533,6 +531,9 @@ class ChildEditorDialog(QDialog):
             | QDialogButtonBox.StandardButton.Cancel, self)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
+        # DP-7944. A form open on a page that locks can still be cancelled.
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel
+                            ).setProperty('foammeshLiveWhenLocked', True)
         # DP-1190. Set while the step this row belongs to is locked.
         self._lockedNoteText = ''
         #: A panel may refuse OK with a sentence: ``acceptGuard()`` returns
@@ -578,7 +579,7 @@ class ChildEditorDialog(QDialog):
         ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok is None:
             return
-        note = self._lockedNoteText or self._liveProblem
+        note = display_unit.in_text(self._lockedNoteText or self._liveProblem)
         ok.setEnabled(not note)
         ok.setToolTip(note)
         ok.setAccessibleDescription(note)
@@ -603,7 +604,7 @@ class ChildEditorDialog(QDialog):
                 problem = ''
         self._liveProblem = problem
         if problem:
-            self.refusal.setText(problem)
+            self.refusal.setText(display_unit.in_text(problem))
             self.refusal.setVisible(True)
         elif self.refusal.property('foammeshLiveRule'):
             self.refusal.setText('')
@@ -615,16 +616,35 @@ class ChildEditorDialog(QDialog):
     def liveProblem(self) -> str:
         return self._liveProblem
 
+    def sayRefusal(self, text: str) -> None:
+        """DP-7943. Say above the buttons why the row was not stored; the
+        next OK, or Cancel, takes the sentence away."""
+        self.refusal.setText(display_unit.in_text(text or ''))
+        self.refusal.setVisible(bool(text))
+        self.refusal.setProperty('foammeshRowRule', bool(text))
+
+    def reject(self) -> None:
+        self.sayRefusal('')
+        super().reject()
+
     def accept(self) -> None:
         # DP-1190. A locked step's form only closes by Cancel, whatever
         # pressed OK (Enter included).
         if self._lockedNoteText:
             return
+        if self.rowGuard is not None:
+            changed = str(self.rowGuard() or '')
+            if changed or self.refusal.property('foammeshRowRule'):
+                self.refusal.setText(display_unit.in_text(changed))
+                self.refusal.setVisible(bool(changed))
+                self.refusal.setProperty('foammeshRowRule', bool(changed))
+            if changed:
+                return
         if self.refreshGuard():
             return
         if self.acceptGuard is not None:
             problem = str(self.acceptGuard() or '')
-            self.refusal.setText(problem)
+            self.refusal.setText(display_unit.in_text(problem))
             self.refusal.setVisible(bool(problem))
             if problem:
                 return
@@ -740,9 +760,11 @@ class ChildEditorDialog(QDialog):
         of its parts (the direction does not change them, so stacking cannot
         talk itself back out of stacking)."""
         widths = []
-        for index in range(row.count()):
-            item = row.itemAt(index)
-            if item is not None and not item.isEmpty():
+        # DP-7790. Not from the row's own cells: the unit leaves the row when
+        # the form is given up, and a cell read here outlived it.
+        for _index, widget in widgets_in(row):
+            item = QWidgetItem(widget)
+            if not item.isEmpty():
                 widths.append(item.minimumSize().width())
         margins = row.contentsMargins()
         return (sum(widths) + max(0, row.spacing()) * max(0, len(widths) - 1)
@@ -772,6 +794,12 @@ class ChildEditorDialog(QDialog):
         if not (self._twoColumn and self._vectorRows
                 and self._form is not None):
             return
+        for box, usual in self._coordinateBoxes:
+            # DP-8485. -5412345.5 needs one digit more than the usual box.
+            over = getattr(box, 'restWidthOver', None)
+            width = usual + (over() if callable(over) else 0)
+            if box.minimumWidth() != width:
+                box.setMinimumWidth(min(width, NUMBER_FIELD_MAX_WIDTH))
         if not self.isCompact():
             for row in self._vectorRows:
                 row.setDirection(QBoxLayout.Direction.LeftToRight)
@@ -990,6 +1018,7 @@ class ChildEditorDialog(QDialog):
         editor.label.setParent(host)
         column.addWidget(editor.label)
         line = QHBoxLayout()
+        column.addLayout(line)               # before it is filled (DP-7790)
         line.setContentsMargins(0, 0, 0, 0)
         add_editor_row(line, editor)
         editor.editor.setMaximumWidth(16777215)
@@ -1003,7 +1032,6 @@ class ChildEditorDialog(QDialog):
         line.setStretchFactor(editor.editor, 1)
         if not (editor.unit_label.text() or '').strip():
             editor.unit_label.setVisible(False)
-        column.addLayout(line)
         editor.editor.setCursorPosition(0)
         return host
 
@@ -1020,16 +1048,17 @@ class ChildEditorDialog(QDialog):
         row = QHBoxLayout(host)
         row.setContentsMargins(0, 0, 0, 0)
         widget.setParent(host)
+        widget.help_descriptor = editor.descriptor           # DP-8174
         widget.setVisible(True)
         row.addWidget(widget, 1)
         marks = QHBoxLayout()
+        row.addLayout(marks)                 # before it is filled (DP-7790)
         marks.setContentsMargins(0, 0, 0, 0)
         marks.setSpacing(0)
         for mark in (getattr(editor, 'reset_button', None),
                      getattr(editor, 'badge_label', None)):
             if mark is not None:
                 marks.addWidget(mark)
-        row.addLayout(marks)
         editor.label.setBuddy(widget)
         return host
 
@@ -1079,9 +1108,13 @@ class ChildEditorDialog(QDialog):
                     # DP-6620/6634. At rest it shows no more than that
                     # sample holds: a longer value is rounded, not cut.
                     editor.editor.restSample = COORDINATE_SAMPLE
+                    self._coordinateBoxes.append(
+                        (editor.editor, editor.editor.minimumWidth()))
+                    editor.editor.valueChanged.connect(self._fitVectorRows)
             pairRow.addWidget(editor.editor, 1)
             row.addWidget(pair, 1 if self._twoColumn else 0)
-            unit = unit or (editor.descriptor.unit or '')
+            unit = (unit or editor.descriptor.unit
+                    or editor.unit_label.text())
         if unit and pair is not None:
             # DP-6111. The editor's own unit label, which reads the project
             # display unit (mm) and follows it, not the stored metres.

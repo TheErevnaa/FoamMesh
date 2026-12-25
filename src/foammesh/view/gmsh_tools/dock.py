@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import weakref
 
+from foammesh.core import display_unit
+from foammesh.rendering.pick_alone import MODEL_SURFACES
 from foammesh.support.weak_slot import weak_slot
 from foammesh.view.gmsh_tools import bounding_boxes
 from foammesh.view.gmsh_tools import overlays
@@ -52,19 +54,25 @@ class GmshToolDock:
         self.source = source
         self.display = display
         self.client = client
+        #: Told after something the form shows changed.
+        self.listeners: list = []
         self.bounding = bounding_boxes.BoundingBoxLayer(
             view, self.polydata, self.hidden, self.mesh_arrays)
         self.placement = point_placement.PlacementTool(
             view, self._place_point, self._model_actors)
+        # DP-8732. Escape or another tool ends it: the tick follows.
+        self.placement.changed.append(self.changed)
         self.sweep = overlays.SegmentLayer(
             view, overlays.SWEEP_NAME, overlays.SWEEP_COLOUR, 3.0)
         self.reclassify = overlays.SegmentLayer(
             view, overlays.RECLASSIFY_NAME, overlays.RECLASSIFY_COLOUR, 3.0)
         self.qualify = overlays.QualificationLayer(
             view, self.polydata, self.entity_map)
-        #: Told after something the form shows changed.
-        self.listeners: list = []
         self._connected: list = []
+        #: DP-8699. Colours that came before the model was drawn, and the
+        #: panel asked to draw it.
+        self._unpainted: dict = {}
+        self._asked = None
         self.status = ''
 
     # -- what is on screen ------------------------------------------------ #
@@ -109,9 +117,13 @@ class GmshToolDock:
     def _model_actors(self) -> list:
         entity_view = getattr(self.source(), '_view', None)
         body = getattr(entity_view, '_body', None)
-        return [body] if body is not None else []
+        # DP-8671. The body is hidden while the drawing options draw it.
+        drawn = getattr(entity_view, 'geoActor', lambda _name: None)(
+            MODEL_SURFACES)
+        return [actor for actor in (drawn, body) if actor is not None]
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self.status = text
         self.changed()
 
@@ -208,9 +220,12 @@ class GmshToolDock:
             stored[GHOST_OPTION] = 1
         else:
             stored.pop(GHOST_OPTION, None)
-        facade_client.submit(
-            client, 'configuration.patch',
-            {'patch': {OVERRIDES_FIELD: overrides_to_text(stored)}})
+        patch = {OVERRIDES_FIELD: overrides_to_text(stored)}
+        refused = facade_client.patch_refusal(client, patch)    # DP-7925
+        if refused:
+            self._say('Ghost cells not changed: %s' % refused)
+            return False
+        facade_client.submit(client, 'configuration.patch', {'patch': patch})
         self._say('Ghost cells: %s.' % ('on' if on else 'off'))
         return True
 
@@ -259,9 +274,29 @@ class GmshToolDock:
         return shown
 
     def show_qualification(self, colours) -> dict:
+        self._unpainted = {}
         painted = self.qualify.show(colours)
         self._say('Transfinite preview: %d entities painted.' % len(painted))
+        if colours and self.entity_map() is None:
+            self._draw_to_paint(dict(colours))
         return painted
+
+    def _draw_to_paint(self, colours) -> None:
+        """DP-8699. The answer names the volumes of a model that is not drawn
+        yet: have it drawn, and paint it then."""
+        source = self.source()
+        drawn = getattr(source, 'modelDrawn', None)
+        if drawn is None:
+            return
+        if self._asked is None or self._asked() is not source:
+            self._asked = weakref.ref(source)
+            drawn.connect(weak_slot(self._paint_now))
+        self._unpainted = colours
+        source.showModel()
+
+    def _paint_now(self) -> None:
+        if self._unpainted:
+            self.show_qualification(self._unpainted)
 
     def show_reclassify_edges(self, result) -> int:
         """Draw the edges ``session.reclassify_edges`` returned."""
@@ -274,6 +309,7 @@ class GmshToolDock:
         return shown
 
     def clear_previews(self) -> None:
+        self._unpainted = {}
         self.sweep.clear()
         self.qualify.clear()
         self.reclassify.clear()

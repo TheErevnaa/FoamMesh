@@ -20,17 +20,8 @@ from __future__ import annotations
 
 import os
 
-HOSTED_ENV = 'EREVNAA_HOSTED'
-HOST_RECT_ENV = 'EREVNAA_HOST_RECT'
-
-
-def hosted_in_tab(environ=None) -> bool:
-    """True while FoamMesh is hosted by Erevnaa.AI in a tab."""
-    environ = os.environ if environ is None else environ
-    try:
-        return bool(str(environ.get(HOSTED_ENV) or '').strip())
-    except Exception:                                       # noqa: BLE001
-        return False
+from foammesh.support.hosting import (              # noqa: F401
+    HOST_RECT_ENV, HOSTED_ENV, hosted_in_tab)
 
 
 def host_rect(environ=None) -> tuple[int, int, int, int] | None:

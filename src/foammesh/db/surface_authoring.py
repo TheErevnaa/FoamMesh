@@ -640,7 +640,20 @@ def _remove_relation(document, plan, relation_key, relation, key, affected):
         plan.pairs_disabled.append(source.split('/', 1)[1])
     partner = partner_of(relation, key)
     if partner not in (None, SHARED):
-        affected.append(partner)
+        _free_partner(document, plan, partner, affected)
+
+
+def _free_partner(document, plan, partner, affected):
+    """DP-8793. The other side of an interface let go is an external
+    boundary again, in the same edit: an interface without a partner is
+    refused at Generate. An edit of its own (both sides selected) wins."""
+    partner = str(partner)
+    affected.append(partner)
+    row = _row(document, partner)
+    if _is_surface(row) and model._text(
+            row.get('surfaceRole')) in INTERFACE_ROLES:
+        plan.rows.setdefault(partner, _role_fields(
+            document, partner, EXTERNAL, KEEP, KEEP))
 
 
 def _is_cell_zone_region(document, reference) -> bool:
@@ -734,7 +747,7 @@ def _plan_interface(document, plan, keys, key, role, edit, relation_key,
             code='shared_needs_zone')
 
     if current_partner not in (None, SHARED, partner):
-        affected.append(current_partner)  # left with a role and no relation
+        _free_partner(document, plan, current_partner, affected)
     if partner != SHARED:
         affected.append(partner)
         if partner not in plan.rows:

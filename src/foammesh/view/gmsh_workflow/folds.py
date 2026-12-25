@@ -21,6 +21,7 @@ Common tier, and the gate's 1920 pass opens only the Advanced disclosures.
 from __future__ import annotations
 
 from PySide6.QtWidgets import QTableWidget, QWidget
+from shiboken6 import isValid
 
 from foammesh.view.widgets.folder_header import FolderHeader
 
@@ -101,6 +102,22 @@ def count_fold(header: FolderHeader, rows: int) -> None:
         return
     title = str(header.property('foammeshFoldTitle') or header.text())
     header.setText(title if rows <= 0 else f'{title}  ({rows})')
+
+
+def count_as_it_changes(header: FolderHeader, panel: QWidget) -> None:
+    """DP-8323. The number on the header follows the rows: it still said
+    "(1)" over an empty table until the page was read again."""
+    table = panel if isinstance(panel, QTableWidget) else panel.findChild(
+        QTableWidget)
+    if table is None:
+        return
+
+    def recount(*_args) -> None:
+        if isValid(header):
+            count_fold(header, fold_rows(panel))
+
+    table.model().rowsInserted.connect(recount)
+    table.model().rowsRemoved.connect(recount)
 
 
 def refresh_folds(folds) -> None:

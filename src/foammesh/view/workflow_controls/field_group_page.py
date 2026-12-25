@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.facade import applicability
 from foammesh.core.facade.errors import ValidationFailedError
 from foammesh.core.facade.fields import REGISTRY
@@ -35,15 +36,20 @@ from foammesh.view.theming.metrics import (GAP_TIGHT, MARGIN_NONE,
 from foammesh.core.facade.field_tiers import (
     COMMON, ESSENTIAL, EXPERT, tier_of)
 from foammesh.view.widgets.folder_header import FolderHeader
+from foammesh.view.widgets.enable_in_place import enable_in_place
 from .field_widgets import FieldEditor, add_editor_row
+from .list_edits import told
 from .page_action import PageAction
 from .page_filter import make_filter_box
 from .tiers import expert_visibility, make_expert_toggle
+from .typed_edits import TypedOverStored
 from widgets import async_message_box as messages
+from foammesh.support.late_answer import give
 from foammesh.support.tasks import spawn
+from widgets.layout_widgets import cells, form_rows
 
 
-class FieldGroupPage(QWidget):
+class FieldGroupPage(TypedOverStored, QWidget):
     """One titled group of registry-backed fields, applied through the facade."""
 
     #: Field ids this page renders. Subclasses name their own.
@@ -352,16 +358,19 @@ class FieldGroupPage(QWidget):
                     # the person typed is the truer value of the two.
                     editor.set_value(kept[field_id])
                     continue
-                editor.set_value(
-                    values.get(field_id, editor.descriptor.default))
+                stored = values.get(field_id, editor.descriptor.default)
+                self._boxRead(field_id, stored)
+                editor.set_value(stored)
             self._pending.update(
                 (field_id, value) for field_id, value in kept.items()
                 if field_id in self._editors)
             # CP-09 item 4. A setting the configuration cannot reach stays on
             # the page, greyed and explained, and out of the patch.
+            # DP-7777. By the edits kept, too: one of them may be what the
+            # condition reads. An edit that does not apply is held.
             self._inactive = refresh_applicability(
-                self._client, self._editors, self._pending,
-                overrides=self._conditionOverrides())
+                self._client, self._editors, None,
+                overrides={**self._conditionOverrides(), **self._pending})
         # DP-156. A page reached on its own aligns its own unit column; a
         # panel embedded on a task page has this done again, across both
         # panels, after the page's refresh has reloaded them.
@@ -499,11 +508,19 @@ class FieldGroupPage(QWidget):
     def apply(self):
         if not self._pending:
             return None
+        changed = '' if self._applies_at_once else self.rowEditClash(
+            revert=False)
+        if changed:
+            messages.warning(self, self.tr('Changed elsewhere'), changed)
+            return None
+
+        sent = dict(self._pending)
 
         def applied(result):
             if getattr(result, 'status', 'accepted') == 'accepted':
-                self.reload()
+                self._reloadStored(sent)
                 return
+            self._applyRefused()
             messages.warning(
                 self, self.tr('Update failed'),
                 str(getattr(result, 'message', '')
@@ -513,6 +530,33 @@ class FieldGroupPage(QWidget):
         # of the old body and still runs after the write lands.
         return submit(self._client, 'configuration.patch',
                       {'patch': self.pending_patch()}, then=applied)
+
+    def _reloadStored(self, sent: dict) -> None:
+        """DP-7941. Show what the write of *sent* stored; what was typed
+        while it was on its way is the next edit, and stays."""
+        for field_id in [key for key, value in self._pending.items()
+                         if key in sent and sent[key] == value]:
+            del self._pending[field_id]
+        self._ownStored(sent)
+        self.reload(discard_pending=not self._pending)
+
+    #: Whether a change is stored as it is made: nothing waits here to be
+    #: overtaken by a value stored elsewhere.
+    _applies_at_once = False
+
+    def _applyRefused(self) -> None:
+        """The edits stay on the page, to be corrected and applied again."""
+
+    def rowEditClash(self, revert: bool = True) -> str:
+        """DP-7886. What storing these boxes would undo of what was stored
+        elsewhere meanwhile; said once, and stored by the next press. The
+        task page that adopted this panel asks (it has the Revert and edit
+        named here), or the panel's own `save`."""
+        said = self._typedClashes()
+        return told(self, '', said, revert=revert) if said else ''
+
+    #: Why the last save was refused, for the caller that asked for it.
+    last_save_refusal = ''
 
     async def save(self) -> bool:
         """Write the pending edits and say whether they were accepted.
@@ -531,23 +575,40 @@ class FieldGroupPage(QWidget):
         no awaitable `run` is answered False rather than served from the GUI
         thread. Every caller already has to handle a refusal.
         """
+        self.last_save_refusal = ''
         if not self._pending:
             return True
+        self.last_save_refusal = self.rowEditClash(revert=False)
+        if self.last_save_refusal:
+            return False
         parameters = {'patch': self.pending_patch()}
+        sent = dict(self._pending)
+        if not parameters['patch']:
+            return True             # DP-7515. Held, and read by nothing.
         runner = getattr(self._client, 'run', None)
         if runner is None:
             return False
         try:
             result = await runner('configuration.patch', parameters)
-        except Exception:
+        except Exception as error:                           # noqa: BLE001
+            # DP-7251. Kept for File > Save and Close, which name the field.
+            from .save_refusal import refusal_sentence
+            self.last_save_refusal = refusal_sentence(self._client, error)
             return False
         if getattr(result, 'status', 'accepted') != 'accepted':
+            self.last_save_refusal = str(getattr(result, 'message', '') or '')
             return False
-        self.reload()
+        self._reloadStored(sent)
         return True
 
     def revert(self) -> None:
         self.reload()
+
+    def dropPending(self) -> None:
+        """DP-7649. Forget the unsaved edits without reading a case: the one
+        they were typed in is closed."""
+        self._pending.clear()
+        self._set_dirty(False)
 
 
 class ExecutionPreferencesPage(FieldGroupPage):
@@ -794,15 +855,15 @@ class ExecutionPreferencesPage(FieldGroupPage):
     def redistributeSummary(self, report: dict) -> str:
         """The confirmation text: what moves, what is dropped, what goes stale."""
         census = report.get('census') or {}
-        lines = [self.tr('Move the decomposed mesh from {0} to {1} cores.').format(
+        lines = [self.tr('Move the parallel mesh from {0} to {1} cores.').format(
             report.get('source_ranks'), report.get('target_ranks'))]
         if census.get('cells') is not None:
             lines.append(self.tr('{0:,} cells and every zone and field are kept; '
-                                 'the case-root mesh is not touched.').format(
+                                 'the joined mesh is not touched.').format(
                 int(census['cells'])))
-        lines.append(self.tr('redistributePar runs on {0} processes on a copy; '
-                             'the processor cases are swapped only after the '
-                             'copy passes checkMesh.').format(report.get('np')))
+        lines.append(self.tr('This runs on {0} processes on a copy; the parts '
+                             'of the mesh are swapped only after the copy '
+                             'passes the mesh check.').format(report.get('np')))
         # Plan 37 UF20, MEASURED live: the preview sends ``unmapped`` as a
         # list of ``{file, what}`` (``redistribute_transaction.assess``); this
         # read it as a dict, and on a case with any unmapped file the
@@ -816,7 +877,7 @@ class ExecutionPreferencesPage(FieldGroupPage):
         if names:
             lines.append(self.tr('Not carried over: {0}.').format(
                 ', '.join(names)))
-        lines.append(self.tr('The quality report goes stale, and the core '
+        lines.append(self.tr('The quality report is then out of date, and the core '
                              'count setting becomes {0}.').format(
             report.get('target_ranks')))
         return '\n\n'.join(lines)
@@ -862,9 +923,10 @@ class ExecutionPreferencesPage(FieldGroupPage):
                 preview = await query_async(
                     self._client, 'mesh.redistribute.preview', parameters)
             except Exception as error:  # noqa: BLE001 - said, not raised
-                loop.call_soon(self._tell, str(error), True)
+                loop.call_soon(give, self._tell, str(error), True)
                 return
-            loop.call_soon(self._redistributeFromPreview, preview, target)
+            loop.call_soon(
+                give, self._redistributeFromPreview, preview, target)
 
         return loop.create_task(ask())
 
@@ -883,10 +945,10 @@ class ExecutionPreferencesPage(FieldGroupPage):
 
     def _runRedistribute(self, report: dict, target: int):
         button = self._redistribute_button
-        button.setEnabled(False)
+        enable_in_place(button, False)
 
         def done(result):
-            button.setEnabled(True)
+            enable_in_place(button, True)
             if getattr(result, 'status', '') == 'accepted':
                 payload = getattr(result, 'payload', None) or {}
                 self.reload()
@@ -938,8 +1000,8 @@ class ExecutionPreferencesPage(FieldGroupPage):
         row, _role = layout.getWidgetPosition(editor.label)
         if row < 0:
             return None
-        item = layout.itemAt(row, QFormLayout.ItemRole.FieldRole)
-        return item.widget() if item is not None else None
+        cell = form_rows(layout)[row].get(QFormLayout.ItemRole.FieldRole)
+        return cell if isinstance(cell, QWidget) else None
 
     def _mountEffectiveCount(self) -> None:
         """Put the count the run will use beside the ceiling that bounds it.
@@ -971,8 +1033,7 @@ class ExecutionPreferencesPage(FieldGroupPage):
                     'the machine has.'))
         label.setToolTip(label.accessibleDescription())
         # DP-156: the cell still ends with the unit label.
-        first = row.itemAt(0)
-        editor = first.widget() if first is not None else None
+        editor = cells(row)[0].widget() if row.count() else None
         if editor is not None and row.count() > 1:
             row.removeWidget(editor)
             stack = QVBoxLayout()
@@ -1217,7 +1278,7 @@ class ExecutionPreferencesPage(FieldGroupPage):
         label = getattr(self, '_basis', None)
         if label is None:
             return
-        label.setText(text)
+        label.setText(display_unit.in_text(text))
         editor = self._editors.get('mesh.execution.max_cpu_cores')
         label.setVisible(bool(text) and editor is not None
                          and editor.applies())
@@ -1390,11 +1451,20 @@ class ExecutionAdvancedPage(ExecutionPreferencesPage):
         if mode == self._machineMode:
             return
         self._machineMode = mode
+        self._inactive = refresh_applicability(
+            self._client, self._editors, None,
+            overrides={**self._conditionOverrides(), **self._pending})
         self._applyRoute()
         self._refreshRedistribute()
 
     def machineMode(self) -> str:
         return self._machineMode
+
+    def _conditionOverrides(self) -> dict:
+        """DP-7656. The rows are judged by this machine's mode, which the
+        run writes into the case when it starts. By the case's own mode the
+        decomposition method was missing in Parallel until a run was made."""
+        return {'mesh.execution.mode': self._machineMode}
 
     def _currentValue(self, field_id: str):
         if field_id == 'mesh.execution.mode':
@@ -1432,6 +1502,8 @@ class ExecutionAdvancedPage(ExecutionPreferencesPage):
         """The fields this section asks now."""
         return tuple(field_id for field_id, editor in self._editors.items()
                      if editor.applies())
+
+    _applies_at_once = True
 
     def _on_changed(self, field_id: str, value) -> None:
         super()._on_changed(field_id, value)

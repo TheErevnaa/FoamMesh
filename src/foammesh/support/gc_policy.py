@@ -8,14 +8,17 @@ access violation behind the 28 Sep crash.
 
 Plan 50 IP20 (ST-2, DP-6370). CR3 only raised the gen-0 threshold, so an
 allocation on a worker thread could still trip an automatic collection there
-(one unexplained access violation on 1.1.7). After start-up automatic
-collection is now switched off, and a GUI-thread timer does every collection
+(one unexplained access violation on 1.1.7). Automatic collection is now
+switched off, and a GUI-thread timer does every collection
 on a schedule that bounds growth, so cyclic garbage cannot grow without bound:
 
 * the start-up heap is frozen once, after the main window exists and before
   the first project opens, so every later collection skips it;
 * the gen-0 threshold is raised before the heavy imports, so start-up itself
-  collects rarely, and ``gc.disable()`` follows the freeze;
+  collects rarely;
+* ``gc.disable()`` comes before the ``QApplication`` (DP-8533): the window is
+  built with events served, and a collection that started inside a Python
+  event filter destroyed dropped widgets Qt was still delivering to;
 * a GUI-thread timer ticks every ``TICK_MS``: a young collection when the
   young generation holds ``GEN0_THRESHOLD`` containers or ``IDLE_COLLECT_MS``
   have passed, and a full one after ``FULL_AFTER_YOUNG`` young passes and at

@@ -46,7 +46,8 @@ class ActionHandle:
     """One running session action."""
 
     def __init__(self, case_path, name: str, *, cancel: Callable | None,
-                 publish: Callable | None, engine_id: str = 'gmsh'):
+                 publish: Callable | None, engine_id: str = 'gmsh',
+                 putting_back: bool = False):
         self.case_path = Path(case_path)
         self.name = name
         self.engine_id = engine_id
@@ -55,6 +56,9 @@ class ActionHandle:
         self._t0 = time.monotonic()
         self._cancel = cancel
         self._publish = publish
+        #: DP-8452. Gmsh was stopped, and its model is being put back. It
+        #: ends no run of its own, so it is not in the run list.
+        self.putting_back = putting_back
         self.cancel_requested = False
         self.ended = False
 
@@ -65,12 +69,15 @@ class ActionHandle:
             return
         try:
             self._publish(_event(event), job_id=self.job_id, name=self.name,
-                          session_action=True, **payload)
+                          session_action=True,
+                          **({'putting_back': True} if self.putting_back
+                             else {}), **payload)
         except Exception:                       # noqa: BLE001 - never ends the action
             pass
 
     def start(self) -> None:
-        self._emit('JOB_STARTED', argv=[ARGV_MARK, self.name],
+        self._emit('JOB_STARTED', argv=[
+            '' if self.putting_back else ARGV_MARK, self.name],
                    cwd=str(self.case_path), mutation=False,
                    message=self.name)
         self.output(f'{self.name}: started')
@@ -78,6 +85,12 @@ class ActionHandle:
 
     def output(self, line: str) -> None:
         self._emit('JOB_OUTPUT', line=line, lines=[line])
+
+    def outputs(self, lines) -> None:
+        """Several lines at once: what a script printed (DP-8151)."""
+        lines = [str(line) for line in lines]
+        if lines:
+            self._emit('JOB_OUTPUT', line='\n'.join(lines), lines=lines)
 
     def progress(self, stage_id: str, message: str, fraction: float) -> None:
         record = {'kind': 'stage', 'stage_id': stage_id, 'message': message,
@@ -117,6 +130,8 @@ class ActionHandle:
         event = {'done': 'JOB_FINISHED', 'failed': 'JOB_FAILED',
                  'cancelled': 'JOB_CANCELLED'}[outcome]
         self._emit(event, outcome=outcome, message=message)
+        if self.putting_back:
+            return outcome
         # DP-6479. The panels end an action on the GUI thread, and writing
         # the entry there held the window 24 s on a busy disk (measured
         # live). It is queued for the run list's own writer thread.
@@ -130,8 +145,10 @@ class ActionHandle:
 
 
 def begin(case_path, name: str, *, cancel: Callable | None = None,
-          publish: Callable | None = None) -> ActionHandle:
-    handle = ActionHandle(case_path, name, cancel=cancel, publish=publish)
+          publish: Callable | None = None,
+          putting_back: bool = False) -> ActionHandle:
+    handle = ActionHandle(case_path, name, cancel=cancel, publish=publish,
+                          putting_back=putting_back)
     with _lock:
         _active[handle.job_id] = handle
     handle.start()
@@ -145,6 +162,17 @@ def active(case_path=None) -> list[ActionHandle]:
         return handles
     where = Path(case_path)
     return [item for item in handles if item.case_path == where]
+
+
+def cancel(job_id: str) -> bool:
+    """Stop the session action *job_id*; whether it is one that runs."""
+    with _lock:
+        handle = _active.get(job_id)
+    return handle is not None and handle.request_cancel()
+
+
+def putting_back(case_path=None) -> bool:
+    return any(handle.putting_back for handle in active(case_path))
 
 
 def cancel_all(case_path=None) -> int:

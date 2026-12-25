@@ -244,7 +244,17 @@ def check_su2_readiness(case_path, *, persist: bool = True,
     warnings = list(census.warnings)
 
     if not census.su2_readable:
-        problems.append(census.reason)
+        # DP-7355. The polyhedra are cells merged for OpenFOAM where the run's
+        # own mesh is still the case's: the SU2 file is written from that.
+        from foammesh.core.import_export.service import ImportExportService
+        run_mesh, _reason = ImportExportService.su2_run_mesh(case)
+        if run_mesh is None:
+            problems.append(census.reason)
+        else:
+            warnings.append(
+                f'{census.reason}. They are cells merged for OpenFOAM: the '
+                f'SU2 file is written from the mesh as Gmsh run '
+                f'{run_mesh["run_id"]} made it, where every cell is whole')
 
     negative = int((volumes <= 0.0).sum())
     if negative:
@@ -296,6 +306,7 @@ def check_su2_readiness(case_path, *, persist: bool = True,
     verdict['markers'] = [
         {'name': patch.name, 'type': patch.patch_type, 'faces': patch.n_faces}
         for patch in mesh.patches]
+    problems += _missing_boundaries(case, verdict)
     verdict['problems'] = problems
     verdict['warnings'] = warnings
     verdict['mesh_ok'] = not problems
@@ -427,6 +438,7 @@ def _check_native(case: Path, mesh_file: Path, *, persist: bool) -> dict:
         # Face counts are per-marker in the file and not attributed by the
         # element census, so the count is left out rather than guessed at.
         {'name': name, 'type': '', 'faces': None} for name in markers]
+    problems += _missing_boundaries(case, verdict)
     verdict['problems'] = problems
     verdict['warnings'] = warnings
     verdict['mesh_ok'] = not problems
@@ -439,10 +451,36 @@ def _check_native(case: Path, mesh_file: Path, *, persist: bool) -> dict:
     return verdict
 
 
+def _missing_boundaries(case: Path, verdict: dict) -> list[str]:
+    """DP-8190. The findings on boundaries asked for that the mesh has no
+    face of, in the words of the mesh check, so that they may be accepted."""
+    from foammesh.core.import_export.handoff import (
+        gmsh_lacks_outer_domain, gmsh_lost_boundaries, gmsh_size_too_large)
+
+    from . import asked_for
+
+    lost = gmsh_lost_boundaries(case)
+    inside = gmsh_lacks_outer_domain(case)
+    too_large = gmsh_size_too_large(case)
+    if not lost and not inside and not too_large:
+        return []
+    verdict['asked_for'] = asked_for.assess(
+        None, lost=lost, inside=inside, too_large=too_large)
+    return list(verdict['asked_for']['findings'])
+
+
+def _why_not(verdict: dict) -> str:
+    """The first problem: SU2 reads a mesh that only lacks a boundary."""
+    asked = verdict.get('asked_for') or {}
+    if verdict['problems'][0] in (asked.get('findings') or ()):
+        return asked['messages'][0]
+    return 'SU2 cannot read this mesh: ' + verdict['problems'][0]
+
+
 def _one_line_native(verdict: dict, mesh_file: Path) -> str:
     """One sentence for a status bar, ending in what was *not* measured."""
     if verdict['problems']:
-        return 'SU2 cannot read this mesh: ' + verdict['problems'][0]
+        return _why_not(verdict)
     counts = verdict['counts']
     shapes = ', '.join(
         '{0} {1}{2}'.format(count, name, '' if count == 1 else 's')
@@ -463,7 +501,7 @@ def _one_line_native(verdict: dict, mesh_file: Path) -> str:
 def _one_line(verdict: dict) -> str:
     """One sentence for a status bar: what this mesh is, not what was run."""
     if verdict['problems']:
-        return 'SU2 cannot read this mesh: ' + verdict['problems'][0]
+        return _why_not(verdict)
     counts = verdict['counts']
     head = '{0} cells, {1} boundary markers, readable by SU2'.format(
         counts.get('cells', 0), counts.get('markers', 0))
@@ -514,6 +552,8 @@ def _persist(case: Path, verdict: dict, *, mesh_source=None) -> str:
             advisory_findings=list(verdict['warnings']),
             runnable=verdict['mesh_ok'],
             verdict=verdict.get('verdict', ''))
+        if verdict.get('asked_for'):
+            result.asked_for = dict(verdict['asked_for'])
         # CP-05 item 2. Filed under this check's own name. It used to share
         # `checkMesh`'s single slot, so asking the SU2 question about an
         # unchanged mesh erased the OpenFOAM answer about that same mesh.
@@ -538,7 +578,7 @@ def _rounded(value) -> str:
     return '{0:.4g}'.format(number)
 
 
-def su2_readiness_readout(document):
+def su2_readiness_readout(document, judged=None):
     """Project a stored readiness report the way checkMesh reports are.
 
     Plan 33 QA-05. The SU2 route is the one route that publishes no polyMesh,
@@ -552,42 +592,50 @@ def su2_readiness_readout(document):
 
     Additive: nothing here changes what the check measures or what it files.
     """
-    from foammesh.core.quality.readout import Readout, ReadoutRow, absent
+    from foammesh.core.quality.level import finding_level, metric_level
+    from foammesh.core.quality.readout import (
+        Readout, ReadoutRow, absent, judged_document)
 
     if not document:
         return absent('su2-readiness', 'SU2 readiness')
     result = dict(document.get('result') or {})
     rated = 'pass' if result.get('mesh_ok') else 'unrated'
+    judged = dict(judged or judged_document(dict(
+        document, command=document.get('command') or ('su2-readiness',))))
     rows = []
     for finding in result.get('blocking_findings') or ():
-        rows.append(ReadoutRow('blocking', 'fail', str(finding)))
+        rows.append(ReadoutRow('blocking', 'fail', str(finding),
+                               finding_level(finding, judged, blocking=True)))
     # DP-7054. OpenFOAM's housekeeping ("No time specified or available,
     # selecting 'constant'") is console chatter, not a finding on the mesh;
     # checkMesh's readout drops it the same way.
     from foammesh.core.quality.checkmesh_parser import substantive_warnings
     for finding in substantive_warnings(
             [str(f) for f in result.get('advisory_findings') or ()]):
-        rows.append(ReadoutRow('advisory', 'warning', finding))
+        rows.append(ReadoutRow('advisory', 'warning', finding,
+                               finding_level(finding, judged)))
     if not rows:
         for finding in substantive_warnings(
                 [str(f) for f in result.get('warnings') or ()]):
             rows.append(ReadoutRow('advisory', 'warning', finding))
     # The counts first, because they are what a user checks a converted mesh
     # against, then the metrics SU2 itself is sensitive to.
-    for label, key in (('Volume cells', 'cells'),
-                       ('Boundary markers', 'patches'),
-                       ('Points', 'points'),
-                       ('Faces', 'faces'),
-                       ('Max non-orthogonality', 'max_non_ortho'),
-                       ('Max skewness', 'max_skewness'),
-                       ('Min cell volume', 'min_cell_volume')):
+    levels = {str(row.get('measure')): metric_level(row, judged)
+              for row in judged.get('metrics') or ()}
+    for label, key, measure in (
+            ('Volume cells', 'cells', ''),
+            ('Boundary markers', 'patches', ''),
+            ('Points', 'points', ''),
+            ('Faces', 'faces', ''),
+            ('Max non-orthogonality', 'max_non_ortho', 'non-orthogonality'),
+            ('Max skewness', 'max_skewness', 'skewness'),
+            ('Min cell volume', 'min_cell_volume', 'cell volume')):
         if result.get(key) is not None:
-            rows.append(ReadoutRow(label, rated, _rounded(result[key])))
+            rows.append(ReadoutRow(label, rated, _rounded(result[key]),
+                                   levels.get(measure, ''),
+                                   count=not measure))
     severity = str(result.get('severity') or 'unrated')
-    blocking = len(result.get('blocking_findings') or ())
-    advisory = len(result.get('advisory_findings') or ())
-    headline = '{0} — {1} blocking and {2} advisory findings.'.format(
-        severity, blocking, advisory)
+    headline = str(judged.get('levelLine') or '')
     caveat = ''
     if document.get('stale'):
         caveat = ('This report was written against a different mesh than the '
@@ -596,4 +644,4 @@ def su2_readiness_readout(document):
         caveat = ('The readiness reading was cut short, so this is an '
                   'incomplete reading rather than a pass.')
     return Readout('su2-readiness', severity, headline, tuple(rows), caveat,
-                   len(rows), len(rows))
+                   len(rows), len(rows), str(judged.get('level') or ''))

@@ -27,7 +27,9 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton,
     QWidget)
 import qasync
+from shiboken6 import isValid
 
+from foammesh.core import display_unit
 from foammesh.app import app
 from foammesh.core.case import flow_apps
 from foammesh.core.facade.errors import (
@@ -35,10 +37,17 @@ from foammesh.core.facade.errors import (
 from foammesh.core.import_export.authored import (
     export_destination_missing, export_record)
 from foammesh.core.import_export.couplings import LAST_EXPORT
+from foammesh.core.quality.level import (
+    GOOD, LEVEL_MARKS, LEVEL_STATUS, UNCHECKED)
+from foammesh.support import hosting, shares
+from foammesh.support.tasks import spawn
 from foammesh.view.export.export_form import (
-    MESH_FORMATS, ExportForm, extrude_payload, register_inline_export)
+    MESH_FORMATS, READING_THE_MESH, ExportForm, extrude_payload,
+    register_inline_export)
 from foammesh.view.facade_client import query
-from foammesh.view.workflow_controls.task_page import EngineTaskPage
+from foammesh.view.theming.status_colors import set_status
+from foammesh.view.workflow_controls.task_page import (
+    _STILL_ACCEPTED, EngineTaskPage)
 
 
 logger = logging.getLogger(__name__)
@@ -80,6 +89,19 @@ def elide_middle(text: str, limit: int = PATH_SHOWN) -> str:
     return text[:head] + '…' + text[len(text) - (keep - head):]
 
 
+async def _while_writing(page, work):
+    """DP-7330. Await *work*, an export or a save *page* started, with its
+    Save off until it ends."""
+    show = getattr(page, '_showSaveFile', lambda: None)
+    page._writing = True
+    show()
+    try:
+        return await work
+    finally:
+        page._writing = False
+        show()
+
+
 def folder_of(destination) -> Path:
     """The folder to show for an export: the case folder, or the file's."""
     path = Path(str(destination))
@@ -112,7 +134,10 @@ class ExportTaskPage(EngineTaskPage):
         #: been changed since: while it is set, the footer's primary opens the
         #: folder instead of exporting again.
         self._writtenTo: str = ''
+        #: DP-7255. The mesh that was written there (`_meshMark`).
+        self._writtenMesh = None
         self._section: bool = False
+        self._counting: bool = False
         super().__init__(facade_client, self.task_id_default, parent,
                          engine_id=engine_id or self.engine_id)
 
@@ -135,14 +160,14 @@ class ExportTaskPage(EngineTaskPage):
         self._quality.setObjectName('exportQualityFailedChecks')
         self._quality.setWordWrap(True)
         self._quality.setProperty('foammeshStatus', 'warning')
-        # DP-6712. The line grew: it holds the thin-region line, the failed
-        # mesh checks, the boundary layers not grown and what the last
+        # DP-6712. The line grew: it holds the level of the mesh (DP-7375),
+        # the thin-region line, the boundary layers not grown and what the last
         # export said of its coverage, so its name says what it holds.
         self._quality.setAccessibleName(self.tr(
-            'Warnings about this mesh before export'))
+            'How good this mesh is, and warnings before export'))
         self._quality.setAccessibleDescription(self.tr(
-            'Thin regions, failed mesh checks, boundary layers not grown, '
-            'and what the last export said of its coverage.'))
+            'The level of the last mesh check, thin regions, boundary layers '
+            'not grown, and what the last export said of its coverage.'))
         self._quality.setVisible(False)
         layout.addWidget(self._quality)
 
@@ -208,6 +233,19 @@ class ExportTaskPage(EngineTaskPage):
         self._openIn.clicked.connect(self._openInPressed)
         layout.addWidget(self._openIn)
         self._showOpenIn()
+        # DP-7330 (user, 2026-12-23). Saving the project is not an export
+        # format either, but this is where the person looks for it.
+        self._saveFile = QPushButton(self.tr('Save'), self)
+        self._saveFile.setObjectName('exportSaveFoamMesh')
+        self._saveFile.clicked.connect(self._saveFilePressed)
+        layout.addWidget(self._saveFile)
+        self._savedFile = QLabel('', self)
+        self._savedFile.setObjectName('exportSavedFile')
+        self._savedFile.setWordWrap(True)
+        self._savedFile.setAccessibleName(self.tr('Result of the last save'))
+        self._savedFile.setVisible(False)
+        layout.addWidget(self._savedFile)
+        self._showSaveFile()
         self._form = ExportForm(self, entries, recommended)
         # W-O1. The derived "Will be created in ..." line restates the two
         # destination fields above it and stood on the form before the reader
@@ -224,6 +262,8 @@ class ExportTaskPage(EngineTaskPage):
                              ).currentIndexChanged.connect(self._formWasEdited)
         self._form.findChild(QCheckBox, 'exportOverwrite'
                              ).toggled.connect(self._formWasEdited)
+        self._form.findChild(QWidget, 'exportThickness'
+                             ).valueChanged.connect(self._formWasEdited)
         # EXPORT-04. The footer's press arrives at the legacy page, which is
         # what the step manager holds; this is how it finds the form the
         # reader is actually looking at.
@@ -252,6 +292,19 @@ class ExportTaskPage(EngineTaskPage):
         self._missing.setProperty('foammeshStatus', 'warning')
         self._missing.setVisible(False)
         layout.addWidget(self._missing)
+
+    def _acts(self) -> tuple:
+        """What this page does, as against what it sets."""
+        return (self._changeTarget, self._openIn, self._saveFile, self._form,
+                self._record)
+
+    def _stays_live_when_locked(self, widget) -> bool:
+        """DP-7597. An export changes no mesh, so what writes the mesh out
+        works on a locked page too: a second format, another folder, Save
+        and Open in. The first export locked the page, and none of them took
+        a click. The unit pins stay locked (DP-5604): they scale the mesh."""
+        return (any(widget is act for act in self._acts())
+                or super()._stays_live_when_locked(widget))
 
     def showEvent(self, event):
         """Re-ask whether this case has a mesh, every time the page is opened.
@@ -295,8 +348,48 @@ class ExportTaskPage(EngineTaskPage):
         screen. The recompute is its own method now, so neither entry point
         goes through the other.
         """
+        before = getattr(self, '_last_status', '')
         super().refresh_status()
         self._refreshReadiness()
+        now = getattr(self, '_last_status', '')
+        self._dropOlderExport(before in _STILL_ACCEPTED
+                              and now not in _STILL_ACCEPTED)
+        self._showSaveFile()
+        waits = self.waitsFor()
+        if waits != self._waited:                              # DP-8117
+            self._waited = waits
+            self._showOpenIn()                                  # DP-8994
+            self._syncFooter()
+
+    def _status_sentence(self, status: str) -> str:
+        """DP-7997. Export of a mesh no check can read is open, and says so."""
+        ask = getattr(self._branchView(), 'opensUnchecked', None)
+        if str(status) == 'locked' and callable(ask) and ask('common.export'):
+            return self.tr(
+                'This mesh is not checked: it is the file Gmsh wrote, and '
+                'Quality reads an OpenFOAM mesh.')
+        return self.waitsFor() or super()._status_sentence(status)
+
+    _waited = ''
+
+    def waitsFor(self) -> str:
+        """Which step has to be finished before this one, in the words of
+        this page; ``''`` for none.
+
+        DP-8117. The mesh was changed after its check: the page said that it
+        was locked, its button wrote the files all the same, and the step was
+        then refused in the words of the program. The page, the button and
+        the press ask here, so they cannot part.
+        """
+        branch = self._branchView()
+        ask = getattr(branch, 'blocking_prerequisites', None)
+        unchecked = getattr(branch, 'opensUnchecked', None)
+        if (not callable(ask) or getattr(branch, 'lockBypass', False)
+                or callable(unchecked) and unchecked(self.task_id)):
+            return ''
+        blocking = ask(self.task_id)
+        return self.tr('Locked — complete {0} first.').format(
+            ', '.join(branch.visibleTitles(blocking))) if blocking else ''
 
     # -- the one export implementation ------------------------------------- #
 
@@ -353,7 +446,11 @@ class ExportTaskPage(EngineTaskPage):
     def refresh(self) -> None:
         super().refresh()
         form = getattr(self, '_form', None)
-        if form is not None:
+        self._readingMesh = form is not None and self._countsFirst()
+        reading = getattr(form, 'setReading', None)
+        if reading is not None:
+            reading(self._readingMesh)
+        if form is not None and not self._readingMesh:
             entries, recommended = self.exportEntries()
             self._showTarget()
             section = getattr(form, 'setSection', None)
@@ -362,6 +459,46 @@ class ExportTaskPage(EngineTaskPage):
             form.setEntries(entries, recommended)
         self._showOpenIn()
         self._refreshReadiness()
+
+    #: DP-8459. What the page knows is of the mesh before this one, or of
+    #: none: the cells of the new one are being counted.
+    _readingMesh = False
+
+    @staticmethod
+    def warmReads(case) -> None:
+        """DP-7381. Count the mesh's cells before the page is built: which
+        formats can hold the mesh depends on them, and counting reads the
+        whole mesh. Run on a thread."""
+        from foammesh.core.mesh.census import count_ahead
+        count_ahead(case)
+
+    def _countsFirst(self) -> bool:
+        """DP-8214. Whether the cells of the mesh are counted on a thread
+        now, and the formats are asked for when that is done. Opening the
+        page after a run held the window for 2 s with 1.8 million cells."""
+        from foammesh.core.mesh import census
+        case = getattr(self._client, 'case_root', None)
+        if self._counting:
+            return True
+        if not case or census.answers_at_once(case):
+            return False
+
+        async def count():
+            try:
+                await asyncio.to_thread(census.count_ahead, case)
+            finally:
+                self._counting = False
+            # Not when the read was stopped: the mesh is being replaced, and
+            # the page is told when that is done.
+            if (isValid(self) and census.answers_at_once(case)
+                    and getattr(self._client, 'case_root', None) == case):
+                self.refresh()
+        try:
+            spawn(count(), what=self.tr('Counting the cells of the mesh'))
+        except RuntimeError:                    # no event loop runs
+            return False
+        self._counting = True
+        return True
 
     def exportEntries(self):
         """What this case can be exported as, from the facade's registry.
@@ -412,7 +549,8 @@ class ExportTaskPage(EngineTaskPage):
                 'app_name': info.get('app_name', 'FoamFlow'),
                 'text': button.text() if button is not None else '',
                 'enabled': bool(button is not None and button.isEnabled()),
-                'reason': '' if info.get('available', True)
+                'reason': self.tr(READING_THE_MESH) if self._readingMesh
+                else self.waitsFor() if info.get('available', True)
                 else str(info.get('reason') or '')}
 
     def _showOpenIn(self) -> None:
@@ -422,11 +560,15 @@ class ExportTaskPage(EngineTaskPage):
         info = dict(getattr(self, '_openInInfo', None) or {})
         name = str(info.get('app_name') or 'FoamFlow')
         button.setText(self.tr('Open in {0}').format(name))
-        available = bool(info.get('available', True)) and self.canExport()
-        button.setEnabled(available)
-        reason = '' if available else str(
+        there = (bool(info.get('available', True)) and self.canExport()
+                 and not self._readingMesh)
+        # DP-8994. It is held shut by the same step as the exports.
+        waits = self.waitsFor() if there else ''
+        button.setEnabled(there and not waits)
+        reason = waits if there else self.tr(
+            READING_THE_MESH) if self._readingMesh else str(
             info.get('reason') or self.tr('There is no mesh to hand over.'))
-        button.setToolTip(reason or self.tr(
+        button.setToolTip(display_unit.in_text(reason) or self.tr(
             'Save this case\'s FoamMesh file with the mesh {0} reads, and '
             'open it in {0}.').format(name))
         button.setAccessibleDescription(button.toolTip())
@@ -440,19 +582,28 @@ class ExportTaskPage(EngineTaskPage):
         or '' when they cancelled. Asked without a nested event loop
         (Plan 50 IP19), as every other file dialog of the window is."""
         from widgets import async_dialog
+        # DP-7385. The file there is to choose, first.
+        file = next(flow.program_file for flow in flow_apps.APPS.values()
+                    if flow.name == name)
         path, _filter = await async_dialog.getOpenFileNameAsync(
             self, self.tr('Where is {0}?').format(name), '',
-            self.tr('Programs (*.exe *.bat *.cmd)'))
+            f'{name} ({file});;'
+            + self.tr('Programs (*.exe *.bat *.cmd)'))
         return str(path or '')
 
     async def openInFlow(self, program: str = '', *, ask: bool = True) -> dict:
         """Press Open in FoamFlow / SU2Flow. Answers what happened:
-        ``opened``, ``app``, ``app_name``, ``program``, ``project_file`` and
-        ``pid``, or ``reason`` when nothing was opened. With *ask* False (the
-        local API) a missing program is refused instead of asked for."""
+        ``opened`` (``sent`` when a host took the file over, DP-7394),
+        ``app``, ``app_name``, ``program``, ``project_file``, ``pid`` and
+        ``opened_by``, or ``reason`` when nothing was opened.
+        With *ask* False (the local API) a missing program is refused instead
+        of asked for, and inside Erevnaa.ai (DP-7391) none is asked for."""
         state = self.openInState()
         name = state['app_name']
-        if not state['enabled']:
+        # DP-8994. A press through the local API of a button that only waits
+        # for a step gets the answer of the export, with its error code.
+        if not state['enabled'] and (ask or state['reason'] != self.waitsFor()
+                                     or not state['reason']):
             reason = state['reason'] or self.tr(
                 'There is no mesh to hand over to {0} yet.').format(name)
             self._say(reason)
@@ -460,25 +611,32 @@ class ExportTaskPage(EngineTaskPage):
                 raise ValueError(reason)
             return {'opened': False, 'app': state['app'], 'reason': reason}
         chosen = str(program or '').strip()
+        found = {}
         if not chosen:
+            # Only whether there is one: the press finds it again by itself,
+            # so what it found is not taken for a person's choice.
             check = await self._client.run('case.open_in_flow',
                                            {'check_only': True})
-            chosen = str((getattr(check, 'payload', None) or {}).get(
-                'program') or '')
-        if not chosen:
+            found = dict(getattr(check, 'payload', None) or {})
+        if not chosen and not found.get('program') \
+                and not found.get('opened_by'):
             # DP-7071. The reason is said on the page as well as answered:
             # pressed through the window route, or with the question
             # cancelled, the button used to do nothing a person could see.
-            missing = self.tr(
-                '{0} was not found on this computer. Choose its program '
-                '({0}.exe) and press Open in {0} again.').format(name)
+            flow = flow_apps.app_named(state['app'])
+            missing = flow_apps.not_found(flow)
             self._say(missing)
+            hosted = hosting.hosted_in_tab()
             if not ask:
                 raise PreconditionFailedError(
+                    missing if hosted else
                     f'{name} was not found on this computer; give program, '
-                    f'the path of {name}.exe', details={
+                    f'the path of {flow.program_file}', details={
                         'error': 'flow_program_not_found',
                         'app': state['app'], 'app_name': name})
+            if hosted:
+                return {'opened': False, 'app': state['app'],
+                        'reason': missing}
             chosen = await self.askFlowProgram(name)
             if not chosen:
                 return {'opened': False, 'app': state['app'],
@@ -487,7 +645,7 @@ class ExportTaskPage(EngineTaskPage):
         # DP-7058. A program that is not there, or not a program, is refused
         # here with case.open_in_flow's reason and code: run through the
         # export, the refusal reached the reader as "<name> was not opened".
-        problem = flow_apps.program_problem(chosen)
+        problem = flow_apps.program_problem(chosen) if chosen else ''
         if problem:
             reason = f'{name} cannot be started: {problem}.'
             self._say(reason)
@@ -496,7 +654,7 @@ class ExportTaskPage(EngineTaskPage):
                     'error': 'flow_program_invalid', 'field': 'program',
                     'app': state['app']})
             return {'opened': False, 'app': state['app'], 'reason': reason}
-        parameters = {'program': chosen}
+        parameters = {'program': chosen} if chosen else {}
         form = getattr(self, '_form', None)
         if form is not None and form.dimensionality():
             # A section case is handed over extruded as the page says, as
@@ -511,24 +669,156 @@ class ExportTaskPage(EngineTaskPage):
             opened = getattr(result, 'status', '') == 'accepted'
             payload = dict(getattr(result, 'payload', None) or {})
         else:
-            opened = bool(await runner('case.open_in_flow', parameters))
+            opened = bool(await _while_writing(
+                self, runner('case.open_in_flow', parameters)))
             payload = dict(getattr(page, 'lastPayload', None) or {})
         if opened:
             self.refresh()
             window = getattr(app, 'window', None)
             bar = getattr(window, 'statusBar', None)
             if callable(bar):
-                bar().showMessage(self.tr('Saved {0} and opened it in {1}.')
-                                  .format(Path(str(payload.get(
-                                      'project_file') or '')).name, name),
-                                  8000)
-            return {'opened': True, **{key: payload.get(key) for key in (
-                'app', 'app_name', 'program', 'project_file', 'pid')}}
+                said = (self.tr('Saved {0}. Sent to {1}.')
+                        if payload.get('sent')
+                        else self.tr('Saved {0} and opened it in {1}.'))
+                bar().showMessage(said.format(Path(str(payload.get(
+                    'project_file') or '')).name, name), 8000)
+            sent = bool(payload.get('sent'))
+            return {'opened': not sent, 'sent': sent,
+                    **{key: payload.get(key) for key in (
+                        'app', 'app_name', 'program', 'project_file', 'pid',
+                        'opened_by')}}
         reason = str(payload.get('message') or payload.get('error') or
                      self.tr('{0} was not opened').format(name))
+        self._say(reason)
         if not ask:
-            raise ValueError(reason)
+            refusal = getattr(page, 'lastRefusal', None)
+            raise refusal if refusal is not None else ValueError(reason)
         return {'opened': False, 'app': state['app'], 'reason': reason}
+
+    # -- Save (DP-7330) ------------------------------------------------------ #
+
+    #: A save or an export this page started is still going on.
+    _writing = False
+
+    @staticmethod
+    def _branchView():
+        manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+        return getattr(getattr(manager, '_methodBranch', None), 'branch', None)
+
+    def saveFileRefusal(self) -> str:
+        """Why Save is off, or ``''``. A missing mesh is no
+        reason: a project can always be saved."""
+        running = getattr(self._branchView(), 'runningTask', None)
+        if (self._writing
+                or getattr(self.legacyPage(), '_locked', False) is True
+                or getattr(getattr(app, 'jobManager', None),
+                           'mesh_write_pending', False) is True
+                or (callable(running) and bool(running()))):
+            return self.tr('Wait until the run or export going on now has '
+                           'finished, then save.')
+        return ''
+
+    def _showSaveFile(self) -> None:
+        button = getattr(self, '_saveFile', None)
+        if button is None:
+            return
+        refusal = self.saveFileRefusal()
+        button.setEnabled(not refusal)
+        button.setToolTip(refusal or self.tr(
+            'Save the project, with its mesh, as a .foammesh file'))
+        button.setAccessibleDescription(button.toolTip())
+        # What the line says is of the mesh the case held then.
+        if (self._savedFile.text()
+                and getattr(self, '_savedMesh', None) != self._meshMark()):
+            self.saySaved('')
+
+    def saySaved(self, sentence: str, *, warning: bool = False) -> None:
+        """The line under the button: what the last press did."""
+        label = self._savedFile
+        label.setProperty('foammeshStatus', 'warning' if warning else '')
+        label.style().unpolish(label)
+        label.style().polish(label)
+        label.setText(display_unit.in_text(sentence))
+        label.setVisible(bool(sentence))
+        self._savedMesh = self._meshMark() if sentence else None
+
+    def saveFileState(self) -> dict:
+        """The button and the line under it, as shown."""
+        return {'text': self._saveFile.text(),
+                'enabled': self._saveFile.isEnabled(),
+                'reason': self.saveFileRefusal(),
+                'message': self._savedFile.text()}
+
+    def _handOffParameters(self):
+        """What the hand-off is written with, or ``None`` with no mesh. A
+        section case is handed to FoamFlow extruded as the page says, as
+        the OpenFOAM case export would write it."""
+        if not self.canExport():
+            return None
+        form = getattr(self, '_form', None)
+        if (form is None or not form.dimensionality()
+                or self.openInState()['app'] == 'su2flow'):
+            return {}
+        boundaries, options = form.extrudeOptions()
+        return {'boundaries': boundaries, 'options': extrude_payload(options)}
+
+    def _pageNow(self):
+        """This page, or the one in its place now: saving an untitled case
+        opens it again from its file."""
+        find = getattr(self._branchView(), 'page', None)
+        page = find('common.export') if callable(find) else None
+        if isinstance(page, ExportTaskPage):
+            return page
+        return self if isValid(self) else None
+
+    @qasync.asyncSlot()
+    async def _saveFilePressed(self):
+        await self.saveFoamMesh()
+
+    async def saveFoamMesh(self, project: str = '', *,
+                           ask: bool = True) -> dict:
+        """Press Save. Answers ``{saved, path, handed_over,
+        reason}``. With *ask* False (the local API) nothing is asked and a
+        save that fails raises; *project* names the folder of a case that
+        has no project file yet."""
+        refusal = self.saveFileRefusal()
+        if refusal:
+            self._showSaveFile()
+            if not ask:
+                raise ValueError(refusal)
+            return {'saved': False, 'path': None, 'handed_over': False,
+                    'reason': refusal}
+        name = self.openInState()['app_name']
+        handOff = self._handOffParameters()
+        self.saySaved('')
+        page = None
+        self._writing = True
+        self._showSaveFile()
+        try:
+            answer = await app.window.saveFoamMeshFile(
+                handOff, project=project or None, ask=ask)
+        finally:
+            self._writing = False
+            page = self._pageNow()
+            if page is not None:
+                page.refresh()
+                page._showSaveFile()
+        if answer['saved'] and handOff is None:
+            answer['reason'] = self.tr('this case has no mesh yet.')
+        if page is None:                                     # pragma: no cover
+            return answer
+        file = Path(answer['path'] or '').name
+        if not answer['saved']:
+            if answer['reason']:
+                page.saySaved(self.tr('Not saved: {0}').format(
+                    answer['reason']), warning=True)
+        elif answer['handed_over']:
+            page.saySaved(self.tr('Saved: {0}').format(file))
+        else:
+            page.saySaved(self.tr(
+                'Saved: {0}. No mesh for {1} was added: {2}').format(
+                    file, name, answer['reason']), warning=True)
+        return answer
 
     # -- the press --------------------------------------------------------- #
 
@@ -542,25 +832,42 @@ class ExportTaskPage(EngineTaskPage):
         form = getattr(self, '_form', None)
         if form is None:                                     # pragma: no cover
             return False
-        refusal = form.refusal()
+        refusal = self.waitsFor() or form.refusal()
         if refusal:
             # R50 over again: a press that does nothing and says nothing is
             # indistinguishable from a broken control.
             self._say(refusal)
+            self._refused = True
             return False
         parameters = form.operationParameters()
+        made = False
         if parameters.get('destination'):
             # DP-7069. The offered <project>/FoamMesh/exports/<model>-vN is
             # made by the first export written into it.
             from foammesh.core.case import project as projects
             case = getattr(getattr(app, 'project', None), 'path', None)
             try:
-                await asyncio.to_thread(projects.make_exports_folder, case,
-                                        parameters['destination'])
+                made = await asyncio.to_thread(
+                    projects.make_exports_folder, case,
+                    parameters['destination'])
             except OSError as error:
                 self._say(self.tr('The exports folder could not be made: '
                                   '{0}').format(error))
                 return False
+        written = False
+        try:
+            written = await self._exportForm(form, parameters)
+        finally:
+            if made and not written:
+                # DP-7935. Not left behind empty by an export that was
+                # cancelled or refused.
+                await asyncio.to_thread(
+                    projects.discard_empty_version,
+                    Path(parameters['destination']).parent)
+        return written
+
+    async def _exportForm(self, form, parameters) -> bool:
+        """The export *form* describes, once its folder is there."""
         replacing = await self._confirmOverwrite(form)
         if replacing is None:
             return False
@@ -578,7 +885,15 @@ class ExportTaskPage(EngineTaskPage):
             form.destinationWasWritten()
             self.refresh()
             # D10: an in-place entry names no destination to open.
-            self._writtenTo = str(parameters.get('destination', ''))
+            # DP-8431: and one that wants the case saved first is to be
+            # pressed again, so the button stays Export.
+            left_out = (getattr(self.legacyPage(), 'lastPayload', None)
+                        or {}).get('foammesh_file')
+            waits = (isinstance(left_out, dict)
+                     and left_out.get('error') == 'mesh_not_saved')
+            self._writtenTo = ('' if waits else
+                               str(parameters.get('destination', '')))
+            self._writtenMesh = self._meshMark()
             self._syncFooter()
         return written
 
@@ -588,10 +903,36 @@ class ExportTaskPage(EngineTaskPage):
         """Whether the footer's press opens the folder rather than exports.
 
         True from a successful export until the reader changes anything the
-        form asks, and only while what was written is still there.
+        form asks, and only while what was written is still there and is
+        still the case's mesh. DP-7255: after a re-mesh the button went on
+        reading Open folder, and the older mesh was handed on.
         """
         written = getattr(self, '_writtenTo', '')
-        return bool(written) and Path(written).exists()
+        # DP-7477. The footer asks this again and again: a share, which may
+        # not answer, is taken at its word.
+        return (bool(written)
+                and (shares.on_share(written) or Path(written).exists())
+                and getattr(self, '_writtenMesh', None) == self._meshMark())
+
+    @staticmethod
+    def _meshMark():
+        """Which mesh the open case holds now, or ``None`` with no case."""
+        case = getattr(getattr(app, 'project', None), 'path', None)
+        if case is None:
+            return None
+        from foammesh.core.case.project_files import mesh_mark
+        return mesh_mark(case)
+
+    def _dropOlderExport(self, reopened: bool = False) -> None:
+        """DP-7255. Bring Export back once the mesh that was written is not
+        the case's mesh any more; the footer is asked again only then.
+        DP-8110: or once the step is *reopened*, for Unlock says that it is
+        to be run again."""
+        if getattr(self, '_writtenTo', '') and (
+                reopened or getattr(self, '_writtenMesh', None)
+                != self._meshMark()):
+            self._writtenTo = ''
+            self._syncFooter()
 
     def proceedOverride(self):
         """The footer's label and tooltip after an export, or ``None``."""
@@ -615,6 +956,11 @@ class ExportTaskPage(EngineTaskPage):
         # is not live while the destination is refused.
         if getattr(self, '_writtenTo', ''):
             self._writtenTo = ''
+        if getattr(self, '_refused', False):
+            # DP-8953. What refused the last press may be answered now: a
+            # wedge has no thickness. The next press asks the form again.
+            self._refused = False
+            self._refreshReadiness()
         self._syncFooter()
 
     def destinationRefusal(self) -> str:
@@ -648,11 +994,14 @@ class ExportTaskPage(EngineTaskPage):
         the reader is asked before it is replaced. Anything else there is
         refused, not emptied.
         """
-        from foammesh.core.import_export.overwrite import holds_mesh
+        from foammesh.core.import_export.overwrite import holds_mesh, is_free
         target = form.projectPath()
-        if not form.overwrite() or target is None or not target.exists():
+        if (not form.overwrite() or target is None
+                or await asyncio.to_thread(                 # DP-7477, DP-8755
+                    is_free, target, form.overwriteKind())):
             return False
-        if not holds_mesh(target, form.overwriteKind()):
+        if not await asyncio.to_thread(holds_mesh, target,
+                                       form.overwriteKind()):
             self._say(self.tr('{0} exists but holds no mesh this export '
                               'wrote, so it is not replaced. Choose a new '
                               'name.').format(target))
@@ -663,19 +1012,46 @@ class ExportTaskPage(EngineTaskPage):
 
     async def askOverwrite(self, target) -> bool:
         from widgets.async_message_box import AsyncMessageBox
+        # DP-7477. It looks at the folder, which may lie on a dead share.
+        question = await asyncio.to_thread(self.overwriteQuestion, target)
         return await AsyncMessageBox().confirm(
-            self, self.tr('Overwrite existing export'),
-            self.tr('{0} already holds a mesh. Replace it with this export? '
-                    'Only that {1} is replaced.').format(
-                target, self.tr('file') if target.is_file()
-                else self.tr('folder')))
+            self, self.tr('Overwrite existing export'), question)
+
+    def overwriteQuestion(self, target) -> str:
+        """What is replaced at *target*, and what is kept (DP-7503)."""
+        from foammesh.core.import_export.overwrite import kept_data
+        if target.is_file():
+            return self.tr('{0} already holds a mesh. Replace it with this '
+                           'export? Only that file is replaced.').format(target)
+        lines = [self.tr(
+            '{0} already holds a mesh. Replace that mesh with this export?'
+            ).format(target), self.tr(
+                'Replaced: the mesh, also its copies in processor and time '
+                'folders, and the files FoamMesh writes with it.'), self.tr(
+                'Kept: your fields, time folders, dictionaries and every '
+                'other file.')]
+        kept = kept_data(target)
+        if kept['results']:
+            times = kept['results']
+            lines.append(self.tr(
+                'The results of time {0} were computed on the mesh that is '
+                'there now. They may not fit the new mesh. Copy the folder '
+                'first if you need them with their mesh.').format(
+                    times[0] if len(times) == 1 else
+                    self.tr('{0} to {1}').format(times[0], times[-1])))
+        elif kept['start']:
+            lines.append(self.tr(
+                'Check afterwards that the fields in the 0 folder name the '
+                'patches of the new mesh.'))
+        return '\n\n'.join(lines)
 
     async def runExportOperation(self, operation, parameters) -> bool:
         """Run one export operation, through the one implementation of it."""
         page = self.legacyPage()
         runner = getattr(page, 'runExportOperation', None)
         if runner is not None:
-            return bool(await runner(operation, parameters))
+            return bool(await _while_writing(
+                self, runner(operation, parameters)))
         result = await self._client.run(operation, parameters)
         return getattr(result, 'status', '') == 'accepted'
 
@@ -693,7 +1069,7 @@ class ExportTaskPage(EngineTaskPage):
             return
         if notice:
             sentence = f'{notice} {sentence}'.strip()
-        label.setText(sentence)
+        label.setText(display_unit.in_text(sentence))
         label.setVisible(bool(sentence))
 
     # -- the export record ------------------------------------------------- #
@@ -821,6 +1197,7 @@ class ExportTaskPage(EngineTaskPage):
                 'enabled': self._changeTarget.isEnabled()},
             'can_export': self.canExport(),
             'open_in': self.openInState(),
+            'save_foammesh': self.saveFileState(),
             'open_folder_mode': self.openFolderMode(),
             'script': self.scriptState()}
 
@@ -881,90 +1258,70 @@ class ExportTaskPage(EngineTaskPage):
         # only a note stays in the note line.
         texts = tuple(self.warningTexts())
         last = [line for line in texts if line.startswith(LAST_EXPORT)]
-        warnings = [line for line in (self.thinRegionLine(),
-                                      self.failedCheckLine(),
-                                      self.layerShortfallLine(),
-                                      *last) if line]
-        self._showFailedChecks('\n'.join(warnings) if exportable else '')
+        verdict = self._reportVerdict() if exportable else {}
+        lines = self.meshLevelLines(verdict)
+        self._showFailedChecks(
+            '\n'.join([*lines, *last]) if exportable else '',
+            'warning' if last or not lines
+            else LEVEL_STATUS[verdict['level']])
         self._showTaskNotes('\n'.join(
             line for line in texts if line not in last) if exportable
                             else '')
         self._refreshRecord()
 
     def _reportVerdict(self) -> dict:
+        """The verdict the strip shows for the case's mesh, or ``{}``.
+
+        DP-542, DP-664, DP-2635. checkMesh's findings, the layers that were not
+        grown and a region meshed too thin are read together, by the strip's
+        own projection, so the two cannot word one mesh differently (DP-137).
+        """
+        from foammesh.core.quality import verdict_of_payload
         try:
             payload = query(self._client, 'quality.report').payload or {}
-        except Exception:                                    # noqa: BLE001
-            return {}
-        data = payload.get('report')
-        if not data:
-            return {}
-        from foammesh.core.quality import QualityReport, verdict_from_report
-        try:
-            return verdict_from_report(QualityReport.from_dict(data))
+            try:
+                coverage = query(
+                    self._client, 'mesh.layer_coverage').payload or {}
+            except Exception:                                # noqa: BLE001
+                coverage = {}
+            return verdict_of_payload(payload, coverage)
         except Exception:                                    # noqa: BLE001
             logger.debug('unreadable quality report', exc_info=True)
             return {}
 
-    def thinRegionLine(self) -> str:
-        """DP-2635. The regions the mesh did not resolve, or ''."""
-        verdict = self._reportVerdict()
-        line = '' if verdict.get('stale') else str(
-            verdict.get('thinLine') or '')
-        return (str(self.tr('{0}. See the Quality step.')).format(line)
-                if line else '')
+    def meshLevelLines(self, verdict: dict | None = None) -> list:
+        """DP-7375. How good the mesh is, in the strip's own sentence.
 
-    def failedCheckLine(self) -> str:
-        """DP-542. checkMesh's failed-check tally for the loaded mesh, or ''.
-
-        Read from the stored report through the same projection the verdict
-        strip uses, so the two cannot word the same tally differently. A
-        report checked against a different mesh (``stale``) says nothing
-        about this one and is not repeated here.
+        Empty when nothing has been checked, or when the check was run on a
+        different mesh (``stale``): it says nothing about this one.
         """
-        try:
-            payload = query(self._client, 'quality.report').payload or {}
-        except Exception:                                    # noqa: BLE001
-            return ''
-        data = payload.get('report')
-        if not data:
-            return ''
-        from foammesh.core.quality import QualityReport, verdict_from_report
-        try:
-            verdict = verdict_from_report(QualityReport.from_dict(data))
-        except Exception:                                    # noqa: BLE001
-            logger.debug('unreadable quality report', exc_info=True)
-            return ''
-        if verdict.get('stale'):
-            return ''
-        line = str(verdict.get('failedCheckLine') or '')
-        return (str(self.tr('{0}. See the Quality step.')).format(line)
-                if line else '')
+        verdict = self._reportVerdict() if verdict is None else verdict
+        if (verdict and verdict.get('stopped') and not verdict.get('stale')
+                and verdict.get('level') == UNCHECKED):
+            # DP-8911. A check that did not finish is no reason to say nothing.
+            return [f"{LEVEL_MARKS[UNCHECKED]} {verdict['levelLine']} "
+                    + str(self.tr('See the Quality step.'))]
+        if not verdict or verdict.get('stale') or verdict.get(
+                'level') in (None, '', UNCHECKED):
+            return []
+        level = str(verdict['level'])
+        text = str(verdict.get('levelLine') or '')
+        lines = [text]
+        for key in ('thinLine', 'layerLine'):
+            line = str(verdict.get(key) or '')
+            if line and line.lower() not in text.lower():
+                lines.append(line[0].upper() + line[1:] + '.')
+        lines[0] = f'{LEVEL_MARKS[level]} {lines[0]}'
+        if level != GOOD:
+            lines[-1] += ' ' + str(self.tr('See the Quality step.'))
+        return lines
 
-    def layerShortfallLine(self) -> str:
-        """DP-664. Requested boundary layers the run did not grow, or ''.
-
-        MEASURED on mesh campaign 0925 S8: three layers asked for on
-        `elbow`, none grown, and this page said `Every metric grades good`
-        -- checkMesh grades the cells that exist and a layer stage that grew
-        nothing leaves none for it to find. Read from the same layer record
-        the Quality step's table reads.
-        """
-        try:
-            payload = query(self._client, 'mesh.layer_coverage').payload or {}
-        except Exception:                                    # noqa: BLE001
-            return ''
-        from foammesh.core.quality import layer_shortfall_line
-        line = layer_shortfall_line(payload)
-        if not line:
-            return ''
-        return str(self.tr('{0}. See the Quality step.')).format(
-            line[0].upper() + line[1:])
-
-    def _showFailedChecks(self, line: str) -> None:
+    def _showFailedChecks(self, line: str, status: str = 'warning') -> None:
         label = getattr(self, '_quality', None)
         if label is None:
             return
+        if line:
+            set_status(label, status)
         label.setText(line)
         label.setVisible(bool(line))
 
@@ -973,8 +1330,25 @@ class ExportTaskPage(EngineTaskPage):
         label = getattr(self, '_notes', None)
         if label is None:
             return
-        label.setText(text)
+        label.setText(display_unit.in_text(text))
         label.setVisible(bool(text))
+
+
+def _open_step_title(branch) -> str:
+    """DP-8992. The step a snappy mesh waits for, by its title, when the steps
+    before it are done; nothing for a page that stands alone."""
+    from foammesh.view.main_window.meshing_method_branch import owning_row
+
+    try:
+        task = branch.stepToMesh() or next(
+            (step for step in reversed(branch.MESH_STEPS['snappy'])
+             if not branch.is_accepted(step)), '')
+        if owning_row('snappy', task) in (
+                'snappy.surface_features', 'snappy.layers'):
+            return branch.visibleTitle(task)
+    except Exception:                                        # noqa: BLE001
+        logger.debug('the step to run next was not read', exc_info=True)
+    return ''
 
 
 class SnappyExportPage(ExportTaskPage):
@@ -982,6 +1356,12 @@ class SnappyExportPage(ExportTaskPage):
     #: The first step that produces a mesh on snappy, and so the first that
     #: can produce a run for an export to reproduce.
     mesh_task_id = 'snappy.base_grid'
+
+    def meshStepTitle(self) -> str:
+        """DP-8992. The step to run next, as the button of Quality has it:
+        with the steps before it done, Base grid is not the one."""
+        return (_open_step_title(self._branchView())
+                or super().meshStepTitle())
 
 
 class _RunMeshHost:
@@ -1069,7 +1449,10 @@ class GmshExportPage(ExportTaskPage):
             'The Python and .geo script that rebuilds the model in bare '
             'Gmsh; edit and reload a .geo; run a script on the model; '
             'the parameters of an opened .geo.'))
-        self._scriptPanel = GmshScriptPanel(self.sessionController, self)
+        self._scriptPanel = GmshScriptPanel(
+            self.sessionController, self, open_case=self._openCase,
+            unlock=self._unlockForScript,
+            make_controller=_RunMeshHost(self).controller)
         self._scriptPanel.setVisible(False)
         self._scriptHeader.toggled.connect(self._scriptPanel.setVisible)
         layout.addWidget(self._scriptHeader)
@@ -1093,6 +1476,10 @@ class GmshExportPage(ExportTaskPage):
             panel.refresh()
             panel.loadRunMesh()
 
+    def _acts(self) -> tuple:
+        return super()._acts() + (self._writerFold, self._writerPanel,
+                                  self._scriptHeader, self._scriptPanel)
+
     def aligned_forms(self):
         """The writer panel's forms join the export form's column (DP-154)."""
         panel = getattr(self, '_writerPanel', None)
@@ -1100,31 +1487,37 @@ class GmshExportPage(ExportTaskPage):
         return own + (panel.forms() if panel is not None else ())
 
     def _exportFolder(self):
-        try:
-            return str(Path(self._client.case_path) / 'exports')
-        except Exception:                                    # noqa: BLE001
+        """Where a file of the Gmsh formats is offered: the folder the main
+        export offers, never the working copy, which Close removes
+        (DP-7969)."""
+        from foammesh.core.case import project as projects
+        case = getattr(self._client, 'case_path', None)
+        if not case:
             return ''
+        folder = projects.person_folder(
+            case, lambda: app.settings.getRecentLocation())
+        return str(folder) if folder is not None else ''
+
+    def _openCase(self):
+        """The open case as ``(id of its session, folder)``, or None."""
+        try:
+            case = self._client.session()
+            return case.session_id, str(case.case_path)
+        except Exception:                                    # noqa: BLE001
+            return None
+
+    def _unlockForScript(self, task_id: str, then) -> None:
+        """DP-8421. Ask to unlock *task_id*, naming what goes, as its padlock
+        does; *then* once it is unlocked."""
+        ask = getattr(self._branchView(), 'requestUnlock', None)
+        if callable(ask):
+            from foammesh.core.gmsh.left_out import BEFORE_A_SCRIPT
+            ask(task_id, then=then, note=self.tr(BEFORE_A_SCRIPT))
 
     def sessionController(self):
         """The Generate page's session controller, once a stage has run."""
-        from foammesh.view.gmsh_workflow.compute_page import (
-            GmshComputePage, _same_case)
-
-        window = getattr(app, 'window', None)
-        if window is None:
-            return None
-        try:
-            case_path = self._client.case_path
-        except Exception:                                    # noqa: BLE001
-            case_path = None
-        for page in window.findChildren(GmshComputePage):
-            controller = getattr(page, '_generateController', None)
-            # DP-6986. A Generate page of a case opened before (not yet
-            # deleted) holds that case's controller, whose session ended
-            # with it: only the open case's controller is the one.
-            if controller is not None and _same_case(controller, case_path):
-                return controller
-        # SG15A: the controller the Export page made to load the run's mesh.
+        # SG15A, DP-6986, DP-7899. The one the open case holds, whichever page
+        # or operation made it: `gmsh.export.write` writes from that one.
         from foammesh.view.gmsh_workflow.compute_page import (
             residentGenerateController)
         return residentGenerateController(self._client)
@@ -1137,3 +1530,7 @@ class GmshExportPage(ExportTaskPage):
             if panel.isVisible():
                 panel.refresh()
                 panel.loadRunMesh()
+        script = getattr(self, '_scriptPanel', None)
+        if (script is not None and script.isVisible()
+                and script.followCase()):
+            script.refresh()

@@ -39,6 +39,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
+from foammesh.core.geometry.zone_regions import (
+    Place, bodies_of_regions, zones_and_places, zones_of_spaces)
+from foammesh.core.mesh.zone_names import region_word
+from foammesh.core.quantities import names_text
+
 #: The two patches are left as they are: two uncoupled ``patch``es.
 COUPLE_NONE = 'none'
 #: ``createBaffles`` makes the pair ``cyclic``, each naming the other.
@@ -60,6 +65,7 @@ PATCH_NAME_TAKEN = 'zone_patch_name_taken'
 PATCH_NAME_MISSING = 'zone_patch_name_missing'
 SEVERAL_INTERFACES = 'zone_has_several_interfaces'
 MULTI_REGION = 'zone_in_multi_region_not_built'
+SEVERAL_REGIONS = 'zone_in_several_regions'
 PIECES_NOT_MADE = 'zone_split_pieces_not_made'
 BAD_COUPLING = 'zone_split_unknown_coupling'
 SPLIT_NOT_MADE = 'zone_split_not_made'
@@ -156,18 +162,23 @@ def _surface_names(document, source_case) -> dict[str, str]:
 
 
 def project_splits(document, source_case=None, *,
-                   region_count: int = 1) -> list[FaceZoneSplit]:
+                   region_count: int = 1,
+                   region_words: dict | None = None) -> list[FaceZoneSplit]:
     """The splits the project's cell-zone interfaces ask for.
 
     Refuses, before any tool runs, what this stage does not build: a cell
-    zone of a multi-region export whose region is not known, a zone with
-    several interfaces, a split whose two sides do not name two patches.
+    zone that lies in several regions, a zone with several interfaces, a
+    split whose two sides do not name two patches.
 
     In a case of several regions each split names the region around its
     zone (``region``): the mesh is split into its regions with the zone
     kept inside that region, and the tools run there with ``-region``.
+    DP-7809: where the interface names none, the region is found from the
+    geometry, or left empty for the mesh to say (:func:`place`).
     """
     from foammesh.core.geometry.zone_bodies import zone_interfaces
+    from foammesh.core.mesh.zone_names import (
+        cell_zone_names, cell_zone_words)
     from foammesh.db import surface_intent as model
 
     from foammesh.core.import_export.jump_surfaces import side_patches
@@ -190,24 +201,20 @@ def project_splits(document, source_case=None, *,
                 SEVERAL_INTERFACES,
                 f'The cell zone {found[0].zone_name} has {len(found)} '
                 'interfaces to the region around it ('
-                + ', '.join(item.name for item in found)
+                + names_text(item.name for item in found)
                 + '). The export makes one interface around a cell zone, '
                 'from all the faces between the zone and the cells around '
                 'it, so nothing was exported. Join its surfaces into one '
                 'interface.')
-    if region_count > 1:
+    parents = {item.zone_volume: item.parent for item in interfaces}
+    if region_count > 1 and not all(parents.values()):
+        placed = zones_and_places(document, source_case)
         for item in interfaces:
-            if not item.parent:
-                raise ZoneSplitRefusal(
-                    MULTI_REGION,
-                    f'The cell zone {item.zone_name} lies in a case with '
-                    f'{region_count} regions, and the other side of its '
-                    f'interface {item.name} names no region, so the export '
-                    'cannot tell which region to keep the zone in and '
-                    'nothing was exported. Give the interface the region '
-                    'around the body, or make the body a region of its own '
-                    '(Type None, and a region for it).')
+            if not parents[item.zone_volume]:
+                parents[item.zone_volume] = _region_of(
+                    item.zone_name, placed.get(item.zone_volume))
     names = _surface_names(document, source_case)
+    written = cell_zone_words(cell_zone_names(document))
     splits = []
     for item in interfaces:
         together = joined.get(item.zone_volume) or [item]
@@ -239,18 +246,154 @@ def project_splits(document, source_case=None, *,
             face_zone=face_zone or word(item.name),
             owner_patch=owner, neighbour_patch=neighbour,
             couple=COUPLE_NON_CONFORMAL,
-            region=item.parent if region_count > 1 else None,
+            region=((region_words or {}).get(
+                parents[item.zone_volume], parents[item.zone_volume])
+                    if region_count > 1 else None),
             cell_zone=item.zone_name, split=item.split,
             relation_id=item.relation_id, zone_side=item.zone_side,
             purpose=item.purpose,
             extra={'relation_name': label, 'form': item.form,
                    'zone_uuid': item.zone_uuid,
+                   'written': written.get(item.zone_name, ''),
                    # Every relation this one interface was asked for by.
                    'relations': [(other.relation_id, word(other.name),
                                   other.zone_side) for other in together],
                    # The two sides by the names a person sees.
-                   'zone_body': item.zone_name, 'parent': item.parent}))
+                   'zone_body': item.zone_name, 'volume': item.zone_volume,
+                   'parent': parents[item.zone_volume]}))
     return splits
+
+
+def _region_of(zone: str, place) -> str:
+    """The region *place* puts the cell zone called *zone* in, if one."""
+    if place is not None and len(place.inside) > 1:
+        raise _in_several(zone, place.inside)
+    return place.region if place is not None else ''
+
+
+def _in_several(zone: str, regions) -> ZoneSplitRefusal:
+    return ZoneSplitRefusal(
+        SEVERAL_REGIONS,
+        f'The cell zone {zone} reaches into the regions '
+        + ' and '.join(regions) + '. A cell zone lies inside one region, so '
+        'nothing was exported. Make it smaller or move it so that it lies in '
+        'one of them, or make one zone in each, and mesh again.')
+
+
+@dataclass
+class InnerZone:
+    """A cell zone inside a region of a case of several regions."""
+    #: The zone as the mesh names it, and as a person does.
+    zone: str
+    label: str
+    #: The region around it, as the export writes it; ``''`` until the mesh
+    #: has said it (:func:`place`).
+    region: str = ''
+    #: Regions the geometry says hold no part of it.
+    clear: tuple = ()
+    split: FaceZoneSplit | None = None
+
+    def may_lie_in(self, regions) -> tuple[str, ...]:
+        """Which of the names *regions* it may lie in."""
+        if self.region:
+            return (self.region,)
+        return tuple(name for name in regions if name not in self.clear)
+
+
+def inner_zones(document, source_case, splits, *, held=None,
+                region_words: dict | None = None,
+                joined=()) -> list[InnerZone]:
+    """Every cell zone that stays inside a region when the mesh is split.
+
+    DP-7809. The zones of *splits*, and those no interface names (a porous or
+    an MRF zone as the zone sheet makes it), which were cut out as regions of
+    their own. *held* are the cell zones the mesh has, ``None`` when that is
+    not known; *joined* the bodies that are one space of the mesh (DP-8998).
+    """
+    from foammesh.core.mesh.zone_names import (
+        cell_zone_names, cell_zone_words)
+
+    words = region_words or {}
+    written = cell_zone_words(cell_zone_names(document))
+    placed = zones_and_places(document, source_case)
+    for key, region in zones_of_spaces(document, source_case, joined).items():
+        if key not in placed or not placed[key].inside:
+            placed[key] = Place((region,), True)
+    rows = (document or {}).get('geometry') or {}
+
+    def named(name, word):
+        if held is None:
+            return word or name
+        return resolve_cell_zone(name, held, written=word)
+
+    found, done = [], set()
+    for split in splits:
+        if not split.cell_zone:
+            continue
+        done.add(str(split.extra.get('volume') or ''))
+        place = placed.get(str(split.extra.get('volume') or ''))
+        found.append(InnerZone(
+            zone=named(split.cell_zone, str(split.extra.get('written') or ''))
+            or split.cell_zone,
+            label=split.cell_zone, region=split.region or '',
+            clear=tuple(words.get(name, name)
+                        for name in (place.clear if place else ())),
+            split=split))
+    for key, place in placed.items():
+        name = str((rows.get(key) or {}).get('name') or '')
+        zone = named(name, written.get(name, ''))
+        if key in done or zone is None:
+            continue                        # the mesh holds no such zone
+        region = _region_of(name, place)
+        found.append(InnerZone(
+            zone=zone, label=name, region=words.get(region, region),
+            clear=tuple(words.get(name, name) for name in place.clear)))
+    return found
+
+
+def zones_of_regions(document, source_case, *, held=None,
+                     region_words: dict | None = None,
+                     joined=()) -> dict[str, str]:
+    """``{cell zone: region}`` for the zones made of a region's own body."""
+    inside = zones_of_spaces(document, source_case, joined)
+    words = region_words or {}
+    rows = (document or {}).get('geometry') or {}
+    found = {}
+    for key, region in bodies_of_regions(document, source_case).items():
+        name = str((rows.get(key) or {}).get('name') or '')
+        zone = resolve_cell_zone(name, held or ())
+        if zone is not None and key not in inside:
+            found[zone] = words.get(region, region)
+    return found
+
+
+def place(zones, touched: dict) -> dict[str, str]:
+    """``{cell zone: region}`` of *zones*, each region settled.
+
+    *touched* is ``inner_zones.touched_regions`` of the mesh. A zone whose
+    region the project does not name lies in the one region whose cells are
+    around it; refused, by name, when there is not exactly one.
+    """
+    for item in zones:
+        if item.region:
+            continue
+        around = [name for name in touched.get(item.zone) or ()
+                  if name not in item.clear]
+        if len(around) > 1:
+            raise _in_several(item.label, around)
+        if not around:
+            raise ZoneSplitRefusal(
+                MULTI_REGION,
+                f'No region of the mesh is around the cell zone '
+                f'{item.label}, so the export cannot tell which region to '
+                'keep it in and nothing was exported. Give the interface of '
+                'the zone the region around it, or make the body a region of '
+                'its own (Type None, and a region for it).')
+        item.region = around[0]
+        if item.split is not None:
+            item.split.region = around[0]
+            item.split.extra['parent'] = around[0]
+    return {item.zone: item.region for item in zones}
 
 
 def _one_interface(found) -> bool:
@@ -299,7 +442,7 @@ def utilities(splits) -> tuple[str, ...]:
 
 
 def export_notes(document, source_case=None, *, region_count: int = 1,
-                 target: str = 'openfoam') -> list[str]:
+                 target: str = 'openfoam', joined=()) -> list[str]:
     """What the Export page says of the project's cell-zone bodies.
 
     One sentence or two per body: that it is a cell zone inside its region,
@@ -315,7 +458,9 @@ def export_notes(document, source_case=None, *, region_count: int = 1,
     except Exception:  # noqa: BLE001 - the note never breaks its page
         return []
     if not found:
-        return []
+        return ([] if str(target or '').lower() == 'su2'
+                else _uncoupled_notes(document, source_case, (), region_count,
+                                      joined))
     if str(target or '').lower() == 'su2':
         reason, remedy = su2_refusal(
             list(dict.fromkeys(item.zone_name for item in found)),
@@ -346,7 +491,25 @@ def export_notes(document, source_case=None, *, region_count: int = 1,
                      f'with the face zone {item.face_zone} around the cell '
                      'zone.')
         notes.append(said)
-    return notes
+    return notes + _uncoupled_notes(
+        document, source_case, splits, region_count, joined)
+
+
+def _uncoupled_notes(document, source_case, splits, region_count,
+                     joined=()) -> list:
+    """DP-7809. The zones of a case of several regions no interface names."""
+    if region_count < 2:
+        return []
+    try:
+        zones = inner_zones(document, source_case, splits, joined=joined)
+    except ZoneSplitRefusal as refusal:
+        return [refusal.message]
+    except Exception:  # noqa: BLE001 - the note never breaks its page
+        return []
+    return [f'{item.label} is a cell zone inside '
+            + (f'the region {item.region}' if item.region else 'its region')
+            + ' and stays in it when the mesh is split into its regions.'
+            for item in zones if item.split is None]
 
 
 def changes_mesh(splits) -> bool:
@@ -386,15 +549,15 @@ def _verify_region_pieces(splits, case_root, count: int, region) -> None:
         if not patches:
             raise ZoneSplitRefusal(
                 PIECES_NOT_MADE,
-                f'decomposePar ran but processor{index} holds no mesh, so '
-                'the processor directories are not the exported mesh; the '
+                f'the mesh was split and processor{index} holds no mesh, so '
+                'the parts are not the exported mesh; the '
                 'case is not exported as if they were.')
         missing = [patch for patch in wanted if patch not in patches]
         if missing:
             raise ZoneSplitRefusal(
                 PIECES_NOT_MADE,
-                f'decomposePar ran but processor{index} holds no patch '
-                + ', '.join(missing) + ', so the processor directories are '
+                f'the mesh was split and processor{index} holds no patch '
+                + names_text(missing) + ', so the parts are '
                 'not the exported mesh; the case is not exported as if '
                 'they were.')
 
@@ -420,14 +583,27 @@ def _patches(poly_mesh) -> dict[str, dict]:
             for entry in read_boundary(Path(poly_mesh))}
 
 
-def resolve_cell_zone(name: str, zones) -> str | None:
+def held_cell_zones(poly_mesh) -> list[str]:
+    """The cell zones with cells in the mesh at *poly_mesh*; none when they
+    cannot be read."""
+    try:
+        return [name for name, size in _zones(poly_mesh, 'cellZones').items()
+                if size]
+    except Exception:  # noqa: BLE001 - ``settle`` says it where it matters
+        return []
+
+
+def resolve_cell_zone(name: str, zones, *, written: str = '') -> str | None:
     """The exported cell zone a body called *name* published as.
 
     Its own name, that name as a word, or (Gmsh, DP-419) the name with the
     eight-hex suffix a zone takes when a patch already has its name.
     """
     zones = list(zones)
-    candidates = [str(name), word(name), str(name).replace(' ', '_')]
+    # DP-7808. *written* tells it from another body whose name makes the
+    # same word.
+    candidates = [str(name), *([written] if written else ()), word(name),
+                  str(name).replace(' ', '_'), region_word(name)]
     try:
         from foammesh.openfoam.case_builder import cell_zone_word
         candidates.append(cell_zone_word(str(name)))
@@ -475,9 +651,11 @@ def settle(splits, meshes: dict) -> list[FaceZoneSplit]:
         label = item.extra.get('relation_name') or item.name
         cell_zone = ''
         if item.cell_zone:
-            cell_zone = resolve_cell_zone(item.cell_zone, cell_zones) or ''
+            cell_zone = resolve_cell_zone(
+                item.cell_zone, cell_zones,
+                written=str(item.extra.get('written') or '')) or ''
             if not cell_zone or not cell_zones.get(cell_zone):
-                held = ', '.join(sorted(cell_zones)) or 'none'
+                held = names_text(sorted(cell_zones)) or 'none'
                 raise ZoneSplitRefusal(
                     CELL_ZONE_MISSING,
                     f'Interface {label}: the exported mesh holds no cells '
@@ -655,7 +833,7 @@ def verify(splits, meshes: dict) -> list[dict]:
         if item.cell_zone and not face_zones.get(item.face_zone):
             raise ZoneSplitRefusal(
                 SPLIT_NOT_MADE,
-                f'Interface {label}: createZones ran but the exported mesh '
+                f'Interface {label}: OpenFOAM made its zones but the exported mesh '
                 f'holds no faces in the face zone {item.face_zone} around '
                 f'the cell zone {item.cell_zone}; the case is not exported '
                 'as if it did.')
@@ -666,7 +844,7 @@ def verify(splits, meshes: dict) -> list[dict]:
                 if not int((patches.get(patch) or {}).get('nFaces') or 0):
                     raise ZoneSplitRefusal(
                         SPLIT_NOT_MADE,
-                        f'Interface {label}: createBaffles ran but the '
+                        f'Interface {label}: OpenFOAM split it but the '
                         f'exported mesh holds no faces in the patch {patch}; '
                         'the case is not exported as if it did.')
             if item.cell_zone:
@@ -696,8 +874,8 @@ def verify(splits, meshes: dict) -> list[dict]:
                     if not made:
                         raise ZoneSplitRefusal(
                             SPLIT_NOT_MADE,
-                            f'Interface {label}: createNonConformalCouples '
-                            'ran but the exported mesh holds no '
+                            f'Interface {label}: OpenFOAM joined it '
+                            'but the exported mesh holds no '
                             f'nonConformalCyclic patch made from {patch}; '
                             'the case is not exported as if it did.')
                     coupled[patch] = made[0]
@@ -709,7 +887,7 @@ def verify(splits, meshes: dict) -> list[dict]:
                             entry.get('neighbourPatch')) != other:
                         raise ZoneSplitRefusal(
                             SPLIT_NOT_MADE,
-                            f'Interface {label}: createBaffles ran but the '
+                            f'Interface {label}: OpenFOAM split it but the '
                             f'patch {patch} is not a cyclic patch coupled '
                             f'to {other}; the case is not exported as if it '
                             'were.')

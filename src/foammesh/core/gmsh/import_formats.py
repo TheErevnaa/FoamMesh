@@ -129,7 +129,12 @@ MODEL_EXTENSIONS = frozenset(item.extension for item in MODEL_FORMATS)
 BY_EXTENSION = {item.extension: item
                 for item in (*MODEL_FORMATS, *FORMATS, *READER_FORMATS)}
 
+#: DP-8780. A pattern Watch pattern offers: files that can come in.
+WATCH_EXAMPLE = 'parts/*.step'
+
 REFUSED = {
+    '.pos': 'it holds sizes or results, not a model; use Load size '
+            'data under Gmsh size fields',
     '.inp': 'this Gmsh build (4.15.2) writes Abaqus INP but has no reader for '
             'it, so the file would fall into the .geo parser and fail',
     '.vtu': 'VTK XML is not read by Gmsh; save the mesh as legacy .vtk',
@@ -348,6 +353,8 @@ def scale_to_metres(unit: str, scaling: float = 1.0) -> float:
 WATCH_ACTION_ID = 'gmsh.file.watch_pattern'
 WATCH_MENU_ID = 'gmsh.file.watch_pattern.menu'
 WATCH_INTERVAL_SECONDS = (0.2, 3600.0)
+#: A file written longer ago than this is whole.
+WATCH_SETTLE_SECONDS = 2.0
 
 
 def watch_scan(pattern: str, seen: dict | None = None) -> tuple:
@@ -356,7 +363,9 @@ def watch_scan(pattern: str, seen: dict | None = None) -> tuple:
     Gmsh's File > Watch pattern merges every file that matches a pattern when
     it appears or is written again.  *seen* maps a path to its
     ``(modified time, size)`` from the last scan (``None`` on the first scan,
-    which reports every match).  Returns ``(changed, seen)``: *changed* is a
+    which reports every match).  A file written within the last seconds may
+    not be whole yet (DP-8898): its mark has a third entry, 0, and it is
+    reported by the scan that finds it as the scan before did.  Returns ``(changed, seen)``: *changed* is a
     list of ``(path, refusal)`` sorted by modified time then name, *refusal*
     being ``''`` or the reason Merge would refuse that file; *seen* is the
     table for the next scan.  A file that disappears is forgotten, so it is
@@ -364,11 +373,17 @@ def watch_scan(pattern: str, seen: dict | None = None) -> tuple:
     """
     import glob
     import os
+    import time
 
     if not str(pattern).strip():
-        raise ImportRefusal('enter a file pattern such as results/*.pos')
+        raise ImportRefusal(
+            f'enter a file pattern such as {WATCH_EXAMPLE}')
     previous = dict(seen or {})
     current: dict = {}
+    # DP-8897. A folder that is there as written has no wildcard in its name.
+    folder, last = os.path.split(str(pattern))
+    if os.path.isdir(folder):
+        pattern = os.path.join(glob.escape(folder), last)
     for name in glob.glob(str(pattern)):
         try:
             info = os.stat(name)
@@ -376,9 +391,13 @@ def watch_scan(pattern: str, seen: dict | None = None) -> tuple:
             continue
         if not os.path.isfile(name):
             continue
-        current[name] = (info.st_mtime_ns, info.st_size)
+        mark, before = (info.st_mtime_ns, info.st_size), previous.get(name)
+        fresh = time.time() - info.st_mtime < WATCH_SETTLE_SECONDS
+        if before != mark and fresh and before != (*mark, 0):
+            mark = (*mark, 0)
+        current[name] = mark
     changed = sorted((name for name, mark in current.items()
-                      if previous.get(name) != mark),
+                      if len(mark) == 2 and previous.get(name) != mark),
                      key=lambda name: (current[name][0], name))
     report = []
     for name in changed:

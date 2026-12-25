@@ -13,6 +13,7 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
 from .errors import SecurityPolicyError
 from .facade import FoamMeshFacade
 
@@ -26,6 +27,24 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def remove_own_discovery(path, token) -> None:
+    """Take the discovery file at *path* away, unless another window has
+    written its own there since (DP-7398), or this one has for a newer host
+    (DP-7443): only the file that names *token* goes."""
+    path = Path(path)
+    try:
+        said = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(said, dict) and (
+                said.get('pid') not in (None, os.getpid())
+                or said.get('token') not in (None, token)):
+            return
+    except ValueError:
+        pass
+    except FileNotFoundError:
+        return
+    path.unlink(missing_ok=True)
+
+
 @dataclass
 class DesktopHost:
     facade: FoamMeshFacade
@@ -36,6 +55,8 @@ class DesktopHost:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     actor_id: str = field(default_factory=lambda: f'desktop-api-{secrets.token_hex(6)}')
     discovery_path: Path | str | None = None
+    #: The same content in a file only this window writes (DP-7398).
+    window_discovery_path: Path | str | None = None
     #: ``foammesh.support.client_trust.ClientTrust``: with one, the token
     #: buys only the signed handshake.
     client_trust: object = None
@@ -106,32 +127,41 @@ class DesktopHost:
                 self._serve_task.result()
                 raise RuntimeError('desktop API server exited during startup')
             await asyncio.sleep(0.01)
-        if self.discovery_path is not None:
-            self._write_discovery_file()
+        self._write_discovery_file()
 
     async def stop(self) -> None:
         if self._serve_task is None:
             return
-        self._remove_discovery_file()
+        # Told to end first: a file that cannot be removed never keeps it on.
         self._server.should_exit = True
-        await self._serve_task
-        self._serve_task = None
-        self._server = None
+        try:
+            self._remove_discovery_file()
+        finally:
+            await self._serve_task
+            self._serve_task = None
+            self._server = None
 
     def _write_discovery_file(self) -> None:
-        """Publish the endpoint through a user-restricted discovery file (§9)."""
-        path = Path(self.discovery_path)
+        """Publish the endpoint through a user-restricted discovery file (§9),
+        and one for this window alone (DP-7398)."""
+        for path in (self.discovery_path, self.window_discovery_path):
+            if path is not None:
+                self._write_discovery(Path(path))
+
+    def _write_discovery(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {'endpoint': self.endpoint, 'token': self.token, 'pid': os.getpid()}
-        temporary = path.with_suffix('.tmp')
+        # Two windows may start in the same second.
+        temporary = path.with_name(f'{path.stem}.{os.getpid()}.tmp')
         try:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
                 handle.write(json.dumps(payload, indent=2, sort_keys=True) + '\n')
-            os.replace(temporary, path)
+            replace_retrying(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
     def _remove_discovery_file(self) -> None:
-        if self.discovery_path is not None:
-            Path(self.discovery_path).unlink(missing_ok=True)
+        for path in (self.discovery_path, self.window_discovery_path):
+            if path is not None:
+                remove_own_discovery(path, self.token)

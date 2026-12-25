@@ -15,25 +15,30 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+from vtkmodules.util.numpy_support import vtk_to_numpy
+
+from foammesh.core import display_unit
 from foammesh.core.mesh import cell_inspect
+from foammesh.rendering.measure import area_text, length_text, volume_text
 
 #: Cell-data arrays the readout knows, in the order it prints them.
 LEVEL_ARRAY = 'cellLevel'
 ZONE_ARRAY = 'cellZone'
 ZONE_NAMES = 'cellZoneNames'
 ORIGINAL_ID_ARRAYS = ('vtkOriginalCellIds', 'cellId', 'cellIds')
-#: (array, label, format)
+#: (array, label, format); a volume is written in the project's unit.
 QUALITY_ROWS = (
     ('nonOrthoAngle', 'Non-orthogonality', '{:.1f}°'),
     ('skewness', 'Skewness', '{:.3g}'),
     ('cellAspectRatio', 'Aspect ratio', '{:.3g}'),
-    ('cellVolume', 'Volume', '{:.4g}'),
+    ('cellVolume', 'Volume', ''),
     ('gmshSICN', 'SICN', '{:.3g}'),
     ('gmshSIGE', 'SIGE', '{:.3g}'),
     ('gmshGamma', 'Gamma', '{:.3g}'),
     ('gmshMinIsotropy', 'Isotropy', '{:.3g}'),
     ('gmshMinDetJac', 'Min Jacobian', '{:.3g}'),
-    ('gmshVolume', 'Volume', '{:.4g}'),
+    ('gmshVolume', 'Volume', ''),
 )
 _VOLUME_ARRAYS = ('cellVolume', 'gmshVolume')
 
@@ -68,6 +73,19 @@ def original_id(data, cell: int) -> int:
         if value is not None:
             return int(value)
     return int(cell)
+
+
+def face_number(data, cell: int) -> int:
+    """The face's number in its patch, from 0.
+
+    DP-8747. The outside of a volume holds the faces of every patch, one
+    patch after the other: a face there is counted from the start of its own.
+    """
+    ids = data.GetCellData().GetArray('patchId')
+    patch = _value(ids, cell)
+    if patch is None or patch < 0:
+        return original_id(data, cell)
+    return int(np.count_nonzero(vtk_to_numpy(ids)[:cell] == int(patch)))
 
 
 def zone_name(data, value) -> str:
@@ -111,8 +129,36 @@ def centre(data, cell: int):
     return tuple(value / count for value in total)
 
 
+# DP-7644. The lengths of the card are in the project's unit and say so, as
+# the Measure tool's are; they were raw metres without a unit.
 def _centre_line(point) -> str:
-    return 'Centre: ({0:.4g}, {1:.4g}, {2:.4g})'.format(*point)
+    return 'Centre: ({0:.4g}, {1:.4g}, {2:.4g}) {3}'.format(
+        *(display_unit.to_display(value) for value in point),
+        display_unit.current())
+
+
+def _size_line(data, cell: int, fields: dict) -> str:
+    return 'Size: ' + length_text(cell_size(data, cell, fields))
+
+
+#: What Gmsh calls the volume of an element, by the element's dimension.
+_CONTENT = {1: ('Length', length_text), 2: ('Area', area_text)}
+
+
+def _quality_lines(fields: dict, only: str = '', dimension=3) -> list[str]:
+    """The rows of ``QUALITY_ROWS`` the cell has; *only* names a prefix."""
+    lines = []
+    for array, label, pattern in QUALITY_ROWS:
+        if array not in fields or not array.startswith(only):
+            continue
+        write = pattern.format
+        if array in _VOLUME_ARRAYS:
+            label, write = _CONTENT.get(dimension, (label, volume_text))
+        elif array == 'gmshMinDetJac':
+            # DP-8158. A size of the element, as its volume is.
+            write = _CONTENT.get(dimension, ('', volume_text))[1]
+        lines.append('{0}: {1}'.format(label, write(fields[array])))
+    return lines
 
 
 def volume_cell(picked, cell: int, volume):
@@ -136,7 +182,30 @@ def volume_cell(picked, cell: int, volume):
     return index
 
 
-def _element_lines(data, cell: int, name: str, fields: dict) -> list[str]:
+def _whole_element(data, cell: int, volume, tag: int):
+    """``(dataset, cell)`` holding element *tag* whole, or ``(None, None)``.
+
+    DP-8158. A cut is drawn by new points between the nodes and a prism by one
+    of its faces: neither has the element's nodes. *volume* is what the drawn
+    surface was made from; a cut knows the row, else the tag finds it.
+    """
+    if volume is None:
+        # Nothing to look it up in: *data* has it, unless it draws a solid
+        # by its faces.
+        whole = (data.GetCell(cell).GetCellDimension()
+                 == cell_inspect.element_dimension(data, cell))
+        return (data, cell) if whole else (None, None)
+    if volume is data:
+        return data, cell
+    row = volume_cell(data, cell, volume)
+    if row is not None and _value(volume.GetCellData().GetArray(
+            cell_inspect.TAG_ARRAY), row) == tag:
+        return volume, row
+    return cell_inspect.find_cell([volume], tag)
+
+
+def _element_lines(data, cell: int, name: str, fields: dict,
+                   volume=None) -> list[str]:
     """A cell of the Gmsh session's mesh (Plan 41 GN17, A-13).
 
     Gmsh's Inspect element lists tag, type, nodes and quality; the hover says
@@ -144,6 +213,10 @@ def _element_lines(data, cell: int, name: str, fields: dict) -> list[str]:
     the cell is drawn as one.
     """
     found = cell_inspect.describe_cell(data, cell)
+    whole, row = _whole_element(data, cell, volume, found['tag'])
+    if whole is not None and whole is not data:
+        found = cell_inspect.describe_cell(whole, row)
+        fields = {**fields, **cell_fields(whole, row)}
     lines = []
     if name and name != 'internalMesh' and not name.endswith('/internalMesh'):
         lines.append('Patch {0}'.format(name))
@@ -152,17 +225,33 @@ def _element_lines(data, cell: int, name: str, fields: dict) -> list[str]:
         found['dimension'], found['entity']))
     if found['physical']:
         lines.append('Physical group: {0}'.format(found['physical']))
-    if found['partition']:
+    if found.get('partition'):
         lines.append('Partition: {0}'.format(found['partition']))
-    if found['nodes']:
-        lines.append('Nodes: {0}'.format(', '.join(
+    if found['nodes'] and whole is not None:
+        lines.append(('Corner nodes: {0}' if found['cornersOnly']
+                      else 'Nodes: {0}').format(', '.join(
             str(node) for node in found['nodes'])))
+    point = centre(whole, row)
+    if point is not None:
+        lines.append(_centre_line(point))
+    lines += _quality_lines(fields, 'gmsh', found['dimension'])
+    return lines
+
+
+def volume_lines(data, cell: int, fields: dict, number: int) -> list[str]:
+    """Cell *cell* of a polyMesh, whose number in the mesh is *number*."""
+    lines = ['Cell {0:,}'.format(number)]
     point = centre(data, cell)
     if point is not None:
         lines.append(_centre_line(point))
-    for array, label, pattern in QUALITY_ROWS:
-        if array.startswith('gmsh') and array in fields:
-            lines.append('{0}: {1}'.format(label, pattern.format(fields[array])))
+    if ZONE_ARRAY in fields:
+        zone = zone_name(data, fields[ZONE_ARRAY])
+        if zone:
+            lines.append('Zone: {0}'.format(zone))
+    if LEVEL_ARRAY in fields:
+        lines.append('Level: {0:d}'.format(int(fields[LEVEL_ARRAY])))
+    lines += _quality_lines(fields)
+    lines.append(_size_line(data, cell, fields))
     return lines
 
 
@@ -180,43 +269,19 @@ def describe(data, cell: int, name: str = '', *, patch_type: str = '',
     fields = cell_fields(data, cell)
     lines: list[str] = []
     if cell_inspect.has_identity(data):
-        return _element_lines(data, cell, name, fields)
+        lines = _element_lines(data, cell, name, fields, volume)
+        if lines[0].startswith('Patch '):
+            lines += _patch_lines(data, cell, patch_type, deviation_array,
+                                  deviation_unit)
+        return lines
     source = volume_cell(data, cell, volume)
     if source is not None:
         # The volume's own values win: they are the cell's, not a copy of
         # whatever the cut kept.
-        fields = {**fields, **cell_fields(volume, source)}
-        lines.append('Cell {0:,}'.format(source))
-        point = centre(volume, source)
-        if point is not None:
-            lines.append(_centre_line(point))
-        if ZONE_ARRAY in fields:
-            zone = zone_name(volume, fields[ZONE_ARRAY])
-            if zone:
-                lines.append('Zone: {0}'.format(zone))
-        if LEVEL_ARRAY in fields:
-            lines.append('Level: {0:d}'.format(int(fields[LEVEL_ARRAY])))
-        for array, label, pattern in QUALITY_ROWS:
-            if array in fields:
-                lines.append('{0}: {1}'.format(label, pattern.format(fields[array])))
-        lines.append('Size: {0:.4g}'.format(cell_size(volume, source, fields)))
-        return lines
+        return volume_lines(volume, source,
+                            {**fields, **cell_fields(volume, source)}, source)
     if is_volume_cell(fields):
-        lines.append('Cell {0:,}'.format(original_id(data, cell)))
-        point = centre(data, cell)
-        if point is not None:
-            lines.append(_centre_line(point))
-        if ZONE_ARRAY in fields:
-            zone = zone_name(data, fields[ZONE_ARRAY])
-            if zone:
-                lines.append('Zone: {0}'.format(zone))
-        if LEVEL_ARRAY in fields:
-            lines.append('Level: {0:d}'.format(int(fields[LEVEL_ARRAY])))
-        for array, label, pattern in QUALITY_ROWS:
-            if array in fields:
-                lines.append('{0}: {1}'.format(label, pattern.format(fields[array])))
-        lines.append('Size: {0:.4g}'.format(cell_size(data, cell, fields)))
-        return lines
+        return volume_lines(data, cell, fields, original_id(data, cell))
     if not name:
         return []
     if name == 'internalMesh' or name.endswith('/internalMesh'):
@@ -224,10 +289,18 @@ def describe(data, cell: int, name: str = '', *, patch_type: str = '',
         # is not a patch; naming it one is a wrong answer.
         return []
     lines.append('Patch {0}'.format(name))
-    lines.append('Face {0:,} of the patch'.format(original_id(data, cell)))
+    lines.append('Face {0:,} of the patch'.format(face_number(data, cell)))
     point = centre(data, cell)
     if point is not None:
         lines.append(_centre_line(point))
+    return lines + _patch_lines(data, cell, patch_type, deviation_array,
+                                deviation_unit)
+
+
+def _patch_lines(data, cell: int, patch_type: str,
+                 deviation_array: str | None, deviation_unit: str) -> list:
+    """What a face says of its patch, and how far it is off the surface."""
+    lines = []
     if patch_type:
         lines.append('Type: {0}'.format(patch_type))
     if deviation_array:

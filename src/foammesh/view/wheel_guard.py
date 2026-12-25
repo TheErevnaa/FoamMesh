@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QAbstractScrollArea, QAbstractSpinBox, QApplication, QComboBox, QWidget,
 )
 
+from foammesh.view import app_events
+
 _BOXES = (QComboBox, QAbstractSpinBox)
 
 
@@ -77,14 +79,14 @@ def install(application: QApplication | None = None) -> WheelGuard:
     application = application or QApplication.instance()
     if _guard is None:
         _guard = WheelGuard(application)
-        application.installEventFilter(_guard)
+        app_events.watch(application, _guard.eventFilter,
+                         QEvent.Type.Polish, QEvent.Type.Wheel)
     return _guard
 
 
 def uninstall() -> None:
     """Take the guard off again (tests)."""
     global _guard
-    application = QApplication.instance()
-    if _guard is not None and application is not None:
-        application.removeEventFilter(_guard)
+    if _guard is not None:
+        app_events.unwatch(_guard.eventFilter)
     _guard = None

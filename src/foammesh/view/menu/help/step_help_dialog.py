@@ -279,6 +279,7 @@ class StepDetailsDialog(QDialog):
             self._derived.setAccessibleName(
                 self.tr('Values derived from the settings on this step'))
             self._derived.setEditTriggers(QTableWidget.NoEditTriggers)
+            self._derived.setTabKeyNavigation(False)
             self._derived.verticalHeader().setVisible(False)
             for index, row in enumerate(rows):
                 for column in range(3):

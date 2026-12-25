@@ -80,9 +80,16 @@ MPI_SESSION_BASE = (
 #: the three components that read them are left out (``pci`` is libpciaccess,
 #: ``linuxio`` is hwloc 2's sysfs reader, ``linuxpci`` hwloc 1's). A value the
 #: user set is kept.
+#:
+#: DP-7562. The graphics components are left out too. ``gl`` opens the X
+#: displays to find graphics cards, and WSL's display socket has a queue of
+#: one: with the display server not answering, ``connect`` blocks without a
+#: limit, so mpirun hung before its first rank with an empty log. A mesher
+#: asks nothing of ``opencl``, ``cuda``, ``nvml``, ``rsmi`` or ``levelzero``.
 HWLOC_WITHOUT_PCI = (
     'export HWLOC_COMPONENTS='
-    '"${HWLOC_COMPONENTS:--pci,-linuxio,-linuxpci}"')
+    '"${HWLOC_COMPONENTS:--pci,-linuxio,-linuxpci,'
+    '-gl,-opencl,-cuda,-nvml,-rsmi,-levelzero}"')
 
 # The watcher, run as ``setsid bash -c WATCHER fm-watch <pgid> <record> <rid>
 # <run folder>`` (DP-6476: the folder is removed once the run is dead)
@@ -156,6 +163,8 @@ def wrapped_script(*, prelude: str, runtime_cwd: str, run: str,
         # DP-6476. Nothing of the run is left, so neither is its MPI folder
         # (session folder and shared-memory segments, finished or killed).
         '[ -n "$fmrun" ] && rm -rf "$fmrun" 2>/dev/null; '
+        # DP-7664. Nor its measure file: a cancelled run left one in /tmp.
+        'rm -f "$FM_TIME_FILE" 2>/dev/null; '
         '[ -n "$rec" ] && printf \'{"run_id":"%s","pgid":%s,"sid":%s,'
         '"state":"exited","rc":%s,"peak_kb":%s,"peak_measure":"%s",'
         '"at":"%s"}\\n\' "$rid" "${child:-null}" '

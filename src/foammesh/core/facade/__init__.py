@@ -3,7 +3,8 @@ from .application_session import ApplicationSession
 from .commands import Actor, ActorKind, Command, CommandSource
 from .domain_operations import DomainOperations
 from .errors import (AuthorizationRequiredError, CapabilityUnavailableError, CaseLockedError,
-                     CaseNotFoundError, EventReplayGapError, FacadeError,
+                     CaseNotCreatedError, CaseNotFoundError, CasePathNotFoundError,
+                     CaseUnreadableError, EventReplayGapError, FacadeError,
                      IdempotencyConflictError, OperationNotFoundError, InteractionBusyError,
                      PlanStaleError, PreconditionFailedError, PresentationFailedError,
                      PresentationUnavailableError,
@@ -24,7 +25,8 @@ from .session import CaseSession, probe_locking
 __all__ = [
     'AF1V_FIELDS', 'Actor', 'ActorKind', 'ApplicationSession', 'AuthorizationRequiredError',
     'CapabilityUnavailableError', 'CaseLockedError',
-    'CaseNotFoundError', 'CaseSession', 'Command', 'CommandSource', 'ConfirmationClass',
+    'CaseNotCreatedError', 'CaseNotFoundError', 'CasePathNotFoundError', 'CaseSession',
+    'CaseUnreadableError', 'Command', 'CommandSource', 'ConfirmationClass',
     'DomainOperations', 'EntityAdapter', 'EventReplayGapError', 'DesktopHost', 'FIELD_REGISTRY',
     'FIELD_STORAGE', 'FacadeError', 'FieldClaimLease', 'FieldClaimRegistry', 'FieldDescriptor',
     'FieldRegistry', 'FieldType', 'ImpactClass', 'IdempotencyConflictError',

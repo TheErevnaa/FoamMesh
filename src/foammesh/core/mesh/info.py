@@ -10,12 +10,16 @@ import csv
 import gzip
 import io
 import json
+import os
 import re
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from foammesh.core.case import classify_case, fingerprint_poly_mesh
+from foammesh.support.foam_word import WORD
+from foammesh.support.stoppable_read import go_on
 
 
 _UNIT_SCALE = {'m': 1.0, 'cm': 100.0, 'mm': 1000.0, 'um': 1_000_000.0}
@@ -98,6 +102,11 @@ class MeshInfo:
         )
 
     @property
+    def is_file(self) -> bool:
+        """Whether the mesh is the one file Gmsh wrote, and no polyMesh."""
+        return Path(self.poly_mesh_path or '').suffix.lower() == '.msh'
+
+    @property
     def boundary_patches(self) -> tuple[str, ...]:
         """Compatibility view used by existing shell and API callers."""
         return tuple(patch.name for patch in self.patches)
@@ -130,8 +139,10 @@ class MeshInfo:
         def value(item):
             return 'unknown' if item is None else f'{item:,}'
         lines = [
-            f'polyMesh: {self.poly_mesh_path}',
-            f'Location/time: {self.mesh_location} ({self.mesh_time})',
+            (f'Mesh file: {self.poly_mesh_path}' if self.is_file
+             else f'polyMesh: {self.poly_mesh_path}'),
+            (f'Location: {self.mesh_location}' if self.is_file
+             else f'Location/time: {self.mesh_location} ({self.mesh_time})'),
             (f'Points: {value(self.points)}  Faces: {value(self.faces)}  '
              f'Internal faces: {value(self.internal_faces)}  Cells: {value(self.cells)}'),
             f'Size: {self.total_bytes:,} bytes',
@@ -145,7 +156,11 @@ class MeshInfo:
         if self.zones:
             lines.append('Zones: ' + ', '.join(f'{z.name} ({z.kind})' for z in self.zones))
         if self.last_quality:
-            stale = 'stale' if self.last_quality.get('stale') else self.last_quality.get('severity', 'unknown')
+            from foammesh.core.quality.level import level_word
+            stale = ('out of date' if self.last_quality.get('stale')
+                     else level_word(self.last_quality.get('level'))
+                     if self.last_quality.get('level')
+                     else self.last_quality.get('severity', 'unknown'))
             lines.append(f'Last Mesh check: {stale} at {self.last_quality.get("checked_at", "unknown")}')
         if self.warnings:
             lines.append('Warnings: ' + '; '.join(self.warnings))
@@ -185,46 +200,9 @@ class MeshInfoService:
             raise ValueError('no complete constant/polyMesh was found')
         root = classification.poly_mesh_path
         fingerprint = fingerprint_poly_mesh(root)
-        files = tuple(sorted(path.name for path in root.iterdir() if path.is_file()))
-        total = sum(path.stat().st_size for path in root.iterdir() if path.is_file())
-        warnings: list[str] = []
-
-        texts: dict[str, str | None] = {}
-        metadata = []
-        for name in files:
-            path = root / name
-            text = _read_text(path, warnings)
-            texts[_logical_name(name)] = text
-            metadata.append(_metadata(path, text))
-
-        decoded = _decoded_binary(root, texts)
-        point_count = _declared_count(texts.get('points'))
-        face_count = _declared_count(texts.get('faces'))
-        internal_faces = _declared_count(texts.get('neighbour'))
-        owner_labels = _label_values(texts.get('owner'))
-        neighbour_labels = _label_values(texts.get('neighbour'))
-        labels = owner_labels + neighbour_labels
-        cells = max(labels) + 1 if labels else None
-        points = _point_values(texts.get('points'))
-        if decoded is not None:
-            point_count, face_count, internal_faces, cells, points = decoded
-        if point_count is None:
-            warnings.append('point count could not be read')
-        if face_count is None:
-            warnings.append('face count could not be read')
-        if cells is None:
-            warnings.append('cell count could not be derived from owner/neighbour')
-        bounds = _bounds(points, display_unit) if points else None
-        if bounds is None:
-            warnings.append('bounding box is unavailable (binary or unsupported points file)')
-
-        patches = _parse_named_blocks(texts.get('boundary'), boundary=True)
-        zones = []
-        for kind in ('cellZones', 'faceZones', 'pointZones'):
-            if _header(texts.get(kind)).get('format', 'ascii').lower() == 'binary':
-                zones.extend(_binary_zones(root, kind, warnings))
-            else:
-                zones.extend(_parse_zones(texts.get(kind), kind))
+        read = _mesh_files(root)
+        bounds = (_bounds(read['corners'], display_unit)
+                  if read['corners'] else None)
 
         try:
             relative = root.relative_to(classification.path).as_posix()
@@ -233,34 +211,241 @@ class MeshInfoService:
         mesh_time = root.parent.name if root.name == 'polyMesh' else 'constant'
         quality = _quality_summary(classification.path, fingerprint.digest)
         return MeshInfo(
-            case_path=classification.path, poly_mesh_path=root, files=files,
-            total_bytes=total, fingerprint=fingerprint.digest,
-            points=point_count, faces=face_count, internal_faces=internal_faces,
-            cells=cells, bounds=bounds, patches=tuple(patches), zones=tuple(zones),
-            file_metadata=tuple(metadata), mesh_location=relative,
+            case_path=classification.path, poly_mesh_path=root,
+            files=read['files'], total_bytes=read['total'],
+            fingerprint=fingerprint.digest,
+            points=read['points'], faces=read['faces'],
+            internal_faces=read['internal_faces'],
+            cells=read['cells'], bounds=bounds, patches=read['patches'],
+            zones=read['zones'], file_metadata=read['metadata'],
+            mesh_location=relative,
             mesh_time=mesh_time, display_unit=display_unit,
-            last_quality=quality, warnings=tuple(dict.fromkeys(warnings)),
+            last_quality=quality, warnings=read['warnings'],
         )
+
+    def inspect_file(self, case_path: str | Path, mesh_file: str | Path, *,
+                     display_unit: str = 'm') -> MeshInfo:
+        """DP-8029. The same facts of a mesh Gmsh wrote as one file, which
+        is all the mesh an SU2 case has. Its patches are the groups one
+        dimension below its cells, its zones the groups of the cells."""
+        import numpy as np
+
+        from foammesh.core.gmsh.manifest import metres_per_file_unit
+        from foammesh.core.gmsh.msh4 import DIM_PER_TYPE
+        from foammesh.core.gmsh.publish import read_msh
+        from foammesh.core.mesh.msh_scene import _group_name
+        from foammesh.core.quality.checkmesh_service import (
+            fingerprint_mesh_file)
+
+        if display_unit not in _UNIT_SCALE:
+            raise ValueError(f'unsupported display unit: {display_unit}')
+        case, path = Path(case_path), Path(mesh_file)
+        document = read_msh(path)
+        counts: dict[int, dict[int, int]] = {}
+        for chunk in document.chunks:
+            groups = counts.setdefault(
+                DIM_PER_TYPE.get(int(chunk.element_type), -1), {})
+            for tag, size in zip(*np.unique(chunk.physical,
+                                            return_counts=True)):
+                groups[int(tag)] = groups.get(int(tag), 0) + int(size)
+        top = max(counts, default=0)
+
+        def groups(dimension):
+            return [(_group_name(document.physical_names, dimension, tag),
+                     size)
+                    for tag, size in sorted(counts.get(dimension, {}).items())
+                    if tag]
+
+        points = np.asarray(document.points, dtype=np.float64)
+        bounds = None
+        if len(points):
+            corners = np.stack([points.min(axis=0), points.max(axis=0)])
+            corners *= metres_per_file_unit(path)
+            bounds = _bounds([tuple(row) for row in corners.tolist()],
+                             display_unit)
+        fingerprint = fingerprint_mesh_file(path)
+        try:
+            relative = path.relative_to(case).as_posix()
+        except ValueError:
+            relative = str(path)
+        return MeshInfo(
+            case_path=case, poly_mesh_path=path, files=(path.name,),
+            total_bytes=path.stat().st_size, fingerprint=fingerprint,
+            points=len(points), cells=sum(counts.get(top, {}).values()),
+            bounds=bounds,
+            patches=tuple(BoundaryPatch(name, 'marker', size, None)
+                          for name, size in groups(top - 1)),
+            zones=tuple(MeshZone(name, 'cellZones', size)
+                        for name, size in groups(top)),
+            file_metadata=(FoamFileMetadata(path.name, object_name='mesh'),),
+            mesh_location=relative, display_unit=display_unit,
+            last_quality=_file_quality(case, path))
 
     @staticmethod
     def save_report(info: MeshInfo, destination: str | Path) -> Path:
         path = Path(destination)
-        path.parent.mkdir(parents=True, exist_ok=True)
         if path.suffix.lower() == '.json':
             text = json.dumps(info.to_dict(), indent=2, sort_keys=True) + '\n'
         elif path.suffix.lower() == '.csv':
             text = info.to_csv()
         else:
             raise ValueError('mesh report destination must end in .json or .csv')
-        path.write_text(text, encoding='utf-8', newline='')
+        from foammesh.support.whole_files import write_text
+        write_text(path, text, newline='')                   # DP-7971
         return path
 
 
 _LISTS = ('points', 'faces', 'owner', 'neighbour')
+#: The files whose text holds what is told of a mesh. Of the others the head
+#: is enough: the header, and the count of a list.
+_WHOLE = ('boundary', 'cellZones', 'faceZones', 'pointZones')
+_HEAD_CHARACTERS = 64 * 1024
+
+#: DP-8716. What the files of the last meshes hold, by the names, sizes and
+#: times of all of them: any write to a mesh makes it another one.
+_READ: dict = {}
+_READ_LOCK = threading.Lock()
+
+
+def _files_now(root: Path) -> tuple:
+    return tuple(sorted(
+        (path.name, stat.st_size, stat.st_mtime_ns)
+        for path in root.iterdir() if path.is_file()
+        for stat in (path.stat(),)))
+
+
+def _mesh_files(root: Path) -> dict:
+    """What the files of the mesh in *root* say, read once for each mesh."""
+    where, listed = os.path.normcase(os.path.abspath(root)), _files_now(root)
+    with _READ_LOCK:
+        known = _READ.get((where, listed))
+    if known is not None:
+        return known
+    read = _read_mesh_files(root, listed)
+    if read.pop('certain') and _files_now(root) == listed:
+        with _READ_LOCK:
+            while len(_READ) >= 4:
+                _READ.pop(next(iter(_READ)))
+            _READ[where, listed] = read
+    return read
+
+
+def _read_mesh_files(root: Path, listed: tuple) -> dict:
+    warnings: list[str] = []
+    texts: dict[str, str | None] = {}
+    metadata = []
+    for name, _size, _time in listed:
+        go_on()
+        path, logical = root / name, _logical_name(name)
+        text = _read_text(path, warnings, whole=logical in _WHOLE)
+        if (logical in _LISTS and text is not None
+                and len(text) >= _HEAD_CHARACTERS
+                and _declared_count(text) is None):
+            text = _read_text(path, warnings)
+        texts[logical] = text
+        metadata.append(_metadata(path, text))
+    certain = not warnings                  # a file could not be opened now
+
+    point_count = _declared_count(texts.get('points'))
+    face_count = _declared_count(texts.get('faces'))
+    internal_faces = _declared_count(texts.get('neighbour'))
+    decoded = _decoded_binary(root, texts)
+    if decoded is not None:
+        point_count, face_count, internal_faces, cells, corners = decoded
+    else:
+        highest = [_highest_label(root, name, texts.get(name))
+                   for name in ('owner', 'neighbour')]
+        highest = [label for label in highest if label is not None]
+        cells = max(highest) + 1 if highest else None
+        corners = _corners(root, texts.get('points'))
+    if point_count is None:
+        warnings.append('point count could not be read')
+    if face_count is None:
+        warnings.append('face count could not be read')
+    if cells is None:
+        warnings.append('cell count could not be derived from owner/neighbour')
+    if not corners:
+        warnings.append('bounding box is unavailable (binary or unsupported points file)')
+
+    zones = []
+    for kind in ('cellZones', 'faceZones', 'pointZones'):
+        if _header(texts.get(kind)).get('format', 'ascii').lower() == 'binary':
+            zones.extend(_binary_zones(root, kind, warnings))
+        else:
+            zones.extend(_parse_zones(texts.get(kind), kind))
+    from foammesh.core.mesh.empty_zones import carriers
+    named = carriers([(zone.name, zone.size) for zone in zones
+                      if zone.kind == 'faceZones'],
+                     {zone.name for zone in zones if zone.kind == 'cellZones'})
+    zones = [zone for zone in zones                             # DP-8965
+             if zone.kind != 'faceZones' or zone.name not in named]
+    return {'files': tuple(name for name, _size, _time in listed),
+            'total': sum(size for _name, size, _time in listed),
+            'points': point_count, 'faces': face_count,
+            'internal_faces': internal_faces, 'cells': cells,
+            'corners': corners,
+            'patches': tuple(_parse_named_blocks(
+                texts.get('boundary'), boundary=True)),
+            'zones': tuple(zones), 'metadata': tuple(metadata),
+            'warnings': tuple(dict.fromkeys(warnings)), 'certain': certain}
+
+
+def _numbers_of(root: Path, name: str, kind: str, width: int = 1):
+    """The numbers of an ordinary ASCII list, or None: a file written in any
+    other way is read as text. In pieces, so that no other thread waits."""
+    from foammesh.core.mesh.poly_mesh_boundary import _stream_numbers
+    try:
+        found = _stream_numbers(root, name, kind, width=width)
+    except OSError:
+        return None
+    if found is None:
+        return None
+    values, count, filled, trailing = found
+    return values if filled == count * width and trailing == 0 else None
+
+
+def _is_binary(text: str | None) -> bool:
+    return _header(text).get('format', 'ascii').lower() == 'binary'
+
+
+def _highest_label(root: Path, name: str, head: str | None) -> int | None:
+    if head is None or _is_binary(head):
+        return None
+    values = _numbers_of(root, name, 'label')
+    if values is None:
+        values = _label_values(_read_text(_list_file(root, name), []))
+    return int(max(values) if isinstance(values, list) else values.max()
+               ) if len(values) else None
+
+
+def _corners(root: Path, head: str | None) -> list:
+    """The lowest and the highest corner of the box of the points."""
+    if head is None or _is_binary(head):
+        return []
+    points = _numbers_of(root, 'points', 'scalar', width=3)
+    if points is None:
+        points = _point_values(_read_text(_list_file(root, 'points'), []))
+        return [tuple(pick(point[axis] for point in points)
+                      for axis in range(3))
+                for pick in (min, max)] if points else []
+    return _box(points.reshape(-1, 3))
+
+
+def _box(points) -> list:
+    if not len(points):
+        return []
+    return [tuple(points.min(axis=0).tolist()),
+            tuple(points.max(axis=0).tolist())]
+
+
+def _list_file(root: Path, name: str) -> Path:
+    # As the read of the folder: the name that comes last in it stands.
+    packed = root / f'{name}.gz'
+    return packed if packed.is_file() else root / name
 
 
 def _decoded_binary(root: Path, texts: dict):
-    """``(points, faces, internal faces, cells, point tuples)`` of a mesh any
+    """``(points, faces, internal faces, cells, corners)`` of a mesh any
     of whose lists is binary or a ``faceCompactList``, else None.
 
     Plan 50 IP15 (DP-6423). The text read above counts a binary
@@ -279,9 +464,9 @@ def _decoded_binary(root: Path, texts: dict):
         mesh = read_poly_mesh(root, layout_expectation='any')
     except (PolyMeshReadError, OSError):
         return None      # the text read's unknowns and warnings stand
-    points = [tuple(float(value) for value in row) for row in mesh.points]
     return (int(mesh.points.shape[0]), mesh.face_count,
-            mesh.internal_face_count, mesh.cell_count or None, points)
+            mesh.internal_face_count, mesh.cell_count or None,
+            _box(mesh.points))
 
 
 def _binary_zones(root: Path, kind: str, warnings: list[str]) -> list:
@@ -300,11 +485,21 @@ def _logical_name(name: str) -> str:
     return name[:-3] if name.endswith('.gz') else name
 
 
-def _read_text(path: Path, warnings: list[str]) -> str | None:
+def _read_text(path: Path, warnings: list[str], *, whole: bool = True
+               ) -> str | None:
+    """The text of a file, or of its head."""
     try:
         if path.suffix == '.gz':
             with gzip.open(path, 'rt', encoding='utf-8', errors='replace') as source:
-                return source.read()
+                if whole:
+                    return source.read()
+                head = source.read(_HEAD_CHARACTERS)
+                while source.buffer.read(4 << 20):
+                    go_on()             # whether all of it can be unpacked
+                return head
+        if not whole:
+            with path.open(encoding='utf-8', errors='replace') as source:
+                return source.read(_HEAD_CHARACTERS)
         return path.read_text(encoding='utf-8', errors='replace')
     except (OSError, EOFError) as error:
         warnings.append(f'{path.name}: {error}')
@@ -378,9 +573,12 @@ def _bounds(points: list[tuple[float, float, float]], unit: str) -> MeshBounds:
     return MeshBounds(minimum, maximum, span, unit)
 
 
+_NAMED_BLOCK = re.compile(rf'(?m)^\s*({WORD})\s*\{{([^{{}}]*)\}}')
+
+
 def _parse_named_blocks(text: str | None, *, boundary=False) -> list[BoundaryPatch]:
     blocks = []
-    for name, content in re.findall(r'(?m)^\s*([^\s(){}]+)\s*\{([^{}]*)\}', _list_content(text), re.S):
+    for name, content in _NAMED_BLOCK.findall(_list_content(text)):
         patch_type = _field(content, 'type')
         count = _integer_field(content, 'nFaces')
         start = _integer_field(content, 'startFace')
@@ -391,7 +589,7 @@ def _parse_named_blocks(text: str | None, *, boundary=False) -> list[BoundaryPat
 
 def _parse_zones(text: str | None, kind: str) -> list[MeshZone]:
     zones = []
-    for name, content in re.findall(r'(?m)^\s*([^\s(){}]+)\s*\{([^{}]*)\}', _list_content(text), re.S):
+    for name, content in _NAMED_BLOCK.findall(_list_content(text)):
         # DP-6423: OpenFOAM writes ``cellLabels List<label> 2(0 1);``.
         size_match = re.search(
             r'\b(?:cellLabels|faceLabels|pointLabels|labels)\s+'
@@ -410,16 +608,63 @@ def _integer_field(content: str, name: str) -> int | None:
     return int(value) if value is not None and value.isdigit() else None
 
 
+def mesh_and_check_now(case_path, poly_mesh_path) -> tuple[str, dict | None]:
+    """DP-8004. The fingerprint of the mesh in ``poly_mesh_path`` now, and
+    what the last check of it said ('' and None when it is gone)."""
+    if Path(poly_mesh_path).suffix.lower() == '.msh':
+        # A run writes its own file: the mesh now is the newest run's.
+        from foammesh.core.facade.mesh_presence import native_msh_only
+        from foammesh.core.quality.checkmesh_service import (
+            fingerprint_mesh_file)
+        now = native_msh_only(case_path)
+        if now is None:
+            return '', None
+        return fingerprint_mesh_file(now), _file_quality(Path(case_path), now)
+    try:
+        digest = fingerprint_poly_mesh(Path(poly_mesh_path)).digest
+    except (OSError, ValueError):
+        return '', None
+    return digest, _quality_summary(Path(case_path), digest)
+
+
+def _file_quality(case_path: Path, mesh_file: Path) -> dict[str, Any] | None:
+    """The SU2 check on file, stale when it was of another run's mesh."""
+    from foammesh.core.quality.checkmesh_service import (
+        SU2_READINESS_CHECK, MeshCheckService, fingerprint_mesh_file)
+    try:
+        report = MeshCheckService.load_report(case_path, SU2_READINESS_CHECK)
+    except (OSError, ValueError):
+        return None
+    if report is None:
+        return None
+    checked = Path(report.mesh_source or '')
+    try:
+        stale = (checked.resolve().parent != mesh_file.resolve().parent
+                 or fingerprint_mesh_file(checked) != report.mesh_fingerprint)
+    except OSError:
+        stale = True
+    from foammesh.core.quality.verdict import case_verdict
+    return {
+        'checked_at': report.checked_at, 'severity': report.result.severity,
+        'level': str(case_verdict(report).get('level') or ''),
+        'mesh_ok': report.result.mesh_ok, 'stale': stale,
+        'mesh_fingerprint': report.mesh_fingerprint,
+    }
+
+
 def _quality_summary(case_path: Path, fingerprint: str) -> dict[str, Any] | None:
     try:
         from foammesh.core.quality import MeshCheckService
+        from foammesh.core.quality.verdict import stored_case_verdict
         report = MeshCheckService.load_report(case_path)
+        verdict = stored_case_verdict(case_path) if report else {}
     except (OSError, ValueError, json.JSONDecodeError):
         return None
     if report is None:
         return None
     return {
         'checked_at': report.checked_at, 'severity': report.result.severity,
+        'level': str(verdict.get('level') or ''),
         'mesh_ok': report.result.mesh_ok,
         'stale': report.mesh_fingerprint != fingerprint,
         'mesh_fingerprint': report.mesh_fingerprint,

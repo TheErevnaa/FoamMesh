@@ -34,10 +34,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from foammesh.support.utils import replace_retrying
 from .policy import TolerancePolicy, ratio as tolerance_ratio
 from .thresholds import CANDIDATE
 
@@ -276,7 +276,7 @@ def write(case_path: str | Path, report: FidelityReport) -> Path:
     temporary.write_text(
         json.dumps(report.to_dict(), indent=2, sort_keys=True) + '\n',
         encoding='utf-8')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return path
 
 

@@ -22,6 +22,8 @@ import json
 import time
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
+
 #: The ``error`` a refused apply carries.
 DETECTION_STALE = 'detection_stale'
 DETECTION_ID_REQUIRED = 'detection_id_required'
@@ -105,7 +107,8 @@ def write(cache_dir, *, case_id, source, fingerprint, box=None, h=None,
 
     *spaces* are the detect rows (``id`` and ``seed`` or ``region_uuid``);
     *field_key* is the cached field's key (voxels), whose ``.npz`` must still
-    be there for an apply to use the detection.
+    be there for an apply to use the detection. Without a *cache_dir* the
+    record is answered and not kept (DP-7284: a case open read-only).
     """
     identifier = detection_id(case_id, fingerprint, box, h, external)
     record = {
@@ -119,13 +122,15 @@ def write(cache_dir, *, case_id, source, fingerprint, box=None, h=None,
         'created': time.time(),
         'spaces': [_space(row) for row in spaces],
     }
+    if cache_dir is None:
+        return record
     path = record_path(cache_dir, identifier)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + '.part')
         temporary.write_text(json.dumps(record, indent=1) + '\n',
                              encoding='utf-8')
-        temporary.replace(path)
+        replace_retrying(temporary, path)
     except OSError:
         # Unkept, a later apply by ids is refused as unknown; never an error.
         pass
@@ -134,7 +139,8 @@ def write(cache_dir, *, case_id, source, fingerprint, box=None, h=None,
 
 def _space(row) -> dict:
     kept = {'id': int(row['id'])}
-    for key in ('seed', 'region_uuid', 'outside', 'volume'):
+    # DP-7712: the type an apply by id writes the space as.
+    for key in ('seed', 'region_uuid', 'outside', 'volume', 'type'):
         if row.get(key) is not None:
             kept[key] = row[key]
     return kept

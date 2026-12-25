@@ -101,7 +101,7 @@ class CameraPoseDialog(QDialog):
         layout.addWidget(self._status)
 
     def _say(self, text: str) -> None:
-        self._status.setText(text)
+        self._status.setText(display_unit.in_text(text))
 
     def _camera(self):
         host = self._view_provider() if self._view_provider else None

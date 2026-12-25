@@ -2,7 +2,7 @@
 declares, on the local API.
 
 Plain remote control of the Geometry build panel's *Patch roles* table
-(DP-4215), nothing agent-specific:
+(DP-4215):
 
 ``gmsh.geometry.patch_roles``
     The declared patches: for each, its name (as the physical-group table has

@@ -46,10 +46,12 @@ class RecentModelFiles:
     def remember(self, path) -> list:
         """Put *path* first (once); the new list."""
         name = str(Path(path))
-        rows = [name] + [item for item in self.files()
+        held = self.files()
+        rows = [name] + [item for item in held
                          if os.path.normcase(item) != os.path.normcase(name)]
         rows = rows[:self._limit]
-        self._save(rows)
+        if rows != held:            # "Run again" opens the same file each time
+            self._save(rows)
         return rows
 
     def forget(self, path=None) -> list:
@@ -67,25 +69,3 @@ class RecentModelFiles:
         """Gmsh's Shift+Ctrl+R: the file opened before the last one."""
         rows = self.files()
         return rows[1] if len(rows) > 1 else ''
-
-
-def track(controller, store: RecentModelFiles) -> bool:
-    """Make *controller* remember every file it opens or merges.
-
-    Wrapped once per controller; False when it was wrapped already or has no
-    ``open_model``.
-    """
-    if getattr(controller, '_recent_model_files', None) is not None:
-        return False
-    original = getattr(controller, 'open_model', None)
-    if not callable(original):
-        return False
-
-    def open_model(path, *args, **kwargs):
-        result = original(path, *args, **kwargs)
-        store.remember(path)
-        return result
-
-    controller.open_model = open_model
-    controller._recent_model_files = store
-    return True

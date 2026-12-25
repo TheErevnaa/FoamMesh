@@ -10,8 +10,10 @@ perfectly valid cell. A conjugate heat-transfer run on it has no
 temperature gradient through the wall to compute.
 
 The check: the mesh's cell regions are its connected pieces with every
-faceZone face and every face between two cellZones cut, so each region a
-seed (or a cell zone) made is one piece. A cell is a wall cell when it owns
+face between two cellZones cut, and every faceZone face between two cells
+that are in no cellZone, so each region a seed (or a cell zone) made is one
+piece. A faceZone face with one cellZone on both sides divides no regions
+(DP-8306). A cell is a wall cell when it owns
 a boundary face (``empty``, ``wedge``, ``symmetry``, cyclic and processor
 patches excepted: they are not walls) or sits on a cut face. Depth is the
 number of cell layers from the nearest wall, by face neighbours. A region
@@ -103,8 +105,9 @@ def _wall_faces(mesh: Path, internal: int, faces: int):
     return wall
 
 
-def _cell_centres(mesh: Path, owner, neighbour, cells):
-    """Approximate cell centres (mean of face centres) and face data."""
+def _cell_centres(mesh: Path, owner, neighbour, cells, frame=None):
+    """Approximate cell centres (mean of face centres) and face data, in the
+    frame of the geometry when *frame* is what the mesh was moved by."""
     import numpy as np
 
     from foammesh.core.mesh.poly_mesh_boundary import (
@@ -112,6 +115,9 @@ def _cell_centres(mesh: Path, owner, neighbour, cells):
     )
 
     points = _read_points(mesh)
+    if frame is not None:
+        back = np.linalg.inv(np.asarray(frame, dtype=float))
+        points = np.asarray(points) @ back[:3, :3].T + back[:3, 3]
     flat, offsets = _read_faces(mesh)
     counts = np.diff(offsets)
     face_of_vertex = np.repeat(np.arange(counts.size), counts)
@@ -188,13 +194,33 @@ def _seed_cells(seeds, centres, owner, neighbour, points, flat, offsets,
     return found
 
 
-def measure(case_path, seeds=()) -> list[dict] | None:
+def measure(case_path, seeds=(), bodies=None, frame=None, owned=None
+            ) -> list[dict] | None:
     """Every named cell region of ``constant/polyMesh`` with its depth.
 
     *seeds* is ``[(label, xyz), ...]``. Returns ``[{'name', 'cells',
     'depth', 'across', 'zone', 'seeds'}]`` -- ``across`` the most cells the
     region can be across anywhere, ``2 * depth`` -- or ``None`` when the
     mesh cannot be read (ASCII only) or the free RAM cannot hold the read.
+
+    DP-7561. *bodies* is ``{seed label: (name, low, high)}``, the box of the
+    closed body a seed lies in; a region holding such a seed also carries
+    ``body`` and ``beyond``, its cells centred outside that box. DP-8960. A
+    cell zone cuts the mesh into pieces here, and one of them may hold no
+    seed. With every seed in a body such a piece lies in the bodies too; the
+    cells outside them count for the first region, with the pieces in
+    ``reached``. DP-8997. The cells of a cell zone are asked for, so they
+    are not among them (its shape is judged by `asked_zones`), and a body may
+    carry a fourth item, ``(low, high)`` of all the bodies joined to it, or
+    ``None`` where the mesh may go on past them.
+
+    DP-7740. *frame* is what the mesh was scaled, moved or turned by since it
+    was made (``core/mesh/transform_record``); the seeds and the bodies are
+    the geometry's, so the mesh is compared with them where it was made.
+
+    DP-8948. *owned* says whose each boundary is (``stray_faces.Owned``); a
+    region holding faces of another's that the export cannot give to its own
+    also carries ``strays``, ``[(patch, its region, faces)]``.
     """
     try:
         import numpy as np
@@ -221,16 +247,22 @@ def measure(case_path, seeds=()) -> list[dict] | None:
             cells = max(cells, int(neighbour.max()) + 1)
         internal = neighbour.size
         inner_owner = owner[:internal]
-        cut = np.zeros(internal, dtype=bool)
+        zoned = np.zeros(internal, dtype=bool)
         for zone in _read_zones(mesh, 'faceZones'):
             labels = zone.labels[zone.labels < internal]
-            cut[labels] = True
+            zoned[labels] = True
         zone_of = np.full(cells, -1, dtype=np.int64)
         zone_names = []
         for index, zone in enumerate(_read_zones(mesh, 'cellZones')):
             zone_of[zone.labels] = index
             zone_names.append(zone.name)
-        cut |= zone_of[inner_owner] != zone_of[neighbour]
+        sides = zone_of[inner_owner], zone_of[neighbour]
+        # DP-8306. MEASURED on a porous bed 12 cells across from wall to
+        # wall: its faceZone holds its faces on the walls of the hall too.
+        # The wall layers grew behind those, so they stood inside the bed and
+        # its 14,208 layer cells were counted as a region 2 cells across. A
+        # baffle inside a body has faces of a patch and needs no cut.
+        cut = (sides[0] != sides[1]) | (zoned & (sides[0] < 0))
         keep = ~cut
         graph = coo_matrix(
             (np.ones(int(keep.sum()), dtype=np.int8),
@@ -257,11 +289,15 @@ def measure(case_path, seeds=()) -> list[dict] | None:
         names = {}
         if seeds:
             centres, points, flat, offsets, face_centres = _cell_centres(
-                mesh, owner, neighbour, cells)
+                mesh, owner, neighbour, cells, frame)
             for label, cell in _seed_cells(
                     seeds, centres, owner, neighbour, points, flat, offsets,
                     face_centres).items():
                 names.setdefault(int(labels[cell]), []).append(label)
+        strays = {}
+        if owned is not None and names:
+            strays = _strays(mesh, owned, points, flat, offsets, internal,
+                             labels[owner[internal:]], names)
         regions = []
         sizes = np.bincount(labels, minlength=count)
         deepest = np.zeros(count, dtype=np.int64)
@@ -276,26 +312,92 @@ def measure(case_path, seeds=()) -> list[dict] | None:
             if not held and zone is None:
                 continue          # an unseeded piece: retained_regions'
             region_depth = int(deepest[region])
+            around = next((bodies[label] for label in held
+                           if label in (bodies or {})), None)
+            stated = {}
+            if around is not None:
+                mine = centres[labels == region]
+                stated = {'body': around[0], 'beyond': int((
+                    (mine < np.asarray(around[1])).any(axis=1)
+                    | (mine > np.asarray(around[2])).any(axis=1)).sum())}
+            if len(held) == 1 and strays.get(held[0]):
+                stated['strays'] = strays[held[0]]
             regions.append({
+                **stated,
                 'name': ' / '.join(held) if held else zone,
                 'seeds': list(held), 'zone': zone,
                 'cells': int(sizes[region]), 'depth': region_depth,
                 'across': min(2 * region_depth, int(sizes[region]))})
+        first = next((row for row in regions if row.get('body')), None)
+        held_by = [(bodies or {}).get(label) for label, _point in seeds]
+        boxes = [body and (body[3] if len(body) > 3 else body[1:3])
+                 for body in held_by]
+        if first is not None and all(boxes):
+            rest = ~np.isin(labels, list(names)) & (zone_of < 0)
+            low = np.min([box[0] for box in boxes], axis=0)
+            high = np.max([box[1] for box in boxes], axis=0)
+            out = rest & ((centres < low) | (centres > high)).any(axis=1)
+            if out.any():
+                first['beyond'] += int(out.sum())
+                first['reached'] = first['cells'] + int(rest.sum())
         return regions
     except Exception as error:  # noqa: BLE001 - binary, missing, malformed
         logger.info('thin regions not measured: %s', error)
         return None
 
 
-def assess(regions, *, fail_cells: int = FAIL_CELLS_ACROSS) -> dict | None:
-    """The judgement on `measure`'s rows, or ``None`` with nothing measured."""
-    if regions is None:
+def _strays(mesh, owned, points, flat, offsets, internal, label_of, names
+            ) -> dict:
+    """DP-8948. ``{region: [(patch, its region, faces)]}`` of the faces that
+    stay on the boundary of another region when the regions are split."""
+    import numpy as np
+
+    from foammesh.core.mesh import stray_faces
+    from foammesh.core.mesh.poly_mesh_boundary import _read_boundary
+
+    found = {}
+    try:
+        region_of = np.full(label_of.size, '', dtype=object)
+        for label, held in names.items():
+            if len(held) == 1:
+                region_of[label_of == label] = held[0]
+        first = offsets[internal]
+        for stray in stray_faces.find(
+                owned, points, flat[first:], offsets[internal:] - first,
+                [(patch.name, patch.start_face - internal,
+                  patch.end_face - internal) for patch in _read_boundary(mesh)],
+                region_of):
+            if stray.kept:
+                found.setdefault(stray.region, []).append(
+                    (stray.patch, stray.owner, stray.kept))
+    except Exception as error:  # noqa: BLE001 - the depth is judged all the same
+        logger.warning('faces on the boundary of another region were not '
+                       'looked for: %s', error)
+    return found
+
+
+def assess(regions, *, fail_cells: int = FAIL_CELLS_ACROSS,
+           narrow: str = '') -> dict | None:
+    """The judgement on `measure`'s rows, or ``None`` with nothing measured.
+
+    DP-8967. *narrow* says that the cells are too large for the space of a
+    region and what to set (`core/mesh/region_room`). It stands for the
+    finding on that region, which knows no cause."""
+    if regions is None and not narrow:
         return None
-    thin = [dict(row) for row in regions if row['across'] < fail_cells]
+    regions = regions or ()
+    thin = [dict(row) for row in regions if row['across'] < fail_cells
+            and f'region {row["name"]} ' not in narrow]
     assessment = {'regions': [dict(row) for row in regions],
                   'thin': thin, 'fail_cells': int(fail_cells)}
     assessment['findings'] = [finding_text(row) for row in thin]
     assessment['message'] = message(assessment) if thin else ''
+    if narrow:
+        assessment['findings'].insert(0, FINDING_PREFIX + narrow)
+        assessment['message'] = ' '.join(filter(None, (
+            narrow, assessment['message'] or 'If the region does not need '
+            'resolving, Accept anyway records that decision against this '
+            'mesh.')))
     return assessment
 
 
@@ -332,7 +434,7 @@ def apply(result, assessment: dict | None) -> None:
     if not assessment:
         return
     result.thin_regions = dict(assessment)
-    if not assessment['thin']:
+    if not assessment['findings']:
         return
     for finding in assessment['findings']:
         if finding not in result.blocking_findings:

@@ -12,6 +12,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QGroupBox, QLabel, QVBoxLayout)
 
+from foammesh.core import display_unit
 from foammesh.core.mesh.grid_lines import AXES
 from foammesh.view.theming.sheet_form import SheetForm
 from foammesh.view.workflow_controls.length_box import (
@@ -190,7 +191,7 @@ class GridLinesBox(QGroupBox):
             text = self.tr(
                 'Some lines are left out at this zoom. Zoom in to see every '
                 'cell.')
-        self._note.setText(text)
+        self._note.setText(display_unit.in_text(text))
         self._note.setVisible(bool(text))
 
     def _draw(self) -> None:

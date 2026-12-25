@@ -16,10 +16,13 @@ import re
 import uuid
 
 from foammesh.core.engine.base import StageRun
+from foammesh.core.mesh.zone_names import region_word, told_apart, zone_words
+from foammesh.support.error_words import error_words
 
 from .manifest import RunBuilder, RunLayout
 from .plan_derivation import (
-    HEXAHEDRAL_ON_CURVES, JobIntent, companion_export_formats,
+    HEXAHEDRAL_ON_CURVES, JobIntent, PlanDerivationError,
+    companion_export_formats,
     derive_from_native,
 )
 
@@ -55,7 +58,7 @@ def _unreadable(what: str, error: BaseException) -> ExecutionError:
                    type(error).__name__, error)
     return ExecutionError(
         f'the {what} could not be read from the project, so the Gmsh job '
-        f'was not written: {type(error).__name__}: {error}')
+        f'was not written: {error_words(error)}')
 
 
 def _configuration_rows(db, path: str, what: str) -> dict:
@@ -121,7 +124,8 @@ def assembly_layer_refusal(volumes: int) -> str:
             f'{volumes} volumes and on nothing else, so there '
             'is no way to tell which side of the interface it belongs '
             'on. Name a patch that bounds only the volume the layer '
-            'is for as well.')
+            'is for as well, or set which of them is a solid on the '
+            'Structure page.')
 
 
 #: The section modes: Gmsh meshes a face and extrudes it one cell thick.
@@ -163,6 +167,37 @@ def high_order_prism_refusal(order, layers_enabled, mode='three_d') -> str:
             'or choose order 1 or 2.')
 
 
+#: DP-7730. The settings of Mesh.HighOrderOptimize that run Gmsh's elastic
+#: smoother: elastic+optimization and elastic.
+ELASTIC_SMOOTHING = (2, 3)
+
+
+def elastic_order_refusal(order, smoothing, mode='three_d') -> str:
+    """The refusal a 3D run above order 2 with elastic smoothing gets, or
+    ``''``.
+
+    DP-7730. MEASURED (Gmsh 4.15.2, a box of 30 tetrahedra and more, with and
+    without a hole): settings 2 and 3 do not end at orders 3 and 4, and end
+    in 0.4 s at order 2. Settings 1 and 4 end at every order, and so does a
+    section.
+    """
+    def number(value, default):
+        try:
+            return int(float(getattr(value, 'value', value) or default))
+        except (TypeError, ValueError):
+            return default
+    order = number(order, 1)
+    mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
+    if order <= 2 or number(smoothing, 0) not in ELASTIC_SMOOTHING or (
+            mode in PLANAR_MODES):
+        return ''
+    return (f'element order {order} cannot be smoothed with the elastic '
+            'settings (2 and 3) of High order optimize: Gmsh 4.15.2 never '
+            'ends on a volume mesh above order 2. Set High order optimize '
+            'to 1 (optimization), 4 (fast curving) or 0 (none), or choose '
+            'order 2.')
+
+
 #: DP-7209. What Gmsh 4.15.2 prints just before it aborts on an element it
 #: cannot raise to the asked-for order. MEASURED on ERE-1 (OpenFOAM13Runtime):
 #: prisms abort at orders 3, 4 and 5 with the first and at order 10 with the
@@ -199,7 +234,36 @@ def high_order_crash_reason(log_text) -> str:
                 'and wrote no mesh. The mesh holds '
                 f'{kind}, from boundary layers or a swept or structured '
                 'volume, and Gmsh raises those only to order 2.')
-    return ''
+    return expression_crash_reason(text)
+
+
+def expression_crash_reason(log_text) -> str:
+    """DP-8262. Why Gmsh ended on the expression of a size field.
+
+    Said for the one case nothing before the mesh can know: a division by
+    zero at a point that is no corner of the geometry. A wrong text is
+    refused before (``resources/gmsh/expression_text.py``).
+    """
+    found = re.search(r'Error \[(?:eval|mathex::\w+\(\))\]: '
+                      r'(?:Error \[\w+(?:\(\))?\]: )?(.+)',
+                      str(log_text or ''))
+    if found is None:
+        return ''
+    said = found.group(1).strip()
+    if 'division by zero' in said:
+        return ('the expression of a size field divides by zero at a point of '
+                'the mesh, and Gmsh ends there without a mesh. Add a small '
+                'number to the divisor, as in 0.1/(x + 1e-6).')
+    return ('Gmsh could not read the expression of a size field and ended '
+            f'without a mesh ("{said}"). Correct it on the size fields page.')
+
+
+def session_crash_reason(log_text) -> str:
+    """What the last lines of a session say about its end, or ``''``."""
+    said = re.findall(r'what\(\):\s*(\S.*)', str(log_text or ''))
+    return high_order_crash_reason(log_text) or (
+        f'Gmsh stopped on an error of its own: {said[-1].strip()}'
+        if said else '')
 
 
 def planar_solid_refusal(mode: str, volumes: int) -> str:
@@ -225,17 +289,35 @@ def planar_solid_refusal(mode: str, volumes: int) -> str:
             'mode to two-dimensional or axisymmetric.')
 
 
-def section_refusal(prepared_geometry, mode) -> str:
+def built_solid_refusal(volumes: int) -> str:
+    """DP-8932. Word for word what the runner (``stages/geometry.py``
+    ``require_volumes``) says of a section job whose build made a solid."""
+    count = int(volumes)
+    noun = 'volume' if count == 1 else 'volumes'
+    return (f'Build solid made {count:,} {noun}, and Mesh dimension asks for '
+            'a mesh of a flat face, which gets its one cell of thickness '
+            'when it is written. Set Mesh dimension to 3D to '
+            'mesh the solid: a 2D case or a wedge is already one cell thick. '
+            'Or undo the step that made the solid.')
+
+
+def section_refusal(prepared_geometry, mode, case_path=None) -> str:
     """The refusal a section job (*mode* ``two_d`` / ``axisymmetric``) on
     *prepared_geometry* gets, or ``''``. An uncounted revision refuses
-    nothing: the runner still checks."""
+    nothing: the runner still checks. With *case_path* the solids built on
+    the import are counted too (DP-8932)."""
     mode = str(getattr(mode, 'value', mode) or '').split('.')[-1].strip()
     if mode not in PLANAR_MODES:
         return ''
     volumes, counted_by = prepared_volume_count(prepared_geometry)
-    if counted_by == 'unknown' or volumes <= 0:
+    if counted_by != 'unknown' and volumes > 0:
+        return planar_solid_refusal(mode, volumes)
+    if case_path is None or not geometry_build_steps(case_path):
         return ''
-    return planar_solid_refusal(mode, volumes)
+    from .geometry_build import built_volumes
+
+    built = len(built_volumes(case_path))
+    return built_solid_refusal(built) if built else ''
 
 
 def holed_volume_layer_refusal(volumes: int, name: str = '') -> str:
@@ -790,6 +872,16 @@ def typed_solid_regions(db) -> set:
             and str(item.get('type') or '').lower() == 'solid'}
 
 
+def _regions_by_file(prepared_geometry) -> dict[str, list[str]]:
+    """``{geometry id: the prepared regions of that file}``."""
+    found: dict[str, list[str]] = {}
+    for region in _group_manifest(prepared_geometry).get('regions') or ():
+        if isinstance(region, dict) and region.get('region_uuid'):
+            found.setdefault(str(region.get('geometry_id') or ''),
+                             []).append(str(region['region_uuid']))
+    return found
+
+
 def cell_zone_region_names(db, prepared_geometry) -> dict:
     """Prepared region UUID -> tree name, for each body that is a cell zone
     inside a region and has a file of its own.
@@ -801,22 +893,25 @@ def cell_zone_region_names(db, prepared_geometry) -> dict:
     ``Part_1_87930a5c`` and the one of an STL file was cut out as a hole,
     and the export then found no cells in a cell zone ``rotor``. The file is
     the link: where it holds one region, that region is the body.
+
+    DP-8034. A body whose surfaces are internal faces (porous, or turning
+    with its cells) has no interface relation and is a cell zone too.
+    MEASURED: its six STL sides were embedded in the volume around it, whose
+    cells were one zone, and the mesh had no ``cellZones``.
     """
     from foammesh.core.gmsh.surface_roles import _document
-    from foammesh.core.geometry.zone_bodies import zone_interfaces
+    from foammesh.core.geometry.zone_bodies import (
+        zone_interfaces, zones_of_internal_faces)
 
     document = _document(db)
     if not document:
         return {}
-    bodies = {item.zone_volume: item.zone_name
-              for item in zone_interfaces(document)}
+    bodies = {**zones_of_internal_faces(document),
+              **{item.zone_volume: item.zone_name
+                 for item in zone_interfaces(document)}}
     if not bodies:
         return {}
-    by_source: dict[str, list[str]] = {}
-    for region in _group_manifest(prepared_geometry).get('regions') or ():
-        if isinstance(region, dict) and region.get('region_uuid'):
-            by_source.setdefault(str(region.get('geometry_id') or ''),
-                                 []).append(str(region['region_uuid']))
+    by_source = _regions_by_file(prepared_geometry)
     rows = [(str(key), row) for key, row in
             (document.get('geometry') or {}).items()
             if isinstance(row, dict)
@@ -835,6 +930,40 @@ def cell_zone_region_names(db, prepared_geometry) -> dict:
         elif len(found) == 1 and files.count(source) == 1:
             names[found[0]] = bodies[key]
     return names
+
+
+def body_zone_words(db, prepared_geometry) -> dict:
+    """Published volume name -> the word of its cell zone, for each body
+    typed Cell zone.
+
+    DP-8944. A mesh of one region has no ``cellZones``: the region is the
+    mesh. It is a zone all the same when its body is one, and the setting
+    that acts on it looks for its cells by that word.
+    """
+    from foammesh.core.gmsh.surface_roles import _document
+    from foammesh.core.quality.asked_zones import asked
+
+    document = _document(db)
+    words = {item['name']: item['zone'] for item in asked(document or {})}
+    if not words:
+        return {}
+    by_source = _regions_by_file(prepared_geometry)
+    tokens = {}
+    for row in document['geometry'].values():
+        def text(name):
+            return str(getattr(row.get(name), 'value', row.get(name)) or '')
+
+        if text('gType') != 'volume' or text('cfdType') != 'cellZone' \
+                or text('name') not in words:
+            continue
+        found = by_source.get(text('geometryId')) or []
+        token = text('regionUuid') or (found[0] if len(found) == 1 else '')
+        if token:
+            tokens[token] = words[text('name')]
+    return {name: item['type'] for name, item in volume_types(
+        prepared_geometry, tokens, {
+            **region_display_names(db, prepared_geometry),
+            **cell_zone_region_names(db, prepared_geometry)}).items()}
 
 
 def shell_roles(prepared_geometry, solid_regions=(),
@@ -877,6 +1006,22 @@ def shell_roles(prepared_geometry, solid_regions=(),
                 and all(token in set(zone_regions) for token in tokens)):
             roles[source] = 'fluid'
     return roles
+
+
+def zone_shells(prepared_geometry, zone_regions=()) -> list[str]:
+    """The staged file stems whose every region is a cell zone inside a
+    region: the runner makes a hole of a body inside one (DP-8034)."""
+    zones = set(zone_regions or ())
+    if not zones:
+        return []
+    by_source: dict[str, list[str]] = {}
+    for region in _group_manifest(prepared_geometry).get('regions') or ():
+        if isinstance(region, dict) and region.get('included', True):
+            by_source.setdefault(str(region.get('geometry_id') or ''),
+                                 []).append(
+                str(region.get('region_uuid') or ''))
+    return sorted(source for source, tokens in by_source.items()
+                  if source and all(token in zones for token in tokens))
 
 
 def scope_surface_map(prepared_geometry) -> dict:
@@ -932,7 +1077,7 @@ def scope_volume_map(prepared_geometry) -> dict:
     return mapping
 
 
-def region_display_names(db) -> dict:
+def region_display_names(db, prepared_geometry=None) -> dict:
     """Prepared region UUID -> the name the project tree shows for that body.
 
     DP-419. A Gmsh cell zone was named from the prepared region record alone,
@@ -948,6 +1093,10 @@ def region_display_names(db) -> dict:
     A row with no `regionUuid` -- every row a project saved before DP-419, and
     every volume the tree composed rather than read -- simply is not here, and
     the region keeps the name it always had.
+
+    DP-8908. A body imported as a file of its own has no `regionUuid` either,
+    and renaming it did not rename its cell zone. With *prepared_geometry* the
+    file is the link, where it holds one region and one body.
     """
     # Plan 50 IP23 (DP-6253). Any error used to read as "no volume rows",
     # so the zones published under the importer's names and nothing said why.
@@ -966,6 +1115,24 @@ def region_display_names(db) -> dict:
         if token and label:
             names[token] = label
     names.update(typed_region_names(db))
+    if prepared_geometry is None:
+        return names
+    by_source = _regions_by_file(prepared_geometry)
+    bodies = [(field(row, 'geometryId'), field(row, 'name'),
+               field(row, 'regionUuid')) for row in (rows or {}).values()
+              if field(row, 'gType') == 'volume']
+    files = [source for source, _label, _own in bodies]
+    held = {region_word(label).lower() for label in names.values()}
+    for source, label, own in bodies:
+        found = by_source.get(source) or []
+        if own or not label or len(found) != 1 or files.count(source) != 1 \
+                or found[0] in names:
+            continue
+        # The export knows the typed regions only, and looks for their plain
+        # words: this body is the one that is told apart from them.
+        word = region_word(label)
+        names[found[0]] = label if word.lower() not in held \
+            else told_apart(word[:39], found[0])
     return names
 
 
@@ -1021,29 +1188,39 @@ def _patch_labels(manifest) -> set:
     return labels
 
 
-def _chosen_name(region, chosen: dict, taken: set | None = None) -> str:
+def _own_names(manifest, words) -> set:
+    """What the regions of this revision nobody named are published under."""
+    return {str(region.get('solver_name') or region.get('name') or '').strip()
+            for region in (manifest or {}).get('regions') or ()
+            if isinstance(region, dict)
+            and str(region.get('region_uuid') or '').strip() not in words}
+
+
+def _chosen_name(region, words: dict, taken: set | None = None) -> str:
     """What the region publishes under: the tree's word for it, or its own.
 
     DP-419. The tree's name is a display name -- the user may have typed a
-    space into it -- so it makes the same trip through ``solver_stem`` that
-    every patch name makes. It is taken only when that trip leaves a word: not
-    empty, not one of the names OpenFOAM reserves, and not one a patch of the
-    same revision already publishes under. Anything else and the region keeps
-    the name it was prepared with, which is already safe on all three counts.
+    space into it -- so it is written as the word ``zone_words`` makes of it
+    (*words*). A region the tree has no name for keeps the name it was
+    prepared with.
+
+    DP-7743. A word OpenFOAM reserves, or one a patch of the same revision
+    publishes under, is told apart as two regions of one word are. The region
+    used to fall back on the name the CAD file gave it, and the export, which
+    looks for the name the person gave it, refused the mesh.
     """
     from foammesh.core.geometry.patches.ops import RESERVED_NAMES
-    from foammesh.core.geometry.prepared import solver_stem
+    from foammesh.core.mesh.zone_names import told_apart
 
     own = str((region or {}).get('solver_name')
               or (region or {}).get('name') or '').strip()
     token = str((region or {}).get('region_uuid') or '').strip()
-    label = str((chosen or {}).get(token) or '').strip() if token else ''
-    if not label:
+    word = str((words or {}).get(token) or '') if token else ''
+    if not word:
         return own
-    stem = solver_stem(label)
-    if not stem or stem in RESERVED_NAMES or stem in (taken or set()):
-        return own
-    return stem
+    if word in RESERVED_NAMES or word in (taken or set()):
+        return told_apart(word, token)
+    return word
 
 
 def volume_names(prepared_geometry, chosen: dict | None = None) -> dict:
@@ -1051,13 +1228,14 @@ def volume_names(prepared_geometry, chosen: dict | None = None) -> dict:
     if prepared_geometry is None:
         return {}
     manifest = _group_manifest(prepared_geometry)
-    taken = _patch_labels(manifest)
+    words = zone_words(chosen or {})
+    taken = _patch_labels(manifest) | _own_names(manifest, words)
     names: dict[str, str] = {}
     for region in manifest.get('regions') or ():
         if not isinstance(region, dict):
             continue
         indices = region_volume_indices(region)
-        label = _chosen_name(region, chosen, taken)
+        label = _chosen_name(region, words, taken)
         if not label:
             continue
         for index in indices:
@@ -1077,7 +1255,8 @@ def solid_volume_names(prepared_geometry, solid_regions=(),
     if prepared_geometry is None:
         return []
     manifest = _group_manifest(prepared_geometry)
-    taken = _patch_labels(manifest)
+    words = zone_words(chosen or {})
+    taken = _patch_labels(manifest) | _own_names(manifest, words)
     typed = {str(token) for token in solid_regions or ()}
     found = set()
     for region in manifest.get('regions') or ():
@@ -1087,7 +1266,7 @@ def solid_volume_names(prepared_geometry, solid_regions=(),
         token = str(region.get('region_uuid') or '').strip()
         if kind != 'solid' and not (token and token in typed):
             continue
-        label = _chosen_name(region, chosen, taken)
+        label = _chosen_name(region, words, taken)
         if label:
             found.add(label)
     return sorted(found)
@@ -1106,7 +1285,8 @@ def volume_types(prepared_geometry, types: dict | None,
     if prepared_geometry is None or not types:
         return {}
     manifest = _group_manifest(prepared_geometry)
-    taken = _patch_labels(manifest)
+    words = zone_words(chosen or {})
+    taken = _patch_labels(manifest) | _own_names(manifest, words)
     out: dict[str, dict] = {}
     for region in manifest.get('regions') or ():
         if not isinstance(region, dict):
@@ -1115,7 +1295,7 @@ def volume_types(prepared_geometry, types: dict | None,
         kind = str((types or {}).get(token) or '').strip()
         if not token or not kind:
             continue
-        label = _chosen_name(region, chosen, taken)
+        label = _chosen_name(region, words, taken)
         if label:
             out[label] = {'type': kind, 'region_type': kind}
     return out
@@ -1148,7 +1328,8 @@ def volume_fallback_names(prepared_geometry,
     region per source, including the two-source ``centrifugal_impeller``.
     """
     manifest = _group_manifest(prepared_geometry)
-    taken = _patch_labels(manifest)
+    words = zone_words(chosen or {})
+    taken = _patch_labels(manifest) | _own_names(manifest, words)
     counted: dict[str, int] = {}
     labels: dict[str, str] = {}
     for region in manifest.get('regions') or ():
@@ -1158,7 +1339,7 @@ def volume_fallback_names(prepared_geometry,
         if not source:
             continue
         counted[source] = counted.get(source, 0) + 1
-        labels[source] = _chosen_name(region, chosen, taken)
+        labels[source] = _chosen_name(region, words, taken)
     return {source: label for source, label in labels.items()
             if counted.get(source) == 1 and label}
 
@@ -1205,14 +1386,54 @@ def entity_name_map(prepared_geometry, chosen: dict | None = None) -> dict:
         for identity in group_surface_entities(group):
             surfaces[identity] = label
     volumes: dict[str, str] = {}
-    taken = set(surfaces.values())
+    words = zone_words(chosen or {})
+    taken = set(surfaces.values()) | _own_names(manifest, words)
     for region in manifest.get('regions') or ():
-        label = _chosen_name(region, chosen, taken)
+        label = _chosen_name(region, words, taken)
         if not label:
             continue
         for identity in region_volume_entities(region):
             volumes[identity] = label
     return {'surfaces': surfaces, 'volumes': volumes}
+
+
+def body_label_map(prepared_geometry) -> dict:
+    """Entity ID of a volume -> the name the pages show for that body.
+
+    DP-8535. A message said "edge2 (solid 1)" where the Layers list said
+    "Part 1 solid 1".
+    """
+    return {identity: str(region.get('display_name') or '').strip()
+            for region in _group_manifest(prepared_geometry).get('regions')
+            or () if isinstance(region, dict)
+            for identity in region_volume_entities(region)}
+
+
+def surface_volume_map(prepared_geometry) -> dict:
+    """Entity ID of a face -> that of the one volume the import found it on.
+
+    DP-8318. Two bodies of one file that touch on a part of a wall: the run
+    joins them, and the face of the small one then bounds both. Whose face
+    was ticked is known here only. A face two bodies carry as one is of both,
+    so it is left out.
+    """
+    manifest = _group_manifest(prepared_geometry)
+    partners = _interface_partners(manifest)
+    twins = set(partners) | set(partners.values())
+    bodies: dict[str, set] = {}
+    for region in manifest.get('regions') or ():
+        volumes = region_volume_entities(region)
+        for uuid in (region or {}).get('boundary_patch_uuids') or ():
+            bodies.setdefault(str(uuid).strip(), set()).add(
+                volumes[0] if len(volumes) == 1 else '')
+    found = {}
+    for group in manifest.get('groups') or ():
+        uuid = str((group or {}).get('patch_uuid') or '').strip()
+        own = bodies.get(uuid, set()) - {''}
+        if len(own) == 1 == len(bodies[uuid]) and uuid not in twins:
+            for identity in group_surface_entities(group):
+                found[identity] = next(iter(own))
+    return found
 
 
 def source_identity_records(prepared_geometry) -> list[dict]:
@@ -1231,6 +1452,7 @@ def source_identity_records(prepared_geometry) -> list[dict]:
     confidence: dict[str, float] = {}
     counted: dict[str, int] = {}
     numbered: dict[str, set] = {}
+    loose: dict[str, set] = {}
     for group in groups:
         source_id = _source_of(group)
         if not source_id:
@@ -1240,6 +1462,8 @@ def source_identity_records(prepared_geometry) -> list[dict]:
         indices = group_surface_indices(group, read_only=True)
         counted[source_id] = counted.get(source_id, 0) + len(indices)
         numbered.setdefault(source_id, set()).update(indices)
+        loose.setdefault(source_id, set()).update(
+            set(group_surface_indices(group)) - set(indices))
     records = []
     for index, record in enumerate(manifest.get('sources') or ()):
         if not isinstance(record, dict):
@@ -1265,6 +1489,11 @@ def source_identity_records(prepared_geometry) -> list[dict]:
             # and the runner, which numbered listings by position, gave
             # `face1`'s name to the second listing.
             'surface_indices': sorted(numbered.get(source_id) or ()),
+            # DP-7582. The faces that lie beside the file's solids. Gmsh
+            # leaves them out of a plain import; the runner brings in the
+            # ones an internal face or a baffle is on.
+            **({'loose_surfaces': sorted(loose[source_id])}
+               if loose.get(source_id) else {}),
         })
     return records
 
@@ -1495,7 +1724,7 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
     if not sources:
         raise ExecutionError('a Gmsh job needs at least one geometry source')
 
-    return {
+    job = {
         'schema_version': JOB_SCHEMA_VERSION,
         'engine_id': 'gmsh',
         'units': 'm',
@@ -1512,6 +1741,8 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
         'sources': source_identity_records(prepared_geometry),
         'scopeEntities': scope_entity_map(prepared_geometry),
         'entityNames': entity_name_map(prepared_geometry, region_names),
+        'bodyLabels': body_label_map(prepared_geometry),
+        'surfaceVolumes': surface_volume_map(prepared_geometry),
         'scopeSurfaces': scope_surface_map(prepared_geometry),
         'scopeVolumes': scope_volume_map(prepared_geometry),
         'surfaceNames': surface_names(prepared_geometry),
@@ -1555,6 +1786,11 @@ def build_job(intent: JobIntent, *, geometry, outputs: dict,
         # of where that number came from, so a case says what it was capped at.
         'execution': dict(execution or {}),
     }
+    zones = zone_shells(prepared_geometry, zone_regions)
+    if zones:
+        # DP-8034. Only where there is one: any other job reads as before.
+        job['zoneShells'] = zones
+    return job
 
 
 def _size_preset(db):
@@ -1568,32 +1804,67 @@ def _size_preset(db):
 def _with_automatic_field(intent, db, case_path, profile):
     from dataclasses import replace
 
-    from foammesh.core.sizing import background
+    from foammesh.core.sizing import background, service
 
     if not background.is_on(db):
         return intent
+    found = service.field_status(db, case_path)
     try:
         block = background.block(
-            case_path, True, background.state_for(db, case_path),
-            profile.translate_host_path if profile is not None else None)
+            case_path, True, found['state'],
+            profile.translate_host_path if profile is not None else None,
+            found.get('geometry') or '', flat=bool(found.get('reason')))
     except background.AutomaticFieldRefusal as error:
         raise ExecutionError(str(error)) from None
+    if found.get('reason'):                                     # DP-8939
+        return replace(intent, warnings=(*intent.warnings, found['reason']))
     return replace(intent, automatic_field=block)
 
 
+def _domain_sizes(db, case_path) -> dict:
+    """DP-7715. What the growth of cells to an outer domain needs to know,
+    and how much the bodies hold when it is asked for (DP-8875)."""
+    from foammesh.core.sizing import service
+
+    from . import layer_room, section_body
+    try:
+        return {'layer_sides': lambda layers: layer_room.sides(
+                    case_path, layers),
+                'section_body': lambda: section_body.of_case(case_path),
+                'bodies': lambda: (None if has_built_model(case_path)
+                                   else service.bodies_hold(case_path)),
+                'proposed_size': service.target_is_proposed(db, case_path),
+                'field_gradation': service.growing_gradation(db)}
+    except Exception:                                       # noqa: BLE001
+        logger.warning('who set the target size could not be read; it is '
+                       'kept as it is', exc_info=True)
+        return {}
+
+
 def derive_page_intent(db, bbox, case_path, *, prepared_geometry=None,
-                       profile=None, run_id: str = '') -> JobIntent:
+                       profile=None, run_id: str = '',
+                       only=None, without=()) -> JobIntent:
     """The intent every Gmsh execution path starts from (Plan 48 GM3).
 
     ``write_job`` (the batch run) and the resident session's page controls
     both call this, so a control on a page has one meaning whichever way the
     mesh is made. Nothing here depends on which path is asking.
+
+    *only* names the sections to read, the others being as if untouched: what
+    a look at the model needs when another section is refused (DP-8351).
+    *without* names sections the asking path never reads.
     """
     from foammesh.core.engine.gmsh import execution_policy
     from foammesh.core.engine.registry import configured_target_solver
 
+    native = _native_section(db)
+    if only is not None:
+        native = {key: value for key, value in native.items() if key in only}
+    native = {key: value for key, value in native.items()
+              if key not in without}
+    bbox = bbox_with_build(case_path, bbox)
     intent = derive_from_native(
-        _native_section(db), bbox=bbox,
+        native, bbox=bbox,
         target_solver=configured_target_solver(db),
         size_preset=_size_preset(db),
         # Plan 33 W-G1. Per-surface size rows name a prepared boundary; which
@@ -1605,7 +1876,14 @@ def derive_page_intent(db, bbox, case_path, *, prepared_geometry=None,
         # reached Gmsh on every run the window, the local API or the session
         # started, while the page said "Mesh setup (4 threads)".
         resource_policy=execution_policy(db),
-        metadata={'engine_id': 'gmsh', 'run_id': run_id})
+        metadata={'engine_id': 'gmsh', 'run_id': run_id},
+        **_domain_sizes(db, case_path))
+    # DP-7836. A row picked before a surface was embedded in its solid; the
+    # derivation above does not know the project, which says so.
+    from .picked_bodies import moved_by_a_sheet
+    moved = moved_by_a_sheet(native, prepared_geometry, db)
+    if moved:
+        raise PlanDerivationError(moved)
     # Plan 49 SR5 (DP-5783). The surface roles and relations of the patches
     # this revision prepared, in the intent so the digest covers them.
     from .surface_roles import lowered_surface_intent, window_surface_names
@@ -1623,7 +1901,77 @@ def derive_page_intent(db, bbox, case_path, *, prepared_geometry=None,
     # Plan 41 GN25f. The automatic size field as the background field: a
     # field that is switched on and cannot be used refuses here, with the
     # reason, rather than meshing without it.
+    if only is not None:
+        return intent
     return _with_automatic_field(intent, db, case_path, profile)
+
+
+def _outer_domain_on(db) -> bool:
+    from foammesh.core.mesh import snappy_farfield
+
+    return snappy_farfield.active(db) is not None
+
+
+#: DP-8364. The presets that make a slab or a wedge one cell thick.
+_ONE_CELL_THICK = ('case_2d', 'axisymmetric_wedge')
+
+
+def built_farfield_refusal(enabled, case_path) -> str:
+    """DP-8364. Why there can be no outer domain round what Build solid
+    made, or ``''``: said before the mesh is started."""
+    if not enabled or case_path is None:
+        return ''
+    steps = geometry_build_steps(case_path)
+    kinds = {step['kind'] for step in steps}
+    if 'farfield' in kinds:
+        return ('This model has an outer domain already: the Farfield step of '
+                'Build solid made one. Turn off Outer domain on Geometry, '
+                'or remove that step.')
+    if kinds & set(_ONE_CELL_THICK):
+        return ('An outer domain goes round a solid body, and Build solid '
+                'made a model one cell thick, for a 2D or an axisymmetric '
+                'case. Turn off Outer domain on Geometry, or remove that '
+                'step.')
+    if any(step['params'].get('kernel') == 'geo' for step in steps
+           if step['kind'] != 'parameter'):
+        return ('An outer domain is cut round the model by OpenCASCADE, and '
+                'Build solid made this model with the built-in kernel. '
+                'Build it with OpenCASCADE, or turn off Outer domain on '
+                'Geometry.')
+    return ''
+
+
+def built_layers_refusal(enabled, patch_mode, patches, geometry,
+                         case_path) -> str:
+    """DP-8477. Layers on every wall of a surface mesh and of a solid the
+    built-in kernel made beside it, or ``''``: said before the mesh starts.
+
+    The runner judges walls chosen by name, and a build that deletes.
+    """
+    from .layer_targets import MODE_SELECTED, normalise_mode
+
+    if (not enabled or case_path is None
+            or not sources_are_tessellated(geometry)
+            or normalise_mode(patch_mode) == MODE_SELECTED
+            or (not normalise_mode(patch_mode) and patches)):
+        return ''
+
+    def solid(step):
+        values = step['params']
+        return values.get('kernel') == 'geo' and (
+            step['kind'] in ('volume', 'volume_from_surfaces')
+            or (step['kind'] in ('extrude', 'twist') and any(
+                int(entity[0]) == 2
+                for entity in values.get('entities') or ())))
+
+    steps = geometry_build_steps(case_path)
+    if any(step['kind'] == 'delete' for step in steps) or not any(
+            solid(step) for step in steps):
+        return ''
+    return ('Gmsh cannot grow boundary layers both on an imported surface '
+            'mesh (STL, OBJ, PLY) and on a solid made with the built-in '
+            'kernel. Make the solid with the OpenCASCADE kernel, choose the '
+            'walls of one of the two, or turn boundary layers off.')
 
 
 def gate_target(intent) -> str:
@@ -1684,6 +2032,14 @@ def check_job(db, intent, prepared_geometry, geometry,
     if refusal:
         raise ExecutionError(refusal)
 
+    # DP-7730. Gmsh's elastic smoother never ends on a volume above order 2.
+    refusal = elastic_order_refusal(
+        getattr(getattr(intent, 'export', None), 'element_order', 1),
+        getattr(getattr(intent, 'quality', None), 'high_order_optimize', 0),
+        getattr(getattr(intent, 'dimensionality', None), 'mode', None))
+    if refusal:
+        raise ExecutionError(refusal)
+
     # DP-52/DP-53. The runner refuses this, and it refuses it after WSL has
     # booted and the geometry has been imported -- MEASURED at 71 s on
     # `annulus_shell`, and graded against the geometry rather than against
@@ -1701,12 +2057,22 @@ def check_job(db, intent, prepared_geometry, geometry,
     # the runner rather than guessed at.
     refusal = layer_selection_refusal(
         prepared_geometry, intent.layers.enabled, intent.layers.patches,
-        intent.layers.patch_mode)
+        intent.layers.patch_mode, typed_solid_regions(db))
     if refusal:
         raise ExecutionError(refusal)
     refusal = generated_farfield_refusal(
         getattr(getattr(intent, 'farfield', None), 'enabled', False),
         getattr(getattr(intent, 'farfield', None), 'shape', 'box'), geometry)
+    if refusal:
+        raise ExecutionError(refusal)
+    refusal = built_farfield_refusal(
+        getattr(getattr(intent, 'farfield', None), 'enabled', False),
+        case_path)
+    if refusal:
+        raise ExecutionError(refusal)
+    refusal = built_layers_refusal(
+        intent.layers.enabled, intent.layers.patch_mode,
+        intent.layers.patches, geometry, case_path)
     if refusal:
         raise ExecutionError(refusal)
     # Plan 42 SG22 Q2. A pair was authored before the engine was chosen with
@@ -1749,15 +2115,62 @@ def check_job(db, intent, prepared_geometry, geometry,
                        if Path(str(item)).suffix.lower()
                        in ('.stl', '.obj', '.ply')]
         if tessellated:
+            from foammesh.core.engine.surface_capabilities import KEPT_APART
             refusal = (
                 'a non-conformal interface pair is met on the Gmsh route by '
                 'meshing its two solids apart, and ' + ', '.join(tessellated)
                 + ' ' + ('is a surface mesh' if len(tessellated) == 1
                          else 'are surface meshes') + ', which has no solids '
-                'to keep apart. Make the pair conformal, or import the solid '
-                'model.')
+                'to keep apart. ' + KEPT_APART)
+        else:
+            refusal = ' '.join(pairs_that_do_not_touch(
+                prepared_geometry, pairs, (getattr(
+                    intent, 'surface_intent', None) or {}).get('surfaces')))
     if refusal:
         raise ExecutionError(refusal)
+
+
+def pairs_that_do_not_touch(prepared_geometry, pairs, surfaces=()) -> list:
+    """Why the non-conformal pairs whose walls do not lie on each other are
+    refused; *surfaces* have the names of the walls.
+
+    DP-8253. FoamMesh up to 1.1.18 paired a cube's top with a side wall of the
+    box standing on it; the run then ended well with the two bodies apart and
+    nothing coupled. A pair that cannot be measured is left to the run.
+    """
+    from foammesh.core.geometry.interface_contact import (
+        face_triangles, prepared_in_full)
+    from foammesh.core.geometry.touching_walls import lie_on_each_other
+
+    prepared, refused = None, []
+    known = {str(row.get('scope')): str(row.get('name') or '')
+             for row in surfaces or ()}
+    for pair in pairs or ():
+        if (str(pair.get('coupling')) != 'non_conformal'
+                or str(pair.get('transform') or 'coincident')
+                != 'coincident'):
+            continue
+        sides = [str(pair.get(f'{side}Scope') or '')
+                 for side in ('master', 'slave')]
+        if not all(sides) or sides[0] == sides[1]:
+            continue
+        try:
+            prepared = prepared or prepared_in_full(prepared_geometry) or {}
+            walls = [face_triangles(prepared, side)[0] for side in sides]
+            if any(wall is None for wall in walls) \
+                    or lie_on_each_other(*walls):
+                continue
+        except (OSError, ValueError, TypeError) as error:
+            logger.info('interface pair not measured: %s', error)
+            continue
+        names = [known.get(side) or 'a wall' for side in sides]
+        refused.append(
+            f'{names[0]} and {names[1]} are paired as a non-conformal '
+            'interface, but they do not lie on each other, so nothing would '
+            'be coupled there. Choose the wall that touches '
+            f'{names[0]} as its partner on the Geometry page, or make both '
+            'external boundaries.')
+    return refused
 
 
 def _hexahedra_are_swept(steps, intent) -> bool:
@@ -1782,18 +2195,179 @@ def seed_builder_only_case(case_path) -> None:
 
     DP-6151. The seed is a throw-away box: the runner removes everything the
     import made before the build is replayed (``job['builder_seed']``), so
-    the model is what the person built and nothing else."""
-    from foammesh.core.geometry import GeometryArtifactStore
+    the model is what the person built and nothing else.
+
+    DP-8044. Its entry is marked: it is no geometry of the case, and it goes
+    when one is imported (``GeometryArtifactStore._save``). It has the bounds
+    of what was built."""
+    from foammesh.core.geometry.store import GeometryArtifactStore, STAND_IN
 
     case_path = Path(case_path)
     seed = _SEED_PATH
-    GeometryArtifactStore(case_path).import_file(seed)
+    store = GeometryArtifactStore(case_path)
+    store.standing_in = True
+    entry = dict(store.import_file(seed), **{STAND_IN: True},
+                 name='Build solid')
+    entry['bbox'] = built_bounds(case_path) or entry['bbox']
+    store.write_back([entry])
     mark = case_path / BUILDER_SEED_MARK
     mark.parent.mkdir(parents=True, exist_ok=True)
     mark.write_text('{"seed": "builder_seed.step"}', encoding='utf-8')
 
 
-def _only_the_seed(case_path, geometry) -> bool:
+def stand_for_build(case_path, engine_id: str = 'gmsh') -> bool:
+    """Give a model made only with Build solid the solid that stands for it.
+
+    DP-8044. Preparation, and every step after it, reads a geometry of the
+    case; the run gave such a model one (DP-6151) and the steps before the run
+    did not, so a person could not get past the first. It goes again when the
+    build is undone or the case is meshed by snappyHexMesh, which would mesh
+    it. True when either was done.
+    """
+    from foammesh.core.geometry.store import GeometryArtifactStore, STAND_IN
+
+    store = GeometryArtifactStore(case_path)
+    entries = store.entries()
+    if any(not entry.get(STAND_IN) for entry in entries):
+        return False
+    wanted = engine_id == 'gmsh' and has_built_model(case_path)
+    if wanted == bool(entries):
+        return False
+    if wanted:
+        seed_builder_only_case(case_path)
+    else:
+        store.write_back([])
+    return True
+
+
+def has_built_model(case_path) -> bool:
+    """DP-8105. Whether Build solid has made anything: a named value alone
+    (the ``parameter`` step) is no model."""
+    return any(step['kind'] != 'parameter'
+               for step in geometry_build_steps(case_path))
+
+
+def is_only_a_build(case_path) -> bool:
+    """DP-8105. Whether the model of the case is what Build solid made and
+    nothing else: no geometry was imported beside it."""
+    from foammesh.core.geometry.store import GeometryArtifactStore, STAND_IN
+
+    return has_built_model(case_path) and all(
+        entry.get(STAND_IN)
+        for entry in GeometryArtifactStore(case_path).entries())
+
+
+def built_bounds(case_path) -> list | None:
+    """The bounds of the model after its last Build solid step (VTK order),
+    or ``None`` where the step did not keep them."""
+    from .session import read_op_log
+
+    steps = [entry for entry in read_op_log(case_path)
+             if entry.get('op') == 'session.build']
+    bounds = steps[-1].get('bounds') if steps else None
+    return list(bounds) if bounds and len(bounds) == 6 else None
+
+
+def bounds_with_build(case_path, imported=None) -> list | None:
+    """DP-8367. The bounds (VTK order) of all that is meshed: what Build solid
+    made and, beside it, the imported geometry, whose own are *imported*.
+    ``None`` with nothing built, or where the step did not keep them.
+
+    The bounds a step keeps are those of the model it was made on. Before the
+    geometry is prepared that model does not hold the import, and the outer
+    domain was drawn round the built body alone. A step made on the import
+    speaks for both: it may have cut or moved it.
+    """
+    built = built_bounds(case_path)
+    if (built is None or imported is None or is_only_a_build(case_path)
+            or _built_on_the_import(case_path)):
+        return built
+    pairs = list(zip(built, imported))
+    return [min(pair) if at % 2 == 0 else max(pair)
+            for at, pair in enumerate(pairs)]
+
+
+def bbox_with_build(case_path, bbox):
+    """*bbox* of the imported geometry, with what Build solid made beside it.
+
+    DP-8364: the outer domain goes round the model as built. DP-8595: so does
+    every size that is worked out from the size of the model."""
+    from foammesh.core.geometry.bbox import BBox
+
+    if case_path is None or not has_built_model(case_path):
+        return bbox
+    built = bounds_with_build(
+        case_path, None if bbox is None else bbox.to_tuple())
+    return BBox.from_bounds(built) if built else bbox
+
+
+def build_stands_alone(case_path) -> bool:
+    """DP-8595. Whether what Build solid made can be made without the import:
+    no step was given a body, a face or an edge while one was in the model.
+
+    A solid added beside the import is the same without it; a cut of the
+    import is not there before the geometry is prepared."""
+    from .geometry_build import OPERATIONS
+    from .session import read_op_log
+
+    held = False
+    for entry in read_op_log(case_path):
+        op, args = entry.get('op'), entry.get('args') or []
+        if entry.get('again') == 'seed' or op in (
+                'clear', 'session.clear_model', 'session.restart_model'):
+            held = False
+        elif op == 'session.stage_import':
+            held = bool(len(args) > 1 and args[1])
+        elif op == 'session.import':
+            held = True
+        elif op == 'session.build' and held and entry.get('again') is None:
+            kind, given = str(args[0]), entry.get('kwargs') or {}
+            made = next((op for op in OPERATIONS if op.id == kind), None)
+            if made is None or kind == 'farfield' or any(
+                    given.get(field.name) for field in made.fields
+                    if field.kind == 'entities'):
+                return False
+    return has_built_model(case_path)
+
+
+def _built_on_the_import(case_path) -> bool:
+    """Whether the model of the last Build solid step held the geometry as it
+    is prepared now."""
+    from .session import read_op_log
+    from .session_generate import geometry_paths_from_prepared
+
+    def named(paths):
+        return tuple(tuple(str(path).replace('\\', '/').split('/')[-3:])
+                     for path in paths)
+
+    held, on = (), ()
+    for entry in read_op_log(case_path):
+        op, args = entry.get('op'), entry.get('args') or []
+        if op in ('clear', 'session.clear_model', 'session.restart_model'):
+            held = ()
+        elif op == 'session.stage_import' and len(args) > 1:
+            held = tuple(args[1] or ())
+        elif op == 'session.import' and args:
+            held = (*held, args[0])
+        elif op == 'session.build':
+            on = held
+    return bool(on) and named(on) == named(
+        geometry_paths_from_prepared(case_path))
+
+
+def stands_for_build(prepared) -> Path | None:
+    """The case whose Build solid model *prepared* only stands for, or
+    ``None`` for a geometry of its own."""
+    reference = getattr(prepared, 'reference', None) or prepared
+    root = getattr(reference, 'root', None)
+    if not root or len(Path(root).parents) < 4:
+        return None
+    case_path = Path(root).parents[3]
+    return case_path if only_the_seed(
+        case_path, prepared_geometry_paths(reference, case_path)) else None
+
+
+def only_the_seed(case_path, geometry) -> bool:
     """True when the one source the run imports is the built-in seed, so a
     case that later imports real geometry is never cleared (DP-6151)."""
     if not (Path(case_path) / BUILDER_SEED_MARK).exists() or not geometry:
@@ -1801,6 +2375,10 @@ def _only_the_seed(case_path, geometry) -> bool:
     seed = _SEED_PATH
     try:
         import hashlib
+        # A large file of the person's own is told by its size, not read.
+        if any(Path(p).stat().st_size != seed.stat().st_size
+               for p in geometry):
+            return False
         want = hashlib.sha256(seed.read_bytes()).hexdigest()
         return all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == want
                    for p in geometry)
@@ -1826,6 +2404,14 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
     # Plan 48 RR (DP-4009). The refusals below are shared with the resident
     # session's job (``session_job``): one set of checks for both paths.
     check_job(db, intent, prepared_geometry, geometry, case_path)
+    # DP-8932. Here and not in `check_job`: the window still shows the model,
+    # so that the step can be undone, and refuses to mesh it.
+    refusal = section_refusal(
+        prepared_geometry,
+        getattr(getattr(intent, 'dimensionality', None), 'mode', None),
+        case_path)
+    if refusal:
+        raise ExecutionError(refusal)
     if intent.export.mesh_format == 'su2' and 'su2' not in formats:
         # A second-order mesh only survives in Gmsh's own SU2 file, so the run
         # has to be given somewhere to write it.
@@ -1849,7 +2435,8 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
         prepared_geometry=prepared_geometry, run_id=run_id, profile=profile,
         surface_output=layout.surface,
         # DP-419. What the user called each body, where the tree knows.
-        region_names={**region_display_names(db), **zones},
+        region_names={
+            **region_display_names(db, prepared_geometry), **zones},
         solid_regions=typed_solid_regions(db),
         zone_regions=tuple(zones),
         interface_pairs=job_interface_pairs(db, intent),
@@ -1868,12 +2455,17 @@ def write_job(db, bbox, case_path, *, prepared_geometry=None, profile=None,
         warnings = [w for w in warnings if w != HEXAHEDRAL_ON_CURVES]
     if steps:
         job['geometry_build'] = steps
-        if _only_the_seed(case_path, geometry):
+        job['referenceOutput'] = (                           # DP-8559
+            profile.translate_host_path(layout.reference)
+            if profile is not None else str(layout.reference))
+        if only_the_seed(case_path, geometry):
             job['builder_seed'] = True
         with_build_roles(job, case_path)
         note = build_replaced_layer_note(case_path, intent)
         if note:
             warnings.append(note)
+    else:
+        with_groups_note(job, case_path)
     try:
         script = runner_path()
     except Exception:
@@ -1898,10 +2490,11 @@ STAGE_INTENT_KEYS = ('healing', 'farfield', 'layers', 'periodic',
                      'dimensionality', 'sizeFields', 'geometry')
 #: The job keys that name what a stage acts on, rather than say how.
 STAGE_JOB_KEYS = ('entitySchemaVersion', 'sources', 'scopeEntities',
-                  'entityNames', 'scopeSurfaces', 'scopeVolumes',
+                  'entityNames', 'surfaceVolumes', 'scopeSurfaces',
+                  'scopeVolumes',
                   'surfaceNames', 'surfaceCategories', 'volumeNames',
-                  'volumeFallback', 'seedPoint', 'shellRoles',
-                  'interfacePairs', 'solidVolumes')
+                  'volumeFallback', 'seedPoint', 'shellRoles', 'zoneShells',
+                  'interfacePairs', 'solidVolumes', 'domain_after_build')
 
 
 def stage_inputs(job: dict) -> dict:
@@ -1915,6 +2508,13 @@ def stage_inputs(job: dict) -> dict:
     algorithms = intent.get('algorithms') or {}
     sizing = intent.get('sizing') or {}
     picked = {key: intent.get(key) for key in STAGE_INTENT_KEYS}
+    layers = picked['layers']
+    if isinstance(layers, dict):
+        from .layer_targets import MODE_ALL_WALLS, normalise_mode
+        if normalise_mode(layers.get('patchMode')) == MODE_ALL_WALLS:
+            # DP-8510. The list is only a record there: the page fills it in
+            # after an import, which was then read a second time for it.
+            picked['layers'] = {**layers, 'patches': []}
     picked['algorithms'] = {
         'recombine': algorithms.get('recombine'),
         'recombinationCode': algorithms.get('recombinationCode')}
@@ -1936,6 +2536,9 @@ def session_job(db, bbox, case_path, *, prepared_geometry=None,
     """
     case_path = Path(case_path)
     geometry = prepared_geometry_paths(prepared_geometry, case_path)
+    if not geometry and is_only_a_build(case_path):
+        # DP-8164: the model is what was built, prepared or not
+        geometry = (_SEED_PATH,)
     if not geometry:
         raise ExecutionError(
             'Gmsh meshes the prepared CAD directly, so a prepared geometry '
@@ -1949,7 +2552,8 @@ def session_job(db, bbox, case_path, *, prepared_geometry=None,
     job = build_job(
         intent, geometry=geometry, outputs={},
         prepared_geometry=prepared_geometry, profile=profile,
-        region_names={**region_display_names(db), **zones},
+        region_names={
+            **region_display_names(db, prepared_geometry), **zones},
         solid_regions=typed_solid_regions(db),
         zone_regions=tuple(zones),
         interface_pairs=job_interface_pairs(db, intent),
@@ -1978,17 +2582,47 @@ def with_build_roles(job: dict, case_path) -> dict:
     built = geometry_build.built_surface_names(case_path)
     if built and geometry_build_steps(case_path):
         job['builtSurfaceNames'] = built
+        # DP-7986: which surface each name was given to; the run names no
+        # surface by its number alone
+        job['builtSurfaces'] = geometry_build.built_surface_rows(case_path)
+        # DP-8143: what the Layers page takes each surface for
+        job['builtCategories'] = geometry_build.model_surfaces(
+            case_path, job.get('surfaceCategories'))[1]
+    farfield = (job.get('intent') or {}).get('farfield') or {}
+    if farfield.get('enabled') and has_built_model(case_path):
+        # DP-8364: the outer domain goes round the model as built
+        job['domain_after_build'] = True
+    if geometry_build_steps(case_path):
+        # DP-8064: and the regions a person named in that table
+        volumes = geometry_build.own_volume_rows(case_path)
+        if volumes:
+            job['builtVolumes'] = volumes
+    return with_groups_note(job, case_path)
+
+
+def with_groups_note(job: dict, case_path) -> dict:
+    """DP-8064. *job* with what the run warns of: the groups a person made
+    that its mesh cannot carry, and why."""
+    from . import geometry_build
+
+    note = geometry_build.own_groups_note(case_path)
+    if note:
+        job['groupsNote'] = note
     return job
 
 
 def build_replaced_layer_note(case_path, intent) -> str:
     """DP-5716. The note for ticked layer walls the geometry build took
     away, or ``''``. The run drops them (``stages.build_follow``); it never
-    grows them on a new surface that took the old tag."""
+    grows them on a new surface that took the old tag. DP-8143: under every
+    eligible wall none is dropped, the walls are the ones of the model."""
     from . import geometry_build
+    from .layer_targets import MODE_ALL_WALLS, normalise_mode
 
     layers = getattr(intent, 'layers', None)
-    if layers is None or not getattr(layers, 'enabled', False):
+    if layers is None or not getattr(layers, 'enabled', False) \
+            or normalise_mode(getattr(layers, 'patch_mode', '')) \
+            == MODE_ALL_WALLS:
         return ''
     return geometry_build.replaced_layer_note(
         list(getattr(layers, 'patches', ()) or ()),
@@ -2311,8 +2945,151 @@ def selection_covers_a_spanning_source(prepared_geometry, named) -> bool:
     return False
 
 
+def solid_labels(manifest, solid_regions=()) -> set:
+    """The volumes that are solid, imported or typed (*solid_regions*), by
+    the name :func:`prepared_regions` gives them."""
+    typed = {str(token) for token in solid_regions or ()}
+    return {str(row.get('display_name') or row.get('solver_name')
+                or '').strip()
+            for row in (manifest or {}).get('regions') or ()
+            if isinstance(row, dict)
+            and (str(row.get('region_uuid')) in typed or str(
+                row.get('region_type') or '').strip().lower() == 'solid')}
+
+
+def flow_labels(manifest) -> set:
+    """DP-8310. The volumes that alone have an inlet or an outlet."""
+    from .layer_targets import boundary_category, is_flow_category
+
+    owners = regions_by_patch(prepared_regions(manifest))
+    found = set()
+    for group in (manifest or {}).get('groups') or ():
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get('solver_name') or group.get('name') or '').strip()
+        own = owners.get(name, set())
+        if len(own) == 1 and is_flow_category(
+                boundary_category(name, group.get('category') or '')):
+            found |= own
+    return found
+
+
+def side_of_shared_patches(manifest, volumes, solid_regions=()) -> str:
+    """Which of *volumes* the layer of the patches they share grows into, or
+    ``''``: the runner's rule (``side_of_a_shared_wall``, DP-8310)."""
+    from .layer_targets import side_of_a_shared_wall
+
+    return side_of_a_shared_wall(
+        volumes, solid_labels(manifest, solid_regions), (),
+        flow_labels(manifest)) or ''
+
+
+def _region_faces(manifest) -> list:
+    """``(volume, {patch: group})`` with the names the mesher knows; two
+    faces that are one interface keep what each has in its own volume."""
+    groups = {str(group.get('patch_uuid') or '').strip(): group
+              for group in (manifest or {}).get('groups') or ()
+              if isinstance(group, dict)}
+    known = canonical_patch_names(manifest)
+    found = []
+    for region in (manifest or {}).get('regions') or ():
+        if not isinstance(region, dict):
+            continue
+        faces = {}
+        for uuid in region.get('boundary_patch_uuids') or ():
+            group = groups.get(str(uuid).strip())
+            name = str((group or {}).get('solver_name')
+                       or (group or {}).get('name') or '').strip()
+            if name:
+                faces[known.get(name, name)] = group
+        found.append((str(region.get('display_name')
+                          or region.get('solver_name') or '').strip(), faces))
+    return found
+
+
+def volumes_giving_way(manifest, selected, solid_regions=(),
+                       every=False) -> dict:
+    """``{volume: (the other volume, patch)}``: the volumes that go without
+    layers for a curved wall they share with another layered one.
+
+    The runner's rule (``volumes_yielding_a_curved_interface``, DP-6685) on
+    what the import measured, so the page names them before the run (DP-8318).
+    Empty where nothing was measured (the STL route).
+    """
+    from .layer_targets import side_of_a_shared_wall
+
+    regions = _region_faces(manifest)
+    faces_of = dict(regions)
+    owners = regions_by_patch(regions)
+    chosen = [name for name in dict.fromkeys(
+        name for _label, faces in regions for name in faces)
+        if name in set(selected)]
+    solid = solid_labels(manifest, solid_regions)
+    flow = flow_labels(manifest) if every else set()
+    grown = {next(iter(owners[name])) for name in chosen
+             if len(owners[name]) == 1}
+    gone: dict = {}
+    for name in chosen:
+        pair = sorted(owners[name] & grown - set(gone))
+        group = faces_of[pair[0]][name] if pair else {}
+        if len(pair) != 2 or len(owners[name]) != 2 \
+                or group.get('planar') is not False:
+            continue
+        side = side_of_a_shared_wall(pair, solid, (), flow)
+        if side is None:
+            try:
+                share = {label: float(group['area']) / sum(
+                    float(face['area'])
+                    for face in faces_of[label].values()) for label in pair}
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                continue
+            side = max(pair, key=lambda label: share[label])
+        gone[next(label for label in pair if label != side)] = (side, name)
+    return gone
+
+
+def layers_ending_on_a_curve(manifest, selected, volumes=None) -> list:
+    """``[([walls], [curved patches])]`` for each of *volumes* where a
+    ticked wall meets a curved patch that grows no layer.
+
+    The runner's rule (``walls_beside_curved_bare_patches``, DP-6439): the
+    walls of that boundary are meshed without a layer. A curved patch behind
+    a flat one is not in the way (DP-8318). A face beside a ticked wall that
+    a body without layers shares grows one too (``keep_shared_surfaces``).
+    """
+    chosen, known, found = set(selected), canonical_patch_names(manifest), []
+    names = {str(group.get('patch_uuid') or '').strip(): known.get(name, name)
+             for group in (manifest or {}).get('groups') or ()
+             if isinstance(group, dict)
+             for name in [str(group.get('solver_name')
+                              or group.get('name') or '').strip()]}
+    regions = _region_faces(manifest)
+    for label, faces in regions:
+        if volumes is not None and label not in volumes:
+            continue
+        shared = {name for other, held in regions
+                  if volumes is not None and other not in volumes
+                  for name in held} & set(faces)
+        beside = {name: {names.get(str(other)) for other
+                         in group.get('adjacent_patch_uuids') or ()} & set(faces)
+                  for name, group in faces.items()}
+        layered = chosen | {name for name in shared if beside[name] & chosen}
+        curved = {name for name, group in faces.items()
+                  if group.get('planar') is False and name not in layered
+                  and beside[name] & layered}
+        reached, todo = set(), sorted(curved)
+        while todo:
+            name = todo.pop()
+            if name not in reached:
+                reached.add(name)
+                todo.extend(beside[name])
+        if curved:
+            found.append((sorted(chosen & reached), sorted(curved)))
+    return found
+
+
 def layer_selection_refusal(prepared_geometry, enabled, patches,
-                            patch_mode=None) -> str:
+                            patch_mode=None, solid_regions=()) -> str:
     """The sentence the run refuses a layer selection with, or ``''``.
 
     DP-123. The pre-flight used to read "a patch is named" as "graded", so
@@ -2331,6 +3108,10 @@ def layer_selection_refusal(prepared_geometry, enabled, patches,
     refuses on any geometry; ``None`` (not known) and an unset mode, which
     the migration reads as every eligible wall when nothing is named, add
     no refusal.
+
+    DP-8310. *solid_regions* are the regions typed solid. Where they or an
+    inlet say which side of the shared patches the layer is for, it grows
+    there.
     """
     if not enabled:
         return ''
@@ -2354,6 +3135,9 @@ def layer_selection_refusal(prepared_geometry, enabled, patches,
     owners = regions_by_patch(prepared_regions(_group_manifest(prepared_geometry)))
     state, common = grade_layer_selection(patches, owners)
     if state in REFUSED_LAYER_GRADES:
+        if side_of_shared_patches(_group_manifest(prepared_geometry), common,
+                                  solid_regions):
+            return ''
         return assembly_layer_refusal(len(common))
     # Plan 50 IP28 (DP-6437). Grown in both volumes of a two-volume model
     # that records a void: the void is a hole in one of the two, and the
@@ -2898,7 +3682,8 @@ def max_retries_of(algorithms: dict) -> int:
     return int(retries)
 
 
-def thread_option_rows(parallel: dict) -> tuple[PageOption, ...]:
+def thread_option_rows(parallel: dict,
+                       planar: bool = False) -> tuple[PageOption, ...]:
     """The thread options, in the runner's order (Plan 48 DP-2952).
 
     ``General.NumThreads`` takes Threads. Each stage takes its own count when
@@ -2916,7 +3701,7 @@ def thread_option_rows(parallel: dict) -> tuple[PageOption, ...]:
                            threads))
     rows.append(PageOption(
         'gmsh/parallel/threads.3d', 'Mesh.MaxNumThreads3D', volume_threads,
-        note='' if volume_threads == asked_volume else (
+        note='' if planar or volume_threads == asked_volume else (
             f'{asked_volume} requested; the chosen volume algorithm is '
             'single-threaded, so the request applies to surface meshing '
             'only')))
@@ -2953,11 +3738,15 @@ def page_option_rows(intent: dict) -> tuple[PageOption, ...]:
     def number(control, name, value):
         rows.append(PageOption(control, name, value))
 
-    for row in thread_option_rows(parallel):
+    dimension = intent.get('dimensionality') or {}
+    for row in thread_option_rows(parallel, bool(dimension.get('planar'))):
         rows.append(row)
 
+    # DP-7715. The target size holds at the bodies (a size field of its own);
+    # Gmsh's largest size is that of a cell at the outer domain.
     number('gmsh/globalSizing/targetSize', 'Mesh.MeshSizeMax',
-           sizing.get('targetSize'))
+           (intent.get('domainGrowth') or {}).get('far')
+           or sizing.get('targetSize'))
     number('gmsh/globalSizing/minimumSize', 'Mesh.MeshSizeMin',
            sizing.get('minimumSize'))
     number('gmsh/globalSizing/sizeFactor', 'Mesh.MeshSizeFactor',
@@ -3028,6 +3817,8 @@ def page_option_rows(intent: dict) -> tuple[PageOption, ...]:
            float(quality.get('optimizeThreshold', 0.3)))
     number('gmsh/optimization/qualityType', 'Mesh.QualityType',
            RUNNER_QUALITY_MEASURE.get(quality.get('qualityType', 'sicn'), 0))
+    # DP-8298. The runner says why.
+    number('gmsh/default/optimizePyramids', 'Mesh.OptimizePyramids', 0)
     random_factor = quality.get('randomFactor')
     if random_factor is None:
         random_factor = algorithms.get('randomFactor')

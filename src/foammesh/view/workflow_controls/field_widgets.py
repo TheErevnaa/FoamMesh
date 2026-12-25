@@ -9,15 +9,17 @@ step with the schema and makes an unbacked field impossible to render.
 from __future__ import annotations
 
 import math
-import re
+from contextlib import nullcontext
 
 from PySide6.QtCore import (
     QCoreApplication, QEvent, QObject, QPoint, Qt, Signal,
 )
-from PySide6.QtGui import QColor, QPainter, QPalette, QValidator
+from PySide6.QtGui import (
+    QColor, QFontMetricsF, QPainter, QPalette, QValidator,
+)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
-    QSpinBox, QToolButton, QWidget,
+    QSpinBox, QStyle, QStyleOptionFrame, QToolButton, QWidget,
 )
 
 from shiboken6 import isValid
@@ -25,13 +27,15 @@ from shiboken6 import isValid
 from foammesh.core import display_unit, quantity_expr
 from foammesh.core.facade.field_tiers import tier_of
 from foammesh.view.theming.metrics import (
-    NUMBER_FIELD_MAX_WIDTH, CompactDoubleSpinBox, CompactSpinBox, UnitLabel,
+    FULL_FIGURES, NUMBER_FIELD_MAX_WIDTH, CompactDoubleSpinBox, CompactSpinBox,
+    ExactNumber, UnitLabel, plain_number,
 )
 from foammesh.view.combo_items import set_item_enabled
 from foammesh.view import inline_error
 from foammesh.view.workflow_controls import effective_values
 from foammesh.view.workflow_controls.labels import humanise_option
 from widgets.async_dialog import popupMenu
+from widgets.typed_number import BEGUN, BELOW, REFUSED, NotTaken
 
 
 #: Widened bounds used when the schema leaves a side unconstrained. Qt spin
@@ -71,6 +75,7 @@ _UNSET_PHRASES = {
     'gmsh.global_sizing.target_size': 'from the geometry',
     'gmsh.global_sizing.minimum_size': 'a tenth of the target size',
     'meshing.base_grid.target_cell_size': 'from the geometry',
+    'gmsh.boundary_layers.first_height': 'from the mesh size',
 }
 
 
@@ -123,12 +128,16 @@ def add_editor_row(row, editor) -> None:
     row.addWidget(editor.unit_label)
     # The arrow and the ``*`` sit together with no gap: on a sheet column
     # every pixel of a row's minimum counts (Plan 45 V11, 257 px).
+    # DP-7790. Into the row first, filled after: PySide keeps an address for
+    # every cell of a layout that is put in filled, also after Qt has deleted
+    # the cell (these two leave the row again when a row's form is given up).
+    # A tree item made at that address ended the program.
     marks = QHBoxLayout()
+    row.addLayout(marks)
     marks.setContentsMargins(0, 0, 0, 0)
     marks.setSpacing(0)
     marks.addWidget(editor.reset_button)
     marks.addWidget(editor.badge_label)
-    row.addLayout(marks)
     row.addStretch(1)
 
 
@@ -172,18 +181,55 @@ class _SpecialTextElider(QObject):
             return ''
         return text
 
-    def isElided(self) -> bool:
-        text = self._showing_special()
-        if not text:
-            return False
+    def _qt_room(self) -> int:
+        """The width Qt itself gives the text.
+
+        DP-8009. In the window's theme 4 px at each side are kept free, which
+        :meth:`_room` does not know: the first letter was cut in a text that
+        fitted the one and not the other.
+        """
         edit = self._edit
-        return (edit.width() > 0 and edit.fontMetrics().horizontalAdvance(text)
-                > self._room().width())
+        option = QStyleOptionFrame()
+        edit.initStyleOption(option)
+        rect = edit.style().subElementRect(
+            QStyle.SubElement.SE_LineEditContents, option, edit)
+        margins = edit.textMargins()
+        return rect.width() - margins.left() - margins.right() - 4
+
+    def shownText(self) -> str:
+        """What is painted here instead of by Qt; '' when Qt has the room."""
+        text, edit = self._showing_special(), self._edit
+        if not text or edit.width() <= 0:
+            return ''
+        # DP-8009. A line edit scrolls once its text and the 1 px of its
+        # cursor pass the room: at exactly the room it cut the first letter.
+        exact = QFontMetricsF(edit.font()).horizontalAdvance(text)
+        room = self._room().width()
+        if math.ceil(exact) + 1 <= min(room, self._qt_room()):
+            return ''
+        metrics = edit.fontMetrics()
+        for wording in (text, self._without_unit(text)):
+            if metrics.horizontalAdvance(wording) <= room:
+                return wording
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, room)
+
+    def _without_unit(self, text: str) -> str:
+        """``Auto (0.000217)`` for ``Auto (0.000217 m)`` where the unit stands
+        beside the box: the number is worth more than a second unit."""
+        beside = getattr(self._box, 'unit_label', None)
+        unit = display_unit.current()
+        tail = f' {unit})'
+        if beside is None or beside.text() != unit or not text.endswith(tail):
+            return text
+        return text[:-len(tail)] + ')'
+
+    def isElided(self) -> bool:
+        return self.shownText().endswith('…')
 
     def _tooltip(self) -> None:
         edit = self._edit
-        if self.isElided():
-            text = self._box.specialValueText()
+        text = self._box.specialValueText()
+        if self.shownText() not in ('', text):
             base = self._box.toolTip()
             wanted = text if not base else text + chr(10) * 2 + base
             if edit.toolTip() != wanted:
@@ -206,22 +252,18 @@ class _SpecialTextElider(QObject):
         self._tooltip()
         if kind == QEvent.Type.Resize:
             return False
-        if not self.isElided():
+        shown = self.shownText()
+        if not shown:
             return False
-        box, edit = self._box, self._edit
-        room = self._room()
-        metrics = edit.fontMetrics()
-        shown = metrics.elidedText(box.specialValueText(),
-                                   Qt.TextElideMode.ElideRight, room.width())
+        edit, room = self._edit, self._room()
         group = (QPalette.ColorGroup.Active if edit.isEnabled()
                  else QPalette.ColorGroup.Disabled)
-        painter = _open_painter(edit)
-        painter.setFont(edit.font())
-        painter.setPen(edit.palette().color(group, QPalette.ColorRole.Text))
-        horizontal = edit.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
-        painter.drawText(room, int(horizontal | Qt.AlignmentFlag.AlignVCenter),
-                         shown)
-        painter.end()
+        with _open_painter(edit) as painter:
+            painter.setFont(edit.font())
+            painter.setPen(edit.palette().color(group, QPalette.ColorRole.Text))
+            horizontal = edit.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
+            painter.drawText(room, int(horizontal | Qt.AlignmentFlag.AlignVCenter),
+                             shown)
         return True
 
 
@@ -283,8 +325,11 @@ def number_width(widget) -> int:
         return 0
     metrics = widget.fontMetrics()
     # QAbstractSpinBox::sizeHint: the text, a space, and 2 px for the cursor.
-    text = (widget.prefix() + widget.textFromValue(widget.value())
-            + widget.suffix() + ' ')
+    # DP-7242: the text at rest; every digit of a focused box may scroll.
+    with (widget.atRest() if isinstance(widget, ExactNumber)
+          else nullcontext()):
+        shown = widget.textFromValue(widget.value())
+    text = widget.prefix() + shown + widget.suffix() + ' '
     contents = QSize(metrics.horizontalAdvance(text) + 2,
                      widget.lineEdit().sizeHint().height())
     option = QStyleOptionSpinBox()
@@ -414,9 +459,8 @@ def _is_length(descriptor) -> bool:
 class _ScaledBounds:
     """A descriptor whose bounds are in the display unit; the rest delegates."""
 
-    def __init__(self, descriptor):
+    def __init__(self, descriptor, per):
         self._descriptor = descriptor
-        per = display_unit.metres_per_unit()
         low, high = descriptor.minimum, descriptor.maximum
         self.minimum = None if low is None else float(low) / per
         self.maximum = None if high is None else float(high) / per
@@ -430,7 +474,8 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
 
     Four significant figures at rest, every digit while the reader is typing.
     The stored value stays metres: ``exact`` remembers the metres last set so
-    a value the reader did not touch is handed back bit for bit.
+    a value the reader did not touch is handed back bit for bit
+    (:meth:`setMetres`, :meth:`metres`).
     """
 
     def __init__(self, parent=None):
@@ -440,15 +485,53 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
         self.exact_shown = None
         self.lineEdit().textEdited.connect(self._on_edited)
 
+    #: DP-8100. True while the number is a share and no length: it is read and
+    #: shown as any plain number, in no unit.
+    share = False
+
     #: DP-6620/6634. At rest, the text the box is sized to show whole; a
     #: coordinate box sets it to the sample it is sized for. ``None``: any.
     restSample = None
 
-    def textFromValue(self, value: float) -> str:
-        if self.hasFocus():
-            return f'{value:.10g}'
-        text = self._writtenOut(value, display_unit.SIGNIFICANT_FIGURES)
+    # -- the value, in metres ------------------------------------------------ #
+
+    def setMetres(self, metres: float) -> None:      # noqa: N802
+        self.setValue(metres / self.per)
+        self.exact = metres
+        self.exact_shown = self.value()
+
+    def metres(self) -> float:
+        if self.exact is not None and self.value() == self.exact_shown:
+            return self.exact
+        return self.value() * self.per
+
+    # -- the text ------------------------------------------------------------ #
+
+    def fullText(self, value: float) -> str:         # noqa: N802
+        if self.share:
+            return super().fullText(value)
+        # DP-7242: every digit, not ten figures.
+        if value and not 1e-15 <= abs(value) < 1e15:
+            return f'{value:.{FULL_FIGURES}g}'.replace('e+', 'e')
+        return plain_number(value, 0, FULL_FIGURES)
+
+    def restText(self, value: float) -> str:         # noqa: N802
+        if self.share:
+            return super().restText(value)
+        figures = display_unit.SIGNIFICANT_FIGURES
         sample = self.restSample
+        if sample and display_unit.is_typed(value):
+            # DP-8485. A coordinate somebody typed is whole, as in every
+            # other row of X, Y and Z; one worked out keeps four figures.
+            figures = display_unit.TYPED_FIGURES
+        text = self._writtenOut(value, figures)
+        if not sample and abs(value) >= 1000:
+            # DP-8953. 1000.5 read 1000: four figures were spent before the
+            # point. Up to six are shown whole where the box is wide enough.
+            whole = self._writtenOut(value, 6)
+            if float(whole) == value and self.fontMetrics(
+                    ).horizontalAdvance(whole) <= self._shownRoom():
+                return whole
         if sample:
             # DP-6620/6634 (live captures 2026-12-04): 0.00002447 in a box
             # sized for "-0.000000" was cut to "0.0000244"; counted in
@@ -458,14 +541,57 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
             # every digit, and a value left alone is stored unchanged
             # (``exact``).
             metrics = self.fontMetrics()
-            room = metrics.horizontalAdvance(sample)
+            room = max(metrics.horizontalAdvance(sample), self._shownRoom())
             if metrics.horizontalAdvance(text) > room:
-                for figures in range(
-                        display_unit.SIGNIFICANT_FIGURES - 1, 0, -1):
+                for figures in range(figures - 1, 0, -1):
                     shorter = self._writtenOut(value, figures)
                     if metrics.horizontalAdvance(shorter) <= room:
                         return shorter
+                # A whole part wider than the box: -1.235e08, never cut.
+                for figures in range(display_unit.SIGNIFICANT_FIGURES, 0, -1):
+                    shorter = display_unit.significant(value, figures)
+                    if metrics.horizontalAdvance(shorter) <= room:
+                        return shorter
         return text
+
+    def _showsByRoom(self) -> bool:                  # noqa: N802
+        return bool(self.restSample) or (
+            not self.share and abs(self.value()) >= 1000)
+
+    def _shownRoom(self) -> int:
+        """DP-8485. What the box on the screen leaves its text; 0 before."""
+        if not self.isVisible():
+            return 0
+        from foammesh.view.widgets.limited_inputs import text_room
+        return text_room(self, self.width())
+
+    def restWidthOver(self) -> int:                  # noqa: N802
+        """DP-8485. How much wider than its sample a typed coordinate is that
+        would lose whole units (-5412345.5) in a box as wide as that; a small
+        one keeps to the sample (DP-6634)."""
+        shown = self.value()
+        if (not self.restSample or abs(shown) < 1
+                or not display_unit.is_typed(shown)):
+            return 0
+        metrics = self.fontMetrics()
+        return max(0, metrics.horizontalAdvance(
+            self._writtenOut(shown, display_unit.TYPED_FIGURES))
+            - metrics.horizontalAdvance(self.restSample))
+
+    def setValue(self, value) -> None:               # noqa: N802
+        super().setValue(value)
+        if self._showsByRoom():     # the box may have grown for this value
+            self._show(self._focused)
+
+    def resizeEvent(self, event) -> None:            # noqa: N802
+        super().resizeEvent(event)
+        if self._showsByRoom():
+            self._show(self._focused)
+
+    def showEvent(self, event) -> None:              # noqa: N802
+        super().showEvent(event)
+        if self._showsByRoom():
+            self._show(self._focused)
 
     def _writtenOut(self, value: float, figures: int) -> str:
         text = display_unit.significant(value, figures)
@@ -473,7 +599,10 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
             # A length the box can hold is written out in full: a tolerance
             # of 1e-06 m reads 0.000001, never in the exponent form that
             # Plan 40 U3 keeps for a sentinel (UXB2).
-            text = f'{float(text):.{self.decimals()}f}'.rstrip('0').rstrip('.')
+            text = plain_number(float(text), self.decimals(), figures)
+        elif 'e' in text and abs(value) < 1e9:
+            # So is a long one: 1234567.89 reads 1234568, not 1.235e6.
+            text = plain_number(value)
         return text
 
     # -- Plan 40 UXD6: ``10 mm``, ``0.5*12`` and ``=diag/40`` ---------------- #
@@ -486,16 +615,22 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
             effective_values.refresh_scene()
         return quantity_expr.evaluate(stripped, per=self.per) / self.per
 
-    def valueFromText(self, text: str) -> float:
+    def _typedValue(self, text: str) -> float:       # noqa: N802
+        if self.share:
+            return super()._typedValue(text)
         try:
-            return self._display_value(text)
+            # 1234.5678 mm goes through metres and back; the last bit of that
+            # sum is not what was typed.
+            return float(f'{self._display_value(text):.{FULL_FIGURES}g}')
         except quantity_expr.QuantityError:
             return self.value()
 
-    def validate(self, text: str, position: int):
+    def _typedState(self, text: str, position: int):  # noqa: N802
         """Acceptable when it evaluates inside the range; otherwise the reader
         may keep typing. Nothing here is ever refused character by character:
         the refusal is said in place by :meth:`_on_edited`."""
+        if self.share:
+            return super()._typedState(text, position)
         stripped = text.strip()
         special = self.specialValueText()
         if special and stripped == special:
@@ -508,33 +643,61 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
             return QValidator.State.Acceptable, text, position
         return QValidator.State.Intermediate, text, position
 
-    def _on_edited(self, text: str) -> None:
-        """The reader typed: red outline and a note, or the SI value as a hint."""
-        stripped = text.strip()
-        special = self.specialValueText()
-        if not stripped or (special and stripped == special):
-            inline_error.clear_invalid(self)
-            return
+    # -- DP-8926: what the shared reading asks of a length ------------------- #
+
+    @property
+    def _tellsWhileTyping(self) -> bool:             # noqa: N802
+        return self.share           # `_on_edited` writes a length's note
+
+    def _judge(self, text: str):
+        if self.share:
+            return super()._judge(text)
+        try:
+            stripped = self._plain(text.strip())
+        except NotTaken as error:
+            return REFUSED, str(error)
         try:
             number = self._display_value(stripped)
         except quantity_expr.QuantityError as error:
-            inline_error.set_invalid(self, f'{stripped}: {error}')
-            return
+            return BEGUN, f'{text.strip()}: {error}'
+        if self.minimum() <= number <= self.maximum():
+            return super()._judge(text)
+        return (REFUSED if number > self.maximum() or number < 0 else BELOW,
+                self._out_of_range(text.strip(), number))
+
+    def _out_of_range(self, typed: str, number: float) -> str:
+        unit = display_unit.current()
         low, high = self.minimum(), self.maximum()
-        if number < low or number > high:
-            shown = display_unit.significant(number)
-            unit = display_unit.current()
-            bound = (f'at least {display_unit.significant(low)} {unit}'
-                     if number < low else
-                     f'at most {display_unit.significant(high)} {unit}')
-            inline_error.set_invalid(
-                self, f'{stripped} ({shown} {unit}) must be {bound}')
+        bound = (f'at least {display_unit.significant(low)} {unit}'
+                 if number < low else
+                 f'at most {display_unit.significant(high)} {unit}')
+        return f'{typed} ({display_unit.typed(number)} {unit}) must be {bound}'
+
+    def _on_edited(self, text: str) -> None:
+        """The reader typed: red outline and a note, or the SI value as a hint."""
+        self._told = False          # the note is this method's from here on
+        typed = stripped = text.strip()
+        special = self.specialValueText()
+        if self.share or not stripped or (special and stripped == special):
+            inline_error.clear_invalid(self)
+            return
+        try:
+            stripped = self._plain(stripped)
+            number = self._display_value(stripped)
+        except NotTaken as error:
+            inline_error.set_invalid(self, str(error))
+            return
+        except quantity_expr.QuantityError as error:
+            inline_error.set_invalid(self, f'{typed}: {error}')
+            return
+        if not self.minimum() <= number <= self.maximum():
+            inline_error.set_invalid(self, self._out_of_range(typed, number))
             return
         if quantity_expr.is_plain_number(stripped):
             inline_error.clear_invalid(self)
         else:
             inline_error.set_hint(
-                self, '= ' + display_unit.format_length(number * self.per))
+                self, '= ' + display_unit.typed_length(number * self.per))
 
     def focusOutEvent(self, event) -> None:      # noqa: N802
         super().focusOutEvent(event)
@@ -544,8 +707,8 @@ class LengthDoubleSpinBox(CompactDoubleSpinBox):
 
 def _range_length(widget, descriptor) -> None:
     """(Re)range a length box in the display unit."""
-    widget.per = display_unit.metres_per_unit()
-    scaled = _ScaledBounds(descriptor)
+    widget.per = 1.0 if widget.share else display_unit.metres_per_unit()
+    scaled = _ScaledBounds(descriptor, widget.per)
     widget.setRange(
         scaled.minimum if scaled.minimum is not None else -_UNBOUNDED,
         scaled.maximum if scaled.maximum is not None else _UNBOUNDED)
@@ -597,9 +760,6 @@ _SCIENTIFIC_FIELDS = frozenset({
 })
 _SCIENTIFIC_UNBOUNDED = 1e300
 _SCIENTIFIC_DECIMALS = 323  # QDoubleSpinBox's own ceiling
-_SCIENTIFIC_ACCEPTABLE = re.compile(
-    r'[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?')
-_SCIENTIFIC_PARTIAL = re.compile(r'[-+]?\d*\.?\d*([eE][-+]?\d*)?')
 
 
 def _is_scientific(descriptor) -> bool:
@@ -637,8 +797,11 @@ class ScientificDoubleSpinBox(CompactDoubleSpinBox):
         super().__init__(parent)
         self.setDecimals(_SCIENTIFIC_DECIMALS)
 
-    def textFromValue(self, value: float) -> str:
-        text = f'{value:.9g}'
+    def fullText(self, value: float) -> str:         # noqa: N802
+        return self.restText(value, FULL_FIGURES)
+
+    def restText(self, value: float, figures: int = 9) -> str:  # noqa: N802
+        text = f'{value:.{figures}g}'
         # DP-6650. The shortest spelling that reads back as the same double,
         # when it is shorter: an excluded floor of 0 is the smallest double
         # the box holds, which nine figures spell 9.88131292e-324 and the
@@ -647,27 +810,6 @@ class ScientificDoubleSpinBox(CompactDoubleSpinBox):
         if len(shortest) < len(text):
             text = shortest
         return text.replace('e+', 'e')
-
-    def valueFromText(self, text: str) -> float:
-        try:
-            return float(text.strip())
-        except ValueError:
-            return self.value()
-
-    def validate(self, text: str, position: int):
-        stripped = text.strip()
-        special = self.specialValueText()
-        if special and stripped == special:
-            return QValidator.State.Acceptable, text, position
-        if _SCIENTIFIC_ACCEPTABLE.fullmatch(stripped):
-            number = float(stripped)
-            if self.minimum() <= number <= self.maximum():
-                return QValidator.State.Acceptable, text, position
-            return QValidator.State.Intermediate, text, position
-        if _SCIENTIFIC_PARTIAL.fullmatch(stripped) or (
-                special and special.startswith(stripped)):
-            return QValidator.State.Intermediate, text, position
-        return QValidator.State.Invalid, text, position
 
 
 class _SentinelWord:
@@ -689,19 +831,23 @@ class _SentinelWord:
             return self._word
         return super().textFromValue(value)
 
-    def valueFromText(self, text: str) -> float:
+    def _typedValue(self, text: str) -> float:       # noqa: N802
         if text.strip().lower() in _SENTINEL_WORDS + (self._word.lower(),):
             return self._sentinel
-        return super().valueFromText(text)
+        return super()._typedValue(text)
 
-    def validate(self, text: str, position: int):
+    def _typedState(self, text: str, position: int):  # noqa: N802
         low = text.strip().lower()
         words = _SENTINEL_WORDS + (self._word.lower(),)
         if low in words:
             return QValidator.State.Acceptable, text, position
         if low and any(word.startswith(low) for word in words):
             return QValidator.State.Intermediate, text, position
-        return super().validate(text, position)
+        return super()._typedState(text, position)
+
+    def _wordBegun(self, text: str) -> bool:         # noqa: N802
+        words = _SENTINEL_WORDS + (self._word.lower(),)
+        return any(word.startswith(text.lower()) for word in words)
 
 
 class SentinelDoubleSpinBox(_SentinelWord, CompactDoubleSpinBox):
@@ -747,15 +893,14 @@ class MarkedLabel(QLabel):
         super().paintEvent(event)
         if not self._marked:
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self.palette().highlight().color()
-                         if self.isEnabled() else QColor(128, 128, 128))
-        centre = QPoint(self.width() - _MARKER_ROOM // 2 - 1,
-                        self.height() // 2)
-        painter.drawEllipse(centre, _MARKER_RADIUS, _MARKER_RADIUS)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.palette().highlight().color()
+                             if self.isEnabled() else QColor(128, 128, 128))
+            centre = QPoint(self.width() - _MARKER_ROOM // 2 - 1,
+                            self.height() // 2)
+            painter.drawEllipse(centre, _MARKER_RADIUS, _MARKER_RADIUS)
 
 
 def same_as_default(value, default) -> bool:
@@ -827,15 +972,14 @@ class _BadgeElider(QObject):
         # The frame, as QLabel would draw it; the background was drawn
         # before this event. Then the words, elided.
         QFrame.paintEvent(label, event)
-        painter = _open_painter(label)
-        margin = label.margin()
-        rect = label.contentsRect().adjusted(margin, margin, -margin, -margin)
-        shown = label.fontMetrics().elidedText(
-            label.text(), Qt.TextElideMode.ElideRight, rect.width())
-        label.style().drawItemText(
-            painter, rect, int(label.alignment()), label.palette(),
-            label.isEnabled(), shown, QPalette.ColorRole.WindowText)
-        painter.end()
+        with _open_painter(label) as painter:
+            margin = label.margin()
+            rect = label.contentsRect().adjusted(margin, margin, -margin, -margin)
+            shown = label.fontMetrics().elidedText(
+                label.text(), Qt.TextElideMode.ElideRight, rect.width())
+            label.style().drawItemText(
+                painter, rect, int(label.alignment()), label.palette(),
+                label.isEnabled(), shown, QPalette.ColorRole.WindowText)
         return True
 
 
@@ -862,6 +1006,9 @@ class FieldEditor(QWidget):
         self.field_id = descriptor.id
         self._editor = _build_editor(descriptor, self, choices=choices)
         self._editor.setEnabled(not descriptor.read_only)
+        #: DP-8174. What the Help pane reads when the box has the focus; the
+        #: page puts the box in a row of its own, away from this widget.
+        self._editor.help_descriptor = descriptor
         name = descriptor.title or descriptor.id.rsplit('.', 1)[-1]
         self._name = name
         self.label = MarkedLabel(name, self)
@@ -889,13 +1036,16 @@ class FieldEditor(QWidget):
         self.reset_button = self._reset_button()
         _connect(self._editor, self._emit)
         if isinstance(self._editor, LengthDoubleSpinBox):
+            self._editor.unit_label = self.unit_label
+            display_unit.subscribe(self._on_display_unit)
+        elif display_unit.gives_metres(descriptor.documentation):
             display_unit.subscribe(self._on_display_unit)
         # CP-09 item 4. Set from ``applies_when`` by whichever page owns this
         # editor. Until it is, every field applies -- which is what the
         # desktop did before the metadata was read at all.
         self._applies = True
         self._inactive_reason = ''
-        self._tooltip = tooltip
+        self._tooltip = self._tip_shown = tooltip
         #: The form this editor's row was added to, and the widget holding
         #: the editor and its unit, set by whichever page built the row. Both
         #: are needed to take the row's height away when it does not apply.
@@ -929,8 +1079,7 @@ class FieldEditor(QWidget):
         self.badge_label.setText(PROPOSED_MARK if text else '')
         self.badge_label.setToolTip(tip)
         self.badge_label.setAccessibleName(tip)
-        self.badge_label.setVisible(bool(text) and self._applies
-                                    and not self._tier_hidden)
+        self.badge_label.setVisible(bool(text) and self.isRowShown())
 
     def fieldBadge(self) -> str:
         return getattr(self, '_badge_detail', '')
@@ -956,7 +1105,7 @@ class FieldEditor(QWidget):
         return same_as_default(self.value(), self.descriptor.default)
 
     def canReset(self) -> bool:
-        if self.descriptor.read_only or not self._applies:
+        if self.descriptor.read_only or not self._applies or self._derived:
             return False
         return not self.isAtDefault()
 
@@ -994,10 +1143,11 @@ class FieldEditor(QWidget):
 
     def _refresh_marker(self) -> None:
         try:
-            self.label.setMarked(not self.isAtDefault())
+            self.label.setMarked(
+                not self._derived and not self.isAtDefault())
             button = getattr(self, 'reset_button', None)
             if button is not None:
-                button.setVisible(self.canReset() and not self._tier_hidden)
+                button.setVisible(self.canReset() and self.isRowShown())
         except (RuntimeError, ValueError, TypeError, AttributeError):
             pass
 
@@ -1102,18 +1252,34 @@ class FieldEditor(QWidget):
         # and there is no greyed row left to explain.
         self.label.setText(self._name)
         self._editor.setEnabled(
-            self._applies and not self.descriptor.read_only)
+            self._applies and not self.descriptor.read_only
+            and not self._derived)
         self.label.setEnabled(self._applies)
         self.unit_label.setEnabled(self._applies)
         self.setProperty('foammeshInactive', not self._applies)
-        tip = self._tooltip
-        if self._inactive_reason:
-            tip = '\n\n'.join(part for part in
-                              (self._inactive_reason, self._tooltip) if part)
+        tip = self._tip_shown = self._tip()
         self._editor.setToolTip(tip)
         self.label.setToolTip(tip)
         self._editor.setAccessibleDescription(self._inactive_reason)
         self._setRowShown(self.isRowShown())
+
+    _derived = False
+
+    def setDerived(self, derived: bool) -> None:
+        """DP-7924. The page works this value out: it is read, not typed.
+
+        Kept here and not as the page's own ``setEnabled``: each time the
+        case changed from elsewhere the applicability was judged again, and
+        that switched the box back on.
+        """
+        self._derived = bool(derived)
+        self._editor.setEnabled(
+            self._applies and not self.descriptor.read_only
+            and not self._derived)
+        self._refresh_marker()
+
+    def isDerived(self) -> bool:
+        return self._derived
 
     def _setRowShown(self, shown: bool) -> None:
         """Show or take away the whole row: label, editor and unit."""
@@ -1123,6 +1289,8 @@ class FieldEditor(QWidget):
                 widget.setVisible(bool(shown))
         self.badge_label.setVisible(bool(shown) and bool(
             self.badge_label.text()))
+        # DP-7247: the reset arrow comes and goes with its row.
+        self._refresh_marker()
         form = self._form
         if form is None:
             return
@@ -1189,13 +1357,34 @@ class FieldEditor(QWidget):
         base = _humanise(str(value))
         widget.setItemText(index, f'{base} ({note})' if note else base)
 
-    def _on_display_unit(self) -> None:
+    def _tip(self) -> str:
+        """The tooltip: why the field does not apply, then its help."""
+        return '\n\n'.join(
+            part for part in (display_unit.in_text(self._inactive_reason),
+                             self._tooltip) if part)
+
+    def _retell(self) -> None:
+        """The help again, in the project's unit (DP-8009).
+
+        A tooltip a page wrote itself, over the one from the catalogue, stays.
+        """
+        widget = self._editor
+        before = self._tip_shown
+        self._tooltip = _tooltip(
+            self.descriptor, share=bool(getattr(widget, 'share', False)))
+        tip = self._tip_shown = self._tip()
+        for shown in (widget, self.label):
+            if shown.toolTip() == before:
+                shown.setToolTip(tip)
+
+    def _on_display_unit(self, stored=None) -> None:
         """The project display unit changed: same metres, new words (UXB3)."""
         widget = self._editor
-        if not isinstance(widget, LengthDoubleSpinBox):
-            return
         try:
-            stored = self.value()
+            if not isinstance(widget, LengthDoubleSpinBox):
+                self._retell()
+                return
+            stored = self.value() if stored is None else stored
             blocked = widget.blockSignals(True)
             try:
                 _range_length(widget, self.descriptor)
@@ -1203,16 +1392,32 @@ class FieldEditor(QWidget):
                 _write(widget, self.descriptor, stored)
             finally:
                 widget.blockSignals(blocked)
-            unit = _display_unit(self.descriptor)
+            unit = '' if widget.share else _display_unit(self.descriptor)
             self.unit_label.setText(unit)
-            self._editor.setAccessibleName(f'{self._name} ({unit})')
-            tip = _tooltip(self.descriptor)
-            self._tooltip = tip
-            widget.setToolTip(tip)
-            self.label.setToolTip(tip)
+            self._editor.setAccessibleName(
+                f'{self._name} ({unit})' if unit else self._name)
+            self._retell()
         except RuntimeError:
             # The widgets were deleted with their page.
             pass
+
+    def readsShare(self) -> bool:
+        """Whether a length box shows a plain share just now (DP-8100)."""
+        return bool(getattr(self._editor, 'share', False))
+
+    def setReadsShare(self, share: bool) -> None:
+        """The number of a length box is a share, or a length again.
+
+        DP-8100. For a field that another one makes the one or the other. The
+        stored number stays as it is; only how it is shown and typed changes.
+        """
+        widget = self._editor
+        if (isinstance(widget, LengthDoubleSpinBox)
+                and widget.share != bool(share)):
+            stored = self.value()
+            widget.share = bool(share)
+            inline_error.clear_invalid(widget)
+            self._on_display_unit(stored)
 
     def _emit(self, *_args) -> None:
         self._refresh_marker()
@@ -1235,12 +1440,12 @@ class FieldEditor(QWidget):
         self.valueChanged.connect(slot)
 
 
-def _tooltip(descriptor) -> str:
+def _tooltip(descriptor, share: bool = False) -> str:
     parts = []
     if descriptor.documentation:
-        parts.append(descriptor.documentation)
+        parts.append(display_unit.in_help(descriptor.documentation))
     scaled = _counts_in_gibibytes(descriptor)
-    length = _is_length(descriptor)
+    length = _is_length(descriptor) and not share
 
     def bound(value):
         if length:
@@ -1400,9 +1605,7 @@ def _read(widget, descriptor):
         if isinstance(widget, QDoubleSpinBox) and _counts_in_gibibytes(descriptor):
             return int(round(widget.value() * _BYTES_PER_GIB))
         if isinstance(widget, LengthDoubleSpinBox):
-            if widget.exact is not None and widget.value() == widget.exact_shown:
-                return widget.exact
-            return widget.value() * widget.per
+            return widget.metres()
         return widget.value()
     return widget.text()
 
@@ -1438,7 +1641,10 @@ def _write(widget, descriptor, value) -> None:
     if isinstance(widget, QSpinBox):
         # Persisted integers can arrive as scientific-notation strings
         # (e.g. maximum_cells default '1e7'); int() alone rejects those.
-        widget.setValue(int(float(value)) if value not in (None, '') else 0)
+        # DP-7655. One larger than the box can hold raised in here, and the
+        # rest of the page kept the values it had.
+        number = int(float(value)) if value not in (None, '') else 0
+        widget.setValue(max(-_UNBOUNDED_INT, min(_UNBOUNDED_INT, number)))
         return
     if isinstance(widget, QDoubleSpinBox):
         number = float(value if value not in (None, '') else 0.0)
@@ -1451,9 +1657,7 @@ def _write(widget, descriptor, value) -> None:
             widget.setValue(max(gibibytes, floor) if number > 0 else gibibytes)
             return
         if isinstance(widget, LengthDoubleSpinBox):
-            widget.setValue(number / widget.per)
-            widget.exact = number
-            widget.exact_shown = widget.value()
+            widget.setMetres(number)
             return
         widget.setValue(number)
         return

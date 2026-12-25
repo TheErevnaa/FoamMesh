@@ -2,11 +2,15 @@
 
 A preview, not the mesh: the surface of a patch is offset along its vertex
 normals to each layer boundary of the patch's stack, so the user sees how deep
-the stack reaches and whether it will meet the next one before a run.  The
-normals are turned toward ``toward`` (the model's centre) because a surface
-carries no inside; the runner takes the real direction from the solid.
+the stack reaches and whether it will meet the next one before a run.
+
+A surface carries no inside (DP-8085), so the side the layers grow on is
+asked of the bodies of the model (:class:`ModelBodies`), by the rules of the
+run: it asks the solid, or how deep the shells lie in each other.
 """
 from __future__ import annotations
+
+from collections.abc import Collection, Mapping
 
 import numpy as np
 
@@ -24,20 +28,226 @@ def vertex_normals(points, triangles):
     return n / length[:, None]
 
 
-def offset_shells(points, triangles, depths, toward=None):
+def offset_shells(points, triangles, depths):
     """One offset copy of the surface per depth (metres, positive inward).
 
-    Returns ``[(depth, points)]``; the triangles are the input's.
+    The normals of the triangles face out of the cells, as
+    :meth:`ModelBodies.facing_out` leaves them.  Returns
+    ``[(depth, points)]``; the triangles are the input's.
     """
     p = np.asarray(points, float)
-    normals = vertex_normals(p, triangles)
-    if toward is not None:
-        inward = np.asarray(toward, float) - p
-        flip = np.einsum('ij,ij->i', normals, inward) < 0
-        normals = np.where(flip[:, None], -normals, normals)
-    else:
-        normals = -normals
+    normals = -vertex_normals(p, triangles)
     return [(float(d), p + normals * float(d)) for d in depths]
+
+
+# -- DP-8085: the side of a wall its cells are on -------------------------- #
+
+#: Where in a triangle a line is sent through the wall (barycentric), never
+#: in the middle, where it would leave through an edge of a mirrored model.
+_PLACES = ((.41, .33, .26), (.21, .47, .32), (.29, .16, .55),
+           (.55, .27, .18), (.17, .24, .59))
+
+
+def _joined(polydatas):
+    """The triangles of *polydatas* as one surface, equal points merged."""
+    from vtkmodules.vtkFiltersCore import (
+        vtkAppendPolyData, vtkCleanPolyData, vtkTriangleFilter)
+
+    append = vtkAppendPolyData()
+    for polydata in polydatas:
+        append.AddInputData(polydata)
+    triangles = vtkTriangleFilter()
+    triangles.SetInputConnection(append.GetOutputPort())
+    triangles.PassVertsOff()
+    triangles.PassLinesOff()
+    clean = vtkCleanPolyData()
+    clean.SetInputConnection(triangles.GetOutputPort())
+    clean.SetTolerance(0.)
+    clean.Update()
+    return clean.GetOutput()
+
+
+def _arrays(polydata):
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    return (vtk_to_numpy(polydata.GetPoints().GetData()).astype(float),
+            vtk_to_numpy(polydata.GetPolys().GetData())
+            .reshape(-1, 4)[:, 1:].astype(int))
+
+
+class _Shell:
+    """The surface of one body, asked where a line goes through it.
+
+    The locator only gathers the triangles near the line.  Its own
+    ``IntersectWithLine`` lost a flat wall on the border of its box, by the
+    rounding of the points (31 of 300 plain boxes), and with a tolerance it
+    returned one wall twice.
+    """
+
+    def __init__(self, polydata):
+        from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+
+        self._points, self._triangles = _arrays(polydata)
+        self.low, self.high = self._points.min(0), self._points.max(0)
+        self._locator = vtkStaticCellLocator()
+        self._locator.SetDataSet(polydata)
+        self._locator.BuildLocator()
+
+    def _near(self, point, direction, slack):
+        """The triangles near the line, in boxes strung along it."""
+        from vtkmodules.vtkCommonCore import vtkIdList
+
+        middle = (self.low + self.high) / 2 - point
+        at = float(middle @ direction)
+        half = float(np.linalg.norm(self.high - self.low)) / 2 + slack
+        ends = point + (np.linspace(at - half, at + half, 25)[:, None]
+                        * direction)
+        found, cells = set(), vtkIdList()
+        for one, two in zip(ends, ends[1:]):
+            low = np.minimum(one, two) - slack
+            high = np.maximum(one, two) + slack
+            if (high < self.low).any() or (low > self.high).any():
+                continue
+            self._locator.FindCellsWithinBounds(
+                np.stack((low, high), 1).ravel().tolist(), cells)
+            found.update(cells.GetId(i) for i in range(cells.GetNumberOfIds()))
+        return self._triangles[sorted(found)]
+
+    def crossings(self, point, direction, slack):
+        """How far along the line each triangle it goes through lies."""
+        corners = self._points[self._near(point, direction, slack)] - point
+        across = np.eye(3)[np.argmin(np.abs(direction))]
+        across = np.cross(direction, across)
+        across /= np.linalg.norm(across)
+        # Seen along the line, which is the origin of (u, v).  Term by term:
+        # a corner two triangles share must come out the same in both.
+        u, v, along = (sum(corners[..., k] * axis[k] for k in range(3))
+                       for axis in (across, np.cross(direction, across),
+                                    direction))
+        inside = np.zeros(len(corners), bool)
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            # Each edge from its lower end, so that two triangles give one
+            # answer and a line through their edge goes through one of them.
+            up = v[:, a] <= v[:, b]
+            u1, u2 = np.where(up, (u[:, a], u[:, b]), (u[:, b], u[:, a]))
+            v1, v2 = np.where(up, (v[:, a], v[:, b]), (v[:, b], v[:, a]))
+            inside ^= (v1 <= 0) & (v2 > 0) & (u1 * v2 > u2 * v1)
+        u, v, along = u[inside], v[inside], along[inside]
+        parts = [u[:, a] * v[:, b] - u[:, b] * v[:, a]
+                 for a, b in ((1, 2), (2, 0), (0, 1))]
+        whole = sum(parts)
+        flat = whole == 0
+        return np.where(flat, along.mean(1), sum(
+            part * along[:, k] for k, part in enumerate(parts))
+            / np.where(flat, 1., whole))
+
+
+class ModelBodies:
+    """The bodies of a model, asked which side of a wall holds its cells.
+
+    *bodies* is ``{name: [polydata of each surface that bounds it]}``, the
+    surfaces of a hole in it among them.  A body inside another one is a
+    hole in it, as in the run; one named in *left_out* is not meshed.  With
+    *outside* the cells are around the bodies (a generated farfield).
+    """
+
+    def __init__(self, bodies: Mapping, *, left_out: Collection[str] = (),
+                 outside: bool = False):
+        self._left_out, self._outside = set(left_out), bool(outside)
+        self._shells = {}
+        for name, surfaces in bodies.items():
+            joined = _joined(surfaces)
+            if joined.GetNumberOfPolys():
+                self._shells[name] = _Shell(joined)
+        #: What counts as on the wall: a millionth of the model, and no less
+        #: than its 32-bit points are rounded by where they lie.
+        self._skin = 0.
+        if self._shells:
+            low = np.min([each.low for each in self._shells.values()], axis=0)
+            high = np.max([each.high for each in self._shells.values()], axis=0)
+            self._skin = max(
+                1e-6 * float(np.linalg.norm(high - low)),
+                2. * float(np.finfo(np.float32).eps)
+                * float(np.abs([low, high]).max()))
+
+    def _around(self, point, direction) -> tuple[set, set]:
+        """The bodies just ahead of *point* and just behind it."""
+        ahead, behind = set(), set()
+        for name, shell in self._shells.items():
+            along = shell.crossings(point, direction, self._skin)
+            for side, count in ((ahead, np.sum(along > self._skin)),
+                                (behind, np.sum(along < -self._skin))):
+                if count % 2:
+                    side.add(name)
+        return ahead, behind
+
+    def _meshed(self, holders: set) -> bool:
+        if self._outside:
+            return not holders
+        return len(holders) % 2 == 1 and not holders & self._left_out
+
+    def _side(self, point, direction, growing) -> int:
+        """1 where the cells are ahead, -1 behind, 0 where nothing says."""
+        ahead, behind = self._around(point, direction)
+        here, there = self._meshed(ahead), self._meshed(behind)
+        if here and there:
+            # A wall two bodies share: the layer is for the one whose other
+            # walls grow layers, and the run grows none for two such bodies.
+            here, there = bool(ahead & growing), bool(behind & growing)
+        return int(here) - int(there)
+
+    def facing_out(self, polydata, growing: Collection[str] = ()):
+        """``(points, triangles)`` of a wall, its normals out of the cells.
+
+        *growing* names the bodies whose own walls grow layers.  A part of
+        the wall with no cells on one side only is left out; ``None`` where
+        that is all of it.
+        """
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        from vtkmodules.vtkFiltersCore import (
+            vtkPolyDataConnectivityFilter, vtkPolyDataNormals)
+
+        turned = vtkPolyDataNormals()
+        turned.SetInputData(_joined([polydata]))
+        turned.ConsistencyOn()
+        turned.SplittingOff()
+        turned.ComputePointNormalsOff()
+        turned.ComputeCellNormalsOn()     # with neither on it turns nothing
+        parts = vtkPolyDataConnectivityFilter()
+        parts.SetInputConnection(turned.GetOutputPort())
+        parts.SetExtractionModeToAllRegions()
+        parts.ColorRegionsOn()
+        parts.Update()
+        wall = parts.GetOutput()
+        if not wall.GetNumberOfPolys() or not self._shells:
+            return None
+        points, triangles = _arrays(wall)
+        part_of = vtk_to_numpy(
+            wall.GetPointData().GetArray('RegionId'))[triangles[:, 0]]
+        a, b, c = (points[triangles[:, k]] for k in range(3))
+        normals = np.cross(b - a, c - a)
+        sizes = np.linalg.norm(normals, axis=1)
+        growing, kept = set(growing), []
+        for part in np.unique(part_of):
+            own = np.flatnonzero(part_of == part)
+            largest = own[np.argsort(-sizes[own], kind='stable')]
+            largest = largest[sizes[largest] > 0][:len(_PLACES)]
+            if not len(largest):
+                continue
+            votes = 0
+            for number, place in enumerate(_PLACES):
+                cell = largest[number % len(largest)]
+                # A little off the normal, not to run along an edge.
+                direction = normals[cell] / sizes[cell]
+                edge = b[cell] - a[cell]
+                direction = direction + .083 * edge / np.linalg.norm(edge)
+                votes += self._side(
+                    np.dot(place, points[triangles[cell]]),
+                    direction / np.linalg.norm(direction), growing)
+            if 2 * abs(votes) > len(_PLACES):
+                kept.append(triangles[own][:, ::-1] if votes > 0
+                            else triangles[own])
+        return (points, np.concatenate(kept)) if kept else None
 
 
 def stack_depths(stack) -> list:

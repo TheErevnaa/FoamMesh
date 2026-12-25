@@ -36,13 +36,16 @@ from PySide6.QtWidgets import (
     QRadioButton, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.facade import applicability
+from foammesh.core.geometry.prepared import THE_MESH_WRITES
 from foammesh.core.mesh import grading as background_mesh
 from foammesh.view.theming.metrics import ReflowGrid, apply_form_metrics
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
 from foammesh.view.theming.sheet_form import SheetForm
 from foammesh.view.widgets.folder_header import FolderHeader
 from foammesh.view.widgets.segmented_control import SegmentedControl
+from foammesh.view.workflow_controls.task_page import FilledInItsOwnTurn
 from foammesh.view.workflow_controls.conditional_fields import (
     condition_context,
 )
@@ -132,7 +135,7 @@ _FACE_PREFIXES = (
 )
 
 
-class SnappyBaseGridPage(SnappyTaskPage):
+class SnappyBaseGridPage(FilledInItsOwnTurn, SnappyTaskPage):
     """The background hex mesh every later snappy stage cuts out of."""
 
     task_id_default = 'snappy.base_grid'
@@ -182,6 +185,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
             AutomaticSizingCard)
         self.sizing_card = AutomaticSizingCard(self._client, 'snappy', self)
         self.sizing_card.applied.connect(self.refresh_keeping_edits)
+        self.adoptPanel(self.sizing_card)   # DP-7245: its edits are the page's
         layout.insertWidget(0, self.sizing_card)
         # Plan 37 #7. What the sizing above costs, under the choice it
         # follows from: the far-field and near-body cells, the cells
@@ -710,7 +714,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         if label is None:
             return
         text = self.grading_report()
-        label.setText(text)
+        label.setText(display_unit.in_text(text))
         label.setVisible(bool(text))
         self._refresh_grading_notice()
         self.sync_grading_box()
@@ -739,7 +743,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         if frame is None:
             return
         text = self.grading_notice()
-        self._grading_notice_text.setText(text)
+        self._grading_notice_text.setText(display_unit.in_text(text))
         frame.setVisible(bool(text))
 
     def grading_box_has_content(self) -> bool:
@@ -1034,11 +1038,25 @@ class SnappyBaseGridPage(SnappyTaskPage):
                 self._select_hex6(combo, current)
             finally:
                 combo.blockSignals(blocked)
+        self._say_notes()
+
+    def _say_notes(self) -> None:
+        """What was set here and is not made as set: the Hex6 that is gone,
+        and (DP-8550) the names the mesh writes differently, which stood only
+        in the tip of a label that is not on screen."""
         note = getattr(self, '_hex6_note', None)
-        if note is not None:
-            text = self.hex6_note()
-            note.setText(text)
-            note.setVisible(bool(text))
+        if note is None:
+            return
+        said = [self.hex6_note()]
+        said += [text for text in self.warningTexts()
+                 if text.startswith(THE_MESH_WRITES)]
+        text = '\n'.join(each for each in said if each)
+        note.setText(display_unit.in_text(text))
+        note.setVisible(bool(text))
+
+    def _set_warnings(self, warnings) -> None:
+        super()._set_warnings(warnings)
+        self._say_notes()
 
     def _select_hex6(self, combo, value) -> None:
         index = 0
@@ -1067,6 +1085,8 @@ class SnappyBaseGridPage(SnappyTaskPage):
         super()._on_field_changed(field_id, value)
         if field_id.startswith(_FACE_PREFIXES):
             self.sync_faces_fold(reposition=False)
+        if field_id == self.SCALE:
+            self._say_typed_unit()
         if field_id in (self.SIZING_MODE, ZONE_METHOD) \
                 or field_id.startswith(ZONE + 'axes.'):
             self._refresh_sizing_rows()
@@ -1077,7 +1097,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         if field_id in GRADING_FIELDS or field_id == self.SIZING_MODE \
                 or field_id.startswith('meshing.base_grid.cells.'):
             self._refresh_grading_report()
-        if field_id in self.DERIVED_BOX_FIELDS:
+        if field_id in self.DERIVED_BOX_FIELDS or field_id == self.HEX6:
             self.refresh_estimate()
 
     def _select_stored_hex6(self, editor) -> None:
@@ -1108,6 +1128,9 @@ class SnappyBaseGridPage(SnappyTaskPage):
 
     def refresh_estimate(self):
         """Plan 37 #7: say what the background will hold, edits included."""
+        from foammesh.view.workflow_controls.effective_values import (
+            base_grid_edited_on)
+        base_grid_edited_on(self)
         if getattr(self, '_estimate_held', False):
             return None
         found = background_estimate_label.show(
@@ -1120,14 +1143,16 @@ class SnappyBaseGridPage(SnappyTaskPage):
 
     def _say_zone_auto(self, found) -> None:
         """Put the number in the brackets of *Auto* (Plan 58)."""
+        from foammesh.core import display_unit
         from foammesh.core.mesh import fine_zone
         from foammesh.view.workflow_controls.effective_values import (
-            length_words, model_bounds)
+            model_bounds)
 
         if not self._zone_in_force():
             if getattr(self, '_zone_said', False):
                 self._zone_said = False
                 self._apply_effective_values()
+            self._say_auto_cell(found)
             return
         self._zone_said = True
         bounds = model_bounds()
@@ -1136,14 +1161,22 @@ class SnappyBaseGridPage(SnappyTaskPage):
             editor = self._editors.get(field_id)
             if editor is not None:
                 editor.set_effective(
-                    None if fitted is None else f'{fitted[index]:.4g}')
+                    None if fitted is None else display_unit.significant(
+                        display_unit.to_display(fitted[index]), 4))
         level = (None if found is None else found.level
                  or (fine_zone.AUTO_BAND_LEVELS if found.largest_cell else 0))
         editor = self._editors.get(ZONE + 'levels')
         if editor is not None:
             editor.set_effective(None if level is None else str(level))
-        editor = self._editors.get('meshing.base_grid.target_cell_size')
-        cell = None if found is None else found.near_cell or found.cell
+        self._say_auto_cell(found)
+
+    def _say_auto_cell(self, found) -> None:
+        """DP-8382. What Auto comes to for the grid as it is being edited."""
+        from foammesh.view.workflow_controls.effective_values import (
+            BASE_CELL, length_words)
+
+        editor = self._editors.get(BASE_CELL)
+        cell = None if found is None else found.auto_cell
         if editor is not None and cell:
             editor.set_effective(length_words(cell))
 
@@ -1199,11 +1232,15 @@ class SnappyBaseGridPage(SnappyTaskPage):
                 inactive[field_id] = reason
                 self._pending.pop(field_id, None)
         self._inactive_fields = inactive
+        self._say_typed_unit()
         # The rows just judged decide whether the Grading card has anything
         # to show (MF14 B12), so the card is judged after them, not before:
         # back on the one block its rows apply again and the card returns.
         self.sync_zone()
         self.sync_grading_box()
+        if getattr(self, '_expert', None) is not None:
+            # DP-8238. Judged before Scale went: an empty frame stood there.
+            self._update_expert_chrome()
 
     def _stored_scale(self, editor):
         """The Scale this case saved, or ``None`` when it cannot be read."""
@@ -1212,6 +1249,18 @@ class SnappyBaseGridPage(SnappyTaskPage):
         except Exception:                                    # noqa: BLE001
             value = getattr(editor, 'value', None)
             return value() if callable(value) else None
+
+    def _say_typed_unit(self) -> None:
+        """DP-8121. The hand-written places name the unit the Scale gives."""
+        panels = [panel for panel in (getattr(self, 'vertex_panel', None),
+                                      getattr(self, 'edge_panel', None))
+                  if panel is not None]
+        if not panels:
+            return
+        scale = self._pending.get(self.SCALE) if self.SCALE in self._pending \
+            else self._stored_scale(self._editors.get(self.SCALE))
+        for panel in panels:
+            panel.say_unit(display_unit.typed_unit(scale))
 
     # -- the authored multi-block topology --------------------------------- #
 
@@ -1223,7 +1272,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
         the mode choice above now, so each collection is a section in its own
         right and says what it is by its own title.
         """
-        self.vertex_panel = ChildControlPanel(
+        self.vertex_panel = TypedLengthPanel(
             self._client, 'base_grid.vertices', self.tr('Vertices'),
             columns=self.VERTEX_COLUMNS, parent=self)
         layout.addWidget(self.vertex_panel)
@@ -1233,7 +1282,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
             columns=self.BLOCK_COLUMNS, parent=self)
         layout.addWidget(self.block_panel)
 
-        self.edge_panel = ChildControlPanel(
+        self.edge_panel = TypedLengthPanel(
             self._client, 'base_grid.edges', self.tr('Curved edges'),
             columns=self.EDGE_COLUMNS, parent=self)
         self.edge_panel.setToolTip(self.tr(
@@ -1250,8 +1299,8 @@ class SnappyBaseGridPage(SnappyTaskPage):
         self.merge_panel = ChildControlPanel(
             self._client, 'base_grid.merge_pairs', self.tr('Merge pairs'),
             columns=self.MERGE_COLUMNS, parent=self,
-            choices={'master': self._patch_choices(),
-                     'slave': self._patch_choices()})
+            choice_sources={'master': self._patch_choices,
+                            'slave': self._patch_choices})
         self.merge_panel.setToolTip(self.tr(
             'Fuses two patches into one internal interface, so blocks meshed '
             'separately become one region. Both patches leave the delivered '
@@ -1260,7 +1309,7 @@ class SnappyBaseGridPage(SnappyTaskPage):
 
         for panel in self.authoring_panels():
             panel.childrenChanged.connect(self.refresh_keeping_edits)
-        self.patch_panel.childrenChanged.connect(self.sync_merge_patches)
+        self._say_typed_unit()
 
     def authoring_panels(self) -> tuple:
         """The five collection panels, in the order blockMesh reads them."""
@@ -1301,15 +1350,6 @@ class SnappyBaseGridPage(SnappyTaskPage):
                 for row in panel.rows()
                 if str(row.get('name') or '').strip()]
 
-    def sync_merge_patches(self) -> None:
-        """Re-offer the merge pickers after the patch rows change."""
-        panel = getattr(self, 'merge_panel', None)
-        if panel is None:
-            return
-        options = self._patch_choices()
-        panel.set_choices('master', options)
-        panel.set_choices('slave', options)
-
     def refresh(self) -> None:
         super().refresh()
         self.sync_authoring()
@@ -1317,6 +1357,37 @@ class SnappyBaseGridPage(SnappyTaskPage):
         card = getattr(self, 'sizing_card', None)
         if card is not None:
             card.refresh()
+
+
+class TypedLengthPanel(ChildControlPanel):
+    """Places written by hand, in the unit the mesh's Scale gives (DP-8121).
+
+    They named no unit. The numbers stay as typed: blockMesh scales them.
+    """
+
+    LENGTHS = ('x', 'y', 'z', 'points')
+    typed_unit = 'm'
+
+    def _heading(self, name: str, full: bool = False) -> str:
+        text = super()._heading(name, full)
+        return f'{text} ({self.typed_unit})' if name in self.LENGTHS else text
+
+    def _build_field_editor(self, key, descriptor):
+        editor = super()._build_field_editor(key, descriptor)
+        self._name_unit(key, editor)
+        return editor
+
+    def _name_unit(self, key, editor) -> None:
+        if key in self.LENGTHS:
+            editor.unit_label.setText(self.typed_unit)
+
+    def say_unit(self, unit: str) -> None:
+        if unit == self.typed_unit:
+            return
+        self.typed_unit = unit
+        for key, editor in self._editors.items():
+            self._name_unit(key, editor)
+        self._on_display_unit()
 
 
 class BlockPanel(ChildControlPanel):

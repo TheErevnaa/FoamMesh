@@ -38,6 +38,9 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
 
     def __init__(self, window):
         self.window = window
+        #: DP-8931. The menu action pressed last by :meth:`navigate`, and the
+        #: dialogs it opened.
+        self._pressed, self._dialogs = '', []
 
     # -- finding what the window holds ----------------------------------- #
 
@@ -59,6 +62,60 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
     # -- navigation ------------------------------------------------------- #
 
     def navigate(self, kind: str, target) -> dict:
+        """:meth:`_navigate`, with the dialog a menu action opened (DP-8931):
+        the same action brings it forward, and going anywhere else closes it,
+        as Cancel does."""
+        if str(kind) == 'action':
+            return self._navigate(kind, target)
+        answer = self._navigate(kind, target)
+        self._close_dialogs()
+        return answer
+
+    def _open_dialogs(self) -> list:
+        from shiboken6 import isValid
+        return [dialog for dialog in self._dialogs
+                if isValid(dialog) and dialog.isVisible()]
+
+    def _close_dialogs(self) -> None:
+        for dialog in reversed(self._open_dialogs()):
+            dialog.reject()
+        self._dialogs = self._open_dialogs()
+
+    def _press(self, action) -> None:
+        """Press a menu action and note the dialogs it opens."""
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import (
+            QApplication, QDialog, QProgressDialog)
+
+        def shown():
+            return [widget for widget in QApplication.topLevelWidgets()
+                    if isinstance(widget, QDialog) and widget.isVisible()
+                    and widget.isModal()
+                    and not isinstance(widget, QProgressDialog)]
+
+        name = action.objectName()
+        if name == self._pressed and self._open_dialogs():
+            dialog = self._open_dialogs()[-1]
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        self._close_dialogs()
+        if self._dialogs:
+            raise ValueError(f'{self._dialogs[-1].windowTitle()} is open in '
+                             'the window and has to be closed there first')
+        self._pressed, before = name, shown()
+
+        def note():
+            if self._pressed == name:
+                self._dialogs += [dialog for dialog in shown()
+                                  if dialog not in before
+                                  and dialog not in self._dialogs]
+        action.trigger()
+        note()
+        if not self._dialogs:       # opened by a slot that is a coroutine
+            QTimer.singleShot(0, note)
+
+    def _navigate(self, kind: str, target) -> dict:
         """Open a step, a branch, a task, a rail tool, an output tab, a
         menu action or a Gmsh tools link, as pressing it does."""
         from foammesh.db.configurations_schema import Step
@@ -76,6 +133,10 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
                     step = Step(int(target))
                 except ValueError:
                     raise ValueError(f'{target} is not a step') from None
+            if step is Step.EXPORT:
+                # DP-7965. Export is a row of the mesher, not a numbered
+                # step: it was said not to be open yet when it was.
+                return self.navigate('task', 'common.export')
             if not window._navigationView.openStep(step):
                 raise ValueError(f'the step {step.name} is not open yet')
         elif kind == 'branch':
@@ -143,7 +204,7 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
             if not action.isEnabled():
                 raise ValueError(f'{action.text() or target} is not '
                                  'available now')
-            action.trigger()
+            self._press(action)
         elif kind == 'button':
             from PySide6.QtWidgets import QAbstractButton
             name = str(target)
@@ -349,8 +410,8 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         elif action == 'script':
             page.setScriptShown(bool(values.get('shown')))
         elif action is not None:
-            raise ValueError('action is change_target, script or '
-                             'open_in_flow')
+            raise ValueError('action is change_target, script, '
+                             'open_in_flow or save_foammesh')
         # DP-6271. A page off screen re-reads its status when it opens; this
         # read answers as the page would show now.
         page.refresh_status()
@@ -368,10 +429,34 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         result['opened'] = outcome
         return result
 
+    async def save_foammesh(self, project: str = '') -> dict:
+        """DP-7330. Press Save on the Export page."""
+        page = self._export_page()
+        page.refresh()
+        outcome = await page.saveFoamMesh(project, ask=False)
+        # An untitled case was opened again from its file: its page is new.
+        page = self._export_page()
+        result = page.readouts()
+        result['script_panel'] = page.scriptState()
+        result['saved'] = outcome
+        return result
+
     # -- File > Save, Save as ---------------------------------------------- #
 
     async def save(self) -> dict:
+        from foammesh.app import app
         from foammesh.core.case import CaseConflictError
+        from foammesh.view.main_window import case_coming
+        # DP-8566. The answer is of the case that is saved. Another one may
+        # have taken its place when the save ends: the file written was
+        # answered as no path, or as that of the other case.
+        if app.project is None:
+            coming = case_coming.refusal(self.window)
+            if coming is not None:
+                raise coming
+            facts = self._file_facts
+        else:
+            facts = self._facts_of(app.project.path)
         try:
             outcome = await self.window.saveCase(ask=False)
         except CaseConflictError as error:
@@ -380,21 +465,37 @@ class WindowApi(WindowControlsMixin, WindowReviewMixin):
         # Plan 54 Addendum A (11.6). The project file's path, the working
         # folder (read-only to a caller) and whether the mesh is packed yet.
         answer = {'result': outcome}
-        answer.update(self._file_facts())
+        # DP-7251. Which typed value was refused, when one was.
+        steps = getattr(self.window, '_stepManager', None)
+        reason = str(getattr(steps, 'saveRefusal', '') or '')
+        # DP-7944. Or what was left out of the save, on a locked step.
+        left = getattr(steps, 'lockedEdits', None)
+        if outcome == 'saved' and callable(left):
+            reason = str(left() or '')
+        if outcome in ('saved', 'not saved') and reason:
+            answer['reason'] = reason
+        answer.update(facts())
         return answer
 
-    @staticmethod
-    def _file_facts() -> dict:
+    @classmethod
+    def _file_facts(cls) -> dict:
         """``{path, working_folder, mesh_packed}`` of the open case's
         project file; each None for an untitled case or none open."""
         from foammesh.app import app
+        return cls._facts_of(
+            None if app.project is None else app.project.path)()
+
+    @staticmethod
+    def _facts_of(case_path):
+        """What reads the facts above of the case at *case_path*, also when
+        that case is closed by then."""
         from foammesh.core.case import project_files
-        session = (project_files.session_for(app.project.path)
-                   if app.project is not None else None)
+        session = (None if case_path is None
+                   else project_files.session_for(case_path))
         if session is None:
-            return {'path': None, 'working_folder': None,
-                    'mesh_packed': None}
-        return session.answer()
+            return lambda: {'path': None, 'working_folder': None,
+                            'mesh_packed': None}
+        return session.answer
 
     async def save_as(self, path: str, open_copy: bool) -> dict:
         answer = dict(await self.window.saveStateAs(path, open_copy=open_copy))

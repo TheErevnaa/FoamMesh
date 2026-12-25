@@ -19,9 +19,52 @@ import json
 import os
 import sys
 
+from mesh_unit_v1 import replace_retrying
+from session_mesh_v1 import empty_mesh, put_nodes
+
+#: DP-8800. The answer of a logged operation that failed again as it had.
+FAILED_AGAIN = object()
+
 #: ``session.*`` operations "Remove last script command" may take back: the
 #: ones that put geometry in the model from a script.
 _GEOMETRY_OPS = ('session.build', 'session.script', 'session.geo_lines')
+#: What brings shapes into an empty model.
+_BRING_OPS = ('session.import', 'session.stage_import', 'session.script',
+              'session.geo_lines', 'session.onelab_run', 'session.open',
+              'session.read_file', 'session.create_', 'session.clear_model',
+              'merge', 'model.occ.', 'model.geo.', 'model.addDiscrete')
+
+
+def _commands(entries: list) -> list:
+    """The places in the log of what "Remove last command" may take back.
+    DP-8292: a script of a model taken away since is not on this one; the
+    build steps are, they are made again on every model."""
+    from session_snapshot_v1 import model_start     # it imports this module
+
+    start = model_start(entries)
+    return [i for i, e in enumerate(entries)
+            if e.get('op') in _GEOMETRY_OPS and 'again' not in e
+            and (i >= start or e['op'] == 'session.build')]
+
+
+def _is_parameter(entry) -> bool:
+    return (entry.get('op') == 'session.build'
+            and (entry.get('args') or [None])[0] == 'parameter')
+
+
+def _shapes_only(entries: list) -> list:
+    """DP-8178. *entries* without what was played on the shapes: the stages,
+    sizes and meshes, which the page plays again."""
+    return [e for e in entries
+            if str(e.get('op')).startswith(_BRING_OPS + ('option.',))
+            or e.get('op') in ('session.build', 'session.coherence', 'clear',
+                               'model.add')]
+
+
+def _makes_shapes(entries: list) -> bool:
+    return any(str(e.get('op')).startswith(_BRING_OPS)
+               or e.get('op') == 'session.build' and not _is_parameter(e)
+               for e in entries)
 
 #: name -> {'ops': number of log lines, 'inventory': ...} (one Gmsh process).
 _CHECKPOINTS = {}
@@ -49,10 +92,9 @@ def _mesh_copy(raw) -> list:
 
 def _mesh_put(raw, saved: list) -> None:
     """Replace the mesh by *saved* (the entities must be the saved ones)."""
-    raw.model.mesh.clear()
+    empty_mesh(raw)
     for dim, tag, nodes, coord, param, *_rest in saved:
-        if len(nodes):
-            raw.model.mesh.addNodes(dim, tag, nodes, coord, param)
+        put_nodes(raw, dim, tag, nodes, coord, param)
     for dim, tag, *_nodes, types, elements, element_nodes in saved:
         if len(types):
             raw.model.mesh.addElements(dim, tag, types, elements,
@@ -108,16 +150,63 @@ class SessionGeometryMixin:
                                         default=home._json_default) + '\n')
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        replace_retrying(temp, path)
 
-    def _rebuild(self, entries: list) -> None:
-        """Empty the model and run *entries* again (they are not re-logged)."""
+    def _rebuild(self, entries: list, start: int | None = None) -> None:
+        """Empty the model and run *entries* again (they are not re-logged).
+
+        DP-8788. As a replay in a new process does, this leaves out what was
+        read into or meshed on a model that was taken away again. MEASURED:
+        a run's mesh opened for a page was moved out of the case by an
+        unlock, and no stage could be taken back any more. *start*: where
+        the model that stands begins, when *entries* are not the whole log.
+        """
+        from session_snapshot_v1 import _of_a_model_gone, model_start
+
         home = self._home()
+        start = model_start(entries) if start is None else start
         self.raw.clear()
         self.raw.model.add('foammesh')
+        self._model_gone()
         home._truncate_calls()
-        for entry in entries:
-            home.dispatch(self, dict(entry, replay=True))
+        for index, entry in enumerate(entries):
+            gone = index < start
+            if gone and _of_a_model_gone(entry):
+                continue
+            try:
+                home.dispatch(self, dict(entry, replay=True))
+            except Exception:                              # noqa: BLE001
+                if not gone:
+                    raise
+
+    def _rebuild_trimmed(self, entries: list, first: int) -> list:
+        """DP-8178. ``_rebuild`` of a log a command was taken out of at
+        *first*; what of it was played. A later entry that only names what
+        went with the command (its curve, its mesh) goes too."""
+        from session_snapshot_v1 import _of_a_model_gone, model_start
+
+        start = model_start(entries)
+        self._rebuild(entries[:first], start)
+        played = entries[:first]
+        for index, entry in enumerate(entries[first:], first):
+            if index < start and _of_a_model_gone(entry):
+                played.append(entry)
+                continue
+            try:
+                answer = self._home().dispatch(self, dict(entry, replay=True))
+            except Exception:                              # noqa: BLE001
+                if index < start:
+                    played.append(entry)
+                elif entry['op'].startswith((
+                        *_GEOMETRY_OPS, 'session.stage_', 'session.import',
+                        'session.open')):
+                    raise
+                continue
+            if entry.get('failed') and answer is not FAILED_AGAIN:
+                # DP-8800. What stopped it went with the command.
+                entry = {k: v for k, v in entry.items() if k != 'failed'}
+            played.append(entry)
+        return played
 
     def inventory(self, **_):
         """Every entity tag by dimension (what a checkpoint is checked by)."""
@@ -133,10 +222,9 @@ class SessionGeometryMixin:
                 count = sum(1 for line in handle if line.strip())
         last = None
         removable = 0
-        for entry in entries:
-            if entry.get('op') in _GEOMETRY_OPS and 'again' not in entry:
-                removable += 1
-                last = entry
+        for index in _commands(entries):
+            removable += 1
+            last = entries[index]
         return {'ops': len(entries), 'calls': count, 'removable': removable,
                 'last': None if last is None else {
                     'op': last['op'],
@@ -154,8 +242,7 @@ class SessionGeometryMixin:
         if count < 1:
             raise ValueError('remove at least one command')
         entries = self._log_entries()
-        drop = [i for i, e in enumerate(entries)
-                if e.get('op') in _GEOMETRY_OPS and 'again' not in e][-count:]
+        drop = _commands(entries)[-count:]
         if len(drop) < count:
             raise ValueError('there are only %d geometry commands to remove'
                              % len(drop))
@@ -173,23 +260,42 @@ class SessionGeometryMixin:
         removed = [{'op': entries[i]['op'],
                     'kind': (entries[i].get('args') or [None])[0]}
                    for i in drop]
+        # DP-8178. The stages of a model were played on all of its solids:
+        # without the last one, or with a control of the page on what is gone,
+        # they refused and the command stayed. The shapes alone are made then
+        # (``remade``), and the page plays its stages on them again.
+        shapes = _shapes_only(kept)
+        first = sum(1 for e in _shapes_only(entries[:drop[0]]))
+        remade = not _makes_shapes(kept)
         try:
-            self._rebuild(kept)
+            if not remade:
+                try:
+                    kept = self._rebuild_trimmed(kept, drop[0])
+                except Exception:                          # noqa: BLE001
+                    remade = True
+            if remade:
+                kept = self._rebuild_trimmed(shapes, first)
         except BaseException:
             self._rebuild(entries)
             raise
         self._write_log(kept)
+        if remade:
+            _CHECKPOINTS.clear()
         after = _inventory(self.raw)
-        reply = {'removed': removed, 'ops': len(kept),
+        reply = {'removed': removed, 'ops': len(kept), 'remade': remade,
                  'before': before['counts'], 'after': after['counts'],
                  'entities': after['counts']}
         # DP-5716: the rebuild followed the kept builds again; what they
         # replaced comes back with the reply.
-        run = getattr(self, '_stage_run', None)
+        self._reply_followed(reply)
+        return reply
+
+    def _reply_followed(self, reply) -> None:
+        run = (getattr(self, '_stage_run', None)
+               or getattr(self, '_build_run', None))
         statistics = getattr(run, 'statistics', None) or {}
         if statistics.get('geometryBuild'):
             reply['followed'] = dict(statistics['geometryBuild'])
-        return reply
 
     def checkpoint_save(self, name, mesh=False, **_):
         """Remember the model now (a position in the op log + an inventory).
@@ -238,9 +344,11 @@ class SessionGeometryMixin:
         for other in [n for n, c in _CHECKPOINTS.items()
                       if c['ops'] > saved['ops']]:
             del _CHECKPOINTS[other]
-        return {'name': name, 'ops': len(kept), 'verified': not problems,
-                'differences': problems, 'counts': after['counts'],
-                'entities': after['counts']}
+        reply = {'name': name, 'ops': len(kept), 'verified': not problems,
+                 'differences': problems, 'counts': after['counts'],
+                 'entities': after['counts']}
+        self._reply_followed(reply)
+        return reply
 
     def checkpoint_list(self, **_):
         """The saved checkpoints, oldest first."""
@@ -255,10 +363,6 @@ class SessionGeometryMixin:
         self._rebuild([])
         self._write_log([])
         _CHECKPOINTS.clear()
-        if hasattr(self, '_stage_run'):
-            self._stage_run = None
-            self._stage_applied = []
-            self._stage_background = []
         return {'ops': 0, 'entities': _inventory(self.raw)['counts']}
 
     # -- Plan 48 GM6: sweeps and structured meshing ------------------------- #

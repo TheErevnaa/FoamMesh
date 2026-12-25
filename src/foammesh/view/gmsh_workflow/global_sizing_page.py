@@ -57,6 +57,7 @@ class GmshGlobalSizingPage(GmshTaskPage):
             AutomaticSizingCard)
         self.sizing_card = AutomaticSizingCard(self._client, 'gmsh', self)
         self.sizing_card.applied.connect(self.refresh_keeping_edits)
+        self.adoptPanel(self.sizing_card)   # DP-7245: its edits are the page's
         self.sizing_card.rowOpenRequested.connect(self.showAutomaticRow)
         layout.insertWidget(0, self.sizing_card)
         # Plan 54 W1: Mesh size and the physics preset, first on the step.
@@ -85,7 +86,8 @@ class GmshGlobalSizingPage(GmshTaskPage):
         if fold is not None:
             fold.setChecked(True)
         if panel is not None:
-            panel.reload()
+            # DP-7941. A row typed there and not stored yet stays.
+            panel.reload(discard_pending=not panel.is_dirty)
             panel.select_row(name)
 
     def refresh(self) -> None:
@@ -164,17 +166,15 @@ class GmshGlobalSizingPage(GmshTaskPage):
             'max_memory_bytes':
                 number('mesh.execution.max_memory_bytes') or None}
         return resolve_parallel_threads(
-            policy, requested=requested if requested > 1 else 0)
+            policy, requested=max(0, int(requested or 0)))
 
     def _showMeshSetupThreads(self) -> None:
         """Threads reads the header's cores until someone overrides it.
 
-        Plan 40 UXB8 (#29). The stored count is 1 until it is overridden, and
-        the job reads 1 as "nobody asked" and takes Mesh setup's count, so the
-        box used to say 1 against a Mesh setup that said 2. At the floor it
-        now says where the number comes from; a count above it is the
-        override, and the tooltip says so. (The Expert tier that will hide the
-        override waits for UXD4.)
+        Plan 40 UXB8 (#29). The stored count is 0 until it is overridden, and
+        the job then takes the header's count, so the box says at 0 where the
+        number comes from. A count above it is the override, and the tooltip
+        says so. DP-8915: 1 is one thread, and stays 1 on the box.
         """
         editor = self._editors.get('gmsh.global_sizing.threads')
         if editor is None:
@@ -195,16 +195,6 @@ class GmshGlobalSizingPage(GmshTaskPage):
             from foammesh.view.workflow_controls.field_widgets import (
                 fit_special_text)
             fit_special_text(widget)
-            # Plan 48 DP-2952: the box now reaches down to 0 (Gmsh's own
-            # "automatic"), so the special text sits at 0, not at the stored
-            # default of 1. 1 and 0 both mean "nobody asked" to the job, so
-            # an untouched 1 is shown as the Mesh setup text (DP-4651).
-            if widget.value() <= 1 and widget.minimum() == 0:
-                blocked = widget.blockSignals(True)
-                try:
-                    widget.setValue(0)
-                finally:
-                    widget.blockSignals(blocked)
         tip = self.tr(
             'Taken from the cores setting ({0}). A count typed above the '
             'minimum overrides it for Gmsh only.').format(words)
@@ -229,7 +219,7 @@ class GmshGlobalSizingPage(GmshTaskPage):
         try:
             # DP-6469. A typed count is clamped by the Mesh setup ceiling,
             # as the job clamps it, so the page never says more than runs.
-            return int(self.meshSetupThreads(typed if typed > 1 else 0))
+            return int(self.meshSetupThreads(typed))
         except Exception:                                    # noqa: BLE001
             return None
 
@@ -259,8 +249,8 @@ class GmshGlobalSizingPage(GmshTaskPage):
         """Say what a quadrilateral surface algorithm costs at export.
 
         Plan 41 GN2 (G2). The algorithm is no longer swapped for another one
-        when the target cannot read quadrilaterals: the mesh is made as asked
-        and the polyMesh export is the thing that says it cannot write it.
+        when the target cannot read quadrilaterals. DP-7675: the mesh is made
+        as asked and published where it is good for OpenFOAM.
         """
         from foammesh.core.gmsh.plan_derivation import QUAD_SURFACE_ALGORITHMS
 
@@ -273,9 +263,10 @@ class GmshGlobalSizingPage(GmshTaskPage):
             self._surfaceNote.setVisible(False)
             return
         self._surfaceNote.setText(self.tr(
-            'The %s algorithm meshes the surfaces in quadrilaterals. The '
-            'mesh is made as chosen; a quadrilateral surface mesh can be '
-            'written in the Gmsh formats but not as an OpenFOAM polyMesh.')
+            'The %s algorithm meshes the surfaces in quadrilaterals, and '
+            'pyramids join them to the volume. OpenFOAM takes such a mesh '
+            'where its cells are sound; on curved surfaces they often are '
+            'not, and then the run says why and keeps the Gmsh mesh.')
             % algorithm)
         self._surfaceNote.setVisible(True)
 

@@ -7,7 +7,7 @@ from foammesh.core.mesh.recovery import MeshRecoveryService
 
 from .model import (
     ArtifactState, MeshOrigin, WorkflowMode, classify_case,
-    fingerprint_poly_mesh, load_case_metadata, resolve_workflow,
+    fingerprint_poly_mesh, load_case_metadata,
     save_case_metadata,
 )
 from .artifact_history import record_artifact_event
@@ -31,17 +31,14 @@ class WorkflowTransitionService:
                     fingerprint_poly_mesh(classification.poly_mesh_path),
                     origin=MeshOrigin.OPENED_NATIVE)
         elif metadata.workflow is WorkflowMode.AUTHORED:
-            # DP-1439. An authored case whose polyMesh no longer matches the
-            # fingerprint it recorded (the kept quadcopter's does not) is shown as a STALE external
-            # mesh by ``resolve_workflow``, and that page offers Start meshing
-            # workflow. The stored mode is "authored", so the transition used
-            # to refuse with a status line that lasted 8 s and the page stayed
-            # external for good. Take the mesh on disk as the external mesh it
-            # is shown as, then leave it as the button says.
+            # DP-1439, DP-7906. An authored case whose polyMesh no longer
+            # matches the fingerprint it recorded keeps its steps. Asked to
+            # start from the mesh on disk, that mesh is taken as an external
+            # one: a copy is retained and it becomes the recorded mesh.
             classification = classify_case(case)
             if classification.poly_mesh_path is not None:
                 current = fingerprint_poly_mesh(classification.poly_mesh_path)
-                if resolve_workflow(metadata, current).workflow                         is WorkflowMode.MESH_EXTERNAL:
+                if metadata.mesh_fingerprint != current:
                     metadata = metadata.with_external_mesh(
                         current, origin=MeshOrigin.OPENED_NATIVE)
         if metadata.workflow is not WorkflowMode.MESH_EXTERNAL:

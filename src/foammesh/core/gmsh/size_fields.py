@@ -9,10 +9,8 @@ rejected while the user is looking at it, not halfway through a mesh.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib.util
-import sys
-from pathlib import Path
 
+from foammesh.support import resource_module
 from .expressions import ExpressionError, cost, validate_syntax
 from .size_patterns import PATTERN_KINDS, SizePatternError, compile_pattern
 
@@ -180,20 +178,8 @@ def field_graph_module():
     the runtime: a second copy here is how the plan the user is shown and the
     fields Gmsh is given would come to disagree.
     """
-    module = sys.modules.get('foammesh._field_graph')
-    if module is not None:
-        return module
-    from resources import resource
-
-    location = Path(resource.file('gmsh/field_graph.py')).resolve()
-    spec = importlib.util.spec_from_file_location(
-        'foammesh._field_graph', location)
-    module = importlib.util.module_from_spec(spec)
-    # Registered before execution: a dataclass resolves its own annotations
-    # through ``sys.modules`` and fails on a module that is not there yet.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resource_module.load('foammesh._field_graph',
+                                'gmsh/field_graph.py')
 
 
 def validate_field_graph(fields) -> dict:
@@ -313,7 +299,8 @@ def derive_size_fields(rows, bbox=None) -> SizeFieldPlan:
 
 
 def derive_surface_sizes(rows, *, target_size: float,
-                         prepared_geometry=None) -> tuple[SizeField, ...]:
+                         prepared_geometry=None,
+                         largest=None) -> tuple[SizeField, ...]:
     """Compile per-surface target sizes into Distance+Threshold pairs.
 
     Plan 29 WP8. The row says only "this surface, this size"; everything the
@@ -335,6 +322,10 @@ def derive_surface_sizes(rows, *, target_size: float,
     against the revision being meshed. Passing nothing keeps the old
     behaviour -- the number is taken as given -- which is what a caller that
     has no prepared geometry to resolve against can honestly do.
+
+    DP-7715. ``largest`` is the size cells grow to in an outer domain. The
+    row blends as before and then goes on at the same rate, or the target
+    size would hold through the whole domain.
     """
     target = float(target_size or 0.0)
     if target <= 0:
@@ -366,11 +357,15 @@ def derive_surface_sizes(rows, *, target_size: float,
         blend = float(row.get('blendDistance', 0.0) or 0.0)
         if blend <= 0:
             blend = target
+        outside = target
+        if largest and size < target < largest:
+            blend *= (largest - size) / (target - size)
+            outside = float(largest)
         derived.append(SizeField(
             control_id=control_id, name=name,
             field_type='distance_threshold',
             order=int(row.get('priority', 0) or 0),
-            surfaces=tuple(surfaces), size_inside=size, size_outside=target,
+            surfaces=tuple(surfaces), size_inside=size, size_outside=outside,
             distance_min=0.0, distance_max=blend))
     return tuple(sorted(derived, key=lambda item: (-item.order, item.name)))
 
@@ -440,11 +435,15 @@ def surface_tags_for_reference(prepared_geometry, reference) -> tuple[int, ...]:
     """
     # Imported here rather than at module scope: `execution` imports the
     # derivation, which imports this module.
-    from .execution import scope_surface_map
+    from .execution import _global_surface_rows
 
-    indices = scope_surface_map(prepared_geometry).get(
-        str(reference or '').strip()) or ()
-    return tuple(sorted(int(index) + 1 for index in indices))
+    # DP-8028. Counted over all files, as `surface_reference_for_tag` counts:
+    # a size set on a face of the second file refined one of the first.
+    wanted = str(reference or '').strip()
+    return tuple(sorted({
+        int(tag) for token, _label, _source, tags in _global_surface_rows(
+            prepared_geometry) if token and token == wanted
+        for tag in tags}))
 
 
 def surface_reference_for_tag(prepared_geometry, tag) -> str:

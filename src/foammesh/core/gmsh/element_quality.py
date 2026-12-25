@@ -19,6 +19,11 @@ from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.gmsh.msh4 import NODES_PER_TYPE
+from foammesh.core.mesh.census import (
+    MSH_HIGHER_ORDER_FAMILIES, MSH_HIGHER_ORDER_VOLUME_TYPES)
+from foammesh.support.error_words import without_class
+
 #: Hand-over array -> (name Gmsh knows it by, label shown to the user).
 MEASURES = (
     ('gmshSICN', 'minSICN', 'SICN'),
@@ -41,8 +46,11 @@ ELEMENT_TYPE_NAMES = {
     9: 'Triangle 6', 10: 'Quadrangle 9', 11: 'Tetrahedron 10',
     12: 'Hexahedron 27', 13: 'Prism 18', 14: 'Pyramid 14', 15: 'Point 1',
     16: 'Quadrangle 8', 17: 'Hexahedron 20', 18: 'Prism 15',
-    19: 'Pyramid 13', 21: 'Triangle 10', 23: 'Triangle 15',
-    25: 'Triangle 21', 26: 'Line 4', 27: 'Line 5', 28: 'Line 6',
+    19: 'Pyramid 13', 26: 'Line 4', 27: 'Line 5', 28: 'Line 6',
+    **{code: f'Line {code - 55}' for code in range(62, 67)},
+    **{code: f'{family.title()} {NODES_PER_TYPE[code]}'.replace(
+        'Quadrilateral', 'Quadrangle')
+       for code, family in MSH_HIGHER_ORDER_FAMILIES.items()},
 }
 #: Names the statistics lists in this order, as Gmsh's window does.
 FAMILIES = ('Point', 'Line', 'Triangle', 'Quadrangle', 'Tetrahedron',
@@ -256,8 +264,30 @@ QUALITY_ARRAYS = (
     ('gmshInnerRadius', 'innerRadius'), ('gmshOuterRadius', 'outerRadius'),
     ('gmshMinDetJac', 'minDetJac'), ('gmshMaxDetJac', 'maxDetJac'))
 
+#: DP-7364. The measures that are lengths, and those that are a length to the
+#: power of the element's dimension. The others have no unit.
+_LENGTHS = ('gmshMinEdge', 'gmshMaxEdge', 'gmshInnerRadius',
+            'gmshOuterRadius')
+_CONTENTS = ('gmshVolume', 'gmshMinDetJac', 'gmshMaxDetJac')
+
+
+def length_power(measure: str, dim) -> int:
+    """The power of a length *measure* is in on a *dim*-D element: 0 for a
+    ratio. *measure* is Gmsh's name (``volume``)."""
+    for array, name in QUALITY_ARRAYS:
+        if name == measure:
+            return (1 if array in _LENGTHS
+                    else int(dim) if array in _CONTENTS else 0)
+    return 0
+
 #: VTK cell type (the SU2 element codes) -> Gmsh element type.
 SU2_TO_GMSH = {3: 1, 5: 2, 9: 3, 10: 4, 12: 5, 13: 6, 14: 7}
+
+#: DP-4115. Element type -> (order, nodes) of the prisms Gmsh makes and cannot
+#: describe or measure; measuring an incomplete pyramid above order 2 ends it.
+HIGH_ORDER_PRISMS = {
+    kind: (MSH_HIGHER_ORDER_VOLUME_TYPES[kind], NODES_PER_TYPE[kind])
+    for kind in (90, 91, *range(106, 118))}
 
 #: Run in the distro's python3 as ``-c <source> <job.json>``. The job names the
 #: ``mesh`` to read, the ``dims`` to measure and the ``out`` folder; the worker
@@ -268,6 +298,8 @@ import numpy as np
 import gmsh
 
 KEYS = __KEYS__
+PRISMS = __PRISMS__
+UNMEASURED = set(PRISMS) | set(range(125, 132))
 
 def physical_table():
     table = {}
@@ -309,7 +341,10 @@ def main(job):
                 etypes, etags, enodes = gmsh.model.mesh.getElements(dim, entity)
                 part = partition_of(dim, entity)
                 for etype, el, nodes in zip(etypes, etags, enodes):
-                    props = gmsh.model.mesh.getElementProperties(int(etype))
+                    if int(etype) in PRISMS:
+                        props = ('', 3, *PRISMS[int(etype)], [], 6)
+                    else:
+                        props = gmsh.model.mesh.getElementProperties(int(etype))
                     size = int(props[3])
                     el = np.asarray(el, dtype=np.int64)
                     nodes = np.asarray(nodes, dtype=np.int64).reshape(-1, size)
@@ -328,6 +363,8 @@ def main(job):
                     cols['gmshPartition'].append(np.full(count, part, np.int32))
                     for name, key in KEYS:
                         try:
+                            if int(etype) in UNMEASURED:
+                                raise ValueError(etype)
                             values = gmsh.model.mesh.getElementQualities(el.tolist(), key)
                         except Exception:
                             values = [float('nan')] * count
@@ -358,11 +395,36 @@ def main(job):
     print('RESULT ' + json.dumps(out))
 
 main(json.load(open(sys.argv[1])))
-'''.replace('__KEYS__', repr(QUALITY_ARRAYS))
+'''.replace('__KEYS__', repr(QUALITY_ARRAYS)).replace(
+    '__PRISMS__', repr(HIGH_ORDER_PRISMS))
 
 
 class QualityFileError(RuntimeError):
     """The file could not be measured; the sentence says why."""
+
+
+def _prisms_as_gmsh(cells, points) -> dict:
+    """DP-8066. ``{element number: its nodes in Gmsh's order}`` of the prisms.
+
+    SU2 (and Gmsh's own SU2 file) turns the first triangle of a prism the other
+    way than Gmsh does in a MSH file: with the nodes taken as they stand every
+    prism came out inside out, with a negative volume. SU2 files FoamMesh
+    1.1.18 and older wrote hold Gmsh's order; SU2 turns such a prism when both
+    of its tests are negative, and so is it told apart here.
+    """
+    numbers = np.flatnonzero(np.asarray(cells.types) == 13)
+    if not len(numbers):
+        return {}
+    rows = cells.connectivity[cells.offsets[numbers][:, None] + np.arange(6)]
+
+    def wrong(a, b, c, d):
+        first, *others = (points[rows[:, i]] for i in (a, b, c, d))
+        one, two, three = (other - first for other in others)
+        return np.einsum('ij,ij->i', np.cross(one, two), three) < 0
+
+    older = wrong(0, 2, 1, 3) & wrong(3, 4, 5, 2)
+    rows = np.where(older[:, None], rows, rows[:, [0, 2, 1, 3, 5, 4]])
+    return dict(zip(numbers.tolist(), rows))
 
 
 def su2_to_msh(path, target) -> Path:
@@ -393,10 +455,11 @@ def su2_to_msh(path, target) -> Path:
     rows = []
 
     def add(cells, physical, entity):
+        prisms = _prisms_as_gmsh(cells, mesh.points)
         for number in range(cells.count):
             low = int(cells.offsets[number])
             high = int(cells.offsets[number + 1])
-            nodes = cells.connectivity[low:high] + 1
+            nodes = prisms.get(number, cells.connectivity[low:high]) + 1
             kind = SU2_TO_GMSH.get(int(cells.types[number]))
             if kind is None:
                 raise QualityFileError(
@@ -474,14 +537,26 @@ def measure_file(path, *, profile=None, dims=(2, 3), work=None,
     :func:`statistics` and the quality gate take it unchanged. Nothing is
     filled when Gmsh cannot read the file: :class:`QualityFileError` carries
     the reason. *runner* replaces the worker call (tests).
+
+    DP-7364. Lengths and positions are in metres, as the mesh on screen, also
+    for a run's ``mesh.msh`` written in another unit.
     """
-    import tempfile
+    from foammesh.support import temp_folders
+
+    from .manifest import metres_per_file_unit
 
     path = Path(path).resolve()
     if not path.is_file():
         raise QualityFileError('%s: no such file' % path.name)
-    folder = (Path(work) if work else Path(tempfile.mkdtemp(prefix='gm12q'))
-              ).resolve()
+    if not work:
+        # DP-7664: a folder of its own, taken away with the answer in hand.
+        work = temp_folders.make('quality')
+        try:
+            return measure_file(path, profile=profile, dims=dims, work=work,
+                                runner=runner)
+        finally:
+            temp_folders.remove(work)
+    folder = Path(work).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     source = path
     kind = 'su2' if path.suffix.lower() == '.su2' else 'msh'
@@ -497,7 +572,7 @@ def measure_file(path, *, profile=None, dims=(2, 3), work=None,
         report = runner(source, folder, dims)
     if report.get('error'):
         raise QualityFileError('%s: Gmsh could not read it: %s' % (
-            path.name, report['error']))
+            path.name, without_class(report['error'])))
     table = np.load(folder / 'quality.npz')
     held = ('nodes_', 'tags_', 'phys_', 'dim_')
     arrays = {name: np.array(table[name]) for name in table.files
@@ -525,6 +600,22 @@ def measure_file(path, *, profile=None, dims=(2, 3), work=None,
         'file': str(path), 'format': kind,
         'gmsh_version': report.get('version', ''),
         'order': int(order.max()) if order.size else 1}
+    return _to_metres(arrays, metres_per_file_unit(path))
+
+
+def _to_metres(arrays: dict, factor: float) -> dict:
+    """DP-7364. The arrays of a file whose unit is *factor* metres, in metres."""
+    if factor == 1.0:
+        return arrays
+    for name in _LENGTHS:
+        if name in arrays:
+            arrays[name] = arrays[name] * factor
+    size = factor ** np.asarray(arrays['gmshEntityDim'], dtype=np.float64)
+    for name in _CONTENTS:
+        if name in arrays:
+            arrays[name] = arrays[name] * size
+    arrays['__centroids'] = arrays['__centroids'] * factor
+    arrays['__bounds'] = tuple(v * factor for v in arrays['__bounds'])
     return arrays
 
 

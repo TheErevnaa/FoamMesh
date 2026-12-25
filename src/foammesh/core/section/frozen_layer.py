@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from foammesh.core.jobs import stage_snapshots as snapshots
+from foammesh.core.mesh.mesh_stage import step_name
 from foammesh.core.section.modes import SectionMode
 from foammesh.core.section.named_sections import FrozenSelection, pack_ids
 
@@ -93,33 +94,33 @@ def status(case_path, frozen: FrozenSelection, *,
     if not stage or not revision:
         return FrozenStatus(INVALID, reason=(
             'The mesh has changed since these cells were frozen, and that '
-            'mesh was not a kept stage snapshot; the frozen cells are not '
+            'mesh was not kept by a step; the frozen cells are not '
             'shown rather than matched to cells of the new mesh.'))
     manifest = snapshots.read_manifest(case, stage, revision)
     if manifest is None or snapshots.stage_mesh_path(
             case, stage, revision) is None:
         return FrozenStatus(INVALID, reason=(
             f'The mesh has changed since these cells were frozen, and the '
-            f'{stage} snapshot of {revision} they came from is no longer '
+            f'{step_name(stage)} mesh of {revision} they came from is no longer '
             'kept; the frozen cells are not shown rather than matched to '
             'cells of the new mesh.'))
     if manifest.get('digest') != ref.get('digest') or (
             manifest.get('mesh_identity') != frozen.mesh_identity):
         return FrozenStatus(INVALID, reason=(
-            f'The {stage} snapshot of {revision} is not the mesh these cells '
+            f'The {step_name(stage)} mesh of {revision} is not the mesh these cells '
             'were frozen on; the frozen cells are not shown.'))
     if verify:
         check = snapshots.verify(case, stage, revision)
         if not check.get('ok'):
             return FrozenStatus(INVALID, reason=(
-                f'The {stage} snapshot of {revision} the cells were frozen on '
+                f'The {step_name(stage)} mesh of {revision} the cells were frozen on '
                 'cannot be verified (' + ', '.join(
                     check.get('mismatched', []) + check.get('missing', []))
                 + '); the frozen cells are not shown.'))
     folder = snapshots.stages_root(case) / revision / stage
     return FrozenStatus(
         SNAPSHOT, str(folder),
-        f'{count} frozen cells from the {stage} snapshot · {revision} '
+        f'{count} frozen cells from the {step_name(stage)} mesh · {revision} '
         '(the mesh has changed since)')
 
 
@@ -173,15 +174,15 @@ async def run_frozen(frozen: FrozenSelection, state: FrozenStatus, *,
     """Have the section worker draw exactly *frozen*'s cells, whole, from
     *state*'s case (the live mesh or the kept snapshot). A cell that mesh
     does not have refuses (``stale_input``); nothing is remapped."""
-    import tempfile
     import uuid
 
     from foammesh.core.section.plane_state import PlaneState
     from foammesh.core.section.section_jobs import (
         SectionRequest, default_runner)
+    from foammesh.support import temp_folders
 
-    root = Path(scratch_root) if scratch_root else Path(
-        tempfile.gettempdir()) / 'foammesh-section'
+    root = Path(scratch_root) if scratch_root else (
+        temp_folders.named('section'))
     folder = root / f'frozen-{uuid.uuid4().hex[:12]}'
     folder.mkdir(parents=True, exist_ok=True)
     run = FrozenRun(directory=str(folder))

@@ -45,6 +45,13 @@ FILE_MISSING = 'file_missing'
 _FOAMCAD_SUBFOLDER = 'FoamCAD'
 
 
+def target_name(target_solver) -> str:
+    from foammesh.core.engine.registry import solver_display_name
+    token = str(target_solver or '').strip().lower()
+    return (solver_display_name(token) if token and token != 'unselected'
+            else 'no target')
+
+
 def mesher_name(engine_id) -> str:
     token = str(engine_id or '').strip().lower()
     return humanise_option(token) if token in MESHERS else token or 'no mesher'
@@ -161,7 +168,8 @@ def resolve(case_path, requested=None, *, changed: bool = True,
                    projects.next_version(project, model), '')
 
 
-def make_version(case_path, landing: Landing, *, work_root=None) -> Path:
+def make_version(case_path, landing: Landing, *, work_root=None,
+                 check=None) -> Path:
     """Copy the case at *case_path* to the version ``landing.path`` and
     record its project; the case folder written. The caller has saved the
     case first.
@@ -169,13 +177,14 @@ def make_version(case_path, landing: Landing, *, work_root=None) -> Path:
     Plan 54 Addendum A: ``landing.path`` is the version's ``.foammesh``
     file. The copy is made in that file's working folder, packed into the
     file, and the file is left open here on that folder (the window opens
-    it next), so the change is made in an ordinary case folder."""
+    it next), so the change is made in an ordinary case folder. *check* is
+    asked all along, and raises to stop it (DP-7970)."""
     from foammesh.core.case import copy_case_directory
     from foammesh.core.case import project as projects
     from foammesh.core.case import project_files
     target = Path(landing.path)
     if target.suffix.lower() != projects.VERSION_SUFFIX:
-        result = copy_case_directory(case_path, target)
+        result = copy_case_directory(case_path, target, check=check)
         written = Path(result.destination)
         projects.record_project(written, landing.project)
         return written
@@ -183,11 +192,12 @@ def make_version(case_path, landing: Landing, *, work_root=None) -> Path:
         work_root = _work_root_setting()
     folder = project_files.staging_folder(target, work_root=work_root)
     try:
-        result = copy_case_directory(case_path, folder)
+        result = copy_case_directory(case_path, folder, check=check)
         written = Path(result.destination)
         projects.record_project(written, landing.project)
-        session = project_files.create_file(target, written,
-                                            work_root=work_root)
+        session = project_files.create_file(
+            target, written, work_root=work_root,
+            stop=check, committing=check)
     except BaseException:
         project_files.discard_staging(target, work_root=work_root)
         raise
@@ -304,21 +314,37 @@ def preview_lines(preview: dict, change: dict | None = None, *,
     *preview* is ``mesh.engine.select``'s ``preview``; *change* its
     ``change`` block (where it lands and the FoamCAD model). With
     *target_solver* ``su2`` it says that the target makes the mesher Gmsh.
+    A preview whose target changes says so (DP-7795).
     """
     preview = preview if isinstance(preview, dict) else {}
     change = change if isinstance(change, dict) else {}
     old = mesher_name(preview.get('current_engine'))
     new = mesher_name(preview.get('requested_engine'))
     lines = []
-    if str(target_solver or '').strip().lower() == 'su2':
+    changed = bool(preview.get('changed', True))
+    engine_changed = bool(preview.get('engine_changed', changed))
+    target_changed = bool(preview.get('target_changed', False))
+    if (engine_changed
+            and str(target_solver or '').strip().lower() == 'su2'):
         lines.append('The target becomes SU2, which Gmsh meshes: the mesher '
                      'becomes Gmsh.')
-    if not preview.get('changed', True):
+    elif target_changed:
+        lines.append(f'Target: {target_name(preview.get("current_target"))} '
+                     f'becomes {target_name(preview.get("requested_target"))}'
+                     '.')
+    if not changed:
         lines.append(f'The mesher is already {new}. Nothing changes.')
         return lines
-    lines.append(f'Mesher: {old} becomes {new}.')
-    lines.append(f'Kept: {KEPT}.')
-    lines.append(f'Made again with {new}: {REDONE}.')
+    if engine_changed:
+        lines.append(f'Mesher: {old} becomes {new}.')
+        lines.append(f'Kept: {KEPT}.')
+        lines.append(f'Made again with {new}: {REDONE}.')
+    else:
+        lines.append(f'The mesher stays {new}.')
+        lines.append('Kept: every setting, and the mesh.')
+        lines.append('Made again for '
+                     f'{target_name(preview.get("requested_target"))}: the '
+                     'mesh check and the export.')
     foamcad = change.get('foamcad')
     if isinstance(foamcad, dict) and foamcad.get('reload'):
         form = ('solids (BREP/STEP)' if preview.get('requested_engine')
@@ -335,18 +361,21 @@ def preview_lines(preview: dict, change: dict | None = None, *,
                 f'The geometry is loaded again for {new} as {form}. {name} '
                 'is not where it was: you are asked for it.')
     version = change.get('version') if change.get('new_version') else None
+    what = 'mesher' if engine_changed else 'target'
     if isinstance(version, dict):
         left = change.get('current_version') or 'the open version'
         lines.append(
             f'In a new version: {version.get("name")} is made and opened, '
-            f'and the mesher is changed there. {left} keeps its mesh.')
+            f'and the {what} is changed there. {left} keeps its '
+            f'{"mesh" if engine_changed else "target"}.')
     else:
         artifacts = [str(item) for item in
                      preview.get('retained_artifacts') or ()]
-        if artifacts:
+        if artifacts and engine_changed:
             lines.append(
-                'Here: this case is changed, and what it made with '
-                f'{old} is no longer valid: ' + ', '.join(artifacts) + '.')
+                'Here: this case is changed. What it made with '
+                f'{old} is set aside and comes back when you change back '
+                f'to {old}: ' + ', '.join(artifacts) + '.')
         else:
             lines.append('Here: this case is changed.')
         reason = str(change.get('here_only_reason') or '')
@@ -394,6 +423,8 @@ async def change(run, engine_id: str, *, question, choose_file=None,
       False the question is answered and ``question`` may be ``None``;
     * ``choose_file(stored)`` awaits the path of a FoamCAD model that has
       moved, or '' when the person cancels;
+    * *target_solver* is the target the mesher is for, written in the same
+      step (DP-7795); '' keeps the case's own;
     * ``open_version(path)`` awaits the window opening the version made.
 
     Returns ``{changed, cancelled, engine_id, new_version, version, text,
@@ -403,7 +434,10 @@ async def change(run, engine_id: str, *, question, choose_file=None,
     answer = {'changed': False, 'cancelled': False, 'engine_id': engine_id,
               'new_version': False, 'version': None, 'text': '',
               'result': None}
-    asked = {'engine_id': engine_id, 'dry_run': True}
+    route = {'engine_id': engine_id}
+    if target_solver:
+        route['target_solver'] = target_solver
+    asked = {**route, 'dry_run': True}
     if new_version is not None:
         asked['new_version'] = bool(new_version)
     payload = _payload(await run(OPERATION, asked))
@@ -413,6 +447,10 @@ async def change(run, engine_id: str, *, question, choose_file=None,
                                   target_solver=target_solver)
     if not preview.get('changed', True):
         return answer
+    if preview.get('incompatible_reason'):
+        # Nothing to ask: the pair cannot work, and nothing was written.
+        raise ValueError(f'{preview["incompatible_reason"]}. The mesher was '
+                         'not changed.')
     wanted = new_version
     if wanted is None:
         choices = ((NEW_VERSION, HERE) if landing.get('new_version')
@@ -427,11 +465,10 @@ async def change(run, engine_id: str, *, question, choose_file=None,
             # again so its own preview (what becomes invalid) is the one
             # that was confirmed by the operation's own rules.
             payload = _payload(await run(OPERATION, {
-                'engine_id': engine_id, 'dry_run': True,
-                'new_version': False}))
+                **route, 'dry_run': True, 'new_version': False}))
             preview = payload.get('preview') or preview
     parameters = {
-        'engine_id': engine_id, 'new_version': bool(wanted),
+        **route, 'new_version': bool(wanted),
         'confirmed': bool(preview.get('confirmation_required')),
         'retained_artifacts': list(preview.get('retained_artifacts') or ()),
     }

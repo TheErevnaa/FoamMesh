@@ -99,7 +99,14 @@ def _watch(session, command):
     from foammesh.core.gmsh import import_formats as fmt
 
     params = command.parameters or {}
-    seen = {k: tuple(v) for k, v in (params.get('seen') or {}).items()}
+    given = params.get('seen') or {}
+    if not isinstance(given, dict) or not all(
+            isinstance(mark, (list, tuple)) for mark in given.values()):
+        # DP-7444. It was read as the table it was not: HTTP 500.
+        raise ValidationFailedError(
+            'seen is the table the last scan answered, or left out',
+            details={'field': 'seen'})
+    seen = {k: tuple(v) for k, v in given.items()}
     try:
         changed, table = fmt.watch_scan(params.get('pattern', ''), seen)
     except fmt.ImportRefusal as error:

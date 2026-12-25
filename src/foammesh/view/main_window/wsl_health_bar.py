@@ -445,11 +445,15 @@ class WslHealthBar(_Bar):
             if shiboken6.isValid(self):
                 self.setState(monitor.snapshot())
 
-    def dispose(self) -> None:
+    def leave(self) -> None:
+        """Hear nothing more; touches no widget (the window may be gone)."""
         unsubscribe, self._unsubscribe = self._unsubscribe, None
         if unsubscribe is not None:
             unsubscribe()
         self._tasks.cancel()
+
+    def dispose(self) -> None:
+        self.leave()
         if shiboken6.isValid(self):
             self.hide()
             self.setParent(None)

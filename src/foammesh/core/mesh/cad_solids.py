@@ -95,6 +95,9 @@ class CaseSolids:
     #: ``region_uuid`` -> the solid's shell, in metres (``with_surfaces``).
     surfaces: dict = field(default_factory=dict)
     elapsed: float = 0.0
+    #: DP-8105. The solids are those Build solid made: a region each, with no
+    #: ``region_uuid`` a volume control could be scoped to.
+    built: bool = False
 
     def by_uuid(self) -> dict:
         return {solid.region_uuid: solid for solid in self.solids}
@@ -478,7 +481,8 @@ def _assembled_solids(entries, result: CaseSolids,
                                  for step in range(1, len(nodes) - 1))
             pieces[uuid] = (name, str(entry.get('geometry_id')), triangles)
     sheets = _classifier().plan_interface_sheets(
-        {uuid: piece[2] for uuid, piece in pieces.items()})
+        {uuid: piece[2] for uuid, piece in pieces.items()},
+        coordinates=coordinates)
     if not sheets:
         return
     bodies: dict = {}
@@ -551,8 +555,11 @@ def case_solids(case_path=None, *, entries=None,
     began = time.perf_counter()
     if entries is None:
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import STAND_IN
 
         entries = GeometryArtifactStore(case_path).entries()
+        if entries and all(entry.get(STAND_IN) for entry in entries):
+            return _built_solids(case_path)
     result = CaseSolids()
     for entry in entries or ():
         key = _entry_key(entry, with_surfaces)
@@ -575,6 +582,25 @@ def case_solids(case_path=None, *, entries=None,
     return result
 
 
+def _built_solids(case_path) -> CaseSolids:
+    """DP-8105. The solids of a model made only with Build solid. The one
+    geometry of its case stands for it and is no solid of it."""
+    from foammesh.core.gmsh.geometry_build import built_volumes
+
+    result = CaseSolids(built=True)
+    for row in built_volumes(case_path):
+        try:
+            low, high = row['box'][:3], row['box'][3:]
+            result.solids.append(Solid(
+                region_uuid='', name=str(row['name']), geometry_id='',
+                volume=float(row['size']),
+                bounds=tuple(float(v) for pair in zip(low, high)
+                             for v in pair), measured=MEASURED_OCC))
+        except (KeyError, TypeError, ValueError):
+            continue                # a volume of the other kernel has no size
+    return result
+
+
 def _distinct_names(solids, entries) -> list:
     """The solids, no two of them sharing a name.
 
@@ -584,29 +610,41 @@ def _distinct_names(solids, entries) -> list:
     file the solid came from (``a``, or ``a Part 1`` where that file holds
     several solids); a name still taken gets a number.
     """
-    from collections import Counter
     import dataclasses
 
-    shared = Counter(solid.name for solid in solids)
-    if all(count == 1 for count in shared.values()):
+    names = distinct_body_names(
+        [(solid.name, solid.geometry_id) for solid in solids], entries)
+    if names == [solid.name for solid in solids]:
         return solids
+    return [dataclasses.replace(solid, name=name)
+            for solid, name in zip(solids, names)]
+
+
+def distinct_body_names(bodies, entries) -> list[str]:
+    """The names of *bodies* (``(name, geometry id)``), no two of them equal:
+    the rule of :func:`_distinct_names`. DP-8535. The prepared geometry names
+    its regions by it too, so the Layers list and the cell zones say what the
+    regions table says."""
+    from collections import Counter
+
+    shared = Counter(name for name, _source in bodies)
+    if all(count == 1 for count in shared.values()):
+        return [name for name, _source in bodies]
     label = {str(entry.get('geometry_id')): str(entry.get('name') or '').strip()
              for entry in entries or ()}
-    per_entry = Counter(solid.geometry_id for solid in solids)
-    taken = {solid.name for solid in solids if shared[solid.name] == 1}
+    per_entry = Counter(source for _name, source in bodies)
+    taken = {name for name, _source in bodies if shared[name] == 1}
     out = []
-    for solid in solids:
-        name = solid.name
+    for name, source in bodies:
         if shared[name] > 1:
-            file = label.get(solid.geometry_id) or ''
+            file = label.get(source) or ''
             if file:
-                name = file if per_entry[solid.geometry_id] == 1 else f'{file} {name}'
+                name = file if per_entry[source] == 1 else f'{file} {name}'
             base, number = name, 2
             while name in taken:
                 name, number = f'{base} {number}', number + 1
-            solid = dataclasses.replace(solid, name=name)
         taken.add(name)
-        out.append(solid)
+        out.append(name)
     return out
 
 
@@ -843,8 +881,8 @@ def propose(found: CaseSolids, count: int, typing: dict | None = None, *,
             'id': index, 'volume': solid.volume, 'depth': None, 'seed': None,
             'outside': False, 'too_thin': False, 'resolution_warning': False,
             'bounds': [float(value) for value in solid.bounds],
-            'region_uuid': solid.region_uuid, 'name': solid.name,
-            'geometry_id': solid.geometry_id,
+            'region_uuid': solid.region_uuid or None, 'name': solid.name,
+            'geometry_id': solid.geometry_id or None,
             'type': shown_type(typed) if typed else None,
             'included': bool(typed.get('included', True)),
             'measured': solid.measured,

@@ -488,14 +488,20 @@ class _Server:
                 stages.extend(built)
             surface = vtkGeometryFilter()
             surface.SetInputConnection(last.GetOutputPort())
-            outline = ActorInfo._newSilhouetteFilter()
-            outline.SetInputConnection(surface.GetOutputPort())
+            if request['cut'] is not None:
+                outline = ActorInfo._outlineOfCut(surface)
+            else:
+                outline = ActorInfo._newSilhouetteFilter()
+                outline.SetInputConnection(surface.GetOutputPort())
             self.watch([cell, *stages, surface, outline])
             surface.Update()
             outline.Update()
             if self.aborted():
                 return {'aborted': True}, []
             count = int(last.GetOutputDataObject(0).GetNumberOfCells())
+            from foammesh.core.mesh.bent_faces import turn
+
+            turn(surface.GetOutput())                           # DP-8665
             surface_record, out = pack(surface.GetOutput())
             outline_record, edges = pack(outline.GetOutput())
             for record in (outline_record,):
@@ -526,6 +532,9 @@ class _Server:
             return {'aborted': True}, []
         shown = last.GetOutputDataObject(0)
         count = int(shown.GetNumberOfCells())
+        from foammesh.core.mesh.bent_faces import turn
+
+        turn(shown)                                             # DP-8665
         surface_record, out = pack(shown)
         outline_record, edges = pack(outline.GetOutput())
         _shift(outline_record, len(out))
@@ -579,8 +588,9 @@ def serve(argv=()) -> int:
         except Exception as error:                          # noqa: BLE001
             import traceback
 
+            from foammesh.support.error_words import error_words
             traceback.print_exc()
-            answer, out = {'error': f'{type(error).__name__}: {error}'}, []
+            answer, out = {'error': error_words(error)}, []
         del arrays
         send(writer, answer, out)
 

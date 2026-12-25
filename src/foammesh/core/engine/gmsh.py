@@ -381,6 +381,18 @@ _STAGES = MappingProxyType({
 })
 
 
+#: How the note on shapes Gmsh does not mesh starts. The page that runs the
+#: mesh finds it among its notes by this (DP-8550).
+ADDED_SHAPES = 'Shapes added with Refinement shape…'
+_ADDED_SHAPES_ARE = ' are snappyHexMesh search '
+
+
+def added_shape_names(note: str) -> str:
+    """DP-8796. The names a note on shapes Gmsh does not mesh is about."""
+    names = note[len(ADDED_SHAPES):].partition(_ADDED_SHAPES_ARE)[0]
+    return names.strip()[1:-1]
+
+
 class GmshMeshingEngine:
     engine_id = 'gmsh'
     #: DP-6678. Its runner reads a sheet inside a region (an internal face,
@@ -446,8 +458,9 @@ class GmshMeshingEngine:
     def workflow_descriptor(self) -> WorkflowDescriptor:
         return GMSH_WORKFLOW
 
-    def derivation_warnings(self, db, *, bbox=None) -> dict:
-        warnings = self._derivation_warnings(db, bbox=bbox)
+    def derivation_warnings(self, db, *, bbox=None, case_path=None) -> dict:
+        warnings = self._derivation_warnings(
+            db, bbox=bbox, **({'case_path': case_path} if case_path else {}))
         # Plan 42 SG22 Q2. A pair authored before the engine was chosen that
         # this engine cannot honour is said on the page that runs the mesh,
         # which is also where the run refuses it.
@@ -471,7 +484,7 @@ class GmshMeshingEngine:
 
     @staticmethod
     def _added_shape_note(db) -> str:
-        """SG22. Geometry > Add shape is engine-blind; say here what Gmsh does with it.
+        """SG22. Refinement shape… on Geometry is engine-blind; say here what Gmsh does with it.
 
         A box, cylinder, sphere or plane added on Geometry is a snappyHexMesh
         search shape. The Gmsh job meshes imported or constructed solids and
@@ -494,12 +507,18 @@ class GmshMeshingEngine:
                 names.append(name or shape)
         if not names:
             return ''
-        return ('Shapes added with Add shape ({}) are snappyHexMesh search '
-                'shapes and are not meshed by Gmsh. Use Construct on the '
+        return (ADDED_SHAPES + ' ({})' + _ADDED_SHAPES_ARE +
+                'shapes and are not meshed by Gmsh. Use Build solid… on the '
                 'Geometry step to make a solid Gmsh meshes.').format(
                     ', '.join(sorted(names)))
 
-    def _derivation_warnings(self, db, *, bbox=None) -> dict:
+    def domain_sizes(self, db, case_path) -> dict:
+        """DP-7923. Who set the target size, for a plan as for a run."""
+        from foammesh.core.gmsh.execution import _domain_sizes
+
+        return _domain_sizes(db, case_path)
+
+    def _derivation_warnings(self, db, *, bbox=None, case_path=None) -> dict:
         """Per-task derivation warnings for the current configuration.
 
         Plan 26 WP2.1. Derived on every read rather than persisted: a warning
@@ -513,7 +532,7 @@ class GmshMeshingEngine:
         its own validation. Returning nothing here is therefore correct.
         """
         from foammesh.core.gmsh.execution import (
-            _native_section, _size_preset,
+            _domain_sizes, _native_section, _size_preset, bbox_with_build,
         )
         from foammesh.core.gmsh.plan_derivation import (
             PlanDerivationError, derive_from_native,
@@ -525,9 +544,10 @@ class GmshMeshingEngine:
 
         try:
             intent = derive_from_native(
-                _native_section(db), bbox=bbox,
+                _native_section(db), bbox=bbox_with_build(case_path, bbox),
                 target_solver=configured_target_solver(db),
-                size_preset=_size_preset(db))
+                size_preset=_size_preset(db),
+                **(_domain_sizes(db, case_path) if case_path else {}))
         except SizingError as error:
             # DP-614: an "Auto" size with no geometry to derive it from, or a
             # size the domain cannot hold. Said on the page that owns it
@@ -785,7 +805,8 @@ class GmshMeshingEngine:
         mode = str(getattr(mode, 'value', mode) or '')
         return mode.split('.')[-1].lower() in ('two_d', 'axisymmetric')
 
-    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None):
+    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None,
+                            case_path=None):
         """The element size Gmsh was asked for (Plan 30 F-14).
 
         The configured target size, or the same bounding-box derivation the
@@ -813,6 +834,7 @@ class GmshMeshingEngine:
                   for key in ('targetSize', 'minimumSize', 'sizeFactor',
                               'fromCurvature')}
         try:
+            from foammesh.core.gmsh import section_body
             from foammesh.core.sizing import curvature_points, diagonal_divisor
 
             sizing = derive_global_sizing(
@@ -821,7 +843,8 @@ class GmshMeshingEngine:
                 # SG44. What was asked is a fact about the settings; the RAM
                 # free at the moment of reading is not (a busy machine had the
                 # resolution report call a configured 0.02 m "unavailable").
-                check_memory=False)
+                check_memory=False,
+                section_body=lambda: section_body.of_project(db, case_path))
         except SizingError as error:
             return None, 'unavailable', str(error)
         size = float(sizing.target_size) * float(sizing.size_factor or 1.0)

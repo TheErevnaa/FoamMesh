@@ -25,7 +25,9 @@ from .point_sizes import PointSizes
 from .quality import QualityThresholds, derive_thresholds
 from .size_fields import (SizeFieldPlan, derive_size_fields,
                           derive_surface_sizes, validate_field_graph)
-from .sizing import GlobalSizing, derive_global_sizing
+from .sizing import (
+    GlobalSizing, SizingError, derive_global_sizing, refuse_section_memory,
+)
 from .topology import Healing, derive_healing
 
 JOB_SCHEMA_VERSION = 1
@@ -46,9 +48,9 @@ SURFACE_ALGORITHM = {
 }
 #: Plan 31 FC-B. Surface algorithms that write a quadrilateral surface.
 #: Plan 41 GN2: this is no longer a gate on the algorithm. The Gmsh route
-#: meshes with the algorithm the user chose; the set only tells the export
-#: that the polyMesh publisher, which reads the tetrahedral family, declines
-#: the result (``ExportSettings.poly_mesh_refusals``).
+#: meshes with the algorithm the user chose.
+#: DP-7675: nor on the export. The volume meets the quadrilaterals in
+#: pyramids, which OpenFOAM reads, and the publisher judges the mesh made.
 #:
 #: The membership is MEASURED, not read off the option's name, and the
 #: measurement removed one of the two the package expected to find here.
@@ -210,33 +212,33 @@ EXPORTER_ELEMENT_ORDERS: dict[str, tuple[int, ...]] = {
 #: Plan 41 GN2 (DP-1396). These are reasons an EXPORT gives. They used to be
 #: the reason the mesher was held to order 1; the mesh is now made at the
 #: order the user chose and only the export that cannot take it declines.
+#: DP-8112. They stand in the notes of a run from before it meshes, and of one
+#: that is refused, so none of them says that a mesh was made.
 ELEMENT_ORDER_REFUSALS: dict[tuple[str, int], str] = {
     ('openfoam', 2): (
         'OpenFOAM 13 reads first-order MSH 2.2 and nothing else — gmshToFoam '
-        'and the direct polyMesh publisher both do — so no polyMesh was '
-        'published from this quadratic mesh. The mesh was made at order 2 as '
-        'asked and the native MSH is kept and counted.'),
+        'and the direct polyMesh publisher both do — so no polyMesh is '
+        'published from a quadratic mesh. The native MSH of an order-2 mesh '
+        'is kept and counted.'),
     ('su2', 2): (
         "FoamMesh's own SU2 reader and census hold the linear VTK type codes "
         'only — 10, 12, 13 and 14 — so a quadratic SU2 file, whose cells '
         'carry code 24, is one this application would write and then be unable '
-        'either to open or to count. So no SU2 file was written: the mesh was '
-        'made at order 2 as asked and the native MSH is kept and counted.'),
+        'either to open or to count. So no SU2 file is written; the native '
+        'MSH of an order-2 mesh is kept and counted.'),
     # DP-2699. Order 3 is a mesher order now, so each export says why it
     # declines it too (``export_refusals`` indexes this table by the order).
     ('openfoam', 3): (
         'OpenFOAM 13 reads first-order MSH 2.2 and nothing else — gmshToFoam '
-        'and the direct polyMesh publisher both do — so no polyMesh was '
-        'published from this cubic mesh. The mesh was made at order 3 as '
-        'asked and the native MSH is kept in the run folder; FoamMesh does '
-        'not draw or count an order-3 mesh.'),
+        'and the direct polyMesh publisher both do — so no polyMesh is '
+        'published from a cubic mesh. The native MSH of a mesh of order 3 '
+        'is kept and counted.'),
     ('su2', 3): (
         "FoamMesh's own SU2 reader and census hold the linear VTK type codes "
         'only — 10, 12, 13 and 14 — so a cubic SU2 file is one this '
         'application would write and then be unable either to open or to '
-        'count. So no SU2 file was written: the mesh was made at order 3 as '
-        'asked and the native MSH is kept in the run folder; FoamMesh does '
-        'not draw or count an order-3 mesh.'),
+        'count. So no SU2 file is written; the native MSH of a mesh of '
+        'order 3 is kept and counted.'),
 }
 #: The order every route accepts, and therefore what an unknown target clamps
 #: to.
@@ -422,14 +424,13 @@ def _order_refusal(exporter: str, order: int) -> str:
     if reason:
         return reason
     name = 'OpenFOAM 13' if exporter == 'openfoam' else 'SU2'
-    return (f'{name} takes first-order elements only, so nothing was written '
-            f'from this order-{order} mesh. The mesh was made at order '
-            f'{order} as asked and the native MSH is kept in the run folder; '
-            f'FoamMesh does not draw or count an order-{order} mesh.')
+    return (f'{name} takes first-order elements only, so nothing is written '
+            f'for it from an order-{order} mesh. The native MSH of such a '
+            'mesh is kept and counted.')
 
 
 def export_refusals(target_solver, order: int,
-                    blockers: tuple[str, ...] = ()) -> tuple[str, ...]:
+                    ) -> tuple[str, ...]:
     """Why the export of *target_solver* declines a mesh, in plain words.
 
     Plan 41 G2: a refusal belongs to the export that cannot take the mesh,
@@ -444,7 +445,6 @@ def export_refusals(target_solver, order: int,
         if token == 'openfoam' and order not in EXPORTER_ELEMENT_ORDERS[
                 'openfoam']:
             reasons.append(_order_refusal('openfoam', order))
-        reasons.extend(blockers)
     elif token == 'su2':
         if order not in EXPORTER_ELEMENT_ORDERS['su2']:
             reasons.append(_order_refusal('su2', order))
@@ -457,8 +457,7 @@ class Algorithms:
     volume: str
     cell_shape: str
     #: Plan 30 WP12. Whether the surfaces are recombined into quads before the
-    #: 3D pass. Only ever True for an SU2 target; :func:`derive_algorithms`
-    #: clears it for the rest and says so in :attr:`warnings`.
+    #: 3D pass, whatever the target.
     recombine: bool = False
     #: Plan 31 CP-08 item 3. Which recombiner, by name. Only consulted when
     #: :attr:`recombine` is set.
@@ -497,6 +496,11 @@ class Algorithms:
     @property
     def subdivision_code(self) -> int:
         return CELL_SHAPE[self.cell_shape]
+
+    def section_shape(self) -> tuple:
+        """What the count of the cells of a flat section goes by."""
+        return (self.recombine, self.split_quadrangles,
+                CELL_SHAPE.get(self.cell_shape, 0))
 
     @property
     def recombination_code(self) -> int:
@@ -611,6 +615,9 @@ class Farfield:
     radius: float = 1.0
     length: float = 2.0
     axis: tuple = (1.0, 0.0, 0.0)
+    #: DP-7715. How cells grow from the bodies to this domain
+    #: (``core/gmsh/domain_growth``); empty while one size is kept.
+    growth: dict = field(default_factory=dict)
 
     def spec(self):
         from foammesh.core.mesh.farfield_spec import FarfieldSpec
@@ -791,6 +798,13 @@ def derive_dimensionality(values: dict) -> Dimensionality:
             raise PlanDerivationError(
                 f'edge names: {name!r} is also the name of the front or back '
                 'face; a boundary curve and a face cannot share a patch')
+    from foammesh.core.export.poly_mesh_writer import one_word
+
+    same = one_word((front, back, *(name for name, _tags in edge_names)))
+    if same:                                                 # DP-8872
+        raise PlanDerivationError(
+            f'the patches {same[0]!r} and {same[1]!r} would both be called '
+            f'{same[2]} in the mesh; give one of them another name')
     return Dimensionality(
         mode=mode, thickness=thickness, wedge_angle=angle, wedge_axis=axis,
         front_patch=front, back_patch=back, warnings=tuple(warnings),
@@ -874,11 +888,6 @@ class ExportSettings:
     #: Metis); read only when `renumber` is on.
     renumber_method: str = 'RCMK'
     warnings: tuple[str, ...] = ()
-    #: Plan 41 GN2 (G2). Why the polyMesh publisher declines THIS mesh --
-    #: a recombined or quad-surface mesh, which it reads as negative cell
-    #: volumes -- as opposed to why it declines the order. The mesh was made as
-    #: the user asked; the export says no, here, with the reason.
-    poly_mesh_refusals: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Refuse a combination whose file and reader disagree.
@@ -942,8 +951,7 @@ class ExportSettings:
         describes a failed import and not a quadratic mesh.
         """
         return (self.target_solver in POLY_MESH_TARGETS
-                and self.element_order == 1
-                and not self.poly_mesh_refusals)
+                and self.element_order == 1)
 
     def to_dict(self) -> dict:
         return {
@@ -959,15 +967,11 @@ class ExportSettings:
             'publishesPolyMesh': self.publishes_poly_mesh,
             'warnings': list(self.warnings),
             'calculation_version': EXPORT_VERSION,
-            # Only when there is one, so a job that never met the refusal
-            # keeps the digest it had.
             # DP-2240. Only a method other than Gmsh's own default, and only
             # when a renumbering is asked for, so a job that never chose one
             # keeps the digest it had (the runner reads a missing key as RCMK).
             **({'renumberMethod': self.renumber_method}
                if self.renumber and self.renumber_method != 'RCMK' else {}),
-            **({'polyMeshRefusals': list(self.poly_mesh_refusals)}
-               if self.poly_mesh_refusals else {}),
         }
 
 
@@ -1138,6 +1142,10 @@ class JobIntent:
             document['entityControls'] = self.entity_controls.to_list()
         if self.structure.ops:
             document['structure'] = self.structure.to_list()
+        if self.farfield.growth:
+            # Beside the farfield, not in it: another size is no reason to
+            # import the geometry again.
+            document['domainGrowth'] = dict(self.farfield.growth)
         if self.automatic_field:
             document['automaticField'] = dict(self.automatic_field)
         return document
@@ -1330,12 +1338,10 @@ def derive_structuring(values: dict,
 
     Plan 41 GN2 (DP-1395, G2). ``setTransfiniteAutomatic`` recombines as part
     of its work -- on a unit box it produced 125 hexahedra behind 150
-    quadrilateral boundary faces -- and that mesh is one the OpenFOAM polyMesh
-    publisher declines. It used to be switched off here for every target but
-    SU2. The Gmsh route is a mesher in its own right: the request reaches
-    Gmsh as made, and the export that cannot take the result says so
-    (:func:`derive_export`, ``poly_mesh_refusals``). ``target_solver`` is
-    accepted and ignored.
+    quadrilateral boundary faces. It used to be switched off here for every
+    target but SU2. The Gmsh route is a mesher in its own right: the request
+    reaches Gmsh as made, and the export that cannot take the result says so.
+    ``target_solver`` is accepted and ignored.
     """
     values = dict(values or {})
     # No guard on the triangular setting: it changes how a three-sided face
@@ -1388,8 +1394,7 @@ def derive_algorithms(values: dict,
     # Plan 41 GN2 (DP-1395, G2). Recombination, the quad surface algorithms and
     # automatic structuring used to be cleared here for every target but SU2,
     # swapping the user's choice for another with a warning. They reach Gmsh as
-    # chosen; the export that cannot read the family declines it
-    # (derive_export). ``target_solver`` is accepted and ignored.
+    # chosen, and the publisher judges the mesh that was made (DP-7675). ``target_solver`` is accepted and ignored.
     return Algorithms(surface=surface, volume=volume, cell_shape=cell_shape,
                       recombine=recombine, recombination_algorithm=recombiner,
                       fallback=fallback,
@@ -1466,6 +1471,39 @@ def derive_farfield(values: dict, bbox=None) -> Farfield:
                     length=spec.length, axis=tuple(spec.axis))
 
 
+def _sized_for_domain(sizing, farfield: Farfield, bounds, proposed: bool,
+                      gradation) -> tuple:
+    """DP-7715. *sizing* and *farfield* with the size of the outer domain.
+
+    A target size nobody typed grows away from the bodies; the page says how
+    many cells fill the domain, and a size whose cells need more RAM than is
+    free is refused, as it is without an outer domain.
+    """
+    from foammesh.support.resource_budget import mesher_memory_refusal
+
+    from . import domain_growth
+
+    size, factor = sizing.target_size, sizing.size_factor
+    open_size = proposed or sizing.sources.get('targetSize') == 'derived'
+    growth = domain_growth.of(farfield, bounds, size, gradation) \
+        if open_size else {}
+    # Size fields only add to this count.
+    cells = domain_growth.count(
+        farfield.spec().resolve(bounds), bounds, size * factor,
+        domain_growth.scaled(growth, factor) if growth else None)
+    refusal = mesher_memory_refusal('gmsh', cells)
+    if refusal is not None:
+        raise SizingError(
+            f'a target size of {size * factor:.6g} m fills the outer '
+            f'domain with roughly {cells:,} cells: {refusal}; increase '
+            'the target size or make the outer domain smaller')
+    said = domain_growth.note(farfield, bounds, size, growth, factor=factor,
+                              proposed=proposed)
+    if said:
+        sizing = replace(sizing, warnings=(*sizing.warnings, said))
+    return sizing, replace(farfield, growth=growth)
+
+
 def _bounds_of(bbox):
     """``bbox`` in Gmsh order, or ``None`` when there is none to check."""
     if bbox is None:
@@ -1475,6 +1513,36 @@ def _bounds_of(bbox):
             'xmin', 'ymin', 'zmin', 'xmax', 'ymax', 'zmax'))
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def size_fields_outside(native, bbox, farfield: Farfield) -> tuple[str, ...]:
+    """One sentence for each size field that ends before the mesh begins.
+
+    DP-7545. A box or a ball outside the model sizes nothing, and nothing
+    said so: a box left behind by a move of the geometry gave 5,123 cells for
+    8,651.
+    """
+    from foammesh.core.geometry import tied
+    from foammesh.core.mesh.farfield_spec import FarfieldSpec
+
+    bounds = _bounds_of(bbox)
+    if bounds is None:
+        return ()
+    low, high = bounds[:3], bounds[3:]
+    if farfield.enabled:
+        found = FarfieldSpec.from_values(
+            dict(native.get('farfield') or {}, enabled=True)).resolve(bounds)
+        if found['shape'] == 'box':
+            low = found['origin']
+            high = [a + b for a, b in zip(low, found['span'])]
+        else:
+            reach = found['radius'] + found.get('length', 0.0) / 2.0
+            low = [value - reach for value in found['centre']]
+            high = [value + reach for value in found['centre']]
+    return tuple(
+        f'{name} sizes nothing: it lies outside the volume to mesh. Move it, '
+        'or set its size and position again'
+        for name in tied.outside({'gmsh': native}, low, high, route='gmsh'))
 
 
 def farfield_role_conflicts(rows, farfield: Farfield) -> tuple[str, ...]:
@@ -1516,7 +1584,7 @@ def resolve_parallel_threads(resource_policy, *, requested: int = 0) -> int:
 
     Plan 33 SETUP-03 / DP-X2. The runner reads ``intent.parallel.threads`` into
     ``General.NumThreads``, and that number came from ``gmsh/parallel/threads``
-    alone -- a schema default of 1 that no control in the application writes.
+    alone -- then a schema default of 1 that no control in the application wrote.
     MEASURED: every Gmsh mesh started from the window ran on one thread, on a
     machine with sixteen, with the core control on the page reading whatever
     the user had set. The count is asked of the shared policy function so that
@@ -1545,7 +1613,7 @@ def derive_parallel(values: dict, algorithms: Algorithms | None = None,
     # chosen here: this line used to say 4 while the schema said 1 and the page
     # said 1, so a project that never touched the control derived a job nobody
     # had asked for.
-    default = int(_schema_default('gmsh', 'parallel', 'threads', fallback=1) or 1)
+    default = int(_schema_default('gmsh', 'parallel', 'threads', fallback=0) or 0)
     # Plan 48 DP-2952. 0 is Gmsh's own "automatic" (Mesh.MaxNumThreads*
     # minimum is 0), so a typed 0 is kept as a request for automatic, not
     # replaced by the default.
@@ -1558,11 +1626,11 @@ def derive_parallel(values: dict, algorithms: Algorithms | None = None,
     if threads == 0 and resource_policy is None:
         resource_policy = {}
     if resource_policy is not None:
-        # A saved thread count above the default is a request and is clamped;
-        # the default is nobody having asked, and then the execution policy
-        # decides. Either way one function answers.
+        # A saved thread count is a request and is clamped; 0, the default,
+        # is nobody having asked, and then the execution policy decides.
+        # Either way one function answers. DP-8915: 1 is a request too.
         threads = resolve_parallel_threads(
-            resource_policy, requested=threads if threads > 1 else 0)
+            resource_policy, requested=max(0, threads))
     if threads < 1:
         raise PlanDerivationError(f'threads {threads} is below 1')
     volume_threaded = (algorithms is None
@@ -1600,7 +1668,6 @@ def _stage_threads(values) -> tuple[int, int, int]:
 
 
 def derive_export(values: dict, target_solver: str = 'unselected',
-                  *, mesh_family_blockers: tuple[str, ...] = ()
                   ) -> ExportSettings:
     """Element order and output format for the case's target solver.
 
@@ -1617,9 +1684,10 @@ def derive_export(values: dict, target_solver: str = 'unselected',
     this value). The native ``.msh`` is written beside it either way, at the
     one version this application reads.
 
-    ``mesh_family_blockers`` are the reasons the mesh the user asked for is not
-    one the polyMesh publisher reads (recombination, a quad surface algorithm,
-    automatic structuring). They only matter to a polyMesh target.
+    DP-7675. No choice of algorithm declines an OpenFOAM mesh. MEASURED on
+    Gmsh 4.15.2: a box, an L block, a cylinder, a sphere and a box around a
+    body publish with their surfaces recombined and pass checkMesh. Where the
+    mesh made is no good, the publisher refuses it for what is wrong with it.
     """
     values = dict(values or {})
     solver = solver_token(target_solver)
@@ -1642,10 +1710,8 @@ def derive_export(values: dict, target_solver: str = 'unselected',
             f'{", ".join(RENUMBER_METHOD.values())}')
 
     warnings: list[str] = []
-    refusals = export_refusals(solver, order, tuple(mesh_family_blockers))
+    refusals = export_refusals(solver, order)
     declined_order = order not in exporter_element_orders(solver)
-    poly_refusals = (tuple(mesh_family_blockers)
-                     if solver in POLY_MESH_TARGETS else ())
     if refusals:
         warnings.extend(refusals)
     # The SU2 file is written only where the target's reader can take it.
@@ -1670,8 +1736,7 @@ def derive_export(values: dict, target_solver: str = 'unselected',
                           second_order_linear=straight_midsides,
                           renumber=renumber,
                           renumber_method=RENUMBER_METHOD[method_key],
-                          mesh_format=mesh_format, warnings=tuple(warnings),
-                          poly_mesh_refusals=poly_refusals)
+                          mesh_format=mesh_format, warnings=tuple(warnings))
 
 
 def derive_corner_points(raw, name: str) -> tuple:
@@ -1727,7 +1792,7 @@ def curve_size_warnings(curves, sizing) -> tuple[str, ...]:
         return ()
     return tuple(
         f'curve control {curve.name!r} sets a local size, which Gmsh reads '
-        'only while "From points" is ticked on the Global sizing page; it is '
+        'only while "From points" is ticked on the Sizing page; it is '
         'off, so the row will be skipped'
         for curve in curves if curve.mode == 'size')
 
@@ -1922,31 +1987,48 @@ def derive_point_sizes(values) -> PointSizes:
         raise PlanDerivationError(f'Gmsh point sizes: {error}') from None
 
 
-def derive_entity_controls(values) -> EntityControls:
+def _require_same_bodies(rows, prepared_geometry, field_id: str) -> None:
+    """DP-7581. Refuse rows whose tags moved to another body."""
+    from .picked_bodies import bodies_of_prepared, refusal
+
+    if rows and prepared_geometry is not None:
+        reason = refusal(rows, bodies_of_prepared(prepared_geometry), field_id)
+        if reason:
+            raise PlanDerivationError(reason)
+
+
+def derive_entity_controls(values, prepared_geometry=None) -> EntityControls:
     """The embedded entities and per-entity constraints, checked before a
     run (Plan 41 GN9)."""
-    from .entity_controls import EntityRefusal, rows_from_text, validate
+    from .entity_controls import (
+        FIELD_ID, EntityRefusal, rows_from_text, validate)
 
     values = dict(values or {})
     try:
-        return validate(rows_from_text(values.get('rows')))
+        rows = rows_from_text(values.get('rows'))
+        _require_same_bodies(rows, prepared_geometry, FIELD_ID)
+        return validate(rows)
     except EntityRefusal as error:
         raise PlanDerivationError(f'Gmsh entity controls: {error}') from None
 
 
-def derive_structure(values) -> Structure:
+def derive_structure(values, prepared_geometry=None) -> Structure:
     """The transfinite surfaces, volumes and automatic structuring, checked
     before a run (Plan 41 GN8)."""
-    from .structure import StructureRefusal, rows_from_text, validate
+    from .structure import (
+        FIELD_ID, StructureRefusal, rows_from_text, validate)
 
     values = dict(values or {})
     try:
-        return validate(rows_from_text(values.get('rows')))
+        rows = rows_from_text(values.get('rows'))
+        _require_same_bodies(rows, prepared_geometry, FIELD_ID)
+        return validate(rows)
     except StructureRefusal as error:
         raise PlanDerivationError(f'Gmsh structure: {error}') from None
 
 
-def derive_native_fields(values, algorithms, size_fields=None) -> NativeFields:
+def derive_native_fields(values, algorithms, size_fields=None,
+                         prepared_geometry=None) -> NativeFields:
     """The size fields made from any Gmsh field type, checked before a run.
 
     Plan 41 GN6. The rows are validated against the field catalogue; an
@@ -1954,11 +2036,12 @@ def derive_native_fields(values, algorithms, size_fields=None) -> NativeFields:
     a metric cannot be combined with the sizes of the other size fields.
     """
     from .field_catalogue import (
-        FieldRefusal, TYPES, rows_from_text, validate)
+        FIELD_ID, FieldRefusal, TYPES, rows_from_text, validate)
 
     values = dict(values or {})
     try:
         rows = rows_from_text(values.get('rows'))
+        _require_same_bodies(rows, prepared_geometry, FIELD_ID)
         plan = validate(
             rows, surface_algorithm=getattr(algorithms, 'surface', ''),
             volume_algorithm=getattr(algorithms, 'volume', ''))
@@ -1974,57 +2057,6 @@ def derive_native_fields(values, algorithms, size_fields=None) -> NativeFields:
               'sizes of the other size fields and surface sizes; turn those '
               'off, or put everything in one anisotropic field')
     return plan
-
-
-#: Writer options the polyMesh route pins (ASCII MSH 2.2). A catalogue
-#: override of one of them wins -- a user-typed value is never overwritten --
-#: and the publisher then says it cannot read the file.
-WRITER_OPTIONS = frozenset({'Mesh.Binary', 'Mesh.MshFileVersion',
-                            'Mesh.Format'})
-
-
-def poly_mesh_blockers(algorithms: Algorithms,
-                       structuring: Structuring,
-                       options: 'OptionOverrides | None' = None
-                       ) -> tuple[str, ...]:
-    """Why the mesh these settings make is not one the polyMesh publisher reads.
-
-    Plan 41 GN2 (G2). MEASURED (Plan 30 WP12, Plan 31 FC-B/FC-C): a recombined
-    mesh, a quad-surface mesh and an automatically structured one fail
-    checkMesh with negative cell volumes once published, so the OpenFOAM
-    publisher declines them. They are still made; they are written natively,
-    and every other export takes them.
-    """
-    reasons = []
-    if algorithms.recombine and not algorithms.split_quadrangles:
-        reasons.append(
-            'no polyMesh was published: the surfaces were recombined into '
-            'quadrilaterals, and a recombined mesh fails checkMesh with '
-            'negative cell volumes on every geometry measured. The mesh was '
-            'made as asked and the native MSH is kept; split the quadrangles '
-            'back into triangles to publish a polyMesh from it.')
-    if algorithms.surface in QUAD_SURFACE_ALGORITHMS:
-        reasons.append(
-            f'no polyMesh was published: the {algorithms.surface} surface '
-            'algorithm meshes in quadrilaterals, which the polyMesh publisher '
-            'cannot read. The mesh was made as asked and the native MSH is '
-            'kept.')
-    if structuring.automatic:
-        reasons.append(
-            'no polyMesh was published: automatic structuring recombines as '
-            'it structures (125 hexahedra behind 150 quadrilateral faces on a '
-            'unit box), a mesh that fails checkMesh with negative cell '
-            'volumes. The mesh was made as asked and the native MSH is kept.')
-    for name, _storage, value in (options.rows if options else ()):
-        # Plan 48 GM4 (D1): the version and the binary flag are the user's
-        # ``.msh``; the publisher reads its own hidden MSH 2.2 copy.
-        if name in WRITER_OPTIONS and name not in MSH_WRITE_OPTIONS:
-            reasons.append(
-                f'no polyMesh was published: the option {name} was set to '
-                f'{value!r} from the option catalogue, and the polyMesh '
-                'publisher reads only ASCII MSH 2.2. The mesh was written '
-                'as the option says and kept.')
-    return tuple(reasons)
 
 
 def derive_job_intent(request) -> JobIntent:
@@ -2047,14 +2079,76 @@ def derive_job_intent(request) -> JobIntent:
         # there; the thread count the plan reports is now the one the job
         # carries, because both are derived from it here.
         resource_policy=dict(getattr(request, 'resource_policy', None) or {})
-        or None)
+        or None,
+        **dict(getattr(request, 'domain_sizes', None) or {}))
+
+
+#: DP-8971. The most an automatic first layer takes of the model's shortest
+#: side. Three layers at 1.2 are then a fifth of that side, two fifths of the
+#: radius of a pipe. MEASURED at Coarse on a bent pipe 20 mm across and 0.7 m
+#: from corner to corner: the layer of the mesh size alone made a stack of
+#: 8.2 mm on a radius of 10 mm, and the cells squeezed in along the axis read
+#: 84 degrees; 5.0 mm read 78 and 4.0 mm reads 64.
+SLIM_SHARE = 0.055
+
+
+def automatic_first_layer(size_preset, bbox, target_size=None, inside=True,
+                          sides=None):
+    """The first layer of a First height left on Auto, in metres.
+
+    DP-7923. The one place that works it out: the run takes it from here, and
+    so does every page that states it. ``None`` where neither the extent of
+    the model nor a target size is known.
+
+    DP-8971. The mesh size follows the longest extent of the model, so the
+    layers of a long slim one filled it: they stay under ``SLIM_SHARE`` of its
+    shortest side. ``inside`` is false for a body in an outer domain: they
+    grow round it, and its shortest side says nothing of the room there.
+
+    DP-8982. ``sides`` gives the axes along which walls with layers face each
+    other (``layer_room.sides``), asked for only where the limit bites: the
+    thickness of a drawn section is no room its layers need.
+    """
+    from foammesh.core.sizing import derive_sizes, diagonal_divisor
+
+    # DP-7998. A stored target size is text: the page fell silent on it.
+    target_size = float(target_size) if target_size else None
+    bounds = _bounds_of(bbox)
+    if bounds is None and not target_size:
+        return None
+    proposal = derive_sizes(
+        size_preset,
+        None if bounds is None else (
+            bounds[0], bounds[3], bounds[1], bounds[4], bounds[2], bounds[5]),
+        diagonal=(target_size * diagonal_divisor(size_preset)
+                  if target_size else None),
+        # DP-8032. The box outranks the length: the size itself is handed on.
+        typed={'background_cell': target_size})
+    if proposal is None:
+        return None
+    first = proposal.first_layer_height.value
+    if not inside or bounds is None:
+        return first
+    extents = [high - low for low, high in zip(bounds[:3], bounds[3:])]
+    # a flat face is as thick as the rounding of its corners
+    counted = [axis for axis in range(3)
+               if extents[axis] > 1e-6 * max(extents)]
+    if sides is not None and counted \
+            and first > SLIM_SHARE * min(extents[axis] for axis in counted):
+        faced = sides()
+        if faced is not None:
+            counted = [axis for axis in counted if axis in faced]
+    return min([first, *(SLIM_SHARE * extents[axis] for axis in counted)])
 
 
 def derive_from_native(native: dict, *, bbox=None, metadata=None,
                        target_solver='unselected',
                        prepared_geometry=None,
                        resource_policy=None,
-                       size_preset=None) -> JobIntent:
+                       size_preset=None,
+                       proposed_size=False,
+                       field_gradation=None, bodies=None,
+                       section_body=None, layer_sides=None) -> JobIntent:
     """Derive from the raw ``gmsh`` configuration section.
 
     Split out from :func:`derive_job_intent` so the derivation can be unit
@@ -2068,35 +2162,60 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
     written against. Per-surface size rows name a prepared boundary, and the
     Gmsh tag that boundary holds is a property of the revision, so it is
     resolved here rather than saved.
+
+    DP-7715. ``proposed_size`` says the stored target size is the size
+    field's and not a person's, and ``field_gradation`` is the gradation of
+    that field (``None``: the field keeps its largest size). ``bodies`` and
+    ``section_body`` are those of ``derive_global_sizing``. DP-8982:
+    ``layer_sides`` is ``layer_room.sides`` of the case.
     """
     native = dict(native or {})
     dimensionality = derive_dimensionality(native.get('dimensionality'))
     from foammesh.core.sizing import curvature_points, diagonal_divisor
 
+    # Plan 37 UF13. Containment is only asked of a volume route: the planar
+    # route below drops the farfield outright.
+    farfield = derive_farfield(
+        native.get('farfield'),
+        None if dimensionality.planar else bbox)
+    outer = farfield if not dimensionality.planar and _bounds_of(
+        bbox) is not None else Farfield()
     sizing = derive_global_sizing(
         native.get('globalSizing'), bbox, diagonal_divisor(size_preset),
-        curvature_points(size_preset))
+        curvature_points(size_preset),
+        check_memory=not outer.enabled and not dimensionality.planar,
+        bodies=bodies,
+        section_body=section_body if dimensionality.planar else None)
+    if outer.enabled:
+        sizing, farfield = _sized_for_domain(
+            sizing, farfield, _bounds_of(bbox), proposed_size,
+            field_gradation)
     structuring = derive_structuring(native.get('structuring'), target_solver)
     algorithms = derive_algorithms(
         native.get('algorithms'), target_solver,
         automatic_structuring=structuring.automatic)
+    if dimensionality.planar and algorithms.cell_shape == 'hexahedral':
+        # DP-8907. A section has no volume to cut into hexahedra: they are
+        # its quadrangles, one cell thick. The subdivision for volumes left
+        # the triangles as they were.
+        algorithms = replace(
+            algorithms, cell_shape='quadrangles', warnings=tuple(
+                text for text in algorithms.warnings
+                if text != HEXAHEDRAL_ON_CURVES))
+    if dimensionality.planar and _bounds_of(bbox) is not None:
+        refuse_section_memory(
+            bbox, sizing, *algorithms.section_shape())
     parallel = derive_parallel(native.get('parallel'), algorithms,
                                resource_policy=resource_policy)
     healing = derive_healing(native.get('healing'))
     quality = derive_thresholds(native.get('optimization'))
-    from foammesh.core.sizing import derive_sizes
-
-    gmsh_bounds = _bounds_of(bbox)
-    proposal = derive_sizes(
-        size_preset,
-        None if gmsh_bounds is None else (
-            gmsh_bounds[0], gmsh_bounds[3], gmsh_bounds[1], gmsh_bounds[4],
-            gmsh_bounds[2], gmsh_bounds[5]),
-        diagonal=sizing.target_size * diagonal_divisor(size_preset))
     layers = derive_boundary_layers(
         native.get('boundaryLayers'), target_size=sizing.target_size,
-        first_default=(proposal.first_layer_height.value
-                       if proposal is not None else None))
+        first_default=automatic_first_layer(
+            size_preset, bbox, sizing.target_size,
+            inside=not outer.enabled and not dimensionality.planar,
+            sides=None if layer_sides is None else lambda: layer_sides(
+                native.get('boundaryLayers'))))
     size_fields = derive_size_fields(_rows(native.get('sizeFields')), bbox)
     # Per-surface sizes are ordinary size fields once compiled, and they have
     # to join this plan rather than travel beside it: Gmsh keeps one background
@@ -2104,7 +2223,8 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
     # the first.
     size_fields = size_fields.merged_with(derive_surface_sizes(
         _rows(native.get('surfaceSizes')), target_size=sizing.target_size,
-        prepared_geometry=prepared_geometry))
+        prepared_geometry=prepared_geometry,
+        largest=(farfield.growth or sizing.section_growth).get('far')))
     # Plan 31 CP-08 item 1. The wiring is checked here, on the merged plan,
     # because that is what reaches Gmsh: a reference to a field the plan does
     # not carry, or two fields reading each other, is a refusal now rather
@@ -2112,22 +2232,16 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
     validate_field_graph(size_fields.fields)
     options = derive_option_overrides(native.get('options'))
     native_fields = derive_native_fields(
-        native.get('nativeFields'), algorithms, size_fields)
+        native.get('nativeFields'), algorithms, size_fields,
+        prepared_geometry=prepared_geometry)
     point_sizes = derive_point_sizes(native.get('pointSizes'))
-    entity_controls = derive_entity_controls(native.get('entityControls'))
-    structure = derive_structure(native.get('structure'))
-    export = derive_export(
-        native.get('output'), target_solver,
-        mesh_family_blockers=poly_mesh_blockers(
-            algorithms, structuring, options))
+    entity_controls = derive_entity_controls(
+        native.get('entityControls'), prepared_geometry)
+    structure = derive_structure(native.get('structure'), prepared_geometry)
+    export = derive_export(native.get('output'), target_solver)
     curves = derive_curve_controls(_rows(native.get('curveControls')))
     volumes = derive_volume_controls(_rows(native.get('volumeControls')))
     periodic = derive_periodic_pairs(_rows(native.get('periodicPairs')))
-    # Plan 37 UF13. Containment is only asked of a volume route: the planar
-    # route below drops the farfield outright.
-    farfield = derive_farfield(
-        native.get('farfield'),
-        None if dimensionality.planar else bbox)
     conflicts = farfield_role_conflicts(
         _rows(native.get('volumeControls')), farfield)
     if conflicts and not dimensionality.planar:
@@ -2158,6 +2272,8 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
                 'imported solids, so it cannot be built for a '
                 'two-dimensional section. The farfield request was '
                 'dropped.'))
+        # DP-8940. The run grows cells from the holes as from the bodies.
+        farfield = replace(farfield, growth=dict(sizing.section_growth))
 
     warnings = (
         *sizing.warnings, *healing.warnings, *layers.warnings,
@@ -2166,8 +2282,10 @@ def derive_from_native(native: dict, *, bbox=None, metadata=None,
         *curve_size_warnings(curves, sizing), *options.warnings,
         *native_fields.warnings, *point_sizes.warnings,
         *entity_controls.warnings, *structure.warnings,
+        *size_fields_outside(native, bbox, farfield),
     )
-    if parallel.requested_volume_threads > 1 and not parallel.volume_threaded:
+    if (parallel.requested_volume_threads > 1 and not parallel.volume_threaded
+            and not dimensionality.planar):      # DP-9009: a section has none
         # Silence here reads as "sixteen threads were used". They were not.
         warnings = (*warnings, (
             f'the {algorithms.volume} volume algorithm is single-threaded, so '

@@ -21,11 +21,12 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.gmsh import export_writers as writers
 from foammesh.core.gmsh import option_catalogue as catalogue
 from foammesh.core.gmsh.option_catalogue import (
@@ -33,6 +34,8 @@ from foammesh.core.gmsh.option_catalogue import (
 from foammesh.core.gmsh.export_service import ExportRefused, MeshExporter
 from foammesh.core.facade.plan48.gm4_routes import (
     FORM_ONLY_WRITERS, form_only_refusal, startup_options)
+from foammesh.support.long_paths import ending_refused
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.combo_items import item_enabled, set_item_enabled
 from foammesh.view.theming.metrics import apply_form_metrics
 from widgets import async_dialog
@@ -55,6 +58,8 @@ FORM_FORMATS = frozenset({'openfoam', 'su2', 'vtk', 'cgns', 'med', 'unv'})
 SOURCE_RUN, SOURCE_MODEL = 'run', 'model'
 
 NO_MESH = 'Generate a mesh on the Generate page first; there is nothing to write yet.'
+GMSH_WORKS = ('Gmsh is still working on the model; what can be written is '
+              'shown here when it has finished.')
 #: DP-6559. The write goes through the case's facade, so it is checked and
 #: recorded as every other export is; without a case there is none.
 NO_CASE = 'Open a case first; a mesh is written through the open case.'
@@ -81,6 +86,7 @@ class GmshWriterPanel(QWidget):
     #: puts their labels back in its one column).
     formsChanged = Signal()
     _runMeshLoaded = Signal(object)
+    _modelBack = Signal(object)
 
     def __init__(self, controller_getter, parent=None, *, default_folder=None,
                  profile=None, run_mesh=None, confirm=None, client=None):
@@ -102,12 +108,15 @@ class GmshWriterPanel(QWidget):
         self._confirm = ((lambda sentence, then: then(confirm(sentence)))
                          if confirm else self._askReplace)
         self._loading = False
+        #: What is said while something other than the run's mesh loads.
+        self._loadingText = ''
         self._loadProblem = ''
         self._declined = None
         self._failed = None
         self._loadHandle = None
         self._controller_getter = controller_getter
         self._default_folder = default_folder
+        self._offeredIn = None
         self._profile = profile
         self._facts = writers.MeshFacts()
         self._values: dict = {}
@@ -184,6 +193,8 @@ class GmshWriterPanel(QWidget):
         self._path = QLineEdit(self)
         self._path.setObjectName('gmshWriterPath')
         self._path.setAccessibleName(self.tr('File to write'))
+        # DP-7969. The folder does not fit in the row, so it is said here.
+        self._path.textChanged.connect(self._path.setToolTip)
         self._browse = QPushButton(self.tr('Browse…'), self)
         self._browse.setObjectName('gmshWriterBrowse')
         row.addWidget(self._path, 1)
@@ -198,6 +209,9 @@ class GmshWriterPanel(QWidget):
 
         self._overwrite = QCheckBox(self.tr('Overwrite existing'), self)
         self._overwrite.setObjectName('gmshWriterOverwrite')
+        self._overwrite.setToolTip(self.tr(
+            'Replace a file of the same name. Off, an existing file is '
+            'kept and the export is refused.'))
         layout.addWidget(self._overwrite)
 
         # DP-573: a row of controls wraps rather than standing wider than
@@ -231,6 +245,7 @@ class GmshWriterPanel(QWidget):
         self._saveOptions.clicked.connect(self._chooseOptionsFile)
         self._restore.clicked.connect(self.restoreDefaults)
         self._runMeshLoaded.connect(self._runMeshFinished)
+        self._modelBack.connect(self._modelIsBack)
         self._formatChanged()
 
     # -- state ------------------------------------------------------------- #
@@ -372,7 +387,31 @@ class GmshWriterPanel(QWidget):
         if controller is None:
             return None
         return MeshExporter(lambda: controller.session, profile=self._profile,
-                            overrides=self._pins.effective)   # DP-6546
+                            overrides=self._pins.effective,   # DP-6546
+                            kinds=self._kinds(),              # DP-7845
+                            section=self._section(),          # DP-8894
+                            doubt=getattr(controller, 'surface_doubt', None))
+
+    @staticmethod
+    def _section() -> dict:
+        """The mesh dimension of the project and the axis of a section."""
+        from foammesh.app import app
+        from foammesh.core.gmsh.execution import _gmsh_section
+        try:
+            return dict(_gmsh_section(app.facadeClient.checkout()).get(
+                'dimensionality') or {})
+        except Exception:                                    # noqa: BLE001
+            return {}
+
+    @staticmethod
+    def _kinds() -> dict:
+        """Which volumes of the project are solid."""
+        from foammesh.app import app
+        from foammesh.core.import_export.fluent_zones import region_kinds
+        try:
+            return region_kinds(app.facadeClient.checkout())
+        except Exception:                                    # noqa: BLE001
+            return {}                           # no project is open
 
     def pins(self):
         """The unit pins box (Plan 48 GM4, D2)."""
@@ -401,7 +440,10 @@ class GmshWriterPanel(QWidget):
         """Re-ask the session what the mesh is, then what the writer says."""
         exporter = None if self._loading else self.exporter()
         self._facts = writers.MeshFacts()
-        if exporter is not None:
+        works = exporter is not None and self._gmshWorks(exporter)
+        if works:
+            self._askLater()
+        elif exporter is not None:
             try:
                 self._facts = exporter.facts()
             except Exception:                                # noqa: BLE001
@@ -419,15 +461,41 @@ class GmshWriterPanel(QWidget):
                 RUN_NOT_IN_SESSION
                 if self._runAvailable and self.source() == SOURCE_RUN
                 else NO_MESH)
-            if self._loading:
-                reason = self.tr(LOADING_RUN_MESH)
+            if works:
+                reason = self.tr(GMSH_WORKS)
+            elif self._loading:
+                reason = self._loadingText or self.tr(LOADING_RUN_MESH)
             elif self._loadProblem and self.source() == SOURCE_RUN:
                 reason = self._loadProblem
-        self._refusal.setText(reason)
+        elif self._loadProblem and self.source() == SOURCE_RUN:
+            # DP-7500. The session holds a mesh, and it is not the one the
+            # source names.
+            reason = self._loadProblem
+        self._refusal.setText(display_unit.in_text(reason))
         self._refusal.setVisible(bool(reason))
         self._showDrops(reason)
         self._write.setEnabled(not reason and not self._busy)
         self._saveOptions.setEnabled(bool(self.writerOptionNames()))
+
+    @staticmethod
+    def _gmshWorks(exporter) -> bool:
+        """DP-8510. The session answers one question at a time: asked while
+        it read a million triangles, it held the window for four minutes."""
+        try:
+            return exporter.session().busy is True
+        except Exception:                                    # noqa: BLE001
+            return False                        # there is none, or it ended
+
+    _asksLater = False
+
+    def _askLater(self) -> None:
+        if not self._asksLater:
+            self._asksLater = True
+            QTimer.singleShot(500, self, weak_slot(self._askNow))
+
+    def _askNow(self) -> None:
+        self._asksLater = False
+        self.refresh()
 
     def _showConversions(self) -> None:
         """One check box per conversion the matrix names for this write."""
@@ -511,8 +579,25 @@ class GmshWriterPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._followCase()
         self.refresh()
         self.loadRunMesh()
+
+    def _followCase(self) -> None:
+        """DP-7869. Another case is open: its own folder is offered.
+
+        The page lives on in the window. The file named for the closed case,
+        and the options chosen for it, stood here for the next one, and
+        Write put that one's mesh in the closed case's folder.
+        """
+        folder = self._folder()
+        if not folder or folder == self._offeredIn:
+            return
+        if self._offeredIn is not None:
+            self._values = {}
+            self._result.setText('')
+            self._overwrite.setChecked(False)
+        self._formatChanged()
 
     # -- the accepted run's mesh in the session (SG15A) ----------------------- #
 
@@ -637,6 +722,11 @@ class GmshWriterPanel(QWidget):
                 if cancelled else str(error))
         else:
             self._loadProblem = ''
+            from foammesh.app import app
+            replaced = getattr(getattr(app, 'window', None),
+                               'sessionMeshReplaced', None)
+            if callable(replaced):
+                replaced()                              # DP-7823
         self.refresh()
 
     # -- options ------------------------------------------------------------ #
@@ -704,11 +794,15 @@ class GmshWriterPanel(QWidget):
 
     # -- destination --------------------------------------------------------- #
 
-    def _offer(self, item) -> str:
-        folder = self._default_folder() if callable(self._default_folder) \
+    def _folder(self):
+        return self._default_folder() if callable(self._default_folder) \
             else self._default_folder
+
+    def _offer(self, item) -> str:
+        folder = self._folder()
         if not folder:
             return ''
+        self._offeredIn = folder
         base = Path(folder)
         if item.kind == writers.FOAM:
             return str(base / 'openfoam-case')
@@ -744,8 +838,9 @@ class GmshWriterPanel(QWidget):
             # DP-7195: the options the write uses, the stored ones included.
             MeshExporter.write_options_file(path, self.writerId(),
                                             self.effectiveOptions())
-        except (ExportRefused, catalogue.OptionRefusal, ValueError) as error:
-            self._result.setText(str(error))
+        except (ExportRefused, catalogue.OptionRefusal, ValueError,
+                OSError) as error:
+            self._result.setText(display_unit.in_text(error))
             return False
         self._result.setText(self.tr('Options saved to {0}.').format(path))
         return True
@@ -769,6 +864,9 @@ class GmshWriterPanel(QWidget):
         if self.exporter() is None:
             self._fail(self.tr(NO_MESH))
             return
+        if self._runMeshLeft():
+            self.loadRunMesh()
+            return
         writer_id = self.writerId()
         refused = form_only_refusal(writer_id)
         if refused:
@@ -777,6 +875,13 @@ class GmshWriterPanel(QWidget):
         destination = self._path.text().strip()
         if not destination:
             self._fail(self.tr('Name the file to write.'))
+            return
+        # DP-8937. ``strip`` and ``resolve`` drop such an ending in silence.
+        ending = ending_refused(self._path.text().lstrip())
+        if ending:
+            self._fail(self.tr(
+                'The name "{0}" cannot end with a space or a dot. '
+                'Nothing was written.').format(ending))
             return
         # DP-1457: WSL Gmsh needs an absolute Windows path; a destination
         # typed relative to the working folder is made absolute here.
@@ -801,6 +906,14 @@ class GmshWriterPanel(QWidget):
         facade_client.submit(self._client, 'gmsh.export.write', parameters,
                              then=self._answered)
 
+    def _runMeshLeft(self) -> bool:
+        """DP-8922. The source is the accepted run, and its mesh was changed
+        in the session since the page loaded it: it is asked for again."""
+        if not self._runAvailable or self.source() != SOURCE_RUN:
+            return False
+        from foammesh.core.gmsh import run_mesh as rm
+        return rm.edited(self._controller_getter()) is not None
+
     def _answered(self, result) -> None:
         """The facade's answer to the write, as ``_finished`` reads it."""
         if getattr(result, 'status', '') == 'failed':
@@ -821,6 +934,7 @@ class GmshWriterPanel(QWidget):
                 str(outcome) if isinstance(outcome, Exception) else '')
         if isinstance(outcome, Exception):
             self._fail(str(outcome))
+            self._bringMeshBack()
         else:
             data = outcome.to_dict()
             self.last_result = data
@@ -834,13 +948,58 @@ class GmshWriterPanel(QWidget):
                 text += ' ' + self.tr('Read back: counts agree.')
             if data['notes']:
                 text += ' ' + ' '.join(data['notes'])
-            self._result.setText(text)
+            self._result.setText(display_unit.in_text(text))
             (self.written if not data['problems'] else self.failed).emit(
                 data if not data['problems'] else text)
         self.refresh()
 
+    def _bringMeshBack(self) -> None:
+        """DP-7971. Cancel ends the Gmsh session, and the mesh in it with it:
+        it is loaded again, so that the page can write again. It said that
+        no mesh is open until the fold was closed and opened."""
+        controller = self._controller_getter()
+        session = getattr(controller, 'session', None)
+        if session is None or getattr(session, 'alive', True) \
+                or self._loading:
+            return
+        said = self._result.text()
+        if self._runAvailable and self.source() == SOURCE_RUN:
+            self.loadRunMesh()
+        else:
+            self._rebuildModel(controller)
+        self._result.setText(said)
+
+    def _rebuildModel(self, controller) -> None:
+        """The model that was open, made again from the session's own log."""
+        from foammesh.view.gmsh_workflow.generate_panel import (
+            beginSessionAction)
+        self._loading = True
+        self._loadingText = self.tr(
+            'Opening the model again in the Gmsh session…')
+        self._loadHandle = beginSessionAction(
+            controller, self.tr('Open the model again'))
+
+        def work():
+            try:
+                controller.recover()
+                self._modelBack.emit(None)
+            except Exception as error:                       # noqa: BLE001
+                self._modelBack.emit(error)
+
+        threading.Thread(target=work, name='gmsh-model-back',
+                         daemon=True).start()
+
+    def _modelIsBack(self, error) -> None:
+        self._loading, self._loadingText = False, ''
+        handle, self._loadHandle = self._loadHandle, None
+        if handle is not None:
+            handle.finish(error is None, str(error or ''))
+        if error is not None:
+            self._result.setText(f'{self._result.text()} {error}'.strip())
+        self.refresh()
+
     def _fail(self, sentence: str) -> None:
-        self._result.setText(sentence)
+        self._result.setText(display_unit.in_text(sentence))
         self.failed.emit(sentence)
 
 
@@ -880,7 +1039,7 @@ class UnitPinsBox(QWidget):
 
     DP-6580. An unlocked target unit is the unit of the files written for
     the user. Gmsh still meshes in metres, so every size applies as given;
-    the OpenFOAM and SU2 files stay in metres.
+    the OpenFOAM, SU2 and Fluent files stay in metres.
     """
 
     changed = Signal()
@@ -920,7 +1079,8 @@ class UnitPinsBox(QWidget):
         # DP-7167. Held at 1 (DP-631): shown, never editable, and it says so.
         self._scale.setToolTip(self.tr(
             'Geometry.OCCScaling: held at 1. The unit is chosen when the file '
-            'is imported (File\u00a0→\u00a0Import); a second factor would size the mesh '
+            'is imported (File\u00a0→\u00a0Import\u00a0→\u00a0Geometry); a '
+            'second factor would size the mesh '
             'apart from the viewport and every size on the Gmsh pages.'))
         unitLabel = QLabel(self.tr('Target unit'), self)
         unitLabel.setBuddy(self._unit)
@@ -1023,14 +1183,15 @@ class UnitPinsBox(QWidget):
         elif factor:
             note = self.tr('Gmsh meshes in metres, so sizes apply as given. '
                            'The files written for you are in units of %g m; '
-                           'the OpenFOAM and SU2 files stay in metres.'
+                           'the OpenFOAM, SU2 and Fluent files stay in '
+                           'metres.'
                            ) % factor
         else:
             note = self.tr('The target unit is not one FoamMesh knows; files '
                            'are written in the model unit.')
         if self._refusal:
             note = self._refusal + ' ' + note
-        self._note.setText(note)
+        self._note.setText(display_unit.in_text(note))
         self.changed.emit()
 
     def unlock(self, unit=None, scaling=None) -> bool:
@@ -1042,7 +1203,7 @@ class UnitPinsBox(QWidget):
                 unit=rows[0]['value'] if unit is None else unit,
                 scaling=1.0 if scaling is None else scaling)
         except catalogue.OptionRefusal as error:
-            self._note.setText(str(error))
+            self._note.setText(display_unit.in_text(error))
             return False
         return self._store(mapping)
 

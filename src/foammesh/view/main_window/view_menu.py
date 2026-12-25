@@ -983,6 +983,12 @@ def install_view_menu(window) -> ViewMenu:
     # -- Focus mode and Terminal here ---------------------------------------
     view.existing(menu, window._focusAction, tr('Focus &mode'))
     view.existing(menu, ui.actionTerminalHere)
+    # Plan 60. Show steps made by a connected program: the seconds each step
+    # is held on screen (0 off).
+    show_steps = getattr(window, '_showStepsAction', None)
+    if show_steps is not None:
+        menu.addSeparator()
+        view.existing(menu, show_steps)
 
     _install_summaries(window, view, state, {
         'sheet': (sheet, tr('Settings &sheet')),

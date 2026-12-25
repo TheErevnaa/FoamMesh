@@ -1,8 +1,7 @@
 """Plan 54 T2/T3 on the local API: the CAD tessellation readout and the
 one-press re-tessellation to match snappyHexMesh's finest surface cells.
 
-Plain remote control of what the Geometry page shows and does, nothing
-agent-specific:
+Plain remote control of what the Geometry page shows and does:
 
 ``geometry.cad.tessellation_readout`` (read)
     Per CAD source: triangles, the deflection and whether it was typed or
@@ -24,7 +23,8 @@ from __future__ import annotations
 import dataclasses
 
 from .commands import Command
-from .errors import PreconditionFailedError, ValidationFailedError
+from .errors import (
+    PreconditionFailedError, ValidationFailedError, was_cancelled)
 from .operations import OperationDescriptor
 from .policy import ImpactClass
 
@@ -193,6 +193,38 @@ def _positive(parameters, key, upper=None):
     return value
 
 
+#: DP-8266. What the status bar calls the work, before its Cancel.
+JOB_NAME = 'Re-tessellate'
+
+
+def only_facets(plan) -> bool:
+    """Whether a repair *plan* gives a CAD body new triangles and no more."""
+    actions = [str(item.get('action')) for item in plan.get('actions') or ()
+               if isinstance(item, dict) and item.get('enabled', True)]
+    return plan.get('route') == 'cad' and actions == ['cad.retessellate']
+
+
+def body_name(session, plan) -> str:
+    """The name of the body *plan* is for."""
+    from foammesh.core.geometry import GeometryArtifactStore
+    wanted = str(plan.get('geometry_id') or '')
+    return next((str(entry.get('name') or '') for entry in
+                 GeometryArtifactStore(session.case_path).entries()
+                 if str(entry.get('geometry_id')) == wanted), '')
+
+
+def with_those_done(error, names):
+    """DP-8212. *error* of the body the work stopped at, after those of
+    *names* had their new triangles, each by a command of its own: a Cancel
+    says that they keep them. (One command for all puts them back.)"""
+    if not names or not was_cancelled(error):
+        return error
+    return ValidationFailedError(
+        'The re-tessellation was cancelled. New triangles were made for '
+        f'{", ".join(names)} before it; the other bodies are as they were.',
+        details={**error.details, 'retessellated': list(names)})
+
+
 async def retessellate(ops, session, command: Command):
     """``geometry.cad.retessellate``."""
     parameters = dict(command.parameters or {})
@@ -210,8 +242,11 @@ async def retessellate(ops, session, command: Command):
     if unknown:
         raise PreconditionFailedError('no CAD source with that id', details={
             'geometry_id': unknown[0]})
+    # DP-8888. A stated deflection is for every CAD source, as with ids:
+    # only what is left to match goes by which facets are too coarse.
     chosen = ([by_id[item] for item in wanted] if wanted else
-              [item for item in before['geometries'] if item['coarse']])
+              [item for item in before['geometries']
+               if item['coarse'] or linear is not None])
     if not chosen:
         raise PreconditionFailedError(
             'every CAD source already matches the finest snappyHexMesh '
@@ -245,23 +280,27 @@ async def retessellate(ops, session, command: Command):
 
     refuse_locked_items(session, 'geometry', operation=command.operation)
     done = []
-    for item, params in plans:
-        plan = {'route': 'cad', 'geometry_id': item['geometry_id'],
-                'actions': [{'action': 'cad.retessellate',
-                             'params': params}]}
-        result = await ops._geometry_repair_apply(
-            session, dataclasses.replace(command, parameters={'plan': plan}))
-        repaired = result.payload or {}
-        done.append({
-            'geometry_id': item['geometry_id'], 'name': item['name'],
-            'linear_deflection_m': params['linear_deflection'],
-            'angular_deflection_deg': (
-                (repaired.get('tessellation') or {}).get(
-                    'angular_deflection_deg')),
-            'revision': repaired.get('revision'),
-            'triangles': repaired.get('cells'),
-            'largest_facet_error_m': (
-                (repaired.get('facet_error') or {}).get('max_m'))})
+    async with ops._shown_work(session, JOB_NAME, plans[0][0]['name']) as job:
+        for number, (item, params) in enumerate(plans, 1):
+            job.say(item['name'] if len(plans) == 1 else
+                    f"{item['name']} ({number} of {len(plans)})")
+            plan = {'route': 'cad', 'geometry_id': item['geometry_id'],
+                    'actions': [{'action': 'cad.retessellate',
+                                 'params': params}]}
+            result = await ops._geometry_repair_apply(
+                session, dataclasses.replace(
+                    command, parameters={'plan': plan}), job)
+            repaired = result.payload or {}
+            done.append({
+                'geometry_id': item['geometry_id'], 'name': item['name'],
+                'linear_deflection_m': params['linear_deflection'],
+                'angular_deflection_deg': (
+                    (repaired.get('tessellation') or {}).get(
+                        'angular_deflection_deg')),
+                'revision': repaired.get('revision'),
+                'triangles': repaired.get('cells'),
+                'largest_facet_error_m': (
+                    (repaired.get('facet_error') or {}).get('max_m'))})
     from .results import OperationResult
 
     return OperationResult(

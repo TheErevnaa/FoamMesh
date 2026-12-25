@@ -14,8 +14,6 @@ a mesh made without it: that was the fault (the run ignored the field).
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 from . import field_runner
 
 FIELD_PATH = 'sizeField/useAsBackground'
@@ -38,24 +36,71 @@ def _get(db, path, default=None):
 
 
 def is_on(db) -> bool:
+    """Whether the run uses the field. The Background box of the settings row
+    is stored with this (``field_catalogue.in_step_with_row``, DP-8275)."""
     return bool(_get(db, FIELD_PATH, False))
 
 
-def state_for(db, case_path) -> str:
-    """``none`` / ``ready`` / ``stale``: what ``sizing.field.status`` says."""
-    key = _current_key(db, case_path)
-    return field_runner.status(case_path, key).get('state', 'none')
+#: DP-8792. Said once, when a typed target size takes the field off.
+TYPED_INSTEAD = ('The mesh follows the typed target size now, not the size '
+                 'field. Apply proposals brings the size field back.')
+#: DP-8792. Why the store holds the switch as one that waits for an Apply.
+SET_ASIDE = 'A target size was typed.'
+#: DP-8792. Said by Apply when the field decides beside a typed target size.
+TARGET_KEPT = ('The mesh follows the size field. The typed target size is '
+               'kept and only limits the largest cells.')
 
 
-def block(case_path, on: bool, state: str, translate=None) -> dict:
+def typed_instead(db, case_path, patch) -> bool:
+    """DP-8792. Whether *patch* types a target size over the field in use.
+
+    MEASURED live: 7 mm typed beside a field of 4.5 mm gave the same mesh,
+    cell for cell, and nothing said so. The person's number is the later
+    choice, so the field is no longer the background. Not for a number that
+    is there already, nor for the one the field proposes itself, and not
+    when the patch says what the field is to be.
+    """
+    from .gmsh_mapping import GLOBAL_TARGET
+    if not isinstance(patch, dict) or GLOBAL_TARGET not in patch \
+            or CLIENT_FIELD in patch or not is_on(db):
+        return False
+    try:
+        size = float(patch[GLOBAL_TARGET])
+    except (TypeError, ValueError):
+        return False                    # emptied: no size is asked for
+    from .proposals import _same
+    from .service import current_values, store_for
+    held = current_values(db, [GLOBAL_TARGET])[0].get(GLOBAL_TARGET)
+    entry = store_for(case_path).entries.get(GLOBAL_TARGET)
+    return size > 0 and not _same(size, held) and not (
+        entry is not None and _same(size, entry.value))
+
+
+def set_aside(db, case_path) -> dict:
+    """DP-8792. What is stored with a typed target size to take the field off
+    the mesh: the switch, and the points per circle Apply put at 0 because
+    the field sizes the round parts. Without either they had no refinement."""
+    from .gmsh_mapping import FROM_CURVATURE
+    from .service import current_values, store_for
+    entry = store_for(case_path).entries.get(FROM_CURVATURE)
+    held = current_values(db, [FROM_CURVATURE])[0].get(FROM_CURVATURE)
+    ours = entry is not None and entry.source == 'field' \
+        and entry.applied == 0 and held is not None and not int(float(held))
+    return {CLIENT_FIELD: False, **({FROM_CURVATURE: None} if ours else {})}
+
+
+def block(case_path, on: bool, state: str, translate=None,
+          geometry: str = '', flat: bool = False) -> dict:
     """``{}`` while the tier is off, else the block the run is given.
 
-    ``state`` is the field's state (``state_for`` or the status query);
+    ``state`` is the field's state (``service.field_status`` or the status
+    query) and ``geometry`` its reason why no geometry is prepared;
     ``translate`` turns the field folder into the runtime's own path (the
     profile's ``translate_host_path``). A switched-on tier that cannot be
-    used raises ``AutomaticFieldRefusal``.
+    used raises ``AutomaticFieldRefusal``. DP-8939: a ``flat`` section has no
+    field to be computed, so it is meshed with the sizes of the page.
     """
-    if not on:
+    if not on or flat:
         return {}
     folder = field_runner.field_dir(case_path)
     record = field_runner.saved_run(case_path)
@@ -63,8 +108,17 @@ def block(case_path, on: bool, state: str, translate=None) -> dict:
     if state == 'none' or record is None or missing:
         raise AutomaticFieldRefusal(
             'the automatic size field is switched on and no field has been '
-            'computed for this project: compute it on the Sizing step, or '
+            'computed for this project: '
+            + ('prepare the geometry, then ' if geometry else '')
+            + 'compute it on the Sizing step, or '
             'switch "Use the field as the background size" off.')
+    if geometry:
+        # DP-7335. Computing would be refused for the same reason.
+        raise AutomaticFieldRefusal(
+            'the automatic size field is switched on and cannot be used: '
+            + geometry + '. Prepare the geometry, then compute the field on '
+            'the Sizing step, or switch "Use the field as the background '
+            'size" off.')
     if state == 'stale':
         raise AutomaticFieldRefusal(
             'the automatic size field was computed for other geometry or '
@@ -78,16 +132,3 @@ def block(case_path, on: bool, state: str, translate=None) -> dict:
     return {'directory': directory, 'octree': leaves > OCTREE_LEAVES,
             'key': record.get('key'), 'leaves': record.get('leaves'),
             'toolVersion': record.get('tool_version')}
-
-
-def _current_key(db, case_path):
-    """The Reuse key the saved field would need now, or None when the
-    prepared geometry cannot be staged (the run reports that itself)."""
-    from . import service
-    from .staging import StagingError, geometry_digest
-    try:
-        staged, _fingerprint, bounds = service.stage_case(Path(case_path))
-        inputs = service.resolve_inputs(db, bounds)
-    except (StagingError, ValueError, OSError):
-        return None
-    return field_runner.reuse_key(geometry_digest(staged), inputs)

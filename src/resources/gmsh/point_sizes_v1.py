@@ -65,6 +65,22 @@ def fill_size(gmsh):
     return value if 0.0 < value < MAX_LC / 1e3 else None
 
 
+def limited(gmsh, size) -> tuple:
+    """DP-8917. ``(the size Gmsh meshes with, why)``; *why* is ``''`` when it
+    is *size*. ``getSizes`` answers the size set, and Gmsh limits it to the
+    smallest and largest size of the mesh only as it meshes.
+    """
+    least = float(gmsh.option.getNumber('Mesh.MeshSizeMin') or 0.0)
+    most = float(gmsh.option.getNumber('Mesh.MeshSizeMax') or 0.0)
+    if 0.0 < most < size:
+        return most, (f'{size:g} m is above the largest size of the mesh, '
+                      f'{most:g} m, so Gmsh uses {most:g} m there')
+    if size < least:
+        return least, (f'{size:g} m is below the smallest size of the mesh, '
+                       f'{least:g} m, so Gmsh uses {least:g} m there')
+    return size, ''
+
+
 def apply(gmsh, rows, previous=(), fill=True) -> dict:
     """Clear *previous* sizes, then set one size per enabled row.
 
@@ -76,9 +92,10 @@ def apply(gmsh, rows, previous=(), fill=True) -> dict:
     the global maximum size, so the picked size is what the mesh shows at that
     point; those points are returned in ``filled``.
 
-    Returns ``{'applied': [{name, tag, requested, effective, note}],
+    Returns ``{'applied': [{name, tag, requested, effective, note, limited}],
     'skipped': [{name, reason}], 'tags': [tag, ...]}``; ``effective`` is what
-    ``getSizes`` reads back.  Nothing is set for a row that does not resolve.
+    ``getSizes`` reads back, within the size limits (:func:`limited`, whose
+    reason is ``limited``).  Nothing is set for a row that does not resolve.
     """
     for tag in previous:
         try:
@@ -98,9 +115,11 @@ def apply(gmsh, rows, previous=(), fill=True) -> dict:
         size = float(row['size'])
         gmsh.model.mesh.setSize([(0, tag)], size)
         effective = float(gmsh.model.mesh.getSizes([(0, tag)])[0])
+        effective, why = limited(gmsh, effective)
         used.append(tag)
         applied.append({'name': row['name'], 'tag': tag, 'requested': size,
-                        'effective': effective, 'note': note})
+                        'effective': effective, 'note': note,
+                        'limited': why})
     filled = []
     size = fill_size(gmsh) if fill and applied else None
     if size is not None:

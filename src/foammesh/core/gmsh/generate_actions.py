@@ -19,9 +19,11 @@ catalogue first (kind, enum, build), so Gmsh never silently rewrites one.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 from typing import Callable
+
+from foammesh.core.quantities import agreeing, count_text
 
 from . import option_catalogue as catalogue
 
@@ -92,6 +94,18 @@ OPTIMIZE_OPTIONS = ('Mesh.Optimize', 'Mesh.OptimizeThreshold',
 SMOOTH_OPTIONS = ('Mesh.Smoothing', 'Mesh.SmoothRatio', 'Mesh.SmoothNormals',
                   'Mesh.SmoothCrossField')
 SCOPE_OPTIONS = ('Mesh.MeshOnlyVisible', 'Mesh.MeshOnlyEmpty')
+
+
+#: DP-8451. Options a step is made with, put back after it: the person has
+#: set them on the page for the passes. MEASURED: Subdivide left "all quads"
+#: on, and 3D split the 8,982 quadrangles into 35,928 more. The others a step
+#: can carry (``Mesh.RecombineAll``, ``Mesh.Recombine3DAll``,
+#: ``Mesh.HighOrderOptimize``) do nothing in it and are for a later pass.
+STEP_OPTIONS = frozenset((
+    'Mesh.SubdivisionAlgorithm', 'Mesh.SecondOrderLinear',
+    'Mesh.SecondOrderIncomplete', 'Mesh.OptimizeThreshold',
+    'Mesh.RecombinationAlgorithm', 'Mesh.RecombineOptimizeTopology',
+    'Mesh.RecombineNodeRepositioning', 'Mesh.RecombineMinimumQuality'))
 
 
 class ActionRefusal(ValueError):
@@ -412,6 +426,11 @@ def _recombine(action, values):
             + [Op('model.mesh.recombine')]), ()
 
 
+#: DP-8226. The way on where the volume mesh is in the way.
+SURFACE_FIRST = ('; the mesh is unchanged. Run 2D first, or delete the mesh '
+                 'of the volumes')
+
+
 def _subdivide(action, values, state=None):
     algorithm = _int(values, 'Mesh.SubdivisionAlgorithm', 1, 0, 3)
     if algorithm == 0:
@@ -425,6 +444,12 @@ def _subdivide(action, values, state=None):
             'barycentric subdivision splits tetrahedra and the model has no '
             'volume mesh (Gmsh leaves a surface mesh unchanged); run 3D '
             'first, or choose all quads')
+    if (algorithm == 1 and state is not None
+            and meshed_dimension(state) > 2):
+        raise ActionRefusal(
+            'All quads splits the surfaces into quadrangles and leaves '
+            'triangles on the cells of the volume, so the two no longer '
+            f'fit{SURFACE_FIRST}, or choose all hexahedra')      # DP-8226
     ops = _option_ops(
         ('Mesh.SecondOrderLinear',), values, ('Mesh.SecondOrderLinear',))
     ops.append(Op('option.setNumber', ('Mesh.SubdivisionAlgorithm',
@@ -814,8 +839,8 @@ _register(
            'Split every element, as many times as asked.', 1,
            REFINE_OPTIONS, ('steps',), _refine),
     Action('recombine', 'Recombine 2D', 'Mesh',
-           'Turn triangles into quadrangles (and, in 3D, tetrahedra into '
-           'hexahedra where Gmsh can).', 2, RECOMBINE_OPTIONS, (),
+           'Turn the triangles of the surfaces into quadrangles.', 2,
+           RECOMBINE_OPTIONS, (),
            _recombine),
     Action('subdivide', 'Subdivide', 'Mesh',
            'Split with a subdivision algorithm: all quads, all hexahedra '
@@ -943,6 +968,71 @@ def refusal_for_state(chosen: Action, state: dict) -> str:
     return ''
 
 
+#: DP-7817. MEASURED (4.15.2): with ghost cells in the model each of these
+#: ends the Gmsh process with a segmentation fault.
+_NO_GHOSTS = ('session.regenerate', 'model.mesh.setOrder',
+              'model.mesh.refine', 'model.mesh.clear',
+              'session.delete_entity_mesh')
+
+UNPARTITIONED_NOTE = ('the mesh was partitioned; the new one is not. Run '
+                      'Partition again if you need the partitions')
+
+
+#: DP-8226. MEASURED (4.15.2, a cylinder with a volume mesh): these change the
+#: surfaces and leave the volume as it is. Recombine 2D left 341 quadrangles
+#: on 700 triangles of the cells; Reclassify 2D took the surface mesh away and
+#: then failed on the volume.
+_SURFACES_ONLY = {
+    'recombine': 'joins the triangles of the surfaces and leaves the cells '
+                 'of the volume, so the two no longer fit',
+    'reclassify': 'makes the surfaces again and cannot keep the volume on '
+                  'them'}
+
+
+def refusal_for_volume(chosen: Action, state: dict) -> str:
+    """Why the volume mesh is in the way ('' when it is not)."""
+    if chosen.id in _SURFACES_ONLY and meshed_dimension(state) > 2:
+        return f'{chosen.title} {_SURFACES_ONLY[chosen.id]}{SURFACE_FIRST}'
+    return ''
+
+
+def refusal_for_ghosts(chosen: Action, ops, state: dict) -> str:
+    """Why the ghost cells of a partition are in the way ('' when not)."""
+    if not state.get('ghost_cells'):
+        return ''
+    if any(op.name in _NO_GHOSTS or (op.name == 'model.mesh.optimize'
+                                     and 'Netgen' in op.args) for op in ops):
+        return (f'{chosen.title} cannot work on a mesh with ghost cells: '
+                'Gmsh ends when it tries. Run Unpartition first, and '
+                'Partition again afterwards.')
+    return ''
+
+
+def refusal_for_embedded(chosen: Action, ops, state: dict) -> str:
+    """DP-7814. Why Netgen cannot optimise this model ('' when it can)."""
+    if state.get('embedded_in_volumes') and any(
+            op.name == 'model.mesh.optimize' and 'Netgen' in op.args
+            for op in ops):
+        return ('Netgen cannot optimise this mesh: a point, curve or surface '
+                'is embedded in a volume, and Gmsh ends when Netgen meets '
+                'one. Use the default method, or take the embedding out.')
+    return ''
+
+
+def refusal_for_forced_netgen(chosen: Action, ops, state: dict) -> str:
+    """DP-8924. MEASURED (4.15.2): on a volume read from a mesh file, Netgen
+    does nothing, and with "Also discrete entities" ends the Gmsh process. On
+    a CAD volume, and on one built on the surfaces of an STL, it works."""
+    if state.get('volumes_without_geometry') and any(
+            op.name == 'model.mesh.optimize' and 'Netgen' in op.args
+            and op.kwargs.get('force') for op in ops):
+        return ('Netgen cannot optimise this mesh: it was read from a file '
+                'and has no geometry, and Gmsh ends when Netgen is told to '
+                'work on it all the same. Use another method, or mesh the '
+                'geometry again.')
+    return ''
+
+
 class Timeline:
     """The stages run so far on one session."""
 
@@ -962,11 +1052,55 @@ def _op_what(operation: 'Op', kind: str) -> str:
     return LIMIT_WHAT[kind]
 
 
+#: DP-7727, DP-7736. What a pass meshed again, for its row in the table.
+REMADE_NOTES = {
+    'edges': 'a setting changed since the mesh was made, so the edges and '
+             'everything on them were meshed again',
+    'surfaces': 'the boundary layers are extruded together with the surfaces, '
+                'so the surfaces were meshed again',
+    'deleted': 'a part of the mesh was deleted since it was made, so that '
+               'part and everything on it were meshed again',
+    'split': 'the elements were split since the mesh was made, so the edges '
+             'and everything on them were meshed again at the sizes that are '
+             'set',
+}
+
+
+def inverted_notes(after) -> tuple:
+    """DP-8350. The words for the inverted elements of a mesh just made.
+
+    MEASURED: 3D on the quadrangles of a cylinder left 3 pyramids of 280,953
+    cells inverted, and the row said only "ok"."""
+    quality = (after or {}).get('quality')
+    count = quality.get('inverted') if isinstance(quality, dict) else 0
+    if not count:
+        return ()
+    layers = min(int(quality.get('inverted_in_layers') or 0), int(count))
+    if layers:
+        # DP-8538. 3D thins the layers there, and meshed well after this row
+        # had said "make it again at another size".
+        note = (f'{count_text(layers, "element")} between the boundary '
+                f'layers {agreeing(layers, "is", "are")} inverted: the layers '
+                'are too thick there. The 3D step thins them where it can, so '
+                'go on to it')
+        rest = inverted_notes({'quality': {'inverted': int(count) - layers}})
+        return (note, *rest)
+    return (f'{count_text(count, "element")} {agreeing(count, "is", "are")} '
+            'inverted, so the mesh is not usable as it is; make it again at '
+            'another size',)
+
+
 def run(session, action_id: str, values: dict | None = None, *,
         timeline: Timeline | None = None, measure: bool = True,
         timeout: float | None = None,
-        limits: dict | None = None) -> Stage:
+        limits: dict | None = None, again: bool = False,
+        accept: int | None = None, halve: bool = False) -> Stage:
     """Play an action on *session*; record and return its stage.
+
+    With *again* a pass over a mesh made with other settings starts from the
+    edges (DP-7727). With *accept* a volume pass stops on a surface with more
+    long thin triangles than that (DP-8002). With *halve* the quadrangles of
+    the surfaces are cut into triangles ("Split quadrangles", DP-8455).
 
     Plan 48 TL. A call that Gmsh 4.15.2 can leave hanging (a plugin, the
     cross field, createTopology, Reclassify 2D) runs under its time limit
@@ -976,17 +1110,40 @@ def run(session, action_id: str, values: dict | None = None, *,
     """
     chosen = action(action_id)
     stage = Stage(chosen.id, chosen.title)
+    found = {}
     try:
         before = session.state()
         planned = plan(action_id, values, before)
         stage.notes = planned.notes
+        if before.get('partitions') and any(
+                op.name == 'mesh.generate' for op in planned.ops):
+            stage.notes = tuple(stage.notes) + (UNPARTITIONED_NOTE,)
         stage.before = _summary(before)
-        reason = refusal_for_state(chosen, before)
+        reason = (refusal_for_state(chosen, before)
+                  or refusal_for_volume(chosen, before)
+                  or refusal_for_ghosts(chosen, planned.ops, before)
+                  or refusal_for_embedded(chosen, planned.ops, before)
+                  or refusal_for_forced_netgen(chosen, planned.ops, before))
         if reason:
             raise ActionRefusal(reason)
+        again = again and meshed_dimension(before) > 0
         started = time.monotonic()
         results = []
         for operation in planned.ops:
+            if again and operation.name == 'mesh.generate':
+                operation = replace(operation, kwargs=dict(
+                    operation.kwargs, again=True))
+            if accept is not None and operation.name == 'mesh.generate':
+                operation = replace(operation, kwargs=dict(
+                    operation.kwargs, accept=accept))
+            if halve and operation.name in ('mesh.generate',
+                                            'session.regenerate'):
+                operation = replace(operation, kwargs=dict(
+                    operation.kwargs, halve=True))
+            if operation.name == 'option.setNumber' \
+                    and operation.args[0] in STEP_OPTIONS:
+                name = operation.args[0]
+                found[name] = session.call('option.getNumber', name)
             call_timeout = operation.timeout or timeout
             kind = OP_LIMIT_KIND.get(operation.name)
             if kind is not None and not call_timeout:
@@ -1011,20 +1168,45 @@ def run(session, action_id: str, values: dict | None = None, *,
                 results.append(answer)
             if isinstance(answer, dict) and answer.get('refused'):
                 raise ActionRefusal(str(answer['refused']))
+        _put_back(session, found)
         stage.results = tuple(results)
+        if any(answer.get('whole') for answer in results):
+            stage.notes = ()        # DP-8787: they say what was left alone
+        stage.notes = tuple(stage.notes) + tuple(
+            REMADE_NOTES[answer['remade']] for answer in results
+            if answer.get('remade') in REMADE_NOTES) + tuple(
+            str(answer['threads']) for answer in results
+            if answer.get('threads')) + tuple(
+            str(answer['note']) for answer in results if answer.get('note'))
         stage.seconds = time.monotonic() - started
         stage.after = _summary(session.state())
         if measure:
-            stage.after['quality'] = session.call('session.measure')
+            stage.after['quality'] = quality = session.call('session.measure')
+            if isinstance(quality, dict) and quality.get('unmeasured'):
+                stage.notes = (*stage.notes, quality['unmeasured'])
+            stage.notes = (*stage.notes, *inverted_notes(stage.after))
     except ActionRefusal as error:
         stage.ok, stage.error = False, str(error)
     except Exception as error:  # noqa: BLE001 - the stage says what failed
         stage.ok, stage.error = False, str(error)
         raise
     finally:
+        if not stage.ok:
+            try:
+                _put_back(session, found)
+            except Exception:              # noqa: BLE001 - the session ended:
+                session.owed_options = dict(found)      # rebuild() sets them
         if timeline is not None:
             timeline.add(stage)
     return stage
+
+
+def _put_back(session, found: dict) -> None:
+    """The options of :data:`STEP_OPTIONS` a step changed, as they were."""
+    for name, value in list(found.items()):
+        if isinstance(value, (int, float)):
+            session.call('option.setNumber', name, float(value))
+        del found[name]
 
 
 def _cross_field_refusal(text: str, operation: 'Op') -> str:

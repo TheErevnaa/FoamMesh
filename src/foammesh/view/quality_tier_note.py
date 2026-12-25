@@ -36,9 +36,12 @@ def tier_values(client=None) -> dict:
     except Exception:                      # a client with no case is fine
         return values
     for tier, field_id in TIER_FIELDS.items():
-        value = held.get(field_id)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            values[tier] = value
+        # DP-8313. The case holds its numbers as text ('10'), and a number
+        # was all that counted: the line said the defaults of every case.
+        try:
+            values[tier] = float(held.get(field_id))
+        except (TypeError, ValueError):
+            continue
     return values
 
 

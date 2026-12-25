@@ -23,6 +23,14 @@ are catalogue options (Plan 41 GN2), set from the Options dock.
 """
 from __future__ import annotations
 
+try:
+    from quantities import names_text
+except ImportError:         # this file is also loaded alone, by its path
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from quantities import names_text
+
 #: Gmsh 4.15.2's own spellings of the triangle arrangement
 #: (``setTransfiniteSurface`` docstring).
 ARRANGEMENTS = ('Left', 'Right', 'AlternateLeft', 'AlternateRight')
@@ -36,6 +44,36 @@ _WORDS = ('point', 'curve', 'surface', 'volume')
 
 class BuildError(ValueError):
     """Gmsh rejected a constraint, or an entity it names is not in the model."""
+
+
+def _mesh(gmsh, dim):
+    """``stages.threads.mesh``, also where this file is loaded by its path.
+
+    DP-7839. The runner and the session have the folder on their path; the
+    app loads this file alone and drives the session through it, and "Block
+    grid" and "Hex-dominant" ended there with "No module named 'stages'".
+    """
+    try:
+        from stages.threads import mesh
+    except ModuleNotFoundError:
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location(
+            'foammesh._gmsh_threads',
+            str(Path(__file__).with_name('stages') / 'threads.py'))
+        threads = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(threads)
+        mesh = threads.mesh
+    return mesh(gmsh, dim)
+
+
+def _empty(gmsh):
+    """``session_mesh_v1.empty_mesh``; the app has the session do it."""
+    try:
+        from session_mesh_v1 import empty_mesh
+    except ModuleNotFoundError:
+        return gmsh.model.mesh.clear()
+    return empty_mesh(gmsh)
 
 
 def _params(op) -> dict:
@@ -91,7 +129,7 @@ def _check_entities(gmsh, ops) -> None:
         if missing:
             raise BuildError(
                 f'structure {op["name"]!r}: the model has no '
-                + ', '.join(f'{_words(d)} {t}' for d, t in missing)
+                + names_text(f'{_words(d)} {t}' for d, t in missing)
                 + ' (the entities come from the geometry as it was imported '
                 'or built)')
         if op['kind'] in ('transfiniteSurface', 'transfiniteVolume'):
@@ -101,7 +139,7 @@ def _check_entities(gmsh, ops) -> None:
                     f'structure {op["name"]!r}: a transfinite '
                     f'{_words(dim)} interpolates between the corner points of '
                     'a CAD entity, and '
-                    + ', '.join(f'{_words(dim)} {t}' for t in discrete)
+                    + names_text(f'{_words(dim)} {t}' for t in discrete)
                     + (' is' if len(discrete) == 1 else ' are')
                     + ' a discrete (tessellated) entity with no corners; '
                     're-import the geometry as STEP/IGES/BREP, or leave it '
@@ -157,7 +195,8 @@ def apply(gmsh, ops, *, skip_curves=()) -> dict:
                 done.add(tag)
                 curves_set[tag] = {'control': op['name'], 'nodes': nodes,
                                    'law': law,
-                                   'coefficient': abs(coefficient)}
+                                   'coefficient': abs(coefficient),
+                                   'signed': coefficient}
             applied.append((
                 op['name'], 'transfiniteCurve',
                 f'curves {op["tags"]} {int(params["elements"])} elements, '
@@ -357,14 +396,16 @@ def measure(gmsh, ops) -> list:
                 if total:
                     structured = (fam['hexahedra'] == total
                                   if int(params.get('recombine', 1))
-                                  else fam['hexahedra'] + fam['prisms'] == 0
-                                  or fam['hexahedra'] == total)
+                                  # DP-8207: hexahedra, prisms or
+                                  # tetrahedra, as its faces were cut.
+                                  else total in fam.values())
                 found.append({
                     'name': name, 'kind': kind, 'dim': 3, 'tag': int(tag),
                     'families': fam, 'requested': None,
                     'structured': structured,
                     'note': 'every cell a hexahedron' if int(
-                        params.get('recombine', 1)) else 'structured tetrahedra'})
+                        params.get('recombine', 1)) else
+                            'cells of one kind'})
         elif kind == 'transfiniteAutomatic':
             dims = [int(op['dim'])] if op['tags'] else [3]
             tags = [int(t) for t in op['tags']] or [
@@ -467,8 +508,8 @@ def block_grid(gmsh, surfaces) -> dict:
     ``{'surfaces': [{'tag', 'nu', 'nv', 'lines': [[[x, y, z], ...], ...]}],
     'skipped': [{'tag', 'reason'}]}``.
     """
-    gmsh.model.mesh.clear()
-    gmsh.model.mesh.generate(1)
+    _empty(gmsh)
+    _mesh(gmsh, 1)
     shown, skipped = [], []
     try:
         for tag in surfaces:
@@ -501,7 +542,7 @@ def block_grid(gmsh, surfaces) -> dict:
             shown.append({'tag': tag, 'nu': len(bottom), 'nv': len(left),
                           'lines': lines})
     finally:
-        gmsh.model.mesh.clear()
+        _empty(gmsh)
     return {'surfaces': shown, 'skipped': skipped}
 
 
@@ -573,7 +614,7 @@ def _check_corners(gmsh, dim, tag, corners, points, allowed):
     outside = [c for c in corners if c not in points]
     if outside:
         return ('point %s is not a corner of %s %d (it is not on its '
-                'boundary)' % (', '.join(str(c) for c in outside),
+                'boundary)' % (names_text(str(c) for c in outside),
                                _WORDS[dim], tag))
     if len(corners) not in allowed:
         return ('%d corner points named; a transfinite %s takes %s'
@@ -732,7 +773,7 @@ def hex_dominant(gmsh, level: int = 1, conformity: int = 0,
         algorithm = option.getNumber('Mesh.Algorithm3D')
         option.setNumber('Mesh.Algorithm3D', 9)
         try:
-            gmsh.model.mesh.generate(3)
+            _mesh(gmsh, 3)
         except Exception as error:                         # noqa: BLE001
             try:
                 option.setNumber('Mesh.Algorithm3D', algorithm)
@@ -749,6 +790,12 @@ def hex_dominant(gmsh, level: int = 1, conformity: int = 0,
         note = ('The 3D recombination of Gmsh made no hexahedra on this '
                 'model. Structure the volumes instead (Make structured where '
                 'possible, or a transfinite volume), or sweep a surface mesh.')
+        if counts['pyramids'] or option.getNumber(
+                'Mesh.RecombineAll'):                           # DP-8441
+            note = ('The 3D recombination of Gmsh needs triangles on the '
+                    'surface and made no hexahedra from quadrangles. Run 2D '
+                    'again without "Quadrilateral surface cells" and without '
+                    'Recombine, then Hex-dominant.')
     return {'level': level, 'conformity': conformity, 'counts': counts,
             'volume_cells': total, 'note': note,
             'hex_fraction': (counts['hexahedra'] / total) if total else 0.0}

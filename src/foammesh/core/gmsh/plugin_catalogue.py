@@ -642,13 +642,19 @@ def run_on_controller(controller, name: str, values: dict | None = None, *,
         if not (session.state() or {}).get('nodes'):
             raise actions.ActionRefusal(
                 'there is no mesh yet; generate one first')
+        from foammesh.core.case.project import person_folder
         directory = controller.plugin_directory()
         Path(directory).mkdir(parents=True, exist_ok=True)
         for key in list(strings):
             if '%s.%s' % (name, key) in FILE_OUTPUTS and strings[key] \
                     and not strings[key].startswith(('/', '\\')) \
                     and ':' not in strings[key]:
-                strings[key] = session.runtime_path(directory) + '/' \
+                # DP-7969. The person named this file: it is not put in the
+                # working copy, which Close removes.
+                folder = person_folder(getattr(controller, 'case_path', None),
+                                       directory)
+                folder.mkdir(parents=True, exist_ok=True)
+                strings[key] = session.runtime_path(folder) + '/' \
                     + strings[key]
         kwargs = {'numbers': numbers, 'strings': strings,
                   'directory': session.runtime_path(directory)}

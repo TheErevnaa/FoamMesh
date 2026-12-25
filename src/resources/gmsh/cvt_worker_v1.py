@@ -1163,7 +1163,16 @@ def run_cvt(gmsh, points, tris, options: dict, log=None) -> tuple:
                              p.reshape(-1).tolist())
     gmsh.model.mesh.addElementsByType(1, 2, [], (t + 1).reshape(-1).tolist())
     gmsh.model.mesh.classifySurfaces(math.pi, True, True)
-    gmsh.model.mesh.createGeometry()
+    # DP-8979. MEASURED (4.15.2): of a surface it finds flat, Gmsh changes the
+    # parameters and not the ones the plugin evaluates it at. Every point is
+    # then 1e21, and the plugin ends the process. Below 0 none is found flat.
+    flat = 'Geometry.MatchMeshTolerance'
+    held = gmsh.option.getNumber(flat)
+    gmsh.option.setNumber(flat, -1)
+    try:
+        gmsh.model.mesh.createGeometry()
+    finally:
+        gmsh.option.setNumber(flat, held)
     before = set(gmsh.model.getEntities(2))
     for name, value in options.items():
         gmsh.plugin.setNumber('CVTRemesh', name, float(value))
@@ -1184,7 +1193,26 @@ def run_cvt(gmsh, points, tris, options: dict, log=None) -> tuple:
     order = {int(n): i for i, n in enumerate(node_tags)}
     out_tris = np.vectorize(order.__getitem__, otypes=[np.int64])(
         conn).reshape(-1, 3)
-    return np.asarray(coords, dtype=np.float64).reshape(-1, 3), out_tris
+    made = np.asarray(coords, dtype=np.float64).reshape(-1, 3)
+    return on_the_plane(p[np.unique(t)], made), out_tris
+
+
+#: A surface is flat when no point is farther from its plane than this part of
+#: its size (what Gmsh itself takes, DP-8979).
+FLAT = 1e-6
+
+
+def on_the_plane(points, made) -> np.ndarray:
+    """DP-8979. *made* moved onto the plane of *points* where these are flat.
+
+    MEASURED: the plugin left the plane of a tilted face by 2e-4 of its size.
+    """
+    centre = points.mean(axis=0)
+    size = float(np.linalg.norm(np.ptp(points, axis=0)))
+    normal = np.linalg.eigh(np.cov((points - centre).T))[1][:, 0]
+    if np.abs((points - centre) @ normal).max() > FLAT * size:
+        return made
+    return made - np.outer((made - centre) @ normal, normal)
 
 
 def component_labels(tris) -> np.ndarray:
@@ -1361,10 +1389,20 @@ def execute(job_dir: str, gmsh=None) -> dict:
     return report
 
 
+def end_with_the_session() -> None:
+    """DP-8996. The session leaves at once when the program is gone or stops
+    it, and this process went on for minutes: Linux ends it with the thread
+    that started it (prctl PR_SET_PDEATHSIG, SIGKILL)."""
+    if sys.platform.startswith('linux'):
+        import ctypes
+        ctypes.CDLL(None).prctl(1, 9)
+
+
 def main(argv) -> int:
     if len(argv) != 2:
         sys.stderr.write('usage: cvt_worker_v1.py JOB_DIR\n')
         return 2
+    end_with_the_session()
     try:
         execute(argv[1])
     except CvtRefusal as error:

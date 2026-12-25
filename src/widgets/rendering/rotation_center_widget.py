@@ -8,7 +8,7 @@ from vtkmodules.vtkFiltersSources import vtkSphereSource, vtkLineSource
 from vtkmodules.vtkRenderingCore import vtkPropPicker, vtkActor, vtkDataSetMapper, vtkPolyDataMapper
 
 from widgets.rendering.rendering_widget import MouseHandler, RenderingWidget
-from foammesh.rendering.pick_alone import pick_prop
+from foammesh.rendering.pick_alone import model_in_reach, pick_prop
 from foammesh.view.theming.vtk_theme import rgb
 
 
@@ -33,7 +33,11 @@ class RotationMouseHandler(MouseHandler):
 
     def _leftButtonClicked(self, x, y):
         picker = vtkPropPicker()
-        pick_prop(picker, x, y, self._renderer, self._renderer.GetActors())
+        with model_in_reach(self._renderer):
+            hit = pick_prop(picker, x, y, self._renderer,
+                            self._renderer.GetActors())
+        if not hit:             # DP-8671: the centre went to the origin
+            return
 
         self._center = picker.GetPickPosition()
         self.centerChanged.emit(self._center)

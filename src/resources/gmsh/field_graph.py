@@ -31,6 +31,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field as dataclass_field
 
+try:
+    from quantities import names_text
+except ImportError:         # this file is also loaded alone, by its path
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from quantities import names_text
+
 CALCULATION_VERSION = 'gmsh.field_graph.v1'
 
 
@@ -155,7 +163,7 @@ def validate_graph(nodes) -> tuple:
         involved = sorted({index[key].row for key in remaining})
         raise FieldGraphError(
             'these size fields depend on each other in a cycle, so none of '
-            'them can be built: ' + ', '.join(involved))
+            'them can be built: ' + names_text(involved))
 
     # An orphan is a field Gmsh would create and never read: harmless to the
     # mesh, but it means the plan said something the mesh does not carry, and
@@ -169,7 +177,7 @@ def validate_graph(nodes) -> tuple:
     if orphans:
         raise FieldGraphError(
             'these size fields feed nothing and would never affect the mesh: '
-            + ', '.join(sorted(orphans)))
+            + names_text(sorted(orphans)))
     return tuple(order)
 
 

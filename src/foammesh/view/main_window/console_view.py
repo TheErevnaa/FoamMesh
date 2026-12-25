@@ -12,9 +12,11 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget)
 from PySide6QtAds import CDockWidget
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
 
 from . import console_lines
+from widgets.layout_widgets import cells
 
 
 #: The line prefix the meshing runners use to report progress as JSON.
@@ -31,6 +33,10 @@ def readable_line(text):
     utility's own output. The job manager writes every raw line to the stage
     log *before* it publishes, so the record itself is not lost by rendering
     it here.
+
+    DP-8187. Its message is a sentence of the app's own, in metres: the
+    Console gives its lengths in the project's unit. Any other line is the
+    tool's and stays as it is, and so is the record in the log.
     """
     if not isinstance(text, str):
         return text
@@ -50,7 +56,7 @@ def readable_line(text):
         percent = '[{0:3.0f}%] '.format(float(record['fraction']) * 100)
     except (KeyError, TypeError, ValueError):
         percent = ''
-    return (percent + message).rstrip() or text
+    return (percent + display_unit.in_text(message)).rstrip() or text
 
 
 def _is_progress(line):
@@ -253,8 +259,7 @@ class Console(QWidget):
             row = self._toolbarRow
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(GAP_TIGHT)
-            last = row.itemAt(row.count() - 1)
-            if last is not None and last.spacerItem() is not None:
+            if row.count() and cells(row)[-1].isSpace():
                 row.takeAt(row.count() - 1)
         return bar
 
@@ -421,6 +426,14 @@ class Console(QWidget):
         """Write ``text`` as an error, in the theme's error colour."""
         self.flush()
         self._write(text, forced_level=console_lines.ERROR)
+
+    def forgetCase(self) -> None:
+        """DP-8168. The level, the folds and the words looked for hid the
+        lines of the next project."""
+        self._searchEdit.clear()
+        self._searchBar.hide()
+        self._levelBox.setCurrentIndex(0)
+        self._foldButton.setChecked(False)
 
     # ----------------------------------------------- level filter and folds
     def minimumLevel(self):

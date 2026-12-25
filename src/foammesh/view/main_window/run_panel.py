@@ -22,9 +22,10 @@ import time
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QProgressBar, QSizePolicy, QVBoxLayout,
-    QWidget)
+    QFrame, QHBoxLayout, QLabel, QProgressBar, QScrollArea, QSizePolicy,
+    QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.mesh.run_progress import RunProgress, is_mesher_job
 from foammesh.view.theming.metrics import (
     BAR_INSET_H, BAR_INSET_V, GAP, GAP_SECTION)
@@ -109,32 +110,30 @@ class _Chart(QWidget):
 
     def paintEvent(self, _event):
         self.paints += 1
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        ink = _token('foreground.primary', '#dddddd')
-        muted = _token('foreground.muted', '#999999')
-        painter.setPen(ink)
-        font = painter.font()
-        font.setBold(True)
-        painter.setFont(font)
-        painter.drawText(QRectF(0, 0, self.width(), 18),
-                         Qt.AlignmentFlag.AlignLeft
-                         | Qt.AlignmentFlag.AlignVCenter, self._title)
-        font.setBold(False)
-        painter.setFont(font)
-        plot = QRectF(64, 24, max(10, self.width() - 74),
-                      max(10, self.height() - 46))
-        if not self.has_data():
-            painter.setPen(muted)
-            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter,
-                             self.empty_text)
-            painter.end()
-            return
-        painter.setPen(QPen(_token('border.default', '#666666'), 1))
-        painter.drawLine(plot.bottomLeft(), plot.bottomRight())
-        painter.drawLine(plot.topLeft(), plot.bottomLeft())
-        self.draw(painter, plot, ink, muted)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ink = _token('foreground.primary', '#dddddd')
+            muted = _token('foreground.muted', '#999999')
+            painter.setPen(ink)
+            font = painter.font()
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(QRectF(0, 0, self.width(), 18),
+                             Qt.AlignmentFlag.AlignLeft
+                             | Qt.AlignmentFlag.AlignVCenter, self._title)
+            font.setBold(False)
+            painter.setFont(font)
+            plot = QRectF(64, 24, max(10, self.width() - 74),
+                          max(10, self.height() - 46))
+            if not self.has_data():
+                painter.setPen(muted)
+                painter.drawText(plot, Qt.AlignmentFlag.AlignCenter,
+                                 self.empty_text)
+                return
+            painter.setPen(QPen(_token('border.default', '#666666'), 1))
+            painter.drawLine(plot.bottomLeft(), plot.bottomRight())
+            painter.drawLine(plot.topLeft(), plot.bottomLeft())
+            self.draw(painter, plot, ink, muted)
 
     def draw(self, painter, plot, ink, muted):
         raise NotImplementedError
@@ -224,7 +223,10 @@ class SnapChart(_Chart):
                 else:
                     painter.drawEllipse(point, 3, 3)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-        self._label(painter, f'{top:.2g} m', plot.left() - 4, plot.top() + 10, muted)
+        # DP-7860. In the project's unit, as every length of the case is.
+        shown = display_unit.significant(display_unit.to_display(top), 2)
+        self._label(painter, f'{shown} {display_unit.current()}',
+                    plot.left() - 4, plot.top() + 10, muted)
         self._label(painter, '0', plot.left() - 4, plot.bottom(), muted)
         x = plot.left()
         for name, _values, colour, _shape in series:
@@ -244,6 +246,12 @@ class LayerChart(_Chart):
 
     def has_data(self):
         return bool(self._progress.layer_patches)
+
+    def fit_height(self) -> None:
+        """DP-8231. A line of text for each patch; the panel scrolls."""
+        lines = QFontMetrics(self.font()).height() + 2
+        self.setMinimumHeight(max(
+            130, 46 + lines * len(self._progress.layer_patches)))
 
     def draw(self, painter, plot, ink, muted):
         patches = self._progress.layer_patches
@@ -322,7 +330,17 @@ class RunPanel(QWidget):
         self._clock = clock
         self.progress = RunProgress()
         self._drawn = -1
-        layout = QVBoxLayout(self)
+        # DP-8005. In a low band everything keeps its height and scrolls: the
+        # summary was drawn over the charts.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._scroll = QScrollArea(self)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        body = QWidget(self._scroll)
+        self._scroll.setWidget(body)
+        outer.addWidget(self._scroll)
+        layout = QVBoxLayout(body)
         layout.setContentsMargins(BAR_INSET_H, BAR_INSET_V, BAR_INSET_H, BAR_INSET_V)
         layout.setSpacing(GAP)
         head = QHBoxLayout()
@@ -374,7 +392,7 @@ class RunPanel(QWidget):
         #: The engine the case is set up for (Plan 42 SG3); empty until known.
         self._configured = UNSELECTED
         self._swap = EngineSwap(
-            self.layout(),
+            layout,
             **{SNAPPY: [self.refinement_chart, self.snap_chart,
                         self.layer_chart],
                GMSH: [self._bar, self._facts]})
@@ -396,6 +414,12 @@ class RunPanel(QWidget):
 
     def job_ended(self, outcome: str = 'done') -> None:
         self.progress.job_ended(self._clock(), outcome)
+        self.redraw(force=True)
+        self._timer.stop()
+
+    def forget_run(self) -> None:
+        """DP-8005. The project was closed: its run is not the next one's."""
+        self.progress.reset()
         self.redraw(force=True)
         self._timer.stop()
 
@@ -448,6 +472,7 @@ class RunPanel(QWidget):
         if changed or force:
             self._drawn = self.progress.revision
             self.redraws += 1
+            self.layer_chart.fit_height()
             for chart in (self.refinement_chart, self.snap_chart,
                           self.layer_chart):
                 if chart.isVisibleTo(self):
@@ -459,7 +484,10 @@ class RunPanel(QWidget):
         progress = self.progress
         now = self._clock()
         shown = self.shown_engine()
-        engine = {SNAPPY: 'snappyHexMesh', GMSH: 'Gmsh'}.get(shown, 'Mesher')
+        # DP-8005. The run is named by the mesher that made it, whichever the
+        # case is set up for now.
+        ran = progress.engine or shown
+        engine = {SNAPPY: 'snappyHexMesh', GMSH: 'Gmsh'}.get(ran, 'Mesher')
         if progress.state == 'idle':
             self._status.setText('No mesher is running.')
             self._timing.setText('')
@@ -467,12 +495,12 @@ class RunPanel(QWidget):
             word = {'running': 'running', 'done': 'finished',
                     'failed': 'failed', 'cancelled': 'cancelled'}[progress.state]
             text = f'{engine} {word}'
-            if shown == GMSH and progress.message:
+            if ran == GMSH and progress.message:
                 text += f': {progress.message}'
             cells = progress.current_cells()
             if cells is not None:
                 text += f' · {cells:,} cells'
-            self._status.setText(text)
+            self._status.setText(display_unit.in_text(text))
             timing = f'elapsed {format_seconds(progress.elapsed(now))}'
             if progress.state == 'running':
                 timing += f' · ETA {format_seconds(progress.eta(now))}'
@@ -486,7 +514,8 @@ class RunPanel(QWidget):
                 facts += f' · worst quality {progress.min_quality:.3g}'
         self._facts.setText(facts)
         self._stages.show_stages(progress.stages, now)
-        summary = progress.summary(now)
+        # DP-7860. The run's own sentence is in metres.
+        summary = display_unit.in_text(progress.summary(now))
         if summary != self._summary.text():
             self._summary.setText(summary)
             self._summary.setVisible(bool(summary))
@@ -586,6 +615,13 @@ def install_run_panel(tabs) -> RunPanel:
                 panel.job_ended(outcome)
         return callback
 
+    def closed(**_payload):
+        followed['job'] = None
+        try:
+            panel.forget_run()
+        except RuntimeError:                                  # panel gone
+            pass
+
     def engine_moved(**_payload):
         try:
             panel.setEngine(configured_engine(app))
@@ -598,6 +634,7 @@ def install_run_panel(tabs) -> RunPanel:
         for name in ('TRANSACTION_APPLIED', 'UNDONE', 'REDONE',
                      'PROJECT_OPENED')]
     unsubscribes += [
+        app.events.subscribe(Event.PROJECT_CLOSED, closed),
         app.events.subscribe(Event.JOB_STARTED, started),
         app.events.subscribe(Event.JOB_OUTPUT, output),
         app.events.subscribe(Event.JOB_FINISHED, ended('done')),

@@ -10,8 +10,8 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QSizePolicy, QTabBar, QTabWidget, QToolButton,
-    QWidget)
+    QDialog, QFrame, QHBoxLayout, QLabel, QSizePolicy, QTabBar, QTabWidget,
+    QToolButton, QWidget)
 
 from foammesh.view.theming.metrics import FORM_MARGIN, GAP, GAP_TIGHT
 
@@ -98,6 +98,7 @@ class OutputTabRegistry:
                 self._tabs.insertTab(index, fresh, label)
                 self._pages[key] = fresh
                 self._attach_close_button(index, key)
+                self._close_with(fresh, key)
                 page.deleteLater()
                 page = fresh
         if page is None:
@@ -108,6 +109,7 @@ class OutputTabRegistry:
             index = self._tabs.addTab(page, title or key)
             self._pages[key] = page
             self._attach_close_button(index, key)
+            self._close_with(page, key)
         self._tabs.setCurrentWidget(page)
         return page
 
@@ -132,6 +134,22 @@ class OutputTabRegistry:
 
     def page(self, key: str) -> QWidget | None:
         return self._pages.get(key)
+
+    def _close_with(self, page: QWidget, key: str) -> None:
+        """DP-8758. A dialog shown as a page only hides when its own Close
+        button, or Esc, ends it: its tab goes then, as with the tab's x."""
+        if not isinstance(page, QDialog):
+            return
+        # Weak, as the close button below is.
+        registry, ended = weakref.ref(self), weakref.ref(page)
+
+        def close(*_args) -> None:
+            owner, gone = registry(), ended()
+            if (owner is not None and gone is not None
+                    and owner.page(key) is gone):
+                owner.close_dynamic(key)
+
+        page.finished.connect(close)
 
     def _attach_close_button(self, index: int, key: str) -> None:
         """Put this registry's own close button on a dynamic tab (DP-110).

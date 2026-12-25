@@ -1,6 +1,7 @@
 """Persistent, headless geometry artifacts and diagnostics."""
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -8,18 +9,23 @@ import math
 import os
 import re
 import shutil
+import threading
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 from foammesh.core.format_registry import geometry_suffix_formats
+from foammesh.core.quantities import agreeing, count_text
+from foammesh.support.utils import own_file, replace_retrying
 
 from .cad.formats import detect_format
 from .diagnostics import assess
 from .diagnostics import is_watertight
-from .diagnostics.readiness import RULES_VERSION, explain_conjugate
+from .diagnostics.readiness import (
+    RULES_VERSION, explain_conjugate, explain_touching_bodies)
 from .diagnostics.report import score_for
-from . import moves
+from . import large_import, moves, removal
 from .importers import SUPPORTED_SUFFIXES, import_surface
 from .patches import cad_faces
 from .transform import TransformOp, TransformStack
@@ -27,6 +33,8 @@ from .transform import TransformOp, TransformStack
 #: What a solid may be called inside a snappy `regions` dictionary or a
 #: Gmsh physical group: a plain word. Anything else is rewritten.
 _SOLID_WORD = re.compile(r'[^A-Za-z0-9_]+')
+#: The ``solid`` line of a writer that was given no name.
+_WRITERS_LINE = re.compile(r'(?i)visualization toolkit generated|ascii$')
 
 
 CAD_SUFFIXES = frozenset(geometry_suffix_formats())
@@ -86,6 +94,9 @@ def is_cad_entry(entry) -> bool:
 #: The operation (and the ``cad_superseded_by`` mark) of the explicit
 #: 'Convert CAD to surface' button on the Geometry step (Plan 42 SG22 Q1).
 CONVERT_OPERATION = 'geometry.cad.convert_to_surface'
+
+#: DP-7692. The mark of a solid whose shared walls were cut into interfaces.
+SPLIT_OPERATION = 'geometry.split_interfaces'
 
 #: DP-7010. The mark of a repair of a solid's triangles. The solid does not
 #: have the repair, so the repaired surface is what both meshers read.
@@ -259,6 +270,89 @@ def repaired_facet_error(report: dict, revision: int) -> dict:
             'source': 'unmeasured' if largest is None else 'occt_measured'}
 
 
+#: DP-8060. A name FoamMesh gave a face that had none.
+_NUMBERED_FACE = re.compile(r'^(?:face|repair_fill_)\d+(?:_\d+)?$')
+
+
+def wanted_boundaries(entry: dict, wanted=()) -> dict:
+    """``{name: face numbers}`` of the boundaries a repair may not take away.
+
+    DP-8060. One that has a name, and one whose id is in *wanted*, because the
+    project says what it is for.
+    """
+    table, wanted = cad_faces.patch_faces(entry) or {}, set(wanted)
+    found = {}
+    for patch in entry.get('patches') or ():
+        members = patch.get('members') or [patch]
+        ids = {str(item.get('patch_uuid')) for item in (patch, *members)}
+        name = str(patch.get('name') or '')
+        faces = [face for uuid in ids for face in table.get(uuid) or ()]
+        if faces and (ids & wanted or not _NUMBERED_FACE.match(name)):
+            found[name] = faces
+    return found
+
+
+def small_faces_report(entry: dict, healing: list, patch_map: dict) -> dict:
+    """What *Remove faces too small to mesh* did, or ``{}`` if it did not run.
+
+    DP-8060. ``text`` says it in a sentence, with its lengths in metres:
+    the faces that go, or that none is small enough, and what is kept.
+    """
+    ran = [item for item in healing
+           if item['action'] == 'cad.remove_small_faces'
+           and item['status'] != 'failed']
+    if not ran:
+        return {}
+    tolerance = float(ran[0]['metrics']['tolerance'])
+    names = {str(member.get('patch_uuid')): str(
+        member.get('name') or patch.get('name') or '')
+        for patch in entry.get('patches') or ()
+        for member in patch.get('members') or [patch]}
+    removed = [{'patch_uuid': str(item['patch_uuid']),
+                'name': names.get(str(item['patch_uuid']), '')}
+               for item in patch_map.get('lost') or ()
+               ] if any(item['status'] == 'applied' for item in ran) else []
+    kept = sorted({name for item in ran
+                   for name in item['metrics'].get('wanted') or ()})
+    whole = sum(bool(item['metrics'].get('not_whole')) for item in ran)
+
+    def named(items) -> str:
+        shown = ', '.join(items[:6])
+        return shown if len(items) <= 6 else f'{shown} and {len(items) - 6} more'
+
+    size = f'the tolerance of {tolerance:.4g} m'
+    said = []
+    if removed:
+        said.append(f"Takes away {count_text(len(removed), 'face')} narrower "
+                    f"than {size}: {named([item['name'] for item in removed])}.")
+    if kept:
+        said.append(
+            f"Keeps {named(kept)}, which {agreeing(len(kept), 'is', 'are')} "
+            f'narrower than {size}, because a boundary with a name or a type '
+            'of its own is never removed.')
+        # DP-8115. Said only where that part has other small faces, and the
+        # smaller tolerance only where one takes them away.
+        others, fewer = (sum(int(item['metrics'].get(key) or 0)
+                             for item in ran) for key in ('others', 'smaller'))
+        if others:
+            said.append(
+                f"{count_text(others, 'other small face')} of the same part "
+                f"{agreeing(others, 'stays', 'stay')} too"
+                + ('.' if not fewer else '; a smaller tolerance can remove '
+                   + (agreeing(others, 'it', 'them') if fewer == others
+                      else f'{fewer} of them') + '.'))
+    if whole:
+        said.append(
+            f"{count_text(whole, 'part')} {agreeing(whole, 'keeps', 'keep')} "
+            f'every face, because without those narrower than {size} it would '
+            'not stay whole.')
+    if not said:
+        said.append(f'No face is narrower than {size}, so none is removed. '
+                    'A larger tolerance removes larger faces.')
+    return {'tolerance': tolerance, 'removed': removed, 'kept': kept,
+            'parts_kept': whole, 'text': ' '.join(said)}
+
+
 def patches_by_face(entry: dict) -> list[dict]:
     """The patch on each face of the entry's stored solid, by face number.
 
@@ -359,7 +453,11 @@ CAD_REVISION_KEYS = (
     # DP-6991. Whether the solid or the surface made from it is meshed.
     'cad_superseded_by', 'converted_from_cad', 'cad_face_map',
     # DP-6994. Where Gmsh counts the solid's faces, as `cad_faces` reads it.
-    'gmsh_faces')
+    'gmsh_faces',
+    # DP-7733, DP-7734. How many entities Gmsh reads from the solid, and
+    # the repair that last numbered each dimension anew
+    # (`gmsh.picked_bodies`).
+    'entity_counts', 'numbered_by')
 
 
 def _same_source(left, right) -> bool:
@@ -417,6 +515,71 @@ def _scaled_shape(shape, factor: float):
     transform = gp_Trsf()
     transform.SetScaleFactor(float(factor))
     return BRepBuilderAPI_Transform(shape, transform, True).Shape()
+
+
+def _facets_in_metres(shape, params, unit_factor: float) -> tuple:
+    """``(facets, params, facet errors)`` of *shape*, all in metres.
+
+    DP-8122. OCCT takes two points closer than 1e-7 of the shape's unit for
+    one. In metres that is a step a part may well have, and its facets came
+    out open there. So a solid is faceted in millimetres, as an import does,
+    and the facets are put in metres. *params* comes back with the deflection
+    that was used.
+    """
+    from .cad.tessellate import deviations_of, resolve_params, tessellate
+    from .units import scale_polydata
+
+    if unit_factor == 1.0:
+        unit_factor = 1e-3
+        shape = _scaled_shape(shape, 1.0 / unit_factor)
+    params = resolve_params(shape, params, unit_factor)
+    facets = tessellate(shape, params, unit_factor=unit_factor)
+    return (scale_polydata(facets, unit_factor), params,
+            [value * unit_factor for value in deviations_of(facets)])
+
+
+def _opened_part(before_shape, before, after_shape, after) -> int | None:
+    """The first solid whose triangles closed before and are open after.
+
+    DP-8122. *before* and *after* are the facets of the two shapes, with the
+    ``cadFaceId`` of every triangle. A repair may close a part, never open it.
+    ``None`` when every part is as closed as it was.
+    """
+    from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_SOLID
+    from OCC.Core.TopExp import TopExp_Explorer
+
+    from .cad.surface_split import FACE_ID_ARRAY
+    from .diagnostics.checks import _edge_use_census
+
+    def closed(shape, surface) -> list[bool]:
+        ids = surface.GetCellData().GetArray(FACE_ID_ARRAY)
+        if ids is None:
+            return []
+        solids, first = [], 0
+        explorer = TopExp_Explorer(shape, TopAbs_SOLID)
+        while explorer.More():
+            faces, end = TopExp_Explorer(explorer.Current(), TopAbs_FACE), first
+            while faces.More():
+                end += 1
+                faces.Next()
+            solids.append(range(first, end))
+            first = end
+            explorer.Next()
+        owner = {face: index for index, faces in enumerate(solids)
+                 for face in faces}
+        cells = [[] for _ in solids]
+        for cell_id in range(surface.GetNumberOfCells()):
+            part = owner.get(int(ids.GetTuple1(cell_id)))
+            if part is not None:
+                cells[part].append(cell_id)
+        return [bool(own) and all(used == 2 for used in _edge_use_census(
+            surface, own).values()) for own in cells]
+
+    was, now = closed(before_shape, before), closed(after_shape, after)
+    if len(was) != len(now):
+        return None
+    return next((index for index, (one, other) in enumerate(zip(was, now))
+                 if one and not other), None)
 
 
 
@@ -477,6 +640,9 @@ def _split_patch_names(regions, region_solids: dict, base: str) -> list:
             out.append(name)
         else:
             used[name] = used.get(name, 0) + 1
+            # DP-7410. `inlet` cut in two beside a boundary called `inlet_1`.
+            while f'{name}_{used[name]}' in seen or f'{name}_{used[name]}' in out:
+                used[name] += 1
             out.append(f'{name}_{used[name]}')
     return out
 
@@ -526,7 +692,10 @@ def region_cell_ids(entry: dict, polydata) -> dict:
     body_of_solid: dict[str, int] = {}
     for patch in entry.get('patches') or ():
         uuid = patch.get('patch_uuid')
-        if not uuid:
+        # DP-8122. A surface a repair took away bounds nothing. Its record
+        # still says the name the import gave its face, which is the name of
+        # another face now, and the triangles of that one were taken twice.
+        if not uuid or patch.get('no_faces'):
             continue
         refs = patch.get('source_refs') or (
             [patch['source_ref']] if patch.get('source_ref') else [])
@@ -570,7 +739,10 @@ def region_cell_ids(entry: dict, polydata) -> dict:
                 cells.extend(cells_of_face[face_id])
         if not cells:
             return {}
-        out[str(region.get('name') or region.get('region_uuid'))] = cells
+        name = str(region.get('name') or region.get('region_uuid'))
+        # DP-7990. Two parts of an older case may have one name.
+        out[f"{name} {region.get('region_uuid')}" if name in out
+            else name] = cells
     return out
 
 
@@ -582,6 +754,51 @@ def _encloses(outer, inner) -> bool:
                    for i in range(3))
     except (TypeError, ValueError, IndexError):
         return False
+
+
+def _closed_geometry_round(reports, entries, carried):
+    """What gives the closed geometry that encloses a report, or ``None``."""
+    known = {item['geometry_id']: item for item in list(carried) + list(reports)}
+    closed = {}
+    for entry in entries:
+        seen = known.get(entry['geometry_id']) or entry
+        diagnostics = seen.get('diagnostics') or {}
+        if diagnostics.get('watertight') and entry.get('bbox'):
+            closed[entry['geometry_id']] = entry
+
+    def round_it(report):
+        box = report.get('bbox')
+        return next((entry for key, entry in closed.items()
+                     if key != report['geometry_id'] and box
+                     and _encloses(entry['bbox'], box)), None)
+    return round_it
+
+
+def _wraps_in_an_outer_domain(reports, entries, carried, engine,
+                              outer_domain) -> list[dict]:
+    """DP-8966. In an outer domain a wrap that went inside only warns.
+
+    There the fluid on both sides of an open sheet can be meant: a car shell
+    with an open underside, a hood, a duct in the open air. The domain is the
+    case's own (*outer_domain*) or a closed geometry round this one. Graded
+    after the cache, which cannot see either.
+    """
+    from .diagnostics.checks import Severity
+    from .wrap_leak import KIND, sentence
+
+    round_it = _closed_geometry_round(reports, entries, carried)
+    result = []
+    for report in reports:
+        findings = (report.get('diagnostics') or {}).get('findings') or []
+        if (any(item.get('kind') == KIND for item in findings)
+                and (outer_domain or round_it(report) is not None)):
+            report = _regraded(report, [
+                dict(item, severity=Severity.WARNING.value,
+                     message=sentence(item['details'], outer_domain=True))
+                if item.get('kind') == KIND else item
+                for item in findings], engine)
+        result.append(report)
+    return result
 
 
 def _excuse_enclosed_seeds(reports, entries, carried, engine) -> list[dict]:
@@ -596,35 +813,30 @@ def _excuse_enclosed_seeds(reports, entries, carried, engine) -> list[dict]:
     from .diagnostics.checks import Finding, Severity
     from .diagnostics.readiness import classify
 
-    known = {item['geometry_id']: item for item in list(carried) + list(reports)}
-    closed = {}
-    for entry in entries:
-        seen = known.get(entry['geometry_id']) or entry
-        diagnostics = seen.get('diagnostics') or {}
-        if diagnostics.get('watertight') and entry.get('bbox'):
-            closed[entry['geometry_id']] = entry
+    round_it = _closed_geometry_round(reports, entries, carried)
     result = []
     for report in reports:
         diagnostics = report.get('diagnostics') or {}
         findings = diagnostics.get('findings') or []
         seed = next((item for item in findings
                      if item.get('kind') == 'fluid_seed'
-                     and item.get('severity') == Severity.ERROR.value
-                     and item.get('count')), None)
-        box = report.get('bbox')
-        outer = next((entry for key, entry in closed.items()
-                      if key != report['geometry_id'] and box
-                      and _encloses(entry['bbox'], box)), None)
+                     # DP-8958: or one that only the search came to.
+                     and (item.get('severity') == Severity.ERROR.value
+                          and item.get('count')
+                          or (item.get('details') or {}).get('searched'))),
+                    None)
+        outer = round_it(report)
         if seed is None or outer is None:
             result.append(report)
             continue
         name = outer.get('name') or Path(str(outer.get('artifact', ''))).stem
         excused = dict(seed, count=0, severity=Severity.INFO.value,
-                       evaluated=False,
+                       evaluated=False, locations=[],
                        message=('Interior seed not needed: this body sits '
                                 f'inside {name}, so the fluid is around it, '
                                 'not in it.'),
                        details=dict(seed.get('details') or {},
+                                    working_seed=None,
                                     enclosed_by=outer['geometry_id']))
         graded = [excused if item is seed else item for item in findings]
         objects = [Finding(
@@ -703,7 +915,7 @@ def _flag_overlapping_bodies(reports, entries, carried, engine,
     pair -- the same file imported twice with no relation among them -- is
     reported as before.
     """
-    from .body_overlap import entry_label, overlapping_pairs
+    from .body_overlap import entry_label
     from .diagnostics.checks import Finding, Severity
     from .diagnostics.readiness import classify
 
@@ -716,38 +928,62 @@ def _flag_overlapping_bodies(reports, entries, carried, engine,
         if len(entry.get('regions') or ()) > 1 or entry.get('cad_artifact'):
             continue
         try:
-            fingerprint = GeometryArtifactStore.entry_fingerprint(entry)
             bodies[entry['geometry_id']] = (
-                fingerprint, import_surface(entry['artifact']).surfaces[0].polydata)
-        except (OSError, KeyError, TypeError, IndexError, ValueError):
+                GeometryArtifactStore.entry_fingerprint(entry),
+                entry['artifact'])
+        except (OSError, KeyError, TypeError, ValueError):
             continue
         labels[entry['geometry_id']] = entry_label(entry)
+    # DP-7973. The surfaces are read only for a comparison that is new: one
+    # body has nothing to share volume with, and a pair compared before has
+    # its answer. Reading them took 11.5 s for two million triangles.
     if len(bodies) < 2:
         return reports
-    key = tuple(sorted((identity, fp) for identity, (fp, _poly) in bodies.items()))
-    pairs = _OVERLAP_CACHE.get(key)
-    if pairs is None:
-        pairs = overlapping_pairs({identity: poly for identity, (_fp, poly)
-                                   in bodies.items()})
+
+    def key_of(prints):
+        return tuple(sorted((identity, prints[identity][0])
+                            for identity in prints))
+
+    compared = _OVERLAP_CACHE.get(key_of(bodies))
+    if compared is None:
+        from .large_import import overlapping
+
+        read, *compared = overlapping(
+            {identity: artifact
+             for identity, (_print, artifact) in bodies.items()})
+        if len(read) < 2:
+            return reports
         if len(_OVERLAP_CACHE) > 16:
             _OVERLAP_CACHE.clear()
-        _OVERLAP_CACHE[key] = pairs
+        _OVERLAP_CACHE[key_of({identity: bodies[identity]
+                               for identity in read})] = compared
     joined = {frozenset(pair) for pair in joined or ()}
-    pairs = [pair for pair in pairs if frozenset(pair) not in joined]
-    if not pairs:
+    pairs, unchecked = ([pair for pair in found if frozenset(pair) not in joined]
+                        for found in compared)
+    if not pairs and not unchecked:
         return reports
-    partners: dict = {}
-    for one, other in pairs:
-        partners.setdefault(one, []).append(other)
-        partners.setdefault(other, []).append(one)
+
+    def partners(found, identity):
+        return sorted(({*pair} - {identity}).pop()
+                      for pair in found if identity in pair)
+
     result = []
     for report in reports:
-        mine = partners.get(report['geometry_id'])
-        if not mine:
+        mine = partners(pairs, report['geometry_id'])
+        unsure = [] if mine else partners(unchecked, report['geometry_id'])
+        if not mine and not unsure:
             result.append(report)
             continue
-        names = ', '.join(sorted(labels[item] for item in mine))
+        names = ', '.join(sorted(labels[item] for item in mine or unsure))
+        # DP-8386. A pair that could not be compared is not called clean.
         finding = Finding(
+            'overlapping_bodies', 0, Severity.WARNING,
+            f'Not evaluated: whether {labels[report["geometry_id"]]} occupies '
+            f'the same space as {names} took too long to find out. Please '
+            'check in the view that the bodies only touch, or that one lies '
+            'wholly inside the other.',
+            evaluated=False,
+            details={'not_compared_with': unsure}) if unsure else Finding(
             'overlapping_bodies', len(mine), Severity.ERROR,
             f'{labels[report["geometry_id"]]} occupies the same space as '
             f'{names}; the mesher cannot join shells that pass through each '
@@ -756,7 +992,7 @@ def _flag_overlapping_bodies(reports, entries, carried, engine,
             engine_impact={
                 'gmsh': 'The surface mesh crosses itself and the volume mesh is refused.',
                 'snappy': 'The overlapping part is meshed twice or left out.'},
-            details={'with': sorted(mine)})
+            details={'with': mine})
         diagnostics = report.get('diagnostics') or {}
         findings = list(diagnostics.get('findings') or [])
         findings.append(dataclasses.asdict(finding)
@@ -778,8 +1014,176 @@ def _flag_overlapping_bodies(reports, entries, carried, engine,
     return result
 
 
-#: DP-6133: the fingerprints of the bodies compared -> the pairs that overlap.
+#: DP-6133: the fingerprints of the bodies compared -> the pairs that overlap,
+#: and those that could not be compared (DP-8386).
 _OVERLAP_CACHE: dict = {}
+
+
+#: DP-8389. The one repair that could take an interface away, and its refusal.
+DROP_FRAGMENTS = 'tess.drop_fragments'
+INTERFACE_STAYS = ('this surface is the interface between two bodies; no part '
+                   'of it is a stray fragment')
+
+
+def _seam_edge(one, other) -> frozenset:
+    return frozenset(tuple(round(float(value), 7) for value in point)
+                     for point in (one, other))
+
+
+#: DP-8268: (fingerprint, the regions as recorded) -> `_region_rims`.
+_RIM_CACHE: dict = {}
+
+
+def _region_rims(entry) -> dict:
+    """``{region name: its open edges}`` of an entry of several bodies.
+
+    ``None`` for a region with an edge of more than two triangles, which no
+    interface closes. Empty where nothing ties a region to its triangles.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    if len(entry.get('regions') or ()) < 2:
+        return {}
+    key = (GeometryArtifactStore.entry_fingerprint(entry), json.dumps(
+        [entry.get('regions'), entry.get('patches')], sort_keys=True,
+        default=str))
+    if key in _RIM_CACHE:
+        return _RIM_CACHE[key]
+    polydata = import_surface(entry['artifact']).surfaces[0].polydata
+    points = vtk_to_numpy(polydata.GetPoints().GetData())
+    corners = vtk_to_numpy(
+        polydata.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    rims = {}
+    for name, cells in region_cell_ids(entry, polydata).items():
+        own = corners[np.asarray(cells, dtype=np.int64)]
+        edges, uses = np.unique(np.sort(np.concatenate(
+            [own[:, [0, 1]], own[:, [1, 2]], own[:, [2, 0]]]), axis=1),
+            axis=0, return_counts=True)
+        rims[name] = None if (uses > 2).any() else frozenset(
+            _seam_edge(points[one], points[other])
+            for one, other in edges[uses == 1])
+    if len(_RIM_CACHE) >= _FINGERPRINT_CACHE_LIMIT:
+        _RIM_CACHE.clear()
+    _RIM_CACHE[key] = rims
+    return rims
+
+
+def _closed_by(rim, sheets) -> bool:
+    """Whether some of the open *sheets* together have exactly the edge *rim*.
+
+    Two sheets of one body can meet in an edge, which is then an edge of both
+    and no edge of what is left of the body: the edges are summed, each one
+    twice there being gone.
+    """
+    if not rim:
+        return rim is not None
+    numbers: dict = {}
+
+    def bits(edges) -> int:
+        return sum(1 << numbers.setdefault(edge, len(numbers))
+                   for edge in edges)
+
+    basis: dict = {}
+
+    def left(value) -> int:
+        while value:
+            lead = basis.get(value.bit_length())
+            if lead is None:
+                break
+            value ^= lead
+        return value
+
+    for sheet in sheets:
+        value = left(bits(sheet))
+        if value:
+            basis[value.bit_length()] = value
+    return not left(bits(rim))
+
+
+def _regions_closed_by_interfaces(finding: dict, rims: dict,
+                                  sheets: list) -> dict:
+    """DP-8268. ``open_region_shells`` with the interfaces taken in.
+
+    The pairing takes the wall two bodies share out of both and keeps it as a
+    geometry of its own, so each body lacks that wall in its own file.
+    """
+    still = sorted(name for name, rim in rims.items()
+                   if not _closed_by(rim, sheets))
+    details = dict(finding.get('details') or {})
+    details['closed_by_interfaces'] = sorted(set(rims) - set(still))
+    if still:
+        return dict(finding, count=len(still), details=details, message=(
+            f'{count_text(len(still), "region")} does not bound a volume: '
+            f'{", ".join(still)}.'))
+    return dict(
+        finding, count=0, severity='ok', repairable_by=[], details=details,
+        message=f'Each of the {len(rims)} regions bounds a volume together '
+                'with the interfaces cut out of it.')
+
+
+def _edges_of_bodies(entry, wanted, bodies) -> set:
+    """The edges of *wanted* that some triangle of *bodies* has.
+
+    DP-8389. The bodies of one STL are one surface. With the wall two of them
+    share cut out, its rim is used once by each of the two, so it is no open
+    edge of that surface, and the wall was called open: "Repairable", with a
+    repair ticked that took the wall away.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    if not wanted:
+        return set()
+    ends = np.array(sorted({point for edge in wanted for point in edge}))
+    found = set()
+    for body in bodies:
+        polydata = import_surface(body['artifact']).surfaces[0].polydata
+        points = np.round(vtk_to_numpy(
+            polydata.GetPoints().GetData()).astype(float), 7)
+        near = np.isin(points[:, 0], ends[:, 0])
+        near &= np.isin(points[:, 1], ends[:, 1])
+        near &= np.isin(points[:, 2], ends[:, 2])
+        corners = vtk_to_numpy(
+            polydata.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+        pairs = np.concatenate([corners[:, [0, 1]], corners[:, [1, 2]],
+                                corners[:, [2, 0]]])
+        for one, other in pairs[near[pairs].all(axis=1)]:
+            edge = _seam_edge(points[one], points[other])
+            if edge in wanted:
+                found.add(edge)
+    return found
+
+
+def _stray_fragments(entry, seams) -> int:
+    """How many small shells of *entry* have no edge on *seams*: the pieces a
+    body is left in by its interfaces are no stray ones (DP-8268)."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+
+    connectivity = vtkPolyDataConnectivityFilter()
+    connectivity.SetInputData(
+        import_surface(entry['artifact']).surfaces[0].polydata)
+    connectivity.SetExtractionModeToAllRegions()
+    connectivity.ColorRegionsOn()
+    connectivity.Update()
+    surface = connectivity.GetOutput()
+    if not surface.GetNumberOfCells():
+        return 0
+    shell = vtk_to_numpy(surface.GetPointData().GetArray('RegionId'))
+    first = vtk_to_numpy(
+        surface.GetPolys().GetConnectivityArray()).reshape(-1, 3)[:, 0]
+    sizes = np.bincount(shell[first])
+    small = set(np.flatnonzero((sizes > 0) & (sizes < max(
+        10, int(surface.GetNumberOfCells() * .001)))).tolist())
+    on_seam = {point for edge in seams for point in edge}
+    for index, point in enumerate(vtk_to_numpy(
+            surface.GetPoints().GetData())):
+        if shell[index] in small and tuple(
+                round(float(value), 7) for value in point) in on_seam:
+            small.discard(int(shell[index]))
+    return len(small)
 
 
 def _excuse_cut_seams(reports, entries, engine) -> list[dict]:
@@ -794,14 +1198,19 @@ def _excuse_cut_seams(reports, entries, engine) -> list[dict]:
     every open edge of one is an open edge of another. An entry whose open
     edges are all closed that way has its ``open_edges`` and
     ``surface_not_closed`` findings excused; any edge left over still counts.
+
+    DP-8268. The bodies of one CAD file are one geometry, and what a body
+    lacks there is not an open edge of the file where its neighbour goes on
+    from the same edge. Each region is asked with the interfaces cut out of
+    that file; when all of them close, what the merged surface says of the
+    seams is explained as for any assembly.
     """
-    from .diagnostics.checks import Finding, Severity
-    from .diagnostics.readiness import classify
+    from .diagnostics.checks import Severity
 
     kinds = {'open_edges', 'surface_not_closed'}
 
     def is_open(report):
-        return any(item.get('kind') in kinds and item.get('count')
+        return any(item.get('kind') in {*kinds, 'open_region_shells'} and item.get('count')
                    and item.get('severity') != Severity.INFO.value
                    for item in (report.get('diagnostics') or {}).get(
                        'findings') or ())
@@ -809,45 +1218,110 @@ def _excuse_cut_seams(reports, entries, engine) -> list[dict]:
     if len(entries) < 2 or not any(is_open(report) for report in reports):
         return reports
     try:
-        edges = {entry['geometry_id']: _open_edges(entry) for entry in entries
-                 if not entry.get('cad_artifact')
-                 and not GeometryArtifactStore.missing_artifacts(
-                     entry, keys=('artifact',))}
+        # A solid whose walls were cut is read from its surface from then on.
+        read = [entry for entry in entries if not is_cad_entry(entry)
+                and not GeometryArtifactStore.missing_artifacts(
+                    entry, keys=('artifact',))]
+        edges = {entry['geometry_id']: _open_edges(entry) for entry in read}
+        rims = {entry['geometry_id']: _region_rims(entry) for entry in read}
+        sheets = {entry['geometry_id']: [
+            edges[other['geometry_id']] for other in read
+            if entry['geometry_id'] in ((other.get('interface_of') or {}).get(
+                'between') or ())] for entry in read}
     except Exception:  # an unreadable artifact grades as it was
         return reports
     result = []
     for report in reports:
-        own = edges.get(report['geometry_id'])
+        identity = report['geometry_id']
+        own, bodies = edges.get(identity), rims.get(identity)
+        findings = [
+            _regions_closed_by_interfaces(item, bodies, sheets[identity])
+            if (item.get('kind') == 'open_region_shells' and item.get('count')
+                and bodies and sheets[identity]) else item
+            for item in (report.get('diagnostics') or {}).get('findings') or ()]
+        shells = next((item for item in findings
+                       if item.get('kind') == 'open_region_shells'), None)
         others = set()
         for key, value in edges.items():
-            if key != report['geometry_id']:
+            if key != identity:
                 others |= value
-        if not is_open(report) or not own or not own <= others:
-            result.append(report)
+                for rim in rims[key].values():
+                    others |= rim or frozenset()
+        between = (report.get('interface_of') or {}).get('between') or ()
+        if between and own and not own <= others:
+            try:
+                others |= _edges_of_bodies(report, own - others, [
+                    entry for entry in read
+                    if entry['geometry_id'] in between
+                    and entry['geometry_id'] != identity])
+            except Exception:  # an unreadable body closes nothing
+                pass
+        if bodies and shells is not None:
+            closed = bool(sheets[identity] and not shells.get('count')
+                          and shells.get('evaluated', True))
+        else:
+            closed = bool(own) and own <= others
+        if not is_open(report) or not closed:
+            result.append(report if shells is None or shells in (
+                report['diagnostics']['findings']) else
+                _regraded(report, findings, engine))
             continue
-        diagnostics = report.get('diagnostics') or {}
-        graded = [dict(item, count=0, severity=Severity.INFO.value,
-                       repairable_by=[], evaluated=False,
-                       message=('Open only where another surface of the case '
-                                'continues it (an interface cut): closed '
-                                'together.'))
-                  if item.get('kind') in kinds else item
-                  for item in diagnostics.get('findings') or ()]
-        objects = [Finding(
-            item['kind'], int(item.get('count') or 0),
-            Severity(item['severity']), item.get('message', ''),
-            tuple(tuple(point) for point in item.get('locations') or ()),
-            item.get('characteristic_size'), item.get('characteristic_unit'),
-            tuple(item.get('repairable_by') or ()),
-            item.get('engine_impact'), item.get('evaluated', True),
-            item.get('details')) for item in graded]
-        readiness = classify(objects, cell_count=int(report.get('cells') or 1),
-                             engine=engine)
-        result.append({**report, 'diagnostics': {
-            **diagnostics, 'findings': graded,
-            'readiness': readiness.to_dict(),
-            'score': score_for(objects, watertight=True)}})
+        graded = []
+        for item in findings:
+            if item.get('kind') in kinds and item.get('count') and (
+                    item['kind'] == 'open_edges' or not bodies):
+                item = dict(item, count=0, severity=Severity.INFO.value,
+                            repairable_by=[], evaluated=False,
+                            message=('Open only where another surface of the '
+                                     'case continues it (an interface cut): '
+                                     'closed together.'))
+            elif (item.get('kind') == 'small_fragments' and item.get('count')
+                  and (report.get('interface_of') or sheets[identity])):
+                stray = _stray_fragments(report, others)
+                if not stray:
+                    item = dict(item, count=0, severity=Severity.INFO.value,
+                                repairable_by=[], message=(
+                                    'What an interface cut leaves of a body, '
+                                    'or the interface itself: no stray '
+                                    'fragment.'))
+            graded.append(item)
+        result.append(_regraded(report, graded, engine, watertight=True))
     return result
+
+
+def _interfaces_are_no_fragments(reports, engine) -> list[dict]:
+    """DP-8389. The wall two bodies share may be small, or of several pieces;
+    none of it is stray, and no repair is offered that takes it away."""
+    result = []
+    for report in reports:
+        findings = (report.get('diagnostics') or {}).get('findings') or ()
+        if report.get('interface_of') and any(
+                item.get('kind') == 'small_fragments' and item.get('count')
+                for item in findings):
+            report = _regraded(report, [
+                dict(item, count=0, severity='info', repairable_by=[],
+                     message='The interface between two bodies: no stray '
+                             'fragment.')
+                if item.get('kind') == 'small_fragments' else item
+                for item in findings], engine)
+        result.append(report)
+    return result
+
+
+def _regraded(report, findings, engine, *, watertight=None) -> dict:
+    """*report* with *findings* in place of its own, judged again."""
+    from .diagnostics.readiness import classify
+
+    diagnostics = report.get('diagnostics') or {}
+    objects = explain_conjugate([_finding_object(item) for item in findings])
+    readiness = classify(objects, cell_count=int(report.get('cells') or 1),
+                         engine=engine)
+    if watertight is None:
+        watertight = bool(diagnostics.get('watertight'))
+    return {**report, 'diagnostics': {
+        **diagnostics, 'findings': [_finding_dict(item) for item in objects],
+        'readiness': readiness.to_dict(),
+        'score': score_for(objects, watertight=watertight)}}
 
 
 #: DP-6678: (fingerprint, the sheet regions, engine) -> the findings graded
@@ -882,6 +1356,43 @@ def _finding_dict(finding) -> dict:
             'details': dict(finding.details or {})}
 
 
+def _beside_the_solids(patch) -> bool:
+    """Whether every face of *patch* lies beside the solids of its file."""
+    refs = patch.get('source_refs') or [patch.get('source_ref') or {}]
+    return all(ref.get('gmsh_reads') is False for ref in refs)
+
+
+def _with_loose_faces_apart(entry: dict) -> dict:
+    """*entry* with each face that bounds no solid in a region of its own.
+
+    DP-7722. A CAD file that holds a duct and a free face in one part is one
+    region with one solid, so the free face was counted as a wall of that
+    solid: a surface inside a region was then never seen as one, and its rim
+    was called a hole to fill. The import marks such a face
+    (``gmsh_reads: false``, a face Gmsh finds in none of the solids it
+    keeps). *entry* itself when it has no such face.
+    """
+    free = {str(patch.get('patch_uuid')): str(patch.get('name') or '')
+            for patch in entry.get('patches') or ()
+            if isinstance(patch, dict) and patch.get('patch_uuid')
+            and _beside_the_solids(patch)}
+    regions, apart = [], []
+    for region in entry.get('regions') or ():
+        faces = [str(item) for item in
+                 (region.get('boundary_patch_uuids') or ()
+                  if isinstance(region, dict) else ())]
+        mine = [face for face in faces if face in free]
+        if not mine or region.get('solid') is not True:
+            regions.append(region)
+            continue
+        regions.append({**region, 'boundary_patch_uuids': [
+            face for face in faces if face not in free]})
+        apart += [{'name': f'{region.get("name") or ""} / {free[face]}',
+                   'region_uuid': face, 'solid': False,
+                   'boundary_patch_uuids': [face]} for face in mine]
+    return {**entry, 'regions': regions + apart} if apart else entry
+
+
 def _role_sheets_of(entry, sheets) -> tuple[bool, list[str]]:
     """How much of *entry* the case holds as sheets inside a region.
 
@@ -889,8 +1400,10 @@ def _role_sheets_of(entry, sheets) -> tuple[bool, list[str]]:
     sheet, and otherwise the names of its bodies with no solid whose every
     face is one -- named only while the geometry also holds a solid.
     """
+    # DP-7568. A file of one solid has no patch records: its one surface is
+    # identified on the entry itself (`patches.manifest.records`).
     patches = [str(patch.get('patch_uuid') or '')
-               for patch in entry.get('patches') or ()
+               for patch in entry.get('patches') or [entry]
                if isinstance(patch, dict)]
     if patches and all(patch in sheets for patch in patches):
         return True, []
@@ -959,10 +1472,88 @@ def _graded_without_sheets(entry, names, engine) -> dict | None:
     return graded
 
 
-#: DP-6678. What a person does about a sheet that shares a CAD file with
-#: its solid on the Gmsh route; the finding's ``remedy``.
+#: DP-6678. What a person does about a sheet that shares a file with its
+#: solid where a Gmsh run cannot take it; the finding's ``remedy``.
 SHEET_FILE_REMEDY = ('Import each surface inside a region as a file of its '
                      'own.')
+OUTSIDE_SHEET_REMEDY = ('Move the surface into the region it belongs to, or '
+                        'remove it.')
+#: DP-7940. How far, as a share of a solid's diagonal, a sheet may reach out
+#: of the solid's box and still be taken for one inside it: both are measured
+#: on facets here and on the CAD by the run, which has the last word.
+_INSIDE_SHARE = 0.02
+_BOX_CACHE: dict = {}
+
+
+def _region_boxes(entry) -> dict:
+    """``{region name: bounds}`` of *entry*, from its facets. A geometry of
+    one region answers under ``''``."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    key = (GeometryArtifactStore.entry_fingerprint(entry), tuple(
+        str(region.get('name')) for region in entry.get('regions') or ()))
+    if key in _BOX_CACHE:
+        return _BOX_CACHE[key]
+    polydata = import_surface(entry['artifact']).surfaces[0].polydata
+    points = vtk_to_numpy(polydata.GetPoints().GetData())
+    corners = vtk_to_numpy(
+        polydata.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    parts = region_cell_ids(entry, polydata) or {'': range(len(corners))}
+    boxes = {}
+    for name, cells in parts.items():
+        used = points[corners[np.fromiter(cells, dtype=np.int64)].ravel()]
+        if len(used):
+            boxes[name] = (used.min(axis=0).tolist(), used.max(axis=0).tolist())
+    if len(_BOX_CACHE) >= _FINGERPRINT_CACHE_LIMIT:
+        _BOX_CACHE.clear()
+    _BOX_CACHE[key] = boxes
+    return boxes
+
+
+def _sheets_outside(entry, names, others) -> list[str]:
+    """DP-7940. The sheet regions *names* of *entry* that no solid holds. The
+    run embeds a sheet in the volume whose box holds it, and stops without
+    one. Any part that is not one of the sheets counts as a solid."""
+    mine = _region_boxes(entry)
+    solids = [box for name, box in mine.items() if name not in names]
+    for other in others:
+        try:
+            solids += _region_boxes(other).values()
+        except Exception:  # one that cannot be read holds no sheet
+            continue
+
+    def held(low, high) -> bool:
+        for bottom, top in solids:
+            slack = _INSIDE_SHARE * sum(
+                (above - below) ** 2 for below, above in zip(bottom, top)
+            ) ** 0.5
+            if all(below - slack <= value for below, value in zip(bottom, low)
+                   ) and all(value <= above + slack
+                             for value, above in zip(high, top)):
+                return True
+        return False
+
+    return [name for name in names if name in mine and not held(*mine[name])]
+
+
+def _gmsh_refuses(entry, names, others) -> tuple[list[str], str, str]:
+    """DP-7940. ``(regions, why, remedy)``: the sheet regions of *names* a
+    Gmsh run cannot put in the mesh; no region when it takes them all."""
+    inside = {str(face) for region in entry.get('regions') or ()
+              if str(region.get('name') or region.get('region_uuid')) in names
+              for face in region.get('boundary_patch_uuids') or ()}
+    if not is_cad_entry(entry) or not all(
+            _beside_the_solids(patch) for patch in entry.get('patches') or ()
+            if str(patch.get('patch_uuid')) in inside):
+        return list(names), (
+            ', inside a region and in the same file as its solid. Gmsh '
+            'cannot tell the two apart in such a file: import each surface '
+            'inside a region as a file of its own.'), SHEET_FILE_REMEDY
+    return _sheets_outside(entry, names, others), (
+        ', which lies inside none of the solids, so there is no region to '
+        'put it in. Move it into the region it belongs to, or remove it.'
+    ), OUTSIDE_SHEET_REMEDY
 
 
 def _rims_not_free_wires(item: dict, closed: bool) -> dict:
@@ -983,6 +1574,46 @@ def _rims_not_free_wires(item: dict, closed: bool) -> dict:
                         'the sheets inside the region.')
 
 
+def _with_kept_small_faces(reports, wanted, engine) -> list[dict]:
+    """DP-8065. The advice on small CAD faces, by the boundaries as they are.
+
+    A repair takes no boundary away that has a name or a purpose, and those
+    are the case's: they are asked after the cache, whose fingerprint cannot
+    see them.
+    """
+    from .diagnostics.cad_checks import small_features_advice
+    from .diagnostics.readiness import classify
+
+    result = []
+    for report in reports:
+        diagnostics = report.get('diagnostics') or {}
+        findings = list(diagnostics.get('findings') or ())
+        found = next((index for index, item in enumerate(findings)
+                      if item.get('kind') == 'cad_small_features'
+                      and ((item.get('details') or {}).get('small_features')
+                           or {}).get('parts')), None)
+        if found is not None:
+            item = findings[found]
+            told = item['details']['small_features']
+            repairs, advice = small_features_advice(
+                told, wanted_boundaries(report, wanted))
+            # DP-8087. The sentence can change while the repairs do not: one
+            # small face goes and another one stays.
+            message = f"{told['message']}. {advice}"
+            if (list(repairs) != list(item.get('repairable_by') or ())
+                    or message != item.get('message')):
+                findings[found] = dict(
+                    item, repairable_by=list(repairs), message=message)
+                readiness = classify(
+                    [_finding_object(one) for one in findings],
+                    cell_count=int(report.get('cells') or 1), engine=engine)
+                report = {**report, 'diagnostics': {
+                    **diagnostics, 'findings': findings,
+                    'readiness': readiness.to_dict()}}
+        result.append(report)
+    return result
+
+
 def _excuse_role_sheets(reports, sheets, engine) -> list[dict]:
     """DP-6678. A sheet inside a region has a rim and bounds no volume.
 
@@ -1001,11 +1632,11 @@ def _excuse_role_sheets(reports, sheets, engine) -> list[dict]:
     * a geometry that is nothing but such sheets: its open edges are its rim;
     * a CAD geometry that holds solids and, beside them, bodies with no solid
       whose every face is such a sheet: the closure is asked of the faces
-      that are left, so a hole in a solid is still a hole. For Gmsh such a
-      geometry is still refused -- its importer keeps only the solids of a
-      file that holds any, so the sheets would not reach the mesh -- and
-      the finding says to import each sheet as a file of its own. (A
-      ``.foamcad`` is loaded that way: ``cad/sheets.py``.)
+      that are left, so a hole in a solid is still a hole. A Gmsh run brings
+      such a sheet in after the solids of its CAD file (DP-7582), so it is
+      let through as for snappy (DP-7940). Still refused, each with its
+      reason: a sheet that no solid holds, and one in a geometry that is
+      meshed from its facets and no longer from its CAD.
 
     A face of no solid that has no such role excuses nothing, and a geometry
     with no solid at all is still asked as before unless all of it is sheets.
@@ -1024,7 +1655,8 @@ def _excuse_role_sheets(reports, sheets, engine) -> list[dict]:
     for report in reports:
         diagnostics = report.get('diagnostics') or {}
         findings = list(diagnostics.get('findings') or ())
-        whole, names = _role_sheets_of(report, sheets)
+        told_apart = _with_loose_faces_apart(report)
+        whole, names = _role_sheets_of(told_apart, sheets)
         watertight = bool(diagnostics.get('watertight'))
         if whole:
             said = {kind: 'A sheet inside a region: its rim is where it '
@@ -1043,41 +1675,40 @@ def _excuse_role_sheets(reports, sheets, engine) -> list[dict]:
             watertight = True
         elif names:
             try:
-                apart = _graded_without_sheets(report, names, engine)
+                apart = _graded_without_sheets(told_apart, names, engine)
             except Exception:  # an unreadable artifact grades as it was
                 apart = None
             if apart is None:
                 result.append(report)
                 continue
             told = {}
-            if engine == 'gmsh':
-                # Gmsh reads only the solids of a CAD file that holds any,
-                # so the sheets of this one would not reach the mesh. The
-                # geometry is still refused, and told what gets it through
+            refused, why, remedy = _gmsh_refuses(
+                told_apart, names, [other for other in reports
+                                    if other is not report]) \
+                if engine == 'gmsh' else ((), '', '')
+            if refused:
+                # The geometry is refused, and told what gets it through
                 # instead of being offered a hole to fill.
                 if (apart['open_edges']['count']
                         or apart['surface_not_closed']['count']):
                     result.append(report)
                     continue
-                inside = {str(face) for region in report.get('regions') or ()
+                inside = {str(face) for region in told_apart['regions']
                           if str(region.get('name')
-                                 or region.get('region_uuid')) in names
+                                 or region.get('region_uuid')) in refused
                           for face in region.get('boundary_patch_uuids')
                           or ()}
                 called = ', '.join(sorted(
                     str(patch.get('name')) for patch in
                     report.get('patches') or ()
                     if str(patch.get('patch_uuid')) in inside))
-                said = ('{0} on the rim of ' + called + ', inside a region '
-                        'and in the same CAD file as its solid. Gmsh reads '
-                        'only the solids of such a file: import each surface '
-                        'inside a region as a file of its own.')
+                said = '{0} on the rim of ' + called + why
                 told = {item['kind']: dict(
                     item, repairable_by=[],
                     # What gets the geometry through, for the page to say
                     # in place of "repair or wrap it": nothing here is
                     # repaired.
-                    remedy=SHEET_FILE_REMEDY,
+                    remedy=remedy,
                     message=said.format(count_text(int(item['count']),
                                                    'open edge')),
                     engine_impact={**(item.get('engine_impact') or {}),
@@ -1132,21 +1763,69 @@ def _content_key(paths) -> tuple | None:
     return tuple(key)
 
 
+def name_surfaces(case_path) -> None:
+    """Hash the stored surfaces of a case and keep the answers.
+
+    DP-8217. For a worker: the first page to ask which geometry this is
+    hashed them on the window's thread, 0.4 s for a million triangles.
+    """
+    try:
+        GeometryArtifactStore(case_path).geometry_fingerprint()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass                            # whoever asks next is told why
+
+
 def _remember_fingerprint(key: tuple, value: str) -> None:
     if len(_FINGERPRINT_CACHE) >= _FINGERPRINT_CACHE_LIMIT:
         _FINGERPRINT_CACHE.clear()
     _FINGERPRINT_CACHE[key] = value
 
 
+#: Marks the entry that stands for a model made only with Build solid.
+STAND_IN = 'stands_for_build'
+#: A solid Build solid wrote to bring it into the case.
+_CONSTRUCTED = re.compile(r'(^|[\\/])construct[\\/]constructed_\d+\.step$')
+
+
+def _names_a_unit(entry) -> bool:
+    """Whether the unit in the file of *entry* is one somebody chose.
+
+    DP-8489. A STEP file FoamMesh wrote itself names mm: a box of 2000 m
+    turned the project to mm when it was added to the case.
+    """
+    return not entry.get(STAND_IN) and not _CONSTRUCTED.search(
+        str(entry.get('source') or ''))
+
+
 class GeometryArtifactStore:
     def __init__(self, case_path: str | Path):
         self.case_path = Path(case_path)
+        #: DP-7284. Set for a case that is open read-only: a diagnosis is
+        #: answered and not kept.
+        self.read_only = False
+        #: DP-8327. Set while the solid that stands for a built model is
+        #: written: its unit is not the project's.
+        self.standing_in = False
         self.root = self.case_path / 'foammesh' / 'geometry'
         self.manifest_path = self.root / 'manifest.json'
         self.readiness_path = self.root / 'readiness.json'
 
     def entries(self) -> list[dict]:
         return list(self._document().get('geometries', ()))
+
+    def project_unit(self) -> str | None:
+        """The unit of the first geometry the case ever had, or ``None``.
+
+        DP-8327. The solid that stands for a model made with Build solid has
+        a unit of its own (mm), which nobody chose: such a project was in m
+        and came back in mm. And a project keeps the unit of its geometry
+        when that is removed.
+        """
+        from foammesh.core.display_unit import unit_of
+
+        return self._document().get('unit') or unit_of(
+            entry for entry in (*self.entries(), *self.removed_entries())
+            if _names_a_unit(entry))
 
     def _document(self) -> dict:
         # DP-2717. MEASURED on the two-engine walk: every task page read this
@@ -1224,6 +1903,175 @@ class GeometryArtifactStore:
             entry for entry in removed if entry['geometry_id'] not in returned])
         return [entry['geometry_id'] for entry in back]
 
+    # -- a part of a file that stays (DP-7690) ------------------------------- #
+
+    def parts_removed(self) -> list[dict]:
+        """What was deleted from files that stay, oldest first."""
+        return list(self._document().get(removal.RECORDS, ()))
+
+    def part_removed(self, geometry_id: str, had: list, has: list,
+                     stay: dict, leave: dict,
+                     rows: dict | None = None) -> dict | None:
+        """Write the revision of *geometry_id* without what was deleted.
+
+        *had* and *has* are the file's rows before and after the deletion
+        (:func:`removal.references`), *stay* and *leave* its volumes
+        (:func:`removal.what_goes`), and *rows* the rows that go, which going
+        back to an earlier revision restores. Only files are
+        written: :meth:`record_parts` makes it the current one, once the
+        surface list has changed too. ``None`` when nothing leaves the file.
+        """
+        entries = self.entries()
+        try:
+            index, entry = self._entry(entries, geometry_id)
+        except KeyError:
+            return None
+        if not entry.get('patches'):
+            return None
+        before = copy.deepcopy(entry)
+        polydata = moves.with_stored_points(
+            self._polydata(entry), entry['artifact'])
+        gone, stays = removal.what_goes(entry, polydata, had, has,
+                                        stay, leave)
+        if not gone or gone >= removal.members(entry):
+            return None
+        solid, fields = None, {}
+        if is_cad_entry(entry):
+            factor = self._unit_factor(read_back_unit(entry))
+            left_solid = (self.root / entry['geometry_id']
+                          / f'without-{uuid4().hex}.brep')
+            left_solid.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                answer = removal.solid_without(
+                    entry['cad_artifact'], removal.solid_faces(entry, gone),
+                    left_solid, unit_factor=factor)
+                polydata, metadata, fields = removal.cad_without(
+                    entry, polydata, gone, answer, factor)
+            except BaseException:
+                left_solid.unlink(missing_ok=True)
+                raise
+            facets = stored_tessellation(entry)
+
+            def solid(revision: int, folder: Path) -> dict:
+                destination = folder / f'rev{revision}.brep'
+                replace_retrying(left_solid, destination)
+                if isinstance(fields.get('facet_error'), dict):
+                    fields['facet_error']['revision'] = revision
+                return {
+                    'cad_artifact': str(destination), 'unit': 'm',
+                    'reader_unit': 'm', 'cad_unit_factor':
+                        float(entry.get('cad_unit_factor', 1.0)) * factor,
+                    **({'tessellation': facets, 'tessellation_unit': 'm'}
+                       if facets else {}),
+                    **fields,
+                }
+            entry['revisions'] = list(
+                entry.get('revisions') or self._legacy_revision(entry))
+            self._own_patches(entry['revisions'], entry)
+        else:
+            polydata, metadata = removal.surface_without(entry, polydata, gone)
+        after = self._replace_artifact_revision(
+            entries, index, entry, polydata,
+            {**metadata, 'kind': removal.KIND}, solid=solid, save=False)
+        if rows:
+            after['revisions'][-1]['rows_removed'] = rows
+        if after.get('gmsh_faces') is None:
+            after.pop('gmsh_faces', None)
+        after.pop('solid_names', None)
+        return {'before': before, 'after': after, 'stays': stays}
+
+    def record_parts(self, changes: list[dict]) -> None:
+        """Make the revisions of :meth:`part_removed` the current ones.
+
+        Each of *changes* also says which rows named the file before (*had*)
+        and after (*has*); both states are kept for :meth:`follow_parts`.
+        """
+        entries, parts = self.entries(), self.parts_removed()
+        for change in changes:
+            before, after = change['before'], change['after']
+            gid = str(after['geometry_id'])
+            # What followed the same state before is out of the history now.
+            parts = [item for item in parts if not (
+                item['geometry_id'] == gid
+                and item['before'] == removal.shown(before))]
+            identity = uuid4().hex
+            sidecar = self.root / gid / f'{removal.RECORDS}-{identity}.json'
+            sidecar.write_text(json.dumps(
+                {'before': before, 'after': after}, sort_keys=True) + '\n',
+                encoding='utf-8')
+            parts.append({
+                'id': identity, 'geometry_id': gid, 'entries': str(sidecar),
+                'before': removal.shown(before), 'after': removal.shown(after),
+                'files': removal.files(before, after),
+                'had': change['had'], 'has': change['has']})
+            entries = [after if str(entry.get('geometry_id')) == gid else entry
+                       for entry in entries]
+        self._save(entries, parts=parts)
+        self._forget_readiness({str(change['after']['geometry_id'])
+                                for change in changes})
+
+    def follow_parts(self, references: dict) -> list[str]:
+        """After a step through the history, hold what the rows name again.
+
+        A deletion that was undone puts the revision before it back, one that
+        was done again the one after it. Returns the geometry ids changed.
+        """
+        entries, parts, changed = self.entries(), self.parts_removed(), []
+        for position, entry in enumerate(entries):
+            gid = str(entry.get('geometry_id'))
+            rows = references.get(gid)
+            for item in reversed(parts):
+                if item['geometry_id'] != gid or rows is None:
+                    continue
+                now = removal.shown(entry)
+                side = ('before' if rows == item['had'] and now == item['after']
+                        else 'after' if rows == item['has']
+                        and now == item['before'] else None)
+                if side is not None:
+                    entries[position] = self._kept_entry(item, side)
+                    changed.append(gid)
+                    break
+        if changed:
+            self._save(entries)
+            self._forget_readiness(set(changed))
+        return changed
+
+    @staticmethod
+    def _kept_entry(item: dict, side: str) -> dict:
+        return json.loads(Path(item['entries']).read_text(
+            encoding='utf-8'))[side]
+
+    def settle_parts(self, references: dict) -> list[str]:
+        """At open, settle what no undo can reach (:meth:`settle_removed`).
+
+        A deletion that was never saved left rows that name a part the file
+        no longer has: that file goes back to what it was before. The rest
+        of the records go; the earlier revisions stay (DP-1211).
+        """
+        parts = self.parts_removed()
+        if not parts:
+            return []
+        entries, back = self.entries(), []
+        for position, entry in enumerate(entries):
+            gid = str(entry.get('geometry_id'))
+            rows = references.get(gid) or []
+            named = {uuid for uuid, _volume in rows if uuid}
+            if named <= removal.shown_patches(entry):
+                continue
+            item = next((item for item in parts if item['geometry_id'] == gid
+                         and item['had'] == rows), None)
+            if item is not None:
+                entries[position] = self._kept_entry(item, 'before')
+                back.append(gid)
+        self._save(entries, parts=[])
+        self._forget_readiness(set(back))
+        root = self.root.resolve()
+        for item in parts:
+            path = Path(item['entries']).resolve()
+            if path.is_relative_to(root):
+                path.unlink(missing_ok=True)
+        return back
+
     def settle_removed(self, referenced) -> dict:
         """Settle the removed list once no undo can reach it (DP-1268).
 
@@ -1294,7 +2142,7 @@ class GeometryArtifactStore:
         temporary = self.readiness_path.with_suffix('.tmp')
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary, self.readiness_path)
+        replace_retrying(temporary, self.readiness_path)
 
     def garbage_collect_revisions(self, keep_recent: int = 3,
                                   protect=()) -> dict:
@@ -1336,6 +2184,8 @@ class GeometryArtifactStore:
         root = self.root.resolve()
         deleted = []
         retained_paths.update(str(item) for item in protect or ())
+        for record in self.parts_removed():
+            retained_paths.update(record.get('files') or ())
         for value in sorted(candidate_paths - retained_paths):
             path = Path(value).resolve()
             if path.is_file() and path.is_relative_to(root):
@@ -1376,6 +2226,7 @@ class GeometryArtifactStore:
         # Plan 54 T1: a linear deflection nobody typed is left to the part's
         # own size (`import_tessellation`).
         tessellation = import_tessellation(tessellation)
+        self._require_known_unit(unit)
         if suffix in CAD_SUFFIXES:
             # Plan 54 T4. A body faceted at its own deflection keeps it when
             # the same file comes in again: the override wins over the
@@ -1399,8 +2250,11 @@ class GeometryArtifactStore:
                         tessellation.angular_deflection_deg)})
             return entry
         result = import_surface(source)
+        notes = [note for item in result.surfaces
+                 for note in getattr(item, 'notes', None) or ()]
         if not result.surfaces or sum(item.n_cells for item in result.surfaces) <= 0:
-            raise ValueError('geometry contains no readable surface cells')
+            raise ValueError('. '.join([
+                'geometry contains no readable surface cells', *notes]))
         # DP-09. The format the *user handed over*, held before anything can
         # be re-read. MEASURED on `test_cases/_geometry/formats/pipe.obj`:
         # the entry said `format: 'stl'`, because an OBJ with groups is
@@ -1416,46 +2270,59 @@ class GeometryArtifactStore:
         # A binary STL's shells and an OBJ's groups exist only in memory: the
         # format they came in cannot name them, so the artifact is written as
         # named solids or the next read loses the boundaries again.
-        derived = bool(getattr(result.surfaces[0], 'derived_names', False))
-        destination = artifact_root / (
-            'rev1.stl' if derived else f'rev1{source.suffix.lower()}')
+        #
+        # DP-7430. The mesher finds a surface by the name of its solid in this
+        # file, so the file must hold the names the records will use. It is
+        # copied as it is only when it does: a plain ASCII STL whose solids
+        # each have a triangle and a name of their own in English letters.
+        surface = result.surfaces[0]
+        solids, shown, empty = self._solid_names(surface)
+        if empty:
+            from .importers.base import empty_note
+            notes.append(empty_note(empty))
+        names = list(getattr(surface, 'written_names', None) or ())
+        as_written = (
+            suffix == '.stl' and bool(names) and not notes
+            and not getattr(surface, 'derived_names', False)
+            and all(name and name.isascii() for name in names)
+            and (len(names) == 1 or list(solids.values()) == names))
+        destination = artifact_root / 'rev1.stl'
         scale = self._unit_factor(unit)
-        # Plan 28 WP7. A file with several `solid` blocks is several
-        # sub-surfaces, and their names are the only names the file offers.
-        # Solver dictionaries need plain words, so a name that is not one
-        # is rewritten into the artifact rather than carried as-is.
-        solids = self._solid_names(result.surfaces[0])
-        names = list(result.surfaces[0].solid_names)
         # DP-64. One `solid` block is one boundary, and its name is the key
         # snappy writes its `regions` entry under -- resolved by OpenFOAM
         # against the blocks in the staged triSurface, not against anything
-        # FoamMesh remembers. `_solid_names` answers nothing below two solids
-        # because what it answers is the per-solid *patch records*, and one
-        # solid has none to make. The name is still needed, and the file
-        # already carries it, so it is carried through to the conversion
-        # below rather than being rebuilt from the file name.
-        single = names[:1] if len(names) == 1 else []
-        if not names:
-            # CHT1. A binary STL whose 80-byte header is blank -- all three
-            # of the issue's conjugate-pipe files -- reads with no solid name
-            # at all, so `single` was empty and the converted artifact went
-            # out under vtkSTLWriter's own header, MEASURED: `solid
-            # Visualization Toolkit generated SLA File`, the name DP-64 says
-            # the user never chose. A solid the file does not name takes the
-            # file's, as a solver word.
-            single = [self._solver_word(source.stem)]
-        if scale == 1.0 and not derived and (len(names) < 2 or solids == names):
+        # FoamMesh remembers. The name the file gives is carried through to
+        # the conversion below rather than being rebuilt from the file name.
+        if len(solids) == 1:
+            only = next(iter(solids))
+            written = names[only] if only < len(names) else ''
+            if not written:
+                # CHT1. A binary STL whose 80-byte header is blank -- all
+                # three of the issue's conjugate-pipe files -- reads with no
+                # solid name at all, so the converted artifact went out under
+                # vtkSTLWriter's own header, MEASURED: `solid Visualization
+                # Toolkit generated SLA File`, the name DP-64 says the user
+                # never chose. A solid the file does not name takes the
+                # file's, as a solver word.
+                solids = {only: self._solver_word(source.stem)}
+            elif written.isascii():
+                solids = {only: written}
+        if scale == 1.0 and as_written:
             # No conversion, so the artifact stays a byte-for-byte copy of what
             # the user handed over -- the strongest provenance there is.
             temporary = destination.with_suffix(destination.suffix + '.tmp')
             shutil.copy2(source, temporary)
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
         else:
             # The artifact is what gets meshed, so it is the thing that has to
             # be in metres. The declared unit is recorded below, so the
             # conversion is traceable rather than a silently different file.
+            # DP-7564. In metres already and rewritten for its names alone: the
+            # points stay as the file wrote them, or it no longer meets one
+            # that needed no new name.
             self._write_converted(result, destination, unit,
-                                  names=dict(enumerate(solids or single)))
+                                  names=self._names_by_face(surface, solids),
+                                  points_of=source if scale == 1.0 else None)
             # Re-read what was actually written. The bounding box, cell counts
             # and diagnostics all go into the entry, and reporting the ones
             # measured before the conversion would describe a geometry that no
@@ -1471,7 +2338,7 @@ class GeometryArtifactStore:
         fingerprint = self.entry_fingerprint({'artifact': str(destination)})
         patch_uuid = str(uuid4())
         patches, regions = self._solid_records(
-            result.surfaces[0], solids, source=source, name=source.stem)
+            result.surfaces[0], shown, source=source, name=source.stem)
         # DP-64. Off the artifact that was written, not off the file that was
         # picked. `result` is the re-read of `destination` wherever anything
         # was rewritten, so this is the file's own answer rather than a second
@@ -1481,6 +2348,19 @@ class GeometryArtifactStore:
         written = [str(name) for name in
                    (getattr(result.surfaces[0], 'solid_names', None) or ())]
         written_name = written[0] if len(written) == 1 else source.stem
+        # DP-7416. The surface list shows the one solid under its own name,
+        # so its patch has that name too. A solid without a name (the reader
+        # calls it solid_1), or with the line a writer puts there by itself,
+        # is shown under the file's.
+        stem = self._solver_word(source.stem)
+        patch_name = self._solver_word(written_name)
+        in_own_letters = shown.get(written_name, written_name)
+        if in_own_letters != written_name:
+            # DP-7431. As the file writes it, the way each of several is.
+            patch_name = in_own_letters
+        elif (patches or written_name == 'solid_1'
+              or _WRITERS_LINE.match(written_name)):
+            patch_name = stem
         revision_record = {
             'revision': 1, 'kind': 'imported', 'parent_revision': None,
             'artifact': str(destination), 'fingerprint': fingerprint,
@@ -1506,10 +2386,18 @@ class GeometryArtifactStore:
             'source_ref': {'file': str(source), 'body_index': 0,
                            'face_index': None,
                            'original_name': written_name},
+            **({'patch_name': patch_name}
+               if not patches and (written_name not in (source.stem, stem)
+                                   or patch_name not in (source.stem, stem))
+               else {}),
         }
         if patches:
             entry['patches'] = patches
             entry['regions'] = regions
+        elif in_own_letters != written_name:
+            entry['source_ref']['shown_name'] = in_own_letters
+        if notes:
+            entry['import_notes'] = notes
         entries = self.entries()
         entries.append(entry)
         self._save(entries)
@@ -1580,7 +2468,7 @@ class GeometryArtifactStore:
                 f'import of {source.name} cancelled by request') from error
 
     @staticmethod
-    def _cad_findings(cad_artifact, unit_factor: float) -> list:
+    def _cad_findings(cad_artifact, unit_factor: float, bounds=None) -> list:
         """The B-Rep checks of one artifact. OCCT runs in a worker (CR7).
 
         A worker that crashed or could not start leaves the tessellation's
@@ -1594,13 +2482,14 @@ class GeometryArtifactStore:
             from .diagnostics.cad_checks import check_cad
 
             shape, _model = read_cad(cad_artifact)
-            return check_cad(shape, unit_factor=unit_factor)
+            return check_cad(shape, unit_factor=unit_factor, bounds=bounds)
         from foammesh.workers.cad_ops import finding_from_json
 
         try:
             with worker_client.call(
                     'cad.check', {'cad_artifact': str(cad_artifact),
-                                  'unit_factor': float(unit_factor)},
+                                  'unit_factor': float(unit_factor),
+                                  'bounds': bounds},
                     label='CAD check', source=cad_artifact) as answer:
                 return [finding_from_json(item)
                         for item in answer['findings']]
@@ -1664,17 +2553,17 @@ class GeometryArtifactStore:
             if stage.get('brep_path'):
                 temporary_cad = cad_artifact.with_suffix('.tmp.brep')
                 shutil.copy2(stage['brep_path'], temporary_cad)
-                os.replace(temporary_cad, cad_artifact)
+                replace_retrying(temporary_cad, cad_artifact)
             else:
                 self._write_brep(stage['shape'], cad_artifact)
         else:
             temporary_cad = cad_artifact.with_suffix(cad_artifact.suffix + '.tmp')
             shutil.copy2(source, temporary_cad)
-            os.replace(temporary_cad, cad_artifact)
+            replace_retrying(temporary_cad, cad_artifact)
         artifact = artifact_root / 'rev1.stl'
         temporary_surface = artifact.with_suffix('.new.stl')
         self._write_polydata(polydata, temporary_surface)
-        os.replace(temporary_surface, artifact)
+        replace_retrying(temporary_surface, artifact)
         fingerprint = self._combined_fingerprint((cad_artifact, artifact))
         health = assess(polydata, budget=budget)
         solid_names = self._cad_solid_names(polydata, model)
@@ -1743,6 +2632,7 @@ class GeometryArtifactStore:
                 **({'solid': bool(body.solid)}
                    if body.solid is not None else {}),
             })
+        notes = self._names_shared(model)
         revision_record = {
             'revision': 1, 'kind': 'imported', 'parent_revision': None,
             'artifact': str(artifact), 'cad_artifact': str(cad_artifact),
@@ -1802,12 +2692,37 @@ class GeometryArtifactStore:
             'revisions': [revision_record], 'patches': patches,
             'regions': regions,
             **({'gmsh_faces': gmsh_faces} if gmsh_faces else {}),
+            **({'import_notes': notes} if notes else {}),
+            **({'entity_counts': list(model.entity_counts)}
+               if getattr(model, 'entity_counts', None) else {}),
         }
         self._snapshot_cad(revision_record, entry)
         entries = self.entries()
         entries.append(entry)
         self._save(entries)
         return entry
+
+    @staticmethod
+    def _names_shared(model) -> list[str]:
+        """What is said about faces to which the file gives one name.
+
+        DP-7990. Each of them is a boundary, listed under a name of its own.
+        """
+        called: dict[str, list[str]] = {}
+        for body in model.bodies:
+            for face in body.faces:
+                if face.name:
+                    called.setdefault(face.name, []).append(face.patch)
+        shared = {name: listed for name, listed in called.items()
+                  if len(listed) > 1}
+        notes = [f'The file calls {len(listed)} faces "{name}". They are '
+                 f'listed as {", ".join(listed[:4])}'
+                 + (' and so on.' if len(listed) > 4 else '.')
+                 for name, listed in list(shared.items())[:3]]
+        if len(shared) > 3:
+            notes.append(f'{len(shared) - 3} more names are on several faces '
+                         f'of the file. Those faces are numbered as well.')
+        return notes
 
     @staticmethod
     def _cad_solid_names(polydata, model) -> list[str] | None:
@@ -1853,15 +2768,87 @@ class GeometryArtifactStore:
             _remember_fingerprint(key, value)
         return value
 
+    def diagnostics_of(self, item, target_cell_size, engine) -> dict:
+        """The diagnostics of one entry, read and graded here and now."""
+        imported = import_surface(item['artifact'])
+        polydata = imported.surfaces[0].polydata
+        health = assess(polydata, target_cell_size=target_cell_size,
+                        source_file=item['artifact'], engine=engine)
+        # DP-396. A conjugate assembly's merged surface cannot close where
+        # its bodies touch, so grading it as one surface refuses exactly
+        # the geometry a conjugate mesh is made of. Grade the regions.
+        region_cells = region_cell_ids(item, polydata)
+        if region_cells:
+            from .diagnostics.checks import (
+                region_shells, self_intersections_of_bodies)
+            from .diagnostics.readiness import classify
+            health.findings = self_intersections_of_bodies(
+                health.findings, polydata, region_cells)
+            health.findings.append(region_shells(polydata, region_cells))
+            health.readiness = classify(
+                health.findings,
+                cell_count=int(polydata.GetNumberOfCells()), engine=engine)
+        elif not item.get('cad_artifact'):
+            # DP-8448. So do the bodies of one STL that share an edge.
+            from .diagnostics.checks import with_bodies_told_apart
+            from .diagnostics.readiness import classify
+            told = with_bodies_told_apart(health.findings, polydata)
+            if told != health.findings:
+                health.findings = told
+                health.readiness = classify(
+                    told, cell_count=int(polydata.GetNumberOfCells()),
+                    engine=engine)
+        if item.get('cad_artifact'):
+            try:
+                from .diagnostics.readiness import classify
+                # DP-530. The shape comes back in `reader_unit` --
+                # millimetres for STEP and IGES -- and the census the
+                # Repair plan suggests a tolerance from is in metres.
+                health.findings.extend(self._cad_findings(
+                    item['cad_artifact'], self._unit_factor(
+                        read_back_unit(item)),
+                    list(item.get('bbox') or ()) or None))
+                health.findings = explain_touching_bodies(health.findings)
+                health.readiness = classify(
+                    health.findings,
+                    cell_count=int(polydata.GetNumberOfCells()),
+                    engine=engine)
+            except RuntimeError:
+                # The tessellation remains diagnosable when CAD support is
+                # absent; capability status is exposed separately.
+                pass
+        # DP-8966. What the wrap it is made of knew, and its skin cannot say.
+        from . import wrap_leak
+        health = wrap_leak.with_finding(
+            health, wrap_leak.of_entry(item), polydata, engine)
+        # DP-434. Every finding is in hand here and not before, so this is
+        # where the conjugate proof can reach the three findings it
+        # accounts for. Until now it reached only the verdict: six STEP
+        # models came out of this method carrying `surface_not_closed`,
+        # `non_manifold_edges` and `duplicate_triangles` at severity
+        # `error` with `tess.fix_nonmanifold` and `tess.dedupe` offered as
+        # the cure -- repairs that would delete one copy of the shared
+        # surface -- beside a readiness badge that said `ready`. The score
+        # is taken once, afterwards, for the same reason.
+        health.findings = explain_conjugate(health.findings)
+        health.score = score_for(health.findings,
+                                 watertight=health.watertight)
+        return health.to_dict()
+
     def diagnose(self, geometry_id: str | None = None, *,
                  target_cell_size: float | None = None,
                  engine: str | None = None, joined=(),
-                 sheets=()) -> list[dict]:
+                 sheets=(), wanted=(),
+                 outer_domain: bool = False) -> list[dict]:
         # *joined*: the geometry pairs that are the two sides of one region
         # interface of the case; see `_flag_overlapping_bodies`.
         # *sheets*: the patch uuids of the surfaces the case holds as an
         # internal face, a baffle or a jump surface; see
         # `_excuse_role_sheets`.
+        # *wanted*: the patch uuids of the surfaces the case says something
+        # of; see `_with_kept_small_faces`.
+        # *outer_domain*: the case meshes the space round its bodies; see
+        # `_wraps_in_an_outer_domain`.
         selected = self.entries()
         if geometry_id:
             selected = [item for item in selected if item['geometry_id'] == geometry_id]
@@ -1896,54 +2883,15 @@ class GeometryArtifactStore:
                                 'diagnostics': self._missing_diagnostics(
                                     item, missing, engine)})
                 continue
-            imported = import_surface(item['artifact'])
-            polydata = imported.surfaces[0].polydata
-            health = assess(polydata, target_cell_size=target_cell_size,
-                            source_file=item['artifact'], engine=engine)
-            # DP-396. A conjugate assembly's merged surface cannot close where
-            # its bodies touch, so grading it as one surface refuses exactly
-            # the geometry a conjugate mesh is made of. Grade the regions.
-            region_cells = region_cell_ids(item, polydata)
-            if region_cells:
-                from .diagnostics.checks import region_shells
-                from .diagnostics.readiness import classify
-                health.findings.append(region_shells(polydata, region_cells))
-                health.readiness = classify(
-                    health.findings,
-                    cell_count=int(polydata.GetNumberOfCells()), engine=engine)
-            if item.get('cad_artifact'):
-                try:
-                    from .diagnostics.readiness import classify
-                    # DP-530. The shape comes back in `reader_unit` --
-                    # millimetres for STEP and IGES -- and the census the
-                    # Repair plan suggests a tolerance from is in metres.
-                    health.findings.extend(self._cad_findings(
-                        item['cad_artifact'], self._unit_factor(
-                            read_back_unit(item))))
-                    health.readiness = classify(
-                        health.findings,
-                        cell_count=int(polydata.GetNumberOfCells()),
-                        engine=engine)
-                except RuntimeError:
-                    # The tessellation remains diagnosable when CAD support is
-                    # absent; capability status is exposed separately.
-                    pass
-            # DP-434. Every finding is in hand here and not before, so this is
-            # where the conjugate proof can reach the three findings it
-            # accounts for. Until now it reached only the verdict: six STEP
-            # models came out of this method carrying `surface_not_closed`,
-            # `non_manifold_edges` and `duplicate_triangles` at severity
-            # `error` with `tess.fix_nonmanifold` and `tess.dedupe` offered as
-            # the cure -- repairs that would delete one copy of the shared
-            # surface -- beside a readiness badge that said `ready`. The score
-            # is taken once, afterwards, for the same reason.
-            health.findings = explain_conjugate(health.findings)
-            health.score = score_for(health.findings,
-                                     watertight=health.watertight)
+            # DP-7973. A large one is graded in a process of its own.
+            graded = large_import.diagnosed(
+                self.case_path, item, target_cell_size, engine)
+            if graded is None:
+                graded = self.diagnostics_of(item, target_cell_size, engine)
             reports.append({
                 **item,
                 'fingerprint': fingerprint,
-                'diagnostics': health.to_dict(),
+                'diagnostics': graded,
             })
         # DP-1211. Only what is still in the active set is carried: a removed
         # geometry's record otherwise rode along in the cache for ever.
@@ -1956,9 +2904,14 @@ class GeometryArtifactStore:
         # enclosed depends on the other geometries, which the per-entry
         # fingerprint cannot see.
         active_entries = self.entries()
+        reports = _interfaces_are_no_fragments(reports, engine)
+        reports = _wraps_in_an_outer_domain(
+            reports, active_entries, list(carried), engine, outer_domain)
         return _flag_overlapping_bodies(_excuse_cut_seams(
             _excuse_enclosed_seeds(
-                _excuse_role_sheets(reports, sheets, engine),
+                _excuse_role_sheets(
+                    _with_kept_small_faces(reports, wanted, engine),
+                    sheets, engine),
                 active_entries, list(carried), engine),
             active_entries, engine), active_entries, list(carried), engine,
             joined)
@@ -2081,9 +3034,11 @@ class GeometryArtifactStore:
     def readiness_report(self, geometry_id: str | None = None, *,
                          target_cell_size: float | None = None,
                          engine: str | None = None, joined=(),
-                         sheets=()) -> dict:
+                         sheets=(), wanted=(),
+                         outer_domain: bool = False) -> dict:
         geometries = self.diagnose(geometry_id, target_cell_size=target_cell_size,
-                                   engine=engine, joined=joined, sheets=sheets)
+                                   engine=engine, joined=joined, sheets=sheets,
+                                   wanted=wanted, outer_domain=outer_domain)
         return {
             'schema_version': 1,
             'geometry_fingerprint': self.geometry_fingerprint(),
@@ -2104,6 +3059,13 @@ class GeometryArtifactStore:
         call did not look at, so diagnosing one geometry no longer erases the
         cache for every other one.
         """
+        if self.read_only:
+            return
+        if reports and not self.entries():
+            # DP-8581. The case was closed and deleted while its geometry was
+            # looked at. The folder came back with this file alone, and a new
+            # project of that name was refused: "not empty".
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         document = {
             'schema_version': 1,
@@ -2114,12 +3076,14 @@ class GeometryArtifactStore:
         temporary = self.readiness_path.with_suffix('.tmp')
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary, self.readiness_path)
+        replace_retrying(temporary, self.readiness_path)
 
     def classify(self, geometry_id: str | None = None) -> list[dict]:
         """Classify durable surfaces without relying on GUI-owned VTK actors."""
         selected = self._selected(geometry_id)
         from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+        from .diagnostics.checks import (
+            bodies_that_share_edges, surface_not_closed)
         classifications = []
         for item in selected:
             polydata = self._polydata(item)
@@ -2128,7 +3092,8 @@ class GeometryArtifactStore:
             connectivity.SetExtractionModeToAllRegions()
             connectivity.Update()
             components = int(connectivity.GetNumberOfExtractedRegions())
-            closed = is_watertight(polydata)
+            closed = is_watertight(polydata) or bool(
+                bodies_that_share_edges(polydata, surface_not_closed(polydata)))
             classifications.append({
                 'geometry_id': item['geometry_id'],
                 'classification': 'closed_volume' if closed else 'open_surface',
@@ -2162,7 +3127,8 @@ class GeometryArtifactStore:
         return self.move({geometry_id: None}, operations)[0]
 
     def move(self, what: dict, operations: list[dict],
-             places: dict | None = None) -> list[dict]:
+             places: dict | None = None, save: bool = True,
+             read: dict | None = None) -> list[dict]:
         """Move files of the store, or single bodies of them, as one.
 
         *what* is ``{geometry id: patch uuids, or None for the whole file}``.
@@ -2171,28 +3137,31 @@ class GeometryArtifactStore:
         surfaces that are not named raises :class:`moves.BodyNotApart`.
         *places* is ``{geometry id: names}`` of what the case keeps in the
         geometry and moves with it, recorded on the revision. All of *what*
-        moves, or nothing does.
+        moves, or nothing does. Without *save* the files are written and the
+        manifest is left to the caller. *read* is ``{geometry id: its
+        surface}`` of the files that were read already.
         """
         stack = self.transform_stack(operations)
         matrix = stack.matrix()
         entries = self.entries()
         before = list(entries)
-        read = []
+        found = []
         for geometry_id, uuids in what.items():
             index, entry = self._entry(entries, geometry_id)
             polydata = moves.with_stored_points(
-                self._polydata(entry), entry['artifact'])
+                (read or {}).get(geometry_id) or self._polydata(entry),
+                entry['artifact'])
             if uuids is not None and set(moves.patch_ids(entry)) <= set(uuids):
                 uuids = None
             cells = None if uuids is None else moves.patch_cells(
                 entry, polydata, uuids)
             if cells is not None and not cells.any():
                 raise ValueError('the file does not hold the surfaces to move')
-            read.append((index, entry, polydata, uuids, cells))
+            found.append((index, entry, polydata, uuids, cells))
         move = {'id': str(uuid4()), 'matrix': matrix.ravel().tolist()}
         done = []
         try:
-            for index, entry, polydata, uuids, cells in read:
+            for index, entry, polydata, uuids, cells in found:
                 done.append(self._replace_artifact_revision(
                     entries, index, entry,
                     moves.moved_triangles(polydata, matrix, cells),
@@ -2201,9 +3170,9 @@ class GeometryArtifactStore:
                     move={**move,
                           'patches': None if uuids is None else sorted(uuids),
                           'places': list((places or {}).get(
-                              entry['geometry_id']) or ())}))
+                              entry['geometry_id']) or ())}, save=save))
         except BaseException:
-            if done:
+            if done and save:
                 self._save(before)
             raise
         return done
@@ -2211,6 +3180,18 @@ class GeometryArtifactStore:
     def write_back(self, entries: list[dict]) -> None:
         """Make *entries*, as :meth:`entries` answered them, current again."""
         self._save(list(entries))
+
+    def keep_surfaces_left(self, left: dict) -> None:
+        """DP-7894. ``{geometry id: what its surfaces that left had}``."""
+        entries = self.entries()
+        changed = False
+        for entry in entries:
+            told = left.get(str(entry.get('geometry_id'))) or {}
+            if told != (entry.get('surfaces_left') or {}):
+                entry['surfaces_left'] = told
+                changed = True
+        if changed:
+            self._save(entries)
 
     @staticmethod
     def _moving_solid(entry: dict, polydata, matrix, uuids):
@@ -2261,8 +3242,15 @@ class GeometryArtifactStore:
             }
         return write
 
-    def split(self, geometry_id: str, *, replace_source: bool = False) -> list[dict]:
-        """Split an imported artifact into connected-component artifacts."""
+    def split(self, geometry_id: str, *, replace_source: bool = False,
+              names: dict | None = None) -> list[dict]:
+        """Split an imported artifact into connected-component artifacts.
+
+        DP-7418. Each part holds the boundaries of *entry* it has triangles
+        of. *names* is the surface list's name for a patch uuid.
+        """
+        from .patches.carried import Carrier
+        from .patches.manifest import records
         entries = self.entries()
         index, entry = self._entry(entries, geometry_id)
         polydata = self._polydata(entry)
@@ -2275,17 +3263,25 @@ class GeometryArtifactStore:
         if count < 2:
             raise ValueError('geometry has fewer than two connected components')
         created = []
+        solids = {**self._artifact_solid_names(entry, polydata),
+                  **self._patch_solid_names(entry)}
+        used, taken = set(), {
+            str(record.get('name')) for item in entries for record
+            in records(item) if not (replace_source and item is entry)}
         for region in range(count):
             selected = vtkPolyDataConnectivityFilter()
             selected.SetInputData(polydata)
             selected.SetExtractionModeToSpecifiedRegions()
             selected.AddSpecifiedRegion(region)
             selected.Update()
-            output = selected.GetOutput()
+            carrier = Carrier(keep=replace_source, taken=taken, used=used,
+                              names=names)
+            output = carrier.add(entry, selected.GetOutput(), solids)
+            taken = carrier.taken
             created.append(self._new_derived_entry(
                 output, name=f'{entry["name"]}_part_{region + 1}',
-                suffix=Path(entry['artifact']).suffix,
-                derived_from=[geometry_id], operation='split'))
+                suffix='.stl', derived_from=[geometry_id], operation='split',
+                carrier=carrier))
         if replace_source:
             entries.pop(index)
         entries.extend(created)
@@ -2346,10 +3342,23 @@ class GeometryArtifactStore:
                 f'no feature edge sharper than {float(angle):g} degrees: the '
                 'surface stays one boundary')
         owners = self._region_owners(result, groups)
+        named = {region: solids[owner] for region, owner in owners.items()
+                 if owner in solids}
+        # DP-7410. Which boundary each piece was cut from, so that what a
+        # person set on it, and the name they gave it, go to its pieces.
+        sources = self._region_sources(entry, polydata, result)
+        base = str(entry.get('name') or entry['geometry_id'])
+        for region, found in sources.items():
+            if region not in named and len(found) == 1 and not re.fullmatch(
+                    rf'{re.escape(base)}(_\d+)?|face\d+', found[0][1]):
+                named[region] = found[0][1]
         patches, regions = self._split_records(
-            entry, result, region_solids={
-                region: solids[owner] for region, owner in owners.items()
-                if owner in solids})
+            entry, result, region_solids=named)
+        for record in patches:
+            found = sources.get(int(record['source_ref']['face_index']))
+            if found:
+                record['source_ref']['split_from'] = [
+                    patch_uuid for patch_uuid, _name in found]
         metadata = {
             'kind': 'split', 'patches': patches, 'regions': regions,
             'split_report': summary,
@@ -2409,19 +3418,13 @@ class GeometryArtifactStore:
                 if key in (tessellation or {}))
             if refacet:
                 from .cad import read_cad
-                from .cad.tessellate import tessellate
-
-                from .cad.tessellate import resolve_params
 
                 shape, _model = read_cad(entry['cad_artifact'])
-                factor = self._unit_factor(read_back_unit(entry))
-                shape = (_scaled_shape(shape, factor) if factor != 1.0
-                         else shape)
                 # Plan 54 T1: a deflection left to the size is resolved
                 # first, so the record holds the number used.
-                params = resolve_params(shape, params)
+                polydata, params, _errors = _facets_in_metres(
+                    shape, params, self._unit_factor(read_back_unit(entry)))
                 wanted_values = dataclasses.asdict(params)
-                polydata = tessellate(shape, params)
             else:
                 polydata = self._polydata(entry)
             origin = {
@@ -2451,7 +3454,9 @@ class GeometryArtifactStore:
                     item['file'] for item in converted]}
 
     def split_interfaces(self, geometry_ids=None, *, preview: bool = False,
-                         names: dict | None = None) -> dict:
+                         names: dict | None = None,
+                         bodies: dict | None = None,
+                         within: str = '') -> dict:
         """Cut an assembly's shared walls away from the walls it shares with nobody.
 
         DP-421. OpenFOAM 13 writes a conjugate assembly as one surface per
@@ -2476,6 +3481,11 @@ class GeometryArtifactStore:
         body (DP-6106): a person who named the bodies ``hot_fluid`` and
         ``pipe_solid`` gets ``hot_fluid_to_pipe_solid``, not names made from
         the files they were imported from.
+
+        *bodies* maps a geometry id to the bodies its file holds, each
+        ``{'volume', 'name', 'patches'}`` (DP-7693): two solids of one file
+        that touch are two bodies. A file it says nothing of is one body.
+        *within* says why two bodies of one file stay as they are, if they do.
         """
         from .interface_split import split_assembly
 
@@ -2484,13 +3494,19 @@ class GeometryArtifactStore:
             chosen = [self._entry(entries, str(item)) for item in geometry_ids]
         else:
             chosen = list(enumerate(entries))
-        if len(chosen) < 2:
+        held = [self._bodies_in(entry, (bodies or {}).get(
+            str(entry['geometry_id']))) for _index, entry in chosen]
+        if sum(map(len, held)) < 2:
             raise ValueError(
                 'an interface is a wall two bodies share, so the cut needs at '
-                'least two geometries; this case has '
-                f'{len(chosen)}')
+                'least two bodies; this case has '
+                f'{sum(map(len, held))}')
         labels = self._interface_labels(
-            [entry for _index, entry in chosen], names)
+            [{'geometry_id': (entry['geometry_id'] if len(found) == 1
+                              else None),
+              'name': body['name'] or entry.get('name')}
+             for (_index, entry), found in zip(chosen, held)
+             for body in found], names)
         staging = None
         if not preview:
             staging = self.root / '_interface_split'
@@ -2498,27 +3514,51 @@ class GeometryArtifactStore:
                 shutil.rmtree(staging, ignore_errors=True)
             staging.mkdir(parents=True, exist_ok=True)
         paths = [entry['artifact'] for _index, entry in chosen]
+        words = iter(labels)
+        named = {path: [(next(words), body['solids']) for body in found]
+                 for path, found in zip(paths, held)}
+        # DP-7692. Every piece finds its file and its body here, before the
+        # first of them is written.
+        of_label = {label: (entry, body)
+                    for (_index, entry), path, found in zip(
+                        chosen, paths, held)
+                    for (label, _solids), body in zip(named[path], found)}
+        of_path = dict(zip(paths, chosen))
         record = split_assembly(
-            paths, labels=dict(zip(paths, labels)), directory=staging)
-        by_label = {label: (index, entry)
-                    for label, (index, entry) in zip(labels, chosen)}
+            paths, labels={path: found[0][0]
+                           for path, found in named.items()},
+            directory=staging, bodies=named, within=within)
         result = {
             'is_assembly': bool(record['is_assembly']),
             'warnings': list(record['warnings']),
+            'not_cut': [
+                {'between': [of_label[label][0]['geometry_id']
+                             for label in item['between']],
+                 'volumes': [of_label[label][1]['volume']
+                             for label in item['between']],
+                 'reason': item['reason']} for item in record['not_cut']],
             'bodies': [], 'interfaces': [],
         }
+        hosted = {item['host']: item for item in record['interfaces']
+                  if item.get('host')}
         for item in record['externals']:
-            index, entry = by_label[item['name']]
+            index, entry = of_path[item['source']]
             body = {'geometry_id': entry['geometry_id'], 'name': item['name'],
                     'faces': int(item['triangles']),
                     'removed': int(item['removed']),
                     'revision': int(entry['revision'])}
-            if not preview and item['removed'] and item.get('path'):
+            if not preview and item['source'] in hosted:
+                body.update(self._become_the_interface(
+                    entries, index, entry, hosted[item['source']]))
+            elif not preview and item['removed'] and item.get('path'):
                 # Only a body that lost faces gets a revision. Re-writing one
                 # that shares nothing would change its fingerprint, and every
                 # downstream record keyed on that fingerprint, to say the same
                 # thing it already said.
-                cut = self._polydata({'artifact': item['path']})
+                # DP-7567. With the points as the cut wrote them, so that the
+                # skin still meets the interface, which is a copy of its file.
+                cut = moves.with_stored_points(
+                    self._polydata({'artifact': item['path']}), item['path'])
                 # CHT1. The kept skin stays under the solid name the manifest
                 # already keys it by. The cut's label is a word made from the
                 # entry's NAME, which is not the solid's: MEASURED live on
@@ -2554,6 +3594,10 @@ class GeometryArtifactStore:
                                 if str(value) not in gone]}
                             for region in entry['regions']]
                 metadata['solid_names'] = kept
+                if is_cad_entry(entry):
+                    # The solid still has the walls that were cut away, so
+                    # the surface is what both meshers read from here on.
+                    metadata['cad_superseded_by'] = SPLIT_OPERATION
                 written = self._replace_artifact_revision(
                     entries, index, entry, cut, metadata)
                 body['revision'] = int(written['revision'])
@@ -2568,20 +3612,117 @@ class GeometryArtifactStore:
             # inside it; the first is the one whose zone the interface carves.
             joined['sides'] = [
                 {'shell': side['shell'], 'inside_point': side['inside'],
-                 'geometry_id': (by_label[side['shell']][1]['geometry_id']
-                                 if side['shell'] in by_label else None)}
+                 'geometry_id': of_label[side['shell']][0]['geometry_id'],
+                 'volume': of_label[side['shell']][1]['volume']}
                 for side in item.get('sides') or ()]
             if not preview and item.get('path'):
-                imported = self.import_file(item['path'])
+                if item.get('host'):
+                    imported = entries[of_path[item['host']][0]]
+                    joined['hosted'] = True
+                else:
+                    imported = self.import_file(item['path'])
                 joined['geometry_id'] = imported['geometry_id']
                 joined['artifact'] = imported['artifact']
-                enclosed = by_label.get(item['insideShell'])
-                joined['inside_geometry_id'] = (
-                    enclosed[1]['geometry_id'] if enclosed else None)
+                joined['inside_geometry_id'] = of_label[
+                    item['insideShell']][0]['geometry_id']
             result['interfaces'].append(joined)
         if not preview:
             self._mark_interfaces(result['interfaces'])
         return result
+
+    def shared_walls_between(self, points, bodies: dict | None = None) -> list:
+        """The bodies with a point of *points* in each that share a wall.
+
+        ``[((volume, name), (volume, name), faces)]``; *bodies* is as
+        :meth:`split_interfaces` takes it. Nothing is written.
+        """
+        from .interface_split import faces_drawn_twice, walls_between
+
+        entries = [entry for entry in self.entries()
+                   if not entry.get('interface_of')]
+        paths = [str(entry['artifact']) for entry in entries]
+        held = [self._bodies_in(entry, (bodies or {}).get(
+            str(entry['geometry_id']))) for entry in entries]
+        if sum(map(len, held)) < 2 or not faces_drawn_twice(paths):
+            return []
+        named, who = {}, {}
+        for path, entry, found in zip(paths, entries, held):
+            listed = (bodies or {}).get(str(entry['geometry_id'])) or [{}]
+            named[path] = []
+            for body in found:
+                label = f'body {len(who)}'
+                who[label] = (body['volume'], body['name']
+                              or listed[0].get('name') or entry.get('name'))
+                named[path].append((label, body['solids']))
+        return [(who[first], who[second], faces) for first, second, faces
+                in walls_between(paths, named, points)]
+
+    @staticmethod
+    def _bodies_in(entry: dict, listed) -> list[dict]:
+        """The bodies of *entry*'s file: ``{'volume', 'name', 'solids'}``.
+
+        Several only when each has solids of the file to itself; ``solids`` is
+        ``None`` for a file that is one body.
+        """
+        from .interface_split import source_solids
+        from .patches.manifest import rows
+        from .patches.pieces import member_solid_names
+
+        listed = list(listed or ())
+        whole = [{'volume': listed[0]['volume'] if len(listed) == 1 else None,
+                  'name': '', 'solids': None}]
+        if len(listed) < 2:
+            return whole
+        solids = {str(row.get('patch_uuid')): set(member_solid_names(row))
+                  for row in rows([entry])}
+        found, taken = [], set()
+        for body in listed:
+            own = set().union(*(solids.get(str(uuid), set())
+                                for uuid in body['patches']))
+            if not own or own & taken:
+                return whole
+            taken |= own
+            found.append({'volume': body['volume'], 'name': body['name'],
+                          'solids': own})
+        if not taken <= {name for name, _triples
+                         in source_solids(entry['artifact'])}:
+            return whole
+        return found
+
+    def _become_the_interface(self, entries: list[dict], index: int,
+                              entry: dict, item: dict) -> dict:
+        """*entry* as the one surface it shares with another body.
+
+        DP-7692. A solid that fills a cavity shares every face it has, so no
+        skin of it is left; the shared surface takes its place, and the solid
+        keeps its file, its region and its body in the project tree.
+        """
+        old = [str(record['patch_uuid'])
+               for record in entry.get('patches') or [entry]
+               if record.get('patch_uuid')]
+        fresh = str(uuid4())
+        cut = moves.with_stored_points(
+            self._polydata({'artifact': item['path']}), item['path'])
+        metadata = {
+            'kind': 'interface_split',
+            'interface_split': {'removed': int(item['triangles']), 'kept': 0,
+                                'interface': item['name']},
+            'solid_names': {0: item['name']},
+            'patches': [{'patch_uuid': fresh, 'name': item['name'],
+                         'source_ref': {'original_name': item['name'],
+                                        'face_index': 0},
+                         'mapping_confidence': 1.0,
+                         'confirmation_required': False}]}
+        if entry.get('regions'):
+            metadata['regions'] = [
+                {**region, 'boundary_patch_uuids': [fresh]}
+                for region in entry['regions']]
+        if is_cad_entry(entry):
+            metadata['cad_superseded_by'] = SPLIT_OPERATION
+        written = self._replace_artifact_revision(
+            entries, index, entry, cut, metadata)
+        return {'revision': int(written['revision']),
+                'dropped_patch_uuids': old}
 
     def _mark_interfaces(self, interfaces: list) -> None:
         """Say on each interface's entry which bodies it lies between.
@@ -2597,7 +3738,8 @@ class GeometryArtifactStore:
                      'name': item['name'],
                      'between': [side['geometry_id']
                                  for side in item.get('sides') or ()]}
-                 for item in interfaces if item.get('geometry_id')}
+                 for item in interfaces
+                 if item.get('geometry_id') and not item.get('hosted')}
         if not marks:
             return
         entries = self.entries()
@@ -2605,6 +3747,17 @@ class GeometryArtifactStore:
             mark = marks.get(str(entry.get('geometry_id')))
             if mark is not None:
                 entry['interface_of'] = mark
+        self._save(entries)
+
+    def keep_volumes_before(self, volumes: dict) -> None:
+        """DP-8492. ``{interface: {volume row: type and point}}`` as the case
+        had them before the cut wrote its own."""
+        entries = self.entries()
+        for entry in entries:
+            was = volumes.get(str(entry.get('geometry_id')))
+            if was and entry.get('interface_of'):
+                entry['interface_of'] = {**entry['interface_of'],
+                                         'volumes_before': was}
         self._save(entries)
 
     @staticmethod
@@ -2680,7 +3833,8 @@ class GeometryArtifactStore:
             name = str((names or {}).get(str(entry.get('geometry_id')))
                        or entry.get('name') or '').strip()
             cleaned = ''.join(
-                character if character.isalnum() or character == '_' else '_'
+                character if character.isascii() and character.isalnum()
+                else '_'
                 for character in name).strip('_')
             cleaned = cleaned.lstrip('0123456789_')
             if not cleaned or not cleaned[0].isalpha():
@@ -2701,14 +3855,57 @@ class GeometryArtifactStore:
         """
         names = {}
         for record in entry.get('patches') or ():
-            ref = record.get('source_ref') or {}
-            if 'feature_angle_deg' in ref:
-                continue
-            face = GeometryArtifactStore._face_number(record)
-            name = ref.get('original_name') or record.get('name')
-            if face is not None and name:
-                names[face] = str(name)
+            for member in record.get('members') or [record]:
+                ref = member.get('source_ref') or {}
+                if 'feature_angle_deg' in ref:
+                    continue
+                face = GeometryArtifactStore._face_number(member)
+                # DP-7410. The name the boundary has now, not the one the
+                # file came with: a person may have given it another.
+                name = record.get('name') or ref.get('original_name')
+                if face is not None and name:
+                    names[face] = str(name)
         return names
+
+    @classmethod
+    def _region_sources(cls, entry: dict, polydata, result) -> dict:
+        """New region id -> ``[(patch uuid, name), ...]`` it was cut out of.
+
+        The boundary with the most triangles in the region first.
+        """
+        import numpy as np
+
+        from .patches.manifest import records
+
+        current = records(entry)
+        before = cls._face_id_array(polydata)
+        after = cls._face_id_array(result.polydata)
+        whole = [(str(item['patch_uuid']), str(item.get('name') or ''))
+                 for item in current]
+        if after is None:
+            return {}
+        if len(current) == 1:
+            return {int(region): whole for region in np.unique(after)}
+        if before is None or before.size != after.size:
+            return {}
+        owner = {}
+        for item, found in zip(current, whole):
+            for member in item.get('members') or [item]:
+                face = cls._face_number(member)
+                if face is not None:
+                    owner[face] = found
+        out = {}
+        for region in np.unique(after):
+            faces, counts = np.unique(before[after == region],
+                                      return_counts=True)
+            tally = {}
+            for face, count in zip(faces, counts):
+                if int(face) in owner:
+                    tally[owner[int(face)]] = \
+                        tally.get(owner[int(face)], 0) + int(count)
+            if tally:
+                out[int(region)] = sorted(tally, key=lambda key: -tally[key])
+        return out
 
     @staticmethod
     def _face_number(record: dict) -> int | None:
@@ -2723,6 +3920,176 @@ class GeometryArtifactStore:
             if isinstance(number, int) and not isinstance(number, bool):
                 return int(number)
         return None
+
+    @classmethod
+    def _faces_of(cls, record: dict, position: int) -> list[int]:
+        """The face numbers *record* covers; its place where it says none."""
+        faces = [cls._face_number(member)
+                 for member in record.get('members') or [record]]
+        faces = [face for face in faces if face is not None]
+        return faces or [position]
+
+    def face_names(self, geometry_id: str, shown: dict) -> dict:
+        """``{face number: name}`` of one geometry, the number as text.
+
+        DP-8051. *shown* is ``{patch_uuid: name}`` as the Geometry page has
+        them; a surface it does not hold has the name of its own record.
+        """
+        _, entry = self._entry(self.entries(), geometry_id)
+        names = {}
+        for position, patch in enumerate(entry.get('patches', ())):
+            name = shown.get(patch.get('patch_uuid')) or patch.get('name')
+            for face in self._faces_of(patch, position):
+                if name:
+                    names[str(face)] = str(name)
+        return names
+
+    def _bound_to_faces(self, entry: dict, polydata, *, stem: str) -> dict:
+        """The patch records of *entry* after a repair or a wrap wrote it.
+
+        DP-7413. The triangles an operation added (a filled hole, the skin
+        over an opening) went into the file as a solid no record named: the
+        mesher made a boundary of it that the surface list never showed.
+        They get a record here, a surface that has no triangle left loses
+        its own, and *polydata* is numbered as the written file is read
+        back. Empty where the surface has no numbered faces or no records.
+        """
+        import numpy as np
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        from .cad.surface_split import FACE_ID_ARRAY
+        from .importers.stl_importer import face_ids_for
+
+        ids = self._face_id_array(polydata)
+        if ids is None or not entry.get('patches') \
+                or Path(entry['artifact']).suffix.lower() != '.stl':
+            return {}
+        ids = np.array(ids, dtype=int)
+        present = [int(face) for face in np.unique(ids)]
+        names = {**self._artifact_solid_names(entry, polydata),
+                 **self._patch_solid_names(entry)}
+        held = [face for face in present if face >= 0]
+        solids = {face: names.get(face, f'face{face}') for face in held}
+        numbered = [re.fullmatch(r'face(\d+)', name) for name in solids.values()]
+        plain = all(numbered)
+        top = max([-1, *held, *(int(match.group(1)) for match in numbered
+                                if match)])
+        taken = {str(patch.get('name')) for patch in entry['patches']}
+        made = {}
+        for face in sorted((face for face in present if face < 0),
+                           reverse=True):
+            number = 1
+            while f'{stem}_{number}' in taken or \
+                    f'{stem}_{number}' in solids.values():
+                number += 1
+            name = f'{stem}_{number}'
+            taken.add(name)
+            top += 1
+            # A file of face<N> solids is read by those numbers, and one
+            # other name in it would renumber them all.
+            solids[top] = f'face{top}' if plain and held else name
+            made[face] = (top, name)
+        for face, (number, _name) in made.items():
+            ids[ids == face] = number
+        order = sorted(solids)
+        final = dict(zip(order, face_ids_for([solids[key] for key in order])))
+
+        cells = vtk_to_numpy(polydata.GetPolys().GetConnectivityArray())
+        corners = (cells.reshape(-1, 3)
+                   if cells.size == 3 * ids.size else None)
+
+        def beside(number):
+            """The surfaces that share a point with the added triangles."""
+            if corners is None:
+                return []
+            edge = np.unique(corners[ids == number])
+            near = np.isin(corners, edge).any(axis=1) & (ids != number)
+            return [int(face) for face in np.unique(ids[near])]
+
+        by_solid = {solids[face]: face for face in held}
+
+        def faces_of(record):
+            """Its faces in the file; ``None`` where it names none at all."""
+            said = [str(ref['original_name']) for ref in
+                    record.get('source_refs') or [record.get('source_ref') or {}]
+                    if ref.get('original_name')]
+            found = [by_solid[name] for name in said if name in by_solid]
+            face = self._face_number(record)
+            if not found and face in final and face in held:
+                return [face]
+            return found if said or face is not None else None
+
+        def moved(record):
+            faces = faces_of(record)
+            if faces is None:
+                return record
+            if not faces:
+                return None
+            number = final[faces[0]]
+            if len(faces) > 1 or number == faces[0]:
+                return record
+            out = {**record, 'source_ref': {
+                **(record.get('source_ref') or {}), 'face_index': number}}
+            if record.get('face_order') is not None:
+                out['face_order'] = number
+            return out
+
+        patches, owner = [], {}
+        for record in entry['patches']:
+            parts = record.get('members') or [record]
+            kept = [part for part in map(moved, parts) if part is not None]
+            if not kept:
+                continue
+            if record.get('members'):
+                kept = [{**record, 'members': kept, 'source_refs': [
+                    dict(ref) for part in kept for ref in
+                    part.get('source_refs') or [part.get('source_ref') or {}]]}]
+            patches += kept
+            for part in parts:
+                for face in faces_of(part) or ():
+                    owner[face] = str(record.get('patch_uuid'))
+        # A solid of an earlier operation that no record names gets one too.
+        for face in held:
+            if face not in owner:
+                name = solids[face]
+                while name in taken:
+                    name += '_1'
+                taken.add(name)
+                made[face] = (face, name)
+        if not made and len(patches) == len(entry['patches']) and all(
+                final[face] == face for face in held):
+            return {}
+        created, added = [], []
+        for number, name in made.values():
+            record = {
+                'patch_uuid': str(uuid4()), 'name': name,
+                'source_ref': {
+                    'file': None, 'body_index': 0,
+                    'face_index': final[number],
+                    'original_name': solids[number],
+                    'beside': sorted({owner[face] for face in beside(number)
+                                      if face in owner})}}
+            added.append(record)
+            created.append({'new_face_id': final[number],
+                            'assigned_patch': name,
+                            'patch_uuid': record['patch_uuid']})
+        patches += added
+        shown = self._face_id_array(polydata)
+        for face, number in final.items():
+            shown[ids == face] = number
+        polydata.GetCellData().GetArray(FACE_ID_ARRAY).Modified()
+        standing = {str(record.get('patch_uuid')) for record in patches}
+        regions = [{**dict(region), 'boundary_patch_uuids': [
+            item for item in region.get('boundary_patch_uuids') or ()
+            if str(item) in standing]} for region in entry.get('regions') or ()]
+        for record in added:
+            near = set(record['source_ref']['beside'])
+            for region in regions:
+                if len(regions) == 1 or near & set(
+                        map(str, region['boundary_patch_uuids'])):
+                    region['boundary_patch_uuids'].append(
+                        record['patch_uuid'])
+        return {'patches': patches, 'regions': regions, 'created': created}
 
     @staticmethod
     def _face_id_array(polydata):
@@ -2781,17 +4148,28 @@ class GeometryArtifactStore:
         base = str(entry.get('name') or entry['geometry_id'])
         owned = region_solids or {}
         names = _split_patch_names(result.regions, owned, base)
+        # DP-7431. The pieces are shown under the name the file gives.
+        shown = {}
+        for record in entry.get('patches') or ():
+            ref = record.get('source_ref') or {}
+            if ref.get('shown_name') and 'feature_angle_deg' not in ref:
+                shown[ref.get('original_name')] = ref['shown_name']
+        shown_names = _split_patch_names(result.regions, {
+            region: shown.get(solid, solid)
+            for region, solid in owned.items()}, base)
         patches = []
         for position, region in enumerate(result.regions):
             name = names[position]
             patches.append({
                 'patch_uuid': str(uuid4()),
-                'name': name,
+                'name': shown_names[position],
                 'source_ref': {
                     'file': entry.get('source'), 'body_index': 0,
                     'face_index': int(region.face_id),
-                    'original_name': (name if owned.get(int(region.face_id))
-                                      else f'face{int(region.face_id)}'),
+                    'original_name': (
+                        name if owned.get(int(region.face_id))
+                        and not _SOLID_WORD.search(name)
+                        else f'face{int(region.face_id)}'),
                     'feature_angle_deg': float(result.angle_deg),
                     'area': float(region.area),
                 },
@@ -2813,45 +4191,103 @@ class GeometryArtifactStore:
         return word if word[0].isalpha() else f'solid_{word}'
 
     @staticmethod
-    def _solid_names(surface) -> list[str]:
-        """The solid names an imported surface will be recorded under.
+    def _shown_word(text: str) -> str:
+        """*text* with its own letters, whatever the language, as one word."""
+        text = unicodedata.normalize('NFC', text)
+        return re.sub('_+', '_', ''.join(
+            letter if letter == '_'
+            or unicodedata.category(letter)[0] in 'LMN' else '_'
+            for letter in text)).strip('_')
 
-        Empty unless the file held two or more solids. Each name is reduced
-        to a solver word and made unique, so it can key a snappy region or a
-        Gmsh physical group as it is.
+    @classmethod
+    def _solid_names(cls, surface) -> tuple[dict, dict, list]:
+        """``({position: solid name}, {solid name: name shown}, left out)``.
+
+        The solid name is a word a snappy ``regions`` dictionary or a Gmsh
+        physical group can carry as it is; no two are the same. DP-7431. The
+        person is shown the name the file gives, in its own letters. DP-7429.
+        Only a piece with a triangle has a place here; *left out* names the
+        others.
         """
-        names = list(getattr(surface, 'solid_names', ()) or ())
-        if len(names) < 2:
-            return []
-        out: list[str] = []
-        for position, raw in enumerate(names):
+        from .importers.stl_importer import face_ids_for
+
+        names = list(getattr(surface, 'solid_names', None) or ())
+        array = cls._face_id_array(surface.polydata) if len(names) > 1 else None
+        if array is None:
+            held = {0}
+        else:
+            present = set(array.tolist())
+            held = {position for position, face
+                    in enumerate(face_ids_for(names)) if face in present}
+        written = list(getattr(surface, 'written_names', None) or names)
+        solids, shown, left_out = {}, {}, []
+        for position, raw in enumerate(names or ['']):
+            if position not in held:
+                left_out.append(written[position])
+                continue
             word = _SOLID_WORD.sub('_', str(raw)).strip('_') or f'solid_{position + 1}'
             if not word[0].isalpha():
                 word = f'solid_{word}'
             candidate = word
             suffix = 2
-            while candidate in out:
+            while candidate in solids.values():
                 candidate = f'{word}_{suffix}'
                 suffix += 1
-            out.append(candidate)
-        return out
+            solids[position] = candidate
+        # The names in English letters are shown as they are written for the
+        # mesher, so they are settled before the others look for a free one.
+        shown = {solid: solid for position, solid in solids.items()
+                 if str((names or [''])[position]).isascii()}
+        for position, solid in solids.items():
+            if solid in shown:
+                continue
+            candidate = word = cls._shown_word(written[position]) or solid
+            suffix = 2
+            while candidate in shown.values():
+                candidate = f'{word}_{suffix}'
+                suffix += 1
+            shown[solid] = candidate
+        return solids, shown, left_out
+
+    @classmethod
+    def _names_by_face(cls, surface, solids: dict) -> dict:
+        """*solids* by the ``cadFaceId`` its triangles carry."""
+        from .importers.stl_importer import face_ids_for
+
+        if cls._face_id_array(surface.polydata) is None:
+            return dict(enumerate(solids.values()))
+        ids = face_ids_for(list(getattr(surface, 'solid_names', None) or ()))
+        return {ids[position] if position < len(ids) else position: name
+                for position, name in solids.items()}
 
     @staticmethod
-    def _solid_records(surface, solids: list[str], *, source,
+    def _solid_records(surface, shown: dict, *, source,
                        name: str) -> tuple[list[dict], list[dict]]:
-        """Patch and region records for a multi-solid tessellated import."""
+        """Patch and region records for a multi-solid tessellated import.
+
+        *surface* is the artifact as it was written; *shown* maps its solids
+        to the names the person sees.
+        """
         from .cad.surface_split import FACE_ID_ARRAY
         from .importers.stl_importer import face_ids_for
 
         polydata = surface.polydata
-        if not solids or polydata.GetCellData().GetArray(FACE_ID_ARRAY) is None:
+        solids = list(getattr(surface, 'solid_names', None) or ())
+        if len(solids) < 2 or polydata.GetCellData().GetArray(
+                FACE_ID_ARRAY) is None:
             return [], []
-        ids = face_ids_for(list(surface.solid_names))
+
+        def source_ref(solid, face_id):
+            ref = {'file': str(source), 'body_index': 0,
+                   'face_index': int(face_id), 'original_name': solid}
+            if shown.get(solid, solid) != solid:
+                ref['shown_name'] = shown[solid]
+            return ref
+
         patches = [{
-            'patch_uuid': str(uuid4()), 'name': solid,
-            'source_ref': {'file': str(source), 'body_index': 0,
-                           'face_index': int(face_id), 'original_name': solid},
-        } for solid, face_id in zip(solids, ids)]
+            'patch_uuid': str(uuid4()), 'name': shown.get(solid, solid),
+            'source_ref': source_ref(solid, face_id),
+        } for solid, face_id in zip(solids, face_ids_for(solids))]
         regions = [{
             'region_uuid': str(uuid4()), 'name': name, 'region_type': 'fluid',
             'source_ref': {'file': str(source), 'body_index': 0,
@@ -2907,8 +4343,15 @@ class GeometryArtifactStore:
         return names
 
     def combine(self, geometry_ids: list[str], *, name: str | None = None,
-                replace_sources: bool = False) -> dict:
-        """Combine two or more durable artifacts into one cleaned surface."""
+                replace_sources: bool = False,
+                names: dict | None = None) -> dict:
+        """Combine two or more durable artifacts into one cleaned surface.
+
+        DP-7415. Every boundary of every part is a boundary of the result.
+        *names* is the surface list's name for a patch uuid.
+        """
+        from .patches.carried import Carrier
+        from .patches.manifest import records
         ids = [str(item) for item in geometry_ids]
         if len(ids) < 2 or len(ids) != len(set(ids)):
             raise ValueError('combine requires at least two distinct geometry ids')
@@ -2919,19 +4362,23 @@ class GeometryArtifactStore:
             selected.append(entry)
         from vtkmodules.vtkFiltersCore import vtkAppendPolyData, vtkCleanPolyData
         append = vtkAppendPolyData()
+        carrier = Carrier(keep=replace_sources, names=names, taken=(
+            record.get('name') for item in entries for record in records(item)
+            if not (replace_sources and item['geometry_id'] in ids)))
         for entry in selected:
-            append.AddInputData(self._polydata(entry))
+            polydata = self._polydata(entry)
+            append.AddInputData(carrier.add(entry, polydata, {
+                **self._artifact_solid_names(entry, polydata),
+                **self._patch_solid_names(entry)}))
         append.Update()
         clean = vtkCleanPolyData()
         clean.SetInputData(append.GetOutput())
         clean.Update()
         from .facets import facets_only
-        suffixes = {Path(item['artifact']).suffix.lower() for item in selected}
-        suffix = suffixes.pop() if len(suffixes) == 1 else '.stl'
         combined = self._new_derived_entry(
             facets_only(clean.GetOutput()),
-            name=name or 'combined_geometry', suffix=suffix,
-            derived_from=ids, operation='combine')
+            name=name or 'combined_geometry', suffix='.stl',
+            derived_from=ids, operation='combine', carrier=carrier)
         if replace_sources:
             entries = [item for item in entries if item['geometry_id'] not in set(ids)]
         entries.append(combined)
@@ -2953,6 +4400,8 @@ class GeometryArtifactStore:
         if index is None:
             raise KeyError(geometry_id)
         entry = entries[index]
+        if entry.get('interface_of') and operation == DROP_FRAGMENTS:
+            raise ValueError(INTERFACE_STAYS)
         imported = import_surface(entry['artifact'])
         result = apply_action(
             imported.surfaces[0].polydata, operation,
@@ -2970,7 +4419,7 @@ class GeometryArtifactStore:
                                'flip_normals': flip_normals},
                     'cad_superseded_by': REPAIR_OPERATION})
         artifact = Path(entry['artifact'])
-        revision = self._allocate_revision(entry)
+        revision = self._free_revision(entry)
         destination = self.root / geometry_id / f'rev{revision}{artifact.suffix}'
         temporary = destination.with_suffix(f'.repair{artifact.suffix}')
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -2980,9 +4429,12 @@ class GeometryArtifactStore:
         # longer describe, and those records go rather than lie.
         from .cad.surface_split import face_id_range
         keeps_ids = face_id_range(result.polydata) is not None
+        bound = {}
         if keeps_ids and artifact.suffix.lower() == '.stl':
+            bound = self._bound_to_faces(
+                entry, result.polydata, stem='repair_fill')
             self._write_polydata(result.polydata, temporary,
-                                 names=self._patch_solid_names(entry))
+                                 names=self._patch_solid_names(bound or entry))
         else:
             # DP-362. A single-solid STL carries its patch identity in the
             # one name the file already has, and `_patch_solid_names` cannot
@@ -2995,7 +4447,7 @@ class GeometryArtifactStore:
                 solid_name=(solid_names[0] if len(solid_names) == 1
                             and not imported.surfaces[0].derived_names
                             else None))
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         fingerprint = self.entry_fingerprint({'artifact': str(destination)})
         revision_record = {
             'revision': revision, 'kind': 'repaired',
@@ -3009,14 +4461,22 @@ class GeometryArtifactStore:
             'report': result.to_dict(),
         }
         updated = {
-            **entry, 'revision': revision, 'kind': 'repaired',
+            **self._numbered_anew(entry, fingerprint),
+            'revision': revision, 'kind': 'repaired',
             'artifact': str(destination), 'fingerprint': fingerprint,
+            'cells': int(result.polydata.GetNumberOfCells()),
+            'points': int(result.polydata.GetNumberOfPoints()),
+            'bbox': (list(result.polydata.GetBounds())
+                     if result.polydata.GetNumberOfPoints() else None),
             'diagnostics': result.after.to_dict(),
             'last_repair': result.to_dict(),
             'revisions': [*entry.get('revisions', self._legacy_revision(entry)),
                           revision_record],
         }
-        if not entry.get('cad_artifact') and entry.get('patches') and not keeps_ids:
+        if bound:
+            updated.update(patches=bound['patches'], regions=bound['regions'])
+        if not entry.get('cad_artifact') and not keeps_ids \
+                and len(entry.get('patches') or ()) > 1:
             updated.pop('patches', None)
             updated.pop('regions', None)
             revision_record['patches_dropped'] = True
@@ -3039,10 +4499,11 @@ class GeometryArtifactStore:
             'base_fingerprint': self.entry_fingerprint(entry),
         }
 
-    def preview_repair_plan(self, plan: dict, *, progress=None, cancelled=None) -> dict:
+    def preview_repair_plan(self, plan: dict, *, progress=None, cancelled=None,
+                            wanted=()) -> dict:
         if plan.get('route') == 'cad':
             return self._preview_cad_repair_plan(
-                plan, progress=progress, cancelled=cancelled)
+                plan, progress=progress, cancelled=cancelled, wanted=wanted)
         import time
         from .diagnostics.repair import TESSELLATED_ACTIONS, execute_action
         geometry_id = str(plan.get('geometry_id') or '')
@@ -3086,6 +4547,10 @@ class GeometryArtifactStore:
             if action_id not in TESSELLATED_ACTIONS:
                 reports.append({'action': action.get('action'), 'status': 'skipped',
                                 'detail': 'action is not available for tessellated geometry'})
+                continue
+            if entry.get('interface_of') and action_id == DROP_FRAGMENTS:
+                reports.append({'action': action_id, 'status': 'skipped',
+                                'detail': INTERFACE_STAYS})
                 continue
             params = action.get('params') or {}
             diagnostics_before = assess(polydata, budget=budget).to_dict()
@@ -3199,10 +4664,11 @@ class GeometryArtifactStore:
             'normalization': normalization,
         }
 
-    def apply_repair_plan(self, plan: dict, *, progress=None, cancelled=None) -> dict:
+    def apply_repair_plan(self, plan: dict, *, progress=None, cancelled=None,
+                          wanted=()) -> dict:
         if plan.get('route') == 'cad':
             return self._apply_cad_repair_plan(
-                plan, progress=progress, cancelled=cancelled)
+                plan, progress=progress, cancelled=cancelled, wanted=wanted)
         preview = self.preview_repair_plan(
             plan, progress=progress, cancelled=cancelled)
         expected_preview = plan.get('expected_preview_digest')
@@ -3225,11 +4691,17 @@ class GeometryArtifactStore:
                    if face_ids is not None else set())
         patches = list(entry.get('patches', ()))
         if patches:
-            preserved = [{'patch_uuid': patch['patch_uuid'], 'new_face_ids': [face_id]}
-                         for face_id, patch in enumerate(patches) if face_id in present]
-            lost = [{'patch_uuid': patch['patch_uuid'],
-                     'reason': 'no cells remain after tessellated repair'}
-                    for face_id, patch in enumerate(patches) if face_id not in present]
+            preserved, lost = [], []
+            for position, patch in enumerate(patches):
+                faces = [face for face in self._faces_of(patch, position)
+                         if face in present]
+                if faces:
+                    preserved.append({'patch_uuid': patch['patch_uuid'],
+                                      'new_face_ids': faces})
+                else:
+                    lost.append({
+                        'patch_uuid': patch['patch_uuid'],
+                        'reason': 'no cells remain after tessellated repair'})
         else:
             preserved = ([{'patch_uuid': entry.get('patch_uuid'), 'new_face_ids': []}]
                          if entry.get('patch_uuid') else [])
@@ -3252,7 +4724,8 @@ class GeometryArtifactStore:
             })
 
     def _preview_cad_repair_plan(self, plan: dict, *, progress=None,
-                                 cancelled=None, brep_to=None) -> dict:
+                                 cancelled=None, brep_to=None,
+                                 wanted=()) -> dict:
         """The CAD repair preview. OCCT heals in a worker (Plan 35 CR7).
 
         What can be refused without the B-Rep -- no CAD source, a stale base
@@ -3264,9 +4737,10 @@ class GeometryArtifactStore:
 
         if worker_client.in_worker():
             return self._preview_cad_repair_plan_here(
-                plan, progress=progress, cancelled=cancelled)
+                plan, progress=progress, cancelled=cancelled, wanted=wanted)
         self._cad_repair_entry(plan)
-        with self._cad_repair_in_worker(plan, progress, cancelled) as preview:
+        with self._cad_repair_in_worker(plan, progress, cancelled,
+                                        wanted) as preview:
             healed = preview.pop('_brep_path', None)
             if brep_to is not None and healed:
                 Path(brep_to).parent.mkdir(parents=True, exist_ok=True)
@@ -3285,7 +4759,8 @@ class GeometryArtifactStore:
         return entry
 
     @contextmanager
-    def _cad_repair_in_worker(self, plan: dict, progress, cancelled):
+    def _cad_repair_in_worker(self, plan: dict, progress, cancelled,
+                              wanted=()):
         """Heal and re-facet in a worker; yields the preview it computed.
 
         The preview is the one :meth:`_preview_cad_repair_plan_here` returns,
@@ -3302,7 +4777,7 @@ class GeometryArtifactStore:
             with worker_client.call(
                     'cad.repair_preview',
                     {'case_path': str(self.case_path.resolve()),
-                     'plan': dict(plan)},
+                     'plan': dict(plan), 'wanted': sorted(wanted)},
                     label='CAD repair', cancelled=cancelled) as answer:
                 surface = answer['tessellation']
                 brep = answer['brep']
@@ -3326,11 +4801,10 @@ class GeometryArtifactStore:
             raise ValueError('operation_cancelled') from error
 
     def _preview_cad_repair_plan_here(self, plan: dict, *, progress=None,
-                                      cancelled=None) -> dict:
+                                      cancelled=None, wanted=()) -> dict:
         from .cad import read_cad
         from .cad.healing_pipeline import (
             CadRepairAction, OcctHealingBackend, execute)
-        from .cad.tessellate import tessellate
         from .wrap import _deviation
         geometry_id = str(plan.get('geometry_id') or '')
         entry = self._cad_repair_entry(plan)
@@ -3342,13 +4816,20 @@ class GeometryArtifactStore:
         # back in, while everything it is about to be compared and meshed
         # against is in metres. DP-08: that is `reader_unit`, not `unit` --
         # a metre-declaring STEP still hands OCCT millimetres.
-        unit_factor = self._unit_factor(read_back_unit(entry))
+        stored_factor = unit_factor = self._unit_factor(read_back_unit(entry))
+        # DP-8122. A solid stored in metres is healed in millimetres, as it
+        # was the first time (`_facets_in_metres`).
+        if unit_factor == 1.0:
+            unit_factor = 1e-3
+            shape = _scaled_shape(shape, 1.0 / unit_factor)
         # DP-530. The plan's tolerances are in metres, as the Repair page
         # labels them; the shape is in `reader_unit`. They were handed to
         # OCCT raw, so the audit's G3 sew "at 0.0001 m" sewed its millimetre
         # STEP at 0.0001 mm -- and the same number on the repaired revision,
         # a BREP written in metres, would have meant metres.
-        backend = OcctHealingBackend(unit_factor)
+        backend = OcctHealingBackend(
+            unit_factor, wanted_boundaries(entry, wanted))
+        self._state_small_face_size(actions, shape, entry, unit_factor)
         healed, healing = execute(
             shape, actions, backend=backend,
             progress=progress, cancelled=cancelled)
@@ -3370,15 +4851,12 @@ class GeometryArtifactStore:
                      if key in {'linear_deflection', 'angular_deflection_deg',
                                 'relative', 'parallel'}}
         params = tessellation_params({**stored_tessellation(entry), **requested})
-        healed_metres = (_scaled_shape(healed, unit_factor)
-                         if unit_factor != 1.0 else healed)
         # Plan 54 T1. A deflection left to the part's size is resolved
-        # before it is recorded, so the entry keeps the number used.
-        from .cad.tessellate import deviations_of, resolve_params
-        params = resolve_params(healed_metres, params)
-        after_surface = tessellate(healed_metres, params)
-        # Plan 54 T2. The facet error OCCT measured, already in metres.
-        face_errors = deviations_of(after_surface)
+        # before it is recorded, so the entry keeps the number used. T2: the
+        # facet error is the one OCCT measured.
+        after_surface, params, face_errors = _facets_in_metres(
+            healed, params, unit_factor)
+        healed_metres = _scaled_shape(healed, unit_factor)
         face_ids = after_surface.GetCellData().GetArray('cadFaceId')
         histogram = {}
         if face_ids is not None:
@@ -3386,6 +4864,14 @@ class GeometryArtifactStore:
                 face_id = str(int(face_ids.GetTuple1(cell_id)))
                 histogram[face_id] = histogram.get(face_id, 0) + 1
         before_surface = self._polydata(entry)
+        opened = _opened_part(shape, before_surface, healed, after_surface)
+        if opened is not None:
+            # DP-8122. A repair never leaves a part worse than it was.
+            raise ValueError(
+                f'This repair is not made: the part '
+                f'{self._part_name(entry, opened)!r} is closed now and would '
+                'be left open. Use a smaller tolerance, or select fewer '
+                'repair actions.')
         diagnostics_after = assess(after_surface).to_dict()
         deviation = _deviation(before_surface, after_surface)
         max_deviation = plan.get('max_deviation')
@@ -3417,7 +4903,7 @@ class GeometryArtifactStore:
             'measurement_boundary': healing.measurement_boundary,
             'retessellation': {
                 **dataclasses.asdict(params),
-                'unit_factor': float(unit_factor),
+                'unit_factor': float(stored_factor),
                 'triangle_count': int(after_surface.GetNumberOfCells()),
                 'per_face_triangles': histogram,
                 'per_face_error_m': face_errors,
@@ -3425,20 +4911,83 @@ class GeometryArtifactStore:
                                       if face_errors else None)},
             '_base_shape': shape, '_shape': healed_metres,
             '_polydata': after_surface, '_params': params,
-            '_unit_factor': float(unit_factor),
+            '_unit_factor': float(stored_factor),
         }
         result['_patch_map'] = backend.patch_map(
             shape, healed, patches_by_face(entry),
             result['tolerances']['working'])
+        bare = self._left_bare(entry, result['_patch_map'], histogram)
+        if bare:
+            # DP-8123. Nor does it leave a face that no triangle draws: the
+            # mesher is told of a boundary that is not in its file.
+            raise ValueError(
+                f'This repair is not made: {", ".join(bare)} would be left '
+                'without triangles. Use a smaller tolerance or a smaller '
+                'linear deflection, or remove the faces too small to mesh.')
+        small = small_faces_report(entry, healing.entries,
+                                   result['_patch_map'])
+        if small:
+            result['small_faces'] = small
         result['preview_digest'] = self._preview_digest(result, after_surface)
         return result
 
-    def _apply_cad_repair_plan(self, plan: dict, *, progress=None, cancelled=None) -> dict:
+    def _left_bare(self, entry: dict, patch_map: dict, triangles: dict) -> list:
+        """The boundaries drawn now that the healed facets draw no more.
+
+        *triangles* counts them by the number of the healed face. A boundary
+        the repair took away is not one of them: that is said by itself.
+        """
+        ids = self._face_id_array(self._polydata(entry))
+        drawn = set() if ids is None else {int(face) for face in ids}
+        table = cad_faces.patch_faces(entry) or {}
+        now: dict[str, bool] = {}
+        for uuid, face, _counted in _mapped_faces(patch_map):
+            now[uuid] = now.get(uuid, False) or bool(triangles.get(str(face)))
+        names = {str(member.get('patch_uuid')): str(
+            member.get('name') or patch.get('name') or 'a face')
+            for patch in entry.get('patches') or ()
+            for member in patch.get('members') or [patch]}
+        return sorted(names[uuid] for uuid, seen in now.items()
+                      if not seen and uuid in names
+                      and drawn & set(table.get(uuid) or ()))
+
+    @staticmethod
+    def _part_name(entry: dict, body: int) -> str:
+        """The name of the solid at place *body* of the entry's CAD file."""
+        return str(next(
+            (region.get('name') for region in entry.get('regions') or ()
+             if (region.get('source_ref') or {}).get('body_index') == body
+             and region.get('name')), entry.get('name') or 'part'))
+
+    @staticmethod
+    def _state_small_face_size(actions, shape, entry, unit_factor) -> None:
+        """DP-8060. A plan that gives the small faces no size of their own
+        has them judged at the plan's tolerance, or at the one a suggested
+        plan would carry."""
+        from .cad.healing_pipeline import _NATIVE_TOLERANCE, _analyze
+        from .repair_plan import working_tolerance
+        missing = [item for item in actions if item.enabled
+                   and item.action == 'cad.remove_small_faces'
+                   and item.params.get('tolerance') is None]
+        if not missing:
+            return
+        tolerance = next((float(item.params['tolerance']) for item in actions
+                          if item.params.get('tolerance') is not None), None)
+        if tolerance is None:
+            tolerance = working_tolerance(
+                _analyze(shape, _NATIVE_TOLERANCE,
+                         unit_factor)['tolerance_census'], entry.get('bbox'))
+        for item in missing:
+            item.params['tolerance'] = tolerance
+
+    def _apply_cad_repair_plan(self, plan: dict, *, progress=None,
+                               cancelled=None, wanted=()) -> dict:
         staged = (self.root / str(plan.get('geometry_id') or 'cad')
                   / '.healed.staging.brep')
         try:
             preview = self._preview_cad_repair_plan(
-                plan, progress=progress, cancelled=cancelled, brep_to=staged)
+                plan, progress=progress, cancelled=cancelled, brep_to=staged,
+                wanted=wanted)
             return self._apply_cad_repair_preview(plan, preview)
         finally:
             staged.unlink(missing_ok=True)
@@ -3449,20 +4998,21 @@ class GeometryArtifactStore:
             raise ValueError('preview_stale')
         entries = self.entries()
         index, entry = self._entry(entries, preview['geometry_id'])
-        revision = self._allocate_revision(entry)
+        revision = self._free_revision(entry)
         root = self.root / entry['geometry_id']
         cad_artifact = root / f'rev{revision}.brep'
         surface_artifact = root / f'rev{revision}.stl'
         if preview.get('_brep_path'):
             # The worker wrote the healed solid; this process never held it.
-            os.replace(preview['_brep_path'], cad_artifact)
+            replace_retrying(preview['_brep_path'], cad_artifact)
         else:
             self._write_brep(preview['_shape'], cad_artifact)
         self._write_polydata(preview['_polydata'], surface_artifact)
         fingerprint = self._combined_fingerprint((cad_artifact, surface_artifact))
         report = {key: value for key, value in preview.items()
                   if not key.startswith('_')}
-        report['patch_map'] = preview['_patch_map']
+        report['patch_map'] = dict(preview['_patch_map'])
+        entities = report['patch_map'].pop('entities', None) or {}
         if report['patch_map']['lost']:
             report['patch_map']['unmapped_triangles'] = int(
                 preview['_polydata'].GetNumberOfCells())
@@ -3516,6 +5066,17 @@ class GeometryArtifactStore:
             updated['gmsh_faces'] = patch_map['gmsh_faces']
         else:
             updated.pop('gmsh_faces', None)
+        # DP-7733. A repair keeps the body and may number its faces, curves
+        # and points anew; a repair that left them all in place does not.
+        numbered = {**(entry.get('numbered_by') or {}), **{
+            str(dim): str(fingerprint) for dim, kept
+            in enumerate(entities.get('kept') or [False] * 4) if not kept}}
+        if numbered:
+            updated['numbered_by'] = numbered
+        if entities.get('counts'):
+            updated['entity_counts'] = list(entities['counts'])
+        else:
+            updated.pop('entity_counts', None)
         if override_after is not None:
             updated['tessellation_override'] = override_after
         else:
@@ -3538,7 +5099,7 @@ class GeometryArtifactStore:
                 written = BRepTools.Write(shape, str(temporary))
             if written is False or not temporary.is_file():
                 raise OSError('OCCT could not serialize repaired B-Rep')
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -3589,20 +5150,37 @@ class GeometryArtifactStore:
             for key in CAD_REVISION_KEYS:
                 updated.pop(key, None)
             updated.update(target['cad_settings'])
+        elif not target.get('cad_artifact'):
+            updated.pop('numbered_by', None)
+            if target.get('numbered_by'):
+                updated['numbered_by'] = dict(target['numbered_by'])
         was_cad = is_cad_entry(entry)
         if was_cad and not is_cad_entry(updated):
             self._snapshot_solid_patches(revisions, entry)
+        for item in revisions:
+            # DP-7414. What was merged since is there again on coming back.
+            if int(item['revision']) == int(entry['revision']):
+                self._snapshot_patches(item, entry)
         # Plan 28 WP7. A tessellated entry's patches belong to a
         # revision: a split made them and the revision before it had
         # none (or a different set). Returning to that revision returns
         # to its patches, or the records would name six solids in a
         # file that holds one.
-        if target.get('patches') and not (was_cad and is_cad_entry(updated)):
+        # DP-7690. A solid's revisions from before a body was deleted hold
+        # more patches than the ones after it, so there each has its own.
+        other_parts = (was_cad and is_cad_entry(updated)
+                       and target.get('own_patches')
+                       and removal.members(target) != removal.members(entry))
+        if other_parts:
+            self._own_patches(revisions, entry)
+        if target.get('patches') and (other_parts or not (
+                was_cad and is_cad_entry(updated))):
             updated['patches'] = [dict(item) for item in target['patches']]
             updated['regions'] = [dict(item) for item in target.get('regions') or ()]
         elif not target.get('cad_artifact'):
             updated.pop('patches', None)
             updated.pop('regions', None)
+        self._keep_names(entry, updated)
         if is_cad_entry(updated) and target.get('patch_faces'):
             # DP-6993. The patches are the solid's, whichever revision of it
             # is shown; the numbers of their faces are the revision's. A
@@ -3619,6 +5197,40 @@ class GeometryArtifactStore:
         entries[index] = updated
         self._save(entries)
         return updated
+
+    @staticmethod
+    def _keep_names(entry: dict, restored: dict) -> None:
+        """Give the boundaries of *restored* the names they have now.
+
+        DP-7414. A name is a person's, not a revision's: a rename writes no
+        revision, so going back must not undo it. A boundary that only the
+        restored revision has comes back under the name it had last, numbered
+        where that name is another's by now.
+        """
+        from .patches.manifest import records
+
+        held = {str(item.get('patch_uuid')): item.get('name')
+                for item in records(entry)}
+        left = entry.get('surfaces_left') or {}
+        back = records(restored)
+        taken = {held[str(item.get('patch_uuid'))] for item in back
+                 if str(item.get('patch_uuid')) in held}
+        for item in back:
+            name = held.get(str(item.get('patch_uuid')))
+            if name is None:
+                # DP-7894. The revision may be from before it was renamed.
+                stem = (left.get(str(item.get('patch_uuid'))) or {}).get(
+                    'name') or item.get('name')
+                number = 1
+                name = stem
+                while name in taken:
+                    name, number = f'{stem}_{number}', number + 1
+                taken.add(name)
+            item['name'] = name
+        if restored.get('patches'):
+            restored['patches'] = back
+        elif back[0]['name'] != records(restored)[0]['name']:
+            restored['patch_name'] = back[0]['name']
 
     def preview_wrap(self, geometry_id: str, *, cancelled=None, **parameters) -> dict:
         from .wrap import estimate
@@ -3658,6 +5270,7 @@ class GeometryArtifactStore:
                 'deviation_budget': report['smoothing_deviation_budget'],
                 'patch_transfer': report['patch_transfer'],
                 'new_skin_fraction': report['new_skin_fraction'],
+                'warnings': list(report.get('warnings', ())),
                 'triangle_count': int(coarse.GetNumberOfCells())},
         }
 
@@ -3680,18 +5293,22 @@ class GeometryArtifactStore:
                                     **parameters)
         counts = report.get('patch_transfer', {}).get('per_patch_cells', {})
         preserved, lost = [], []
-        for face_id, patch in enumerate(entry.get('patches', ())):
-            if counts.get(str(face_id), 0):
+        for position, patch in enumerate(entry.get('patches', ())):
+            faces = [face for face in self._faces_of(patch, position)
+                     if counts.get(str(face), 0)]
+            if faces:
                 preserved.append({'patch_uuid': patch['patch_uuid'],
-                                  'new_face_ids': [face_id]})
+                                  'new_face_ids': faces})
             else:
                 lost.append({'patch_uuid': patch['patch_uuid'],
                              'reason': 'no wrap triangles accepted nearest projection'})
         unassigned = int(report.get('patch_transfer', {}).get('unassigned', 0))
+        new_skin = int(report.get('patch_transfer', {}).get(
+            'new_skin', unassigned))
         report['patch_map'] = {
             'preserved': preserved, 'split': [], 'merged': [], 'lost': lost,
-            'created': ([{'new_face_id': -1, 'assigned_patch': 'wrap_unassigned'}]
-                        if unassigned else []),
+            'created': ([{'new_face_id': -1, 'assigned_patch': 'wrap_skin_1'}]
+                        if new_skin else []),
             'unmapped_triangles': unassigned, 'method': 'nearest_projection',
         }
         return self._replace_artifact_revision(entries, index, entry, output, {
@@ -3725,6 +5342,15 @@ class GeometryArtifactStore:
                 continue
         return max(numbers) + 1
 
+    def _free_revision(self, entry: dict) -> int:
+        """DP-8847. As :meth:`_allocate_revision`, past the files that Undo
+        can go back to and that no record names now."""
+        revision = self._allocate_revision(entry)
+        folder = self.root / str(entry['geometry_id'])
+        while any(folder.glob(f'rev{revision}.*')):
+            revision += 1
+        return revision
+
     def _selected(self, geometry_id: str | None) -> list[dict]:
         entries = self.entries()
         if geometry_id is None:
@@ -3750,6 +5376,15 @@ class GeometryArtifactStore:
         return imported.surfaces[0].polydata
 
     @staticmethod
+    def _require_known_unit(unit: str | None) -> None:
+        """DP-7432. A unit nobody knows is refused, not read as metres."""
+        from .units import UNIT_TO_M
+        if unit and str(unit).lower() not in UNIT_TO_M:
+            raise ValueError(
+                f'unknown length unit {str(unit)!r}: use one of '
+                f'{", ".join(UNIT_TO_M)}')
+
+    @staticmethod
     def _unit_factor(unit: str | None) -> float:
         """Metres per *unit*, or 1.0 when there is nothing to convert.
 
@@ -3763,8 +5398,12 @@ class GeometryArtifactStore:
             return 1.0
 
     def _write_converted(self, result, destination: Path,
-                         unit: str | None, names: dict | None = None) -> None:
-        """Write the imported surfaces to *destination*, scaled into metres."""
+                         unit: str | None, names: dict | None = None,
+                         points_of=None) -> None:
+        """Write the imported surfaces to *destination*, scaled into metres.
+
+        *points_of* is the file whose points are written unchanged.
+        """
         from vtkmodules.vtkFiltersCore import vtkAppendPolyData
 
         from .units import to_metres
@@ -3778,6 +5417,8 @@ class GeometryArtifactStore:
                 append.AddInputData(polydata)
             append.Update()
             merged = append.GetOutput()
+        if points_of is not None:
+            merged = moves.with_stored_points(merged, points_of)
         # The temporary keeps the real suffix: `_write_polydata` chooses its
         # writer from it, so a `.tmp` extension silently produces an OBJ in a
         # file everything downstream then reads as STL -- which parses as an
@@ -3785,7 +5426,7 @@ class GeometryArtifactStore:
         temporary = destination.with_name(
             f'{destination.stem}.new{destination.suffix}')
         self._write_polydata(to_metres(merged, unit), temporary, names=names)
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
 
     @staticmethod
     def _to_metres(polydata, unit: str | None):
@@ -3812,6 +5453,7 @@ class GeometryArtifactStore:
                 GeometryArtifactStore._write_named_solid_stl(
                     polydata, destination, names=names)
                 return
+        own_file(destination)                                   # DP-8156
         writer = vtkSTLWriter() if destination.suffix.lower() == '.stl' else vtkOBJWriter()
         writer.SetFileName(str(destination))
         writer.SetInputData(polydata)
@@ -3872,19 +5514,32 @@ class GeometryArtifactStore:
                                      f'{vertex[0]:.16g} {vertex[1]:.16g} {vertex[2]:.16g}\n')
                     stream.write('    endloop\n  endfacet\n')
                 stream.write(f'endsolid {name}\n')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
 
     def _replace_artifact_revision(self, entries: list[dict], index: int, entry: dict,
                                    polydata, metadata: dict, *, solid=None,
-                                   move: dict | None = None) -> dict:
+                                   move: dict | None = None,
+                                   save: bool = True) -> dict:
         """Write *polydata* as the next revision of *entry*.
 
         *solid* writes the revision's own CAD solid and answers what the
         entry then says about it; without it the entry keeps the solid it
-        has. *move* is recorded on the revision (``moves.chain``).
+        has. *move* is recorded on the revision (``moves.chain``). Without
+        *save* the files are written and the manifest is left to the caller.
         """
+        if metadata.get('kind') in ('repaired', 'wrapped') and solid is None:
+            report = metadata.get('repair_report') or metadata.get(
+                'wrap_report') or {}
+            bound = self._bound_to_faces(
+                entry, polydata, stem='repair_fill'
+                if metadata['kind'] == 'repaired' else 'wrap_skin')
+            if bound:
+                metadata = {**metadata, 'patches': bound['patches'],
+                            'regions': bound['regions']}
+                if bound['created'] and report.get('patch_map'):
+                    report['patch_map']['created'] = bound['created']
         artifact = Path(entry['artifact'])
-        revision = self._allocate_revision(entry)
+        revision = self._free_revision(entry)
         destination = self.root / entry['geometry_id'] / f'rev{revision}{artifact.suffix}'
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_suffix(f'.transform{artifact.suffix}')
@@ -3921,7 +5576,7 @@ class GeometryArtifactStore:
         about_solid = solid(revision, destination.parent) if solid else {}
         try:
             self._write_polydata(polydata, temporary, names=names)
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -3945,6 +5600,8 @@ class GeometryArtifactStore:
                               if revision_kind == 'split'
                               else 'geometry.split_interfaces'
                               if revision_kind == 'interface_split'
+                              else 'geometry.delete'
+                              if revision_kind == removal.KIND
                               else 'geometry.transform'),
                 **{key: value for key, value in metadata.items()
                    if key not in {'last_repair', 'repair_report', 'patches',
@@ -3958,8 +5615,11 @@ class GeometryArtifactStore:
             **({'report': metadata['split_report']}
                if 'split_report' in metadata else {}),
         }
+        moved = revision_record['provenance']['operation'] == \
+            'geometry.transform'
         updated = {
-            **entry, 'revision': revision, 'kind': 'tessellated',
+            **(entry if moved else self._numbered_anew(entry, fingerprint)),
+            'revision': revision, 'kind': 'tessellated',
             'artifact': str(destination), 'fingerprint': fingerprint,
             'cells': int(polydata.GetNumberOfCells()),
             'points': int(polydata.GetNumberOfPoints()),
@@ -3980,7 +5640,8 @@ class GeometryArtifactStore:
         if is_cad_entry(entry) and not is_cad_entry(updated):
             self._snapshot_solid_patches(updated['revisions'], entry)
         entries[index] = updated
-        self._save(entries)
+        if save:
+            self._save(entries)
         return updated
 
     @staticmethod
@@ -3988,15 +5649,37 @@ class GeometryArtifactStore:
         """Keep the solid's patches while a surface made from it is shown.
 
         DP-6991. All the solid's revisions share one patch set, so each of
-        them gets the one the entry has as it stops being a solid.
+        them gets the one the entry has as it stops being a solid. DP-7690:
+        except the ones from before a body was deleted, which have their own.
         """
         for record in revisions:
+            if record.get('own_patches'):
+                continue
             if record.get('cad_artifact') and not (
                     record.get('cad_settings') or {}).get('cad_superseded_by'):
                 record['patches'] = [dict(item) for item
                                      in entry.get('patches') or ()]
                 record['regions'] = [dict(item) for item
                                      in entry.get('regions') or ()]
+
+    @classmethod
+    def _own_patches(cls, revisions: list[dict], entry: dict) -> None:
+        """Give every solid revision that shares *entry*'s patches its own."""
+        cls._snapshot_solid_patches(revisions, entry)
+        for record in revisions:
+            if record.get('cad_artifact') and record.get('patches'):
+                record['own_patches'] = True
+
+    @staticmethod
+    def _numbered_anew(entry: dict, fingerprint) -> dict:
+        """*entry* as Gmsh numbers it after its triangles were made anew by
+        a repair, a wrap or a split (DP-7836, `gmsh.picked_bodies`)."""
+        if str(fingerprint) == str(entry.get('fingerprint')):
+            return entry
+        return {**{key: value for key, value in entry.items()
+                   if key != 'entity_counts'},
+                'numbered_by': {
+                    str(dim): str(fingerprint) for dim in range(4)}}
 
     @staticmethod
     def _snapshot_cad(revision_record: dict, entry: dict) -> None:
@@ -4006,6 +5689,8 @@ class GeometryArtifactStore:
         goes with them, because a repair can number the faces anew.
         """
         if not entry.get('cad_artifact'):
+            if entry.get('numbered_by'):
+                revision_record['numbered_by'] = dict(entry['numbered_by'])
             return
         revision_record['cad_artifact'] = entry['cad_artifact']
         if is_cad_entry(entry) and entry.get('patches'):
@@ -4031,7 +5716,8 @@ class GeometryArtifactStore:
         revision_record['regions'] = [dict(item) for item in entry.get('regions') or ()]
 
     def _new_derived_entry(self, polydata, *, name: str, suffix: str,
-                           derived_from: list[str], operation: str) -> dict:
+                           derived_from: list[str], operation: str,
+                           carrier=None) -> dict:
         geometry_id = uuid4().hex
         artifact_root = self.root / geometry_id
         artifact_root.mkdir(parents=True, exist_ok=True)
@@ -4042,12 +5728,14 @@ class GeometryArtifactStore:
             # DP-486. The new entry is recorded under *name*, and a
             # single-solid STL's header is the only place the file can say
             # it; left out, vtkSTLWriter writes its own. A tagged surface
-            # keeps its per-face solids and their ``face<N>`` names.
+            # keeps its per-face solids, under the names of *carrier*.
             from .cad.surface_split import face_id_range
+            solids = carrier.solids if carrier is not None else None
             self._write_polydata(
                 polydata, temporary,
-                names=None if face_id_range(polydata) is not None else {0: name})
-            os.replace(temporary, artifact)
+                names=(solids if face_id_range(polydata) is not None
+                       else {0: name}))
+            replace_retrying(temporary, artifact)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -4060,6 +5748,11 @@ class GeometryArtifactStore:
             'provenance': {'operation': f'geometry.{operation}',
                            'derived_from': list(derived_from)},
         }
+        about = {}
+        if carrier is not None:
+            about = {'patches': carrier.patches,
+                     'regions': carrier.bodies(name)}
+            self._snapshot_patches(revision_record, about)
         return {
             'geometry_id': geometry_id, 'name': name,
             'format': suffix.removeprefix('.'), 'source': None,
@@ -4072,6 +5765,7 @@ class GeometryArtifactStore:
             'source_ref': {'file': None, 'body_index': 0, 'face_index': None,
                            'original_name': name},
             'derived_from': list(derived_from), 'derivation': operation,
+            **about,
         }
 
     def name_from_model(self, geometry_id: str, *, name: str, surfaces,
@@ -4211,21 +5905,38 @@ class GeometryArtifactStore:
         """
         self._save(entries)
 
-    def _save(self, entries: list[dict], *, removed=None) -> None:
+    def _save(self, entries: list[dict], *, removed=None, parts=None) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         # DP-1211. Every writer of the active list goes through here, and
         # most of them know nothing of removed entries, so those are carried
         # over unless the caller says what they are now.
         if removed is None:
             removed = self.removed_entries()
+        # DP-8044. The solid that stands for a model made with Build solid
+        # stands alone: with a geometry of the case beside it, it would be
+        # meshed as one.
+        real = [entry for entry in entries if not entry.get(STAND_IN)]
+        entries = real or entries
         active = {entry.get('geometry_id') for entry in entries}
         removed = [entry for entry in removed
                    if entry.get('geometry_id') not in active]
         document = {'schema_version': 1, 'geometries': entries}
+        from foammesh.core.display_unit import unit_of
+        unit = (self._document().get('unit') if self.standing_in
+                else self.project_unit() or unit_of(             # DP-8327
+                    filter(_names_a_unit, real)))
+        if unit:
+            document['unit'] = unit
         if removed:
             document['removed'] = removed
+        # DP-7690. The same for what was taken out of files that stay.
+        parts = self.parts_removed() if parts is None else parts
+        if parts:
+            document[removal.RECORDS] = parts
         temporary = self.manifest_path.with_suffix('.tmp')
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, self.manifest_path)
+        replace_retrying(temporary, self.manifest_path)
+        if threading.current_thread() is not threading.main_thread():
+            name_surfaces(self.case_path)

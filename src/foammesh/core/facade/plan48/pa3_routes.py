@@ -1,8 +1,8 @@
 """Plan 48 PA3 local-API routes: the Structure panel, the Fields panel and the
 Compute / Sizing / CVT / Build panels, driven as the window drives them.
 
-A plain remote control for what a person does in those panels, nothing
-agent-specific. Three kinds of route live here:
+A plain remote control for what a person does in those panels.
+Three kinds of route live here:
 
 * **Rows** (``gmsh.fields.rename_row`` / ``remove_row`` / ``graph`` /
   ``use_view``, ``gmsh.structure.catalogue`` / ``add_row`` / ``check``): the
@@ -244,8 +244,16 @@ OPERATIONS = (
 # The panels a window registers on the case session
 # --------------------------------------------------------------------------- #
 
+#: DP-8563. The panel last announced under each name, as DP-7175 has it for
+#: the Entity panel (``pa2_routes``): the pages of the window outlive a case.
+_latest: dict = {}
+
+
 def register_panel(session, name: str, api) -> None:
     """A panel of the window tells the API it is showing this case."""
+    from .pa2_routes import of_the_window
+
+    _latest[name] = of_the_window(api)
     held = getattr(session, ATTRIBUTE, None)
     if held is None:
         held = {}
@@ -258,6 +266,8 @@ def unregister_panel(session, name: str, api=None) -> None:
     held = getattr(session, ATTRIBUTE, None)
     if held and (api is None or held.get(name) is api):
         held.pop(name, None)
+    if api is not None and (_latest.get(name) or (None,))[0] is api:
+        _latest.pop(name, None)
 
 
 def announce(client, name: str, api):
@@ -265,6 +275,9 @@ def announce(client, name: str, api):
 
     Returns the session, or ``None`` when there is no case session (a panel
     built without a project, as in a test)."""
+    from .pa2_routes import of_the_window
+
+    _latest[name] = of_the_window(api)     # DP-8563: also with no case yet
     try:
         session = client.session()
     except Exception:                                    # noqa: BLE001
@@ -287,8 +300,22 @@ def announce_from_app(name: str, api):
 
 
 def window_panel(session, name: str):
-    """The registered panel API, or ``None`` with no window."""
-    return (getattr(session, ATTRIBUTE, None) or {}).get(name)
+    """The registered panel API, or ``None`` with no window.
+
+    DP-8563. From the second case of a window on, every route of these panels
+    answered "no window is showing this case": the panel had registered on
+    the case open when it was built. The live panel announced last serves the
+    case the window holds now, and is registered on it.
+    """
+    from .pa2_routes import latest_panel
+
+    api = (getattr(session, ATTRIBUTE, None) or {}).get(name)
+    if api is not None:
+        return api
+    latest = latest_panel(_latest, name, session)
+    if latest is not None:
+        register_panel(session, name, latest)
+    return latest
 
 
 def _need_panel(session, name: str, what: str):
@@ -351,6 +378,20 @@ def copy_rows(rows) -> list:
             if isinstance(r, dict)]
 
 
+def refuse_grid_of_a_mesh(case_path, rows, text: bool) -> None:
+    """DP-7902. The grid file has one name, so writing it again changes the
+    sizes of a stored row that reads it. Refused while the mesh in the case
+    was sized by it."""
+    from foammesh.core.gmsh.geometry_build import refuse_while_meshed
+
+    name = 'structured_size_grid.' + ('dat' if text else 'bin')
+    if any(str((r.get('params') or {}).get('FileName') or '')
+           .replace('\\', '/').rsplit('/', 1)[-1] == name
+           for r in rows or () if r.get('enabled', True)):
+        refuse_while_meshed(case_path, f'size fields ({name})',
+                            task_id='gmsh.size_fields')
+
+
 def structured_field_rows(rows, file_name: str, text: bool) -> list:
     """*rows* with the ``structured_grid`` Structured field reading the grid."""
     from foammesh.core.gmsh import field_catalogue as fields
@@ -405,6 +446,12 @@ def _field_rows(session, command) -> list:
         if not isinstance(given, list):
             raise ValidationFailedError('rows must be a list')
         return copy_rows(given)
+    return _stored_field_rows(session)
+
+
+def _stored_field_rows(session) -> list:
+    from foammesh.core.gmsh import field_catalogue as fc
+
     stored = _stored_plain(session, (fc.FIELD_ID,))
     try:
         return copy_rows(fc.rows_from_text(stored.get(fc.FIELD_ID)))
@@ -510,7 +557,7 @@ def _use_view(session, command) -> OperationResult:
 
 async def _select_row(session, command) -> OperationResult:
     name = str((command.parameters or {}).get('name') or '')
-    api = _need_panel(session, 'fields', 'the Fields page')
+    api = _need_panel(session, 'fields', 'the Sizing page')
     if name:
         if not await asyncio.to_thread(api.select_row, name):
             raise ValidationFailedError(f'there is no size field {name!r}')
@@ -523,6 +570,12 @@ def _sample_arguments(command) -> tuple:
                                                 or 20000)
 
 
+def _unsaved(api) -> dict:
+    """DP-8341. The size fields the open page holds and has not saved, which
+    is what its own buttons show."""
+    return api.unsaved() if api is not None else {}
+
+
 async def _preview(session, command) -> OperationResult:
     from foammesh.core.gmsh.generate_actions import ActionRefusal
     from foammesh.core.gmsh import field_catalogue as fc
@@ -530,7 +583,7 @@ async def _preview(session, command) -> OperationResult:
     dim, limit = _sample_arguments(command)
     api = window_panel(session, 'fields')
     refusal = (api.preview_refusal() if api is not None else '')
-    if not refusal:
+    if not refusal and not _unsaved(api):
         stored = _stored_plain(session, (fc.FIELD_ID, *_ALGORITHMS))
         try:
             refusal = field_problem(session, fc.rows_from_text(
@@ -542,7 +595,7 @@ async def _preview(session, command) -> OperationResult:
     controller = _controller(session)
     try:
         answer = await asyncio.to_thread(controller.preview_fields, dim,
-                                         limit)
+                                         limit, **_unsaved(api))
     except (ValueError, ActionRefusal) as error:
         if api is not None:
             api.show_preview(None, str(error))
@@ -589,7 +642,7 @@ async def _overlay(session, command) -> OperationResult:
     controller = _controller(session)
     try:
         answer = await asyncio.to_thread(controller.sample_field, name, dim,
-                                         limit)
+                                         limit, **_unsaved(api))
     except (ValueError, ActionRefusal) as error:
         if api is not None:
             api.show_overlay(None, str(error), name)
@@ -711,15 +764,18 @@ def _structure_work(what):
         api = window_panel(session, 'structure')
 
         def work(call):
-            if what == 'apply':
-                return st.apply_to_session(call, ops)
             if what == 'preview':
                 return st.preview_on_session(call, ops)
-            return st.runtime_module().measure(st.RemoteGmsh(call), ops)
+            return st.measure_on_session(call, ops)
 
         try:
-            result = await asyncio.to_thread(
-                gm6_routes._with_session, session, work)    # noqa: SLF001
+            if what == 'apply':
+                result = await asyncio.to_thread(
+                    lambda: gm6_routes._controller(         # noqa: SLF001
+                        session).apply_structure(ops))
+            else:
+                result = await asyncio.to_thread(
+                    gm6_routes._with_session, session, work)  # noqa: SLF001
         except Exception as error:                       # noqa: BLE001
             if api is not None:
                 api.show_failure(str(error))
@@ -727,6 +783,9 @@ def _structure_work(what):
         status = api.show_result(what, result) if api is not None else None
         payload = ({'rows': result} if what == 'measure' else dict(result))
         payload['status'] = status
+        if what == 'measure' and gm6_routes._controller(        # noqa: SLF001
+                session).structure_differs(ops):
+            payload['note'] = st.ROWS_CHANGED                   # DP-7937
         return _result(session, command, payload)
     return run
 
@@ -764,6 +823,7 @@ async def _write_grid(session, command) -> OperationResult:
     step = parameters.get('step', 0.1)
     expression = str(parameters.get('expression') or '')
     text = bool(parameters.get('text', True))
+    refuse_grid_of_a_mesh(session.case_path, _stored_field_rows(session), text)
     api = window_panel(session, 'structure')
     try:
         if api is not None:
@@ -794,12 +854,12 @@ async def _write_grid(session, command) -> OperationResult:
 # --------------------------------------------------------------------------- #
 
 async def _preflight(session, command) -> OperationResult:
-    api = _need_panel(session, 'compute', 'the Compute page')
+    api = _need_panel(session, 'compute', 'the Generate page')
     return _result(session, command, await asyncio.to_thread(api.preflight))
 
 
 async def _show_session(session, command) -> OperationResult:
-    api = _need_panel(session, 'compute', 'the Compute page')
+    api = _need_panel(session, 'compute', 'the Generate page')
     try:
         done = await asyncio.to_thread(api.show_session_mesh)
     except ValueError as error:
@@ -808,13 +868,13 @@ async def _show_session(session, command) -> OperationResult:
 
 
 async def _sizing_notes(session, command) -> OperationResult:
-    api = _need_panel(session, 'global_sizing', 'the Global sizing page')
+    api = _need_panel(session, 'global_sizing', 'the Sizing page')
     return _result(session, command, await asyncio.to_thread(api.notes))
 
 
 async def _sizing_view(session, command) -> OperationResult:
     parameters = command.parameters or {}
-    api = _need_panel(session, 'global_sizing', 'the Global sizing page')
+    api = _need_panel(session, 'global_sizing', 'the Sizing page')
     shown = parameters.get('shown')
     try:
         done = await asyncio.to_thread(

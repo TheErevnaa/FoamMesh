@@ -150,6 +150,7 @@ class PatternTools(QWidget):
         self._growthLabel = QLabel(self.tr('Growth'), self)
         self.growth = QComboBox(self)
         self.growth.setObjectName('sizePatternGrowth')
+        self.growth.setAccessibleName(self.tr('Growth'))
         self.growth.setMinimumWidth(NARROWEST)
         for name, ratio in GROWTHS:
             self.growth.addItem(f'{self.tr(name)} ({ratio:g})', ratio)
@@ -177,6 +178,9 @@ class PatternTools(QWidget):
         outer.addWidget(self.formulaToggle)
         self.formula = QPlainTextEdit(self)
         self.formula.setObjectName('sizePatternFormula')
+        self.formula.setToolTip(self.tr(
+            'The formula this pattern gives Gmsh. It is made from the '
+            'values above.'))
         self.formula.setReadOnly(True)
         self.formula.setAccessibleName(self.tr('Formula'))
         self.formula.setFixedHeight(4 * self.formula.fontMetrics().lineSpacing()

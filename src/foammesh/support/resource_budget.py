@@ -34,6 +34,8 @@ Nothing here imports Qt or VTK; the worker imports it too.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import dataclasses
 from dataclasses import dataclass, field
 import itertools
@@ -147,6 +149,9 @@ PEAK_FACTORS.update({
     'cad.solids': {'file': 100.0, 'fixed': 256 * MIB},
     'cad.tessellate_file': {'file': 200.0, 'fixed': 768 * MIB},
     'export.dataset': {'fixed': 768 * MIB},
+    # DP-7747. The VTU file: the whole mesh is in the worker, so it runs
+    # under the free RAM, as when the window's own process wrote it.
+    'export.vtk': {'fixed': 768 * MIB},
 })
 #: What a face-zone read costs, per face and point of the whole mesh.
 FACE_ZONE_FACTORS = {'faces': 120.0, 'points': 48.0}
@@ -168,7 +173,8 @@ HEAVY_OPERATIONS = frozenset({
 #: free RAM; the estimate still admits or refuses it up front. The CAD and
 #: export workers keep the 1.5x headroom (not display workers; own caps).
 RAM_CAPPED_OPERATIONS = frozenset(HEAVY_OPERATIONS | {
-    'mesh.preview.vtk', 'mesh.section.quality', 'mesh.section_batch'})
+    'mesh.preview.vtk', 'mesh.section.quality', 'mesh.section_batch',
+    'export.vtk'})
 #: Queue priorities: lower goes first. The preview goes before the checks,
 #: because the user is looking at the viewport (CR3 step 2).
 PRIORITY_PREVIEW = 0
@@ -373,6 +379,24 @@ def quick_snapshot() -> MemorySnapshot:
                           max(0, available - GUI_RESERVE_BYTES))
 
 
+_TOLD: ContextVar[list | None] = ContextVar('memory_refusals', default=None)
+
+
+@contextmanager
+def refusals_told():
+    """Collect what `memory_refusal` refuses in this block, in one list.
+
+    DP-8222. The checks of a finished mesh are left out where the free RAM
+    cannot hold them; that stood in the log only, and the mesh read as good.
+    """
+    told: list[str] = []
+    token = _TOLD.set(told)
+    try:
+        yield told
+    finally:
+        _TOLD.reset(token)
+
+
 def memory_refusal(what: str, needed: int,
                    snapshot_: MemorySnapshot | None = None) -> str | None:
     """Why ``what`` cannot take ``needed`` bytes now, or ``None`` if it can.
@@ -385,11 +409,16 @@ def memory_refusal(what: str, needed: int,
         return None             # the memory could not be read: no refusal
     if int(needed) <= measured.budget:
         return None
-    return ('{0} needs about {1} of RAM and {2} is free ({3} available, '
-            '{4} held by WSL, {5} kept for the window)').format(
-                what, format_bytes(needed), format_bytes(measured.budget),
-                format_bytes(measured.available), format_bytes(measured.wsl_vm),
-                format_bytes(measured.reserve))
+    refusal = ('{0} needs about {1} of RAM and {2} is free ({3} available, '
+               '{4} held by WSL, {5} kept for the window)').format(
+                   what, format_bytes(needed), format_bytes(measured.budget),
+                   format_bytes(measured.available),
+                   format_bytes(measured.wsl_vm),
+                   format_bytes(measured.reserve))
+    told = _TOLD.get()
+    if told is not None and refusal not in told:
+        told.append(refusal)
+    return refusal
 
 
 # --------------------------------------------------------------------------- #

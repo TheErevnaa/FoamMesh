@@ -137,6 +137,9 @@ class FieldType:
     #: say when the build lacks it. Empty: the type works on every build.
     needs_build: str = ''
     needs_reason: str = ''
+    #: DP-8054. ``(names, what they give)``: one of *names* has to be set, or
+    #: the field gives no size anywhere and changes nothing.
+    needs: tuple = ()
 
     @property
     def refusal(self) -> str:
@@ -216,6 +219,13 @@ def _fields(help='The fields this one combines.'):
     return FieldOption('FieldsList', 'fields', None, help, required=True)
 
 
+_ANY = ('PointsList', 'CurvesList', 'SurfacesList', 'VolumesList')
+
+
+def _sizes_of(shape):
+    return (('VIn', 'VOut'), f'the size inside or outside the {shape}')
+
+
 _NONE = None   # Gmsh's default is 1e22, i.e. "no value"; the row leaves it out.
 
 _TYPES = (
@@ -231,7 +241,8 @@ _TYPES = (
          _f('ZCenter', 0.0, 'Z of the centre.', 'm'),
          _f('Radius', 0.0, 'Radius of the ball.', 'm', True),
          _f('Thickness', 0.0, 'Distance over which the size ramps from VIn '
-            'to VOut outside the ball (0 = a step).', 'm'))),
+            'to VOut outside the ball (0 = a step).', 'm')),
+        needs=(_sizes_of('ball'),)),
     FieldType(
         'Box', 'Box', 'shape',
         'VIn inside an axis-aligned box, VOut outside it. With a Thickness '
@@ -242,7 +253,10 @@ _TYPES = (
          _f('YMin', 0.0, 'Minimum Y.', 'm'), _f('YMax', 0.0, 'Maximum Y.', 'm'),
          _f('ZMin', 0.0, 'Minimum Z.', 'm'), _f('ZMax', 0.0, 'Maximum Z.', 'm'),
          _f('Thickness', 0.0, 'Distance over which the size ramps from VIn '
-            'to VOut outside the box (0 = a step).', 'm'))),
+            'to VOut outside the box (0 = a step).', 'm')),
+        needs=(_sizes_of('box'),
+               (('XMin', 'XMax', 'YMin', 'YMax', 'ZMin', 'ZMax', 'VOut'),
+                'the corners of the box, or a size outside it'))),
     FieldType(
         'Cylinder', 'Cylinder', 'shape',
         'VIn inside a cylinder, VOut outside it. The cylinder is centred on '
@@ -256,7 +270,8 @@ _TYPES = (
          _f('XAxis', 0.0, 'X component of the axis.', 'm'),
          _f('YAxis', 0.0, 'Y component of the axis.', 'm'),
          _f('ZAxis', 1.0, 'Z component of the axis.', 'm'),
-         _f('Radius', 0.0, 'Radius of the cylinder.', 'm', True))),
+         _f('Radius', 0.0, 'Radius of the cylinder.', 'm', True)),
+        needs=(_sizes_of('cylinder'),)),
     FieldType(
         'Frustum', 'Frustum', 'shape',
         'A size that varies linearly along the segment from endpoint 1 to '
@@ -289,7 +304,10 @@ _TYPES = (
          _b('IncludeEmbedded', True, 'Also count the entities embedded in '
             'the listed ones as inside.'),
          _ent('PointsList', 'Points.'), _ent('CurvesList', 'Curves.'),
-         _ent('SurfacesList', 'Surfaces.'), _ent('VolumesList', 'Volumes.'))),
+         _ent('SurfacesList', 'Surfaces.'), _ent('VolumesList', 'Volumes.')),
+        needs=((('VIn', 'VOut'), 'the size on the entities or elsewhere'),
+               ((*_ANY, 'VOut'),
+                'the entities VIn is for, or a size elsewhere'))),
     FieldType(
         'Distance', 'Distance', 'distance',
         'The distance to a set of points, curves and surfaces, sampled at a '
@@ -299,7 +317,8 @@ _TYPES = (
          _ent('CurvesList', 'Curves the distance is measured from.'),
          _ent('SurfacesList', 'Surfaces the distance is measured from.'),
          _i('Sampling', 20, 'Points sampled on each curve or surface. Too '
-            'few and the ramp is blocky on a curved face.'))),
+            'few and the ramp is blocky on a curved face.')),
+        needs=((_ANY[:3], 'what the distance is measured from'),)),
     FieldType(
         'Attractor', 'Attractor (Distance, earlier name)', 'distance',
         'The earlier name Gmsh gave the Distance field: it reads the same '
@@ -309,7 +328,8 @@ _TYPES = (
         (_ent('PointsList', 'Points the distance is measured from.'),
          _ent('CurvesList', 'Curves the distance is measured from.'),
          _ent('SurfacesList', 'Surfaces the distance is measured from.'),
-         _i('Sampling', 20, 'Points sampled on each curve or surface.'))),
+         _i('Sampling', 20, 'Points sampled on each curve or surface.')),
+        needs=((_ANY[:3], 'what the distance is measured from'),)),
     FieldType(
         'Threshold', 'Threshold', 'distance',
         'A size that ramps from SizeMin at DistMin to SizeMax at DistMax of '
@@ -336,7 +356,8 @@ _TYPES = (
             'm'),
          _f('SizeMax', 1.0, 'Size at DistMax.', 'm'),
          _f('Power', 1.0, 'Exponent of the growth between the entity and '
-            'DistMax.'))),
+            'DistMax.')),
+        needs=((_ANY[1:3], 'what the size is extended from'),)),
     FieldType(
         'Curvature', 'Curvature', 'operator',
         'The curvature of the field it reads, div(grad f / |grad f|), by '
@@ -378,7 +399,8 @@ _TYPES = (
          _b('IncludeEmbedded', True, 'Also count the entities embedded in '
             'the listed ones.'),
          _ent('PointsList', 'Points.'), _ent('CurvesList', 'Curves.'),
-         _ent('SurfacesList', 'Surfaces.'), _ent('VolumesList', 'Volumes.'))),
+         _ent('SurfacesList', 'Surfaces.'), _ent('VolumesList', 'Volumes.')),
+        needs=((_ANY, 'where the size holds'),)),
     FieldType(
         'Param', 'Param', 'operator',
         'Evaluates the field it reads in parametric coordinates: '
@@ -404,9 +426,10 @@ _TYPES = (
         (_in(),)),
     FieldType(
         'MathEval', 'Expression', 'evaluate',
-        'A size from a mathematical expression in x, y and z. Fn(x,y,z) '
-        'reads the field numbered n.',
-        (_s('F', 'The expression, e.g. 0.01 + 0.05*sqrt(x*x + y*y + z*z).',
+        'A size from a mathematical expression in x, y and z. F1 is the '
+        'size of the first field of the list, F2 of the second.',
+        (_s('F', 'The expression, e.g. 0.01 + 0.05*sqrt(x*x + y*y + z*z). '
+                 'The size, x, y and z are in metres in every project.',
             'expression', True),)),
     FieldType(
         'ExternalProcess', 'External process', 'evaluate',
@@ -439,7 +462,9 @@ _TYPES = (
          _b('CropNegativeValues', True, 'Return no size where the view is '
             'negative, instead of the negative value.'),
          _b('UseClosest', True, 'Outside every element of the view, use the '
-            'value of the closest node.'))),
+            'value of the closest node.')),
+        needs=((('ViewTag', 'ViewIndex', 'IView'),
+                'loaded size data, or the view the size is read from'),)),
     FieldType(
         'AttractorAnisoCurve', 'Anisotropic curve attractor', 'anisotropic',
         'An anisotropic size attracted by the listed curves: sizes '
@@ -456,7 +481,8 @@ _TYPES = (
          _f('SizeMaxNormal', 0.5, 'Size normal to the curve far from it.',
             'm'),
          _f('SizeMaxTangent', 0.5, 'Size along the curve far from it.',
-            'm')), anisotropic=True),
+            'm')), anisotropic=True,
+        needs=((('CurvesList',), 'the curves that attract'),)),
     FieldType(
         'MathEvalAniso', 'Expression (anisotropic)', 'anisotropic',
         'A metric tensor from six expressions in x, y and z (the symmetric '
@@ -515,7 +541,9 @@ _TYPES = (
          _f('Beta', 1.01, 'Angle-blending parameter.'),
          _f('AnisoMax', None, 'Threshold angle for creating a mesh fan in '
             'the boundary layer. Empty: 1e10 in Gmsh, which builds none from '
-            'the angle.'))),
+            'the angle.')),
+        needs=((('CurvesList', 'PointsList'),
+                'what the layer is grown from'),)),
     FieldType(
         'AutomaticMeshSizeField', 'Automatic mesh size', 'other',
         'Gmsh\'s curvature, proximity and gradation field, built on an '
@@ -785,6 +813,13 @@ class FieldNode:
         return document
 
 
+class FieldRows(list):
+    """The checked rows for Gmsh, with what the check has to say of them
+    (DP-8335): a field left out for the algorithm, one that feeds nothing."""
+
+    warnings: tuple = ()
+
+
 @dataclass(frozen=True)
 class NativeFields:
     nodes: tuple = ()
@@ -794,7 +829,9 @@ class NativeFields:
     calculation_version: str = CALCULATION_VERSION
 
     def to_list(self) -> list:
-        return [node.to_dict() for node in self.nodes]
+        rows = FieldRows(node.to_dict() for node in self.nodes)
+        rows.warnings = tuple(self.warnings)
+        return rows
 
     def background_names(self) -> tuple:
         return tuple(n.name for n in self.nodes
@@ -829,6 +866,19 @@ def _int_list(option: FieldOption, value, owner: str) -> list:
                 f'{owner}: {option.name} needs whole numbers from 0 up, '
                 f'not {number:g}')
     return [int(number) for number in numbers]
+
+
+def _lacks(owner: str, kind: FieldType, names, what: str) -> FieldRefusal:
+    """``size field 'a': a Box field needs VIn or VOut (the size ...)``."""
+    names = list(names)
+    listed = ', '.join(names[:-1])
+    what = re.split(r'[.]\s', what.rstrip('.') + '. ')[0]
+    if not what[:2].isupper():
+        what = what[:1].lower() + what[1:]
+    return FieldRefusal(
+        f'{owner}: {"an" if kind.gmsh[0] in "AEIO" else "a"} {kind.gmsh} '
+        f'field needs {listed + " or " if listed else ""}{names[-1]} '
+        f'({what})')
 
 
 def _split(row: dict, owner: str, strict: bool = True) -> FieldNode:
@@ -894,6 +944,10 @@ def _split(row: dict, owner: str, strict: bool = True) -> FieldNode:
                             if str(item).strip())
             if targets:
                 ref_lists.append((name, targets))
+    if row['type'] == AUTOMATIC_TYPE and not any(
+            name == 'gradation' for name, _value in numbers):
+        # DP-8107. Gradation too: 5e228 on 25 of 25 new fields.
+        numbers.append(('gradation', kind.option('gradation').default))
     if row['type'] == AUTOMATIC_TYPE and 'nPointsPerGap' not in params:
         # Plan 47 SZ2 (DP-2870, F12). Gmsh 4.15.2 leaves a new
         # AutomaticMeshSizeField's nPointsPerGap uninitialised (32558 on one
@@ -904,9 +958,13 @@ def _split(row: dict, owner: str, strict: bool = True) -> FieldNode:
                              *reals)}
     for option in kind.options:
         if strict and option.required and option.name not in given:
-            raise FieldRefusal(
-                f'{owner}: a {kind.gmsh} field needs {option.name} '
-                f'({option.help.rstrip(".").lower()})')
+            raise _lacks(owner, kind, (option.name,), option.help)
+    # DP-8054. Accepted, such a field changed nothing and nothing said so.
+    given -= {n for n, values in lists if not values}
+    for names, what in kind.needs if strict and not data else ():
+        if not given.intersection(names):
+            raise _lacks(owner, kind, [
+                n for n in names if not kind.option(n).hidden], what)
     return FieldNode(
         name=str(row['name']), gmsh=kind.gmsh,
         enabled=bool(row.get('enabled', True)),
@@ -916,10 +974,20 @@ def _split(row: dict, owner: str, strict: bool = True) -> FieldNode:
         data=data)
 
 
+def _expressions():
+    """``resources/gmsh/expression_text.py``, the runtime's own reader."""
+    from foammesh.support import resource_module
+    return resource_module.load('foammesh._expression_text',
+                                'gmsh/expression_text.py')
+
+
 def graph_edges(nodes) -> list[tuple[str, str]]:
     """``(reader, read)`` pairs: the arrows of the field graph."""
     edges = []
-    for node in nodes:
+    rows = [node.to_dict() for node in nodes]
+    for node, row in zip(nodes, rows):
+        edges.extend((node.name, target)
+                     for target in _expressions().reads(rows, row))
         for _option, target in node.refs:
             edges.append((node.name, target))
         for _option, targets in node.ref_lists:
@@ -934,13 +1002,16 @@ def _drop_skipped(nodes, skipped: dict, warnings: list) -> list:
     skipped, or whose every member is, is skipped with it.
     """
     nodes = list(nodes)
+    rows = [node.to_dict() for node in nodes]
     changed = True
     while changed:
         changed = False
         for index, node in enumerate(nodes):
             if not node.enabled or node.name in skipped:
                 continue
-            gone = [t for _o, t in node.refs if t in skipped]
+            gone = [t for t in (*(t for _o, t in node.refs),
+                                *_expressions().reads(rows, rows[index]))
+                    if t in skipped]
             lists, dropped = [], []
             for option, targets in node.ref_lists:
                 kept = tuple(t for t in targets if t not in skipped)
@@ -1044,6 +1115,11 @@ def validate(rows, *, surface_algorithm: str = '',
                 raise FieldRefusal(
                     f'{owner} reads {target!r}, which is switched off')
     order = _order(nodes)
+    expressions = _expressions()
+    try:
+        expressions.check([node.to_dict() for node in nodes])
+    except expressions.ExpressionError as error:
+        raise FieldRefusal(str(error)) from None
 
     background = [n for n in nodes if n.enabled and n.background]
     layer = [n for n in background if n.gmsh == 'BoundaryLayer']
@@ -1116,6 +1192,10 @@ def graph_layout(rows) -> dict:
                 targets = ([p.strip() for p in value.split(',')]
                            if isinstance(value, str) else value)
                 reads[name].update(str(t) for t in targets if str(t).strip())
+            elif option.kind == 'expression' and value:
+                reads[name].update(_expressions().reads(
+                    [{'name': str(r.get('name') or '')} for r in rows],
+                    {'type': kind.gmsh, 'strings': [(option.name, value)]}))
     depth: dict[str, int] = {}
 
     def column(name, trail=()):
@@ -1519,8 +1599,11 @@ def automatic_row(rows) -> dict | None:
     return None
 
 
-def with_automatic_row(rows) -> tuple[list, dict, bool]:
-    """``(rows, the automatic row, created)``; makes the row when absent."""
+def with_automatic_row(rows, background=False,
+                       stored=None) -> tuple[list, dict, bool]:
+    """``(rows, the automatic row, created)``; makes the row when absent, its
+    Background box as the project has it (*background*, DP-8177), and so its
+    inputs (*stored*, DP-8275: ``{project field: value}``)."""
     rows = [dict(item, params=dict(item.get('params') or {}))
             for item in (rows or ())]
     found = automatic_row(rows)
@@ -1533,6 +1616,11 @@ def with_automatic_row(rows) -> tuple[list, dict, bool]:
         number += 1
         name = f'{AUTOMATIC_NAME}{number}'
     created = new_row(AUTOMATIC_TYPE, name)
+    created['background'] = bool(background)
+    for option, (field_id, fallback) in AUTOMATIC_INPUTS.items():
+        value = _like(fallback, (stored or {}).get(field_id))
+        if value is not None and value != fallback:
+            created['params'][option] = value
     _seed_automatic(created)
     rows.append(created)
     return rows, created, True
@@ -1558,13 +1646,87 @@ def _seed_automatic(row: dict) -> None:
 
 
 def automatic_patch(rows) -> dict:
-    """The tool's recorded inputs, read from the row (never typed twice)."""
+    """The tool's recorded inputs, read from the row (never typed twice).
+
+    DP-8177. Without a row nobody said anything about the background: what
+    Apply proposals switched on stays on."""
     row = automatic_row(rows)
     params = dict((row or {}).get('params') or {})
     patch = {}
     for name, (field_id, fallback) in AUTOMATIC_INPUTS.items():
         value = params.get(name)
         patch[field_id] = fallback if value in (None, '') else value
-    patch[AUTOMATIC_BACKGROUND_FIELD] = bool(
-        row and row.get('enabled', True) and row.get('background'))
+    if row is not None:
+        patch[AUTOMATIC_BACKGROUND_FIELD] = bool(
+            row.get('enabled', True) and row.get('background'))
     return patch
+
+
+def _like(fallback, value):
+    """*value* as the kind of *fallback*, or None when it is none."""
+    if isinstance(fallback, bool):
+        return None if value is None else \
+            str(value).strip().lower() in ('true', '1', 'yes', 'on')
+    try:
+        return type(fallback)(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def in_step_with_row(patch: dict, stored_text) -> dict:
+    """DP-8275. *patch* with the automatic row and the project fields it
+    stands for changed together.
+
+    The row's boxes reached those fields only at the next Compute. Until then
+    a mesh followed a size field whose Background box was unticked, and one
+    made with an hMax nobody asked for any more counted as current. Whichever
+    of the two a patch names, the other goes with it; a field the patch names
+    itself goes before the row.
+    """
+    options = {field_id: option
+               for option, (field_id, _none) in AUTOMATIC_INPUTS.items()}
+    named = [key for key in patch
+             if key in options or key == AUTOMATIC_BACKGROUND_FIELD]
+    if FIELD_ID not in patch and not named:
+        return patch
+    try:
+        before = rows_from_text(stored_text)
+        rows = rows_from_text(patch[FIELD_ID]) if FIELD_ID in patch \
+            else before
+    except FieldRefusal:
+        return patch                # refused where the text is stored
+    row = automatic_row(rows)
+    if row is None:
+        if FIELD_ID not in patch or automatic_row(before) is None:
+            return patch
+        # The row that held them was taken away.
+        return {**automatic_patch(rows), AUTOMATIC_BACKGROUND_FIELD: False,
+                **patch}
+    held, follows = automatic_patch(rows), dict(
+        row, params=dict(row.get('params') or {}))
+    for field_id in named:
+        option = options.get(field_id)
+        value = _like(False if option is None
+                      else AUTOMATIC_INPUTS[option][1], patch[field_id])
+        if value is None or value == held[field_id]:
+            continue
+        if option is not None:
+            follows['params'][option] = value
+        else:
+            follows['background'] = value
+            if value:
+                follows['enabled'] = True
+    if follows != dict(row, params=dict(row.get('params') or {})):
+        rows = [follows if item is row else item for item in rows]
+        patch = {**patch, FIELD_ID: rows_to_text(rows)}
+    return {**automatic_patch(rows), **patch} if FIELD_ID in patch else patch
+
+
+def with_background_ticked(rows) -> list | None:
+    """DP-8177. *rows* with the Background box of the automatic row ticked;
+    ``None`` when there is no such row or it is ticked."""
+    row = automatic_row(rows)
+    if row is None or row.get('background'):
+        return None
+    return [dict(item, background=True) if item is row else item
+            for item in rows]

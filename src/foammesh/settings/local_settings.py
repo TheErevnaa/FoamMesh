@@ -9,11 +9,13 @@ from pathlib import Path
 import yaml
 from filelock import FileLock
 
+from foammesh.support import own_writes
 from foammesh.support.mpi import ParallelEnvironment, ParallelType
 
 from foammesh.core.case.locking import (
     LOCK_INFO_FILE, CaseLockInfo, write_case_lock_info,
 )
+from foammesh.support.utils import replace_retrying
 from app_properties import APP_VERSION
 
 
@@ -73,7 +75,10 @@ class LocalSettings:
         )
 
     def acquireLock(self, timeout):
-        self._lock = FileLock(self.path / 'case.lock')
+        # DP-7461. A case is made in a worker thread and closed in another
+        # one; a lock per thread is not released there, and Windows then
+        # keeps case.lock, and with it the working folder.
+        self._lock = FileLock(self.path / 'case.lock', thread_local=False)
         self._lock.acquire(timeout=timeout)
         try:
             write_case_lock_info(self.path, CaseLockInfo.current(APP_VERSION))
@@ -111,6 +116,17 @@ class LocalSettings:
         self._settings[LocalSettingKey.FORMAT_VERSION.value] = FORMAT_VERSION
         self._settings[LocalSettingKey.PATH.value] = str(path.resolve())
         self._writeSettings(path / FILE_NAME)
+
+    def writeCopy(self, path):
+        """Write these settings into the case copy at *path* (DP-7232).
+
+        Unlike :meth:`saveAs` the settings in use are not touched, so one
+        changed meanwhile is kept.
+        """
+        settings = dict(self._settings)
+        settings[LocalSettingKey.FORMAT_VERSION.value] = FORMAT_VERSION
+        settings[LocalSettingKey.PATH.value] = str(path.resolve())
+        self._writeSettings(path / FILE_NAME, settings)
 
     def _reloadIfChanged(self):
         """Pick up a write made through another instance of these settings.
@@ -159,7 +175,7 @@ class LocalSettings:
 
     def _setAside(self, reason):
         aside = self._settingsFile.with_name(UNREADABLE_FILE_NAME)
-        os.replace(self._settingsFile, aside)
+        replace_retrying(self._settingsFile, aside)
         logger.warning(
             '%s is damaged (%s); it is kept as %s and the default settings '
             'are used', self._settingsFile, reason, aside.name)
@@ -182,14 +198,16 @@ class LocalSettings:
         except OSError:
             self._stamp = None
 
-    def _writeSettings(self, path):
+    def _writeSettings(self, path, settings=None):
         temporary = path.with_suffix(f'{path.suffix}.tmp')
         try:
             with temporary.open('w', encoding='utf-8', newline='\n') as output:
-                yaml.dump(self._settings, output)
+                yaml.dump(self._settings if settings is None else settings,
+                          output)
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temporary, path)
+            replace_retrying(temporary, path)
+            own_writes.record(path)
         finally:
             if temporary.exists():
                 temporary.unlink()

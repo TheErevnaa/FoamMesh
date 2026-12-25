@@ -38,8 +38,9 @@ from typing import Any, Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QColorDialog, QDialog, QFileDialog, QInputDialog, QLineEdit,
-                               QMenu)
+from PySide6.QtWidgets import (QColorDialog, QDialog, QDialogButtonBox, QFileDialog,
+                               QInputDialog, QLabel, QLayout, QLineEdit, QMenu,
+                               QVBoxLayout)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,44 @@ def openLater(future, opener) -> None:
     asyncio.get_running_loop().call_soon(run)
 
 
+def answerOnce(dialog, answer: Callable[[int], Any]) -> Callable[[], None]:
+    """Call ``answer(result)`` when this opening of *dialog* finishes, once.
+
+    DP-7710. The list panels keep one dialog and open it for every row. Each
+    opening connected a handler to ``finished`` that was never taken off, so
+    an OK also ran the handler of every opening before it: Add wrote the row
+    several times and Edit wrote the new values into the rows edited earlier.
+
+    An opening that ended without ``finished`` (hidden, or opened again while
+    open) is answered as cancelled here. Returns what drops the handler.
+    """
+    earlier = getattr(dialog, '_openAnswer', None)
+    if earlier is not None:
+        earlier(int(QDialog.DialogCode.Rejected))
+
+    def drop() -> None:
+        if getattr(dialog, '_openAnswer', None) is not finished:
+            return
+        dialog._openAnswer = None
+        _openDialogs.discard(dialog)
+        try:
+            dialog.finished.disconnect(finished)
+        except (RuntimeError, TypeError):   # the dialog is gone
+            pass
+
+    def finished(result: int) -> None:
+        if getattr(dialog, '_openAnswer', None) is not finished:
+            return
+        # Taken off first: the answer may open the same dialog again.
+        drop()
+        answer(result)
+
+    _openDialogs.add(dialog)
+    dialog._openAnswer = finished
+    dialog.finished.connect(finished)
+    return drop
+
+
 async def asyncExec(dialog) -> int:
     """Show *dialog* non-blockingly and return its result code."""
     if _answeredByTest(dialog):
@@ -101,16 +140,17 @@ async def asyncExec(dialog) -> int:
         return await future
     loop = asyncio.get_running_loop()
     future = loop.create_future()
-    _openDialogs.add(dialog)
 
     def _finished(result: int):
-        _openDialogs.discard(dialog)
         if not future.done():
             future.set_result(result)
 
-    dialog.finished.connect(_finished)
-    dialog.open()
-    return await future
+    drop = answerOnce(dialog, _finished)
+    try:
+        dialog.open()
+        return await future
+    finally:
+        drop()      # the waiting task may be stopped before an answer
 
 
 def openDialog(dialog, then: Callable[[int], Any] | None = None, *, modality=None):
@@ -126,14 +166,12 @@ def openDialog(dialog, then: Callable[[int], Any] | None = None, *, modality=Non
         if then is not None:
             _deliver(then, result)
         return dialog
-    _openDialogs.add(dialog)
 
     def _finished(result: int):
-        _openDialogs.discard(dialog)
         if then is not None:
             _deliver(then, result)
 
-    dialog.finished.connect(_finished)
+    answerOnce(dialog, _finished)
     if modality is None:
         dialog.open()
     else:
@@ -224,8 +262,26 @@ def _fileDialog(parent, caption, directory, filter, options):
     return dialog
 
 
+#: ``rule(directory) -> (directory, answered)`` for every save dialog: where it
+#: opens, and what is told the chosen path, before the writer is.
+_saveRule = None
+
+
+def setSaveRule(rule) -> None:
+    """DP-7969. Let *rule* choose where the save dialogs open."""
+    global _saveRule
+    _saveRule = rule
+
+
 def _openFile(name, parent, caption, directory, filter, options, selectedFilter, then,
               mode, accept):
+    if name == 'getSaveFileName' and _saveRule is not None:
+        directory, answered = _saveRule(directory)
+        writer = then
+
+        def then(path, chosenFilter=''):
+            answered(path)
+            writer(path, chosenFilter)
     patched = _patched(QFileDialog, name, _FILE_STATICS)
     if patched is not None:
         args = [parent, caption, directory]
@@ -330,11 +386,6 @@ def _openInput(dialog, then, read):
 
 
 def _empty(dialog):
-    mode = dialog.inputMode()
-    if mode == QInputDialog.InputMode.IntInput:
-        return dialog.intValue()
-    if mode == QInputDialog.InputMode.DoubleInput:
-        return dialog.doubleValue()
     return ''
 
 
@@ -377,6 +428,43 @@ def getText(parent, title, label, echo=QLineEdit.EchoMode.Normal, text='', *, th
     return _openInput(dialog, then, dialog.textValue)
 
 
+def _askNumber(box, parent, title, label, value, low, high, step, then):
+    """DP-8926. The number is asked in one of the program's own boxes: the box
+    Qt puts into its ``QInputDialog`` drops a comma and keeps the digits."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+    caption = QLabel(label, dialog)
+    caption.setBuddy(box)
+    layout.addWidget(caption)
+    box.setMaximumWidth(16777215)       # the dialog's width, as Qt has it
+    box.setRange(low, high)
+    box.setSingleStep(step)
+    box.setValue(value)
+    layout.addWidget(box)
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok
+        | QDialogButtonBox.StandardButton.Cancel, dialog)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    accept = buttons.button(QDialogButtonBox.StandardButton.Ok)
+
+    def offer(_text=None):
+        accept.setEnabled(box.hasAcceptableInput())
+    box.lineEdit().textChanged.connect(offer)
+    box.editingFinished.connect(offer)
+    box.setFocus()
+    box.selectAll()
+
+    def finished(result):
+        then(box.value(), bool(result))
+        dialog.deleteLater()
+
+    return openDialog(dialog, finished, modality=Qt.WindowModality.ApplicationModal)
+
+
 def getInt(parent, title, label, value=0, minValue=-2147483647, maxValue=2147483647,
            step=1, *, then):
     """``QInputDialog.getInt``; ``then(value, ok)``."""
@@ -384,12 +472,9 @@ def getInt(parent, title, label, value=0, minValue=-2147483647, maxValue=2147483
     if patched is not None:
         _deliver(then, *patched(parent, title, label, value, minValue, maxValue, step))
         return None
-    dialog = _inputDialog(parent, title, label)
-    dialog.setInputMode(QInputDialog.InputMode.IntInput)
-    dialog.setIntRange(minValue, maxValue)
-    dialog.setIntStep(step)
-    dialog.setIntValue(value)
-    return _openInput(dialog, then, dialog.intValue)
+    from foammesh.view.theming.metrics import CompactSpinBox
+    return _askNumber(CompactSpinBox(), parent, title, label, value,
+                      minValue, maxValue, step, then)
 
 
 def getDouble(parent, title, label, value=0.0, minValue=-2147483647.0,
@@ -399,13 +484,11 @@ def getDouble(parent, title, label, value=0.0, minValue=-2147483647.0,
     if patched is not None:
         _deliver(then, *patched(parent, title, label, value, minValue, maxValue, decimals))
         return None
-    dialog = _inputDialog(parent, title, label)
-    dialog.setInputMode(QInputDialog.InputMode.DoubleInput)
-    dialog.setDoubleRange(minValue, maxValue)
-    dialog.setDoubleDecimals(decimals)
-    dialog.setDoubleStep(step)
-    dialog.setDoubleValue(value)
-    return _openInput(dialog, then, dialog.doubleValue)
+    from foammesh.view.theming.metrics import CompactDoubleSpinBox
+    box = CompactDoubleSpinBox()
+    box.setDecimals(decimals)
+    return _askNumber(box, parent, title, label, value, minValue, maxValue,
+                      step, then)
 
 
 def getItem(parent, title, label, items, current=0, editable=True, *, then):

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+from PySide6.QtCore import QCoreApplication
+
 from foammesh.core.facade.errors import RevisionConflictError
 from foammesh.support.simple_db.simple_db import ConcurrentEditError
 
@@ -63,6 +65,24 @@ def commit_guard(*buttons):
                 button.setEnabled(was_enabled)
             except RuntimeError:  # pragma: no cover - dialog closed under us
                 pass
+
+
+def busy_refusal() -> str:
+    """DP-7851. Why a save would only wait now; '' when nothing runs.
+
+    A run holds the case until it ends, whoever started it. A dialog that was
+    open when a connected program started one sent its save all the same: OK
+    went grey for as long as the run took, and nothing said why.
+    """
+    from foammesh.app import app
+    manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+    held = getattr(manager, 'stepHeldByJob', None)
+    if not callable(held) or held() is not True:
+        return ''
+    return QCoreApplication.translate(
+        'commit_guard',
+        'Not saved: a job is running, and the case cannot be changed until '
+        'it ends. What you entered is kept here; press again then.')
 
 
 def conflict_message(error) -> str:

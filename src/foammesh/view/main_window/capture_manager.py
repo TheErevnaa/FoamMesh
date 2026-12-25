@@ -10,22 +10,75 @@ labelled instead of mistaken for the current one.
 """
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Signal
 
 from foammesh.app import app
+from foammesh.support import being_drawn
 from foammesh.view.facade_client import NoOpenCaseError
 from foammesh.core import snapshot as snapshot_core
+from foammesh.core.case.project_files import case_name
 from foammesh.view.widget_factory import compose
 from foammesh.core.capture import (
-    CaptureRecord, capture_paths, captures_dir, ensure_captures_dir,
-    list_captures,
+    CaptureRecord, all_or_none, capture_paths, captures_dir, drop_record,
+    ensure_captures_dir,
+    kept_with_the_project, list_captures,
     new_stamp, sidecar_for, write_record)
 
 
 logger = logging.getLogger(__name__)
+
+
+def not_written(path, writer=None) -> str:
+    """DP-8124. Why the picture at *path* is not there, or ''.
+
+    Asked once *writer*, the thread that wrote it, has ended. The record of a
+    picture that is not there is taken away.
+    """
+    path = Path(path)
+    reason = next((error for target, error in getattr(writer, 'failed', ())
+                   if Path(target) == path), None)
+    if reason is None:
+        try:
+            if path.stat().st_size:
+                return ''
+            reason = 'the file is empty'
+        except OSError as error:
+            reason = error
+    try:
+        drop_record(path)
+    except OSError:
+        logger.debug('the record of %s stays', path, exc_info=True)
+    return _not_saved(path, reason)
+
+
+def _not_saved(path, reason) -> str:
+    return QCoreApplication.translate(
+        'CaptureManager', '{0} was not saved: {1}').format(
+            Path(path).name, getattr(reason, 'strerror', None) or reason)
+
+
+#: Seconds given to the window between two frames of a recording.
+BETWEEN_FRAMES = 0.01
+
+
+class _Cancelled(Exception):
+    """Cancel was pressed between two frames."""
+
+
+def _stat_of(path) -> tuple:
+    found = Path(path).stat()
+    return str(path), found.st_size, found.st_mtime_ns
+
+
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 class CaptureManager(QObject):
@@ -33,6 +86,8 @@ class CaptureManager(QObject):
     #: What the last ``snapshot`` said: the line for the status bar, or why it
     #: wrote nothing.
     snapshotMessage = ''
+    #: The mesh file last signed, with its size and time, and its signature.
+    _signed = (None, '')
 
     def __init__(self, view, displayControl):
         super().__init__()
@@ -75,6 +130,11 @@ class CaptureManager(QObject):
         self.captured.emit(str(image))
         return image
 
+    def folderText(self) -> str:
+        """What the folder new pictures go to is called."""
+        return self.tr('exports › captures') if kept_with_the_project(
+            self.caseRoot()) else self.tr('case › captures')
+
     def suggestedName(self, fmt: str = 'PNG', directory=None) -> str:
         """The next numbered name, for the popover's File name placeholder."""
         root = self.caseRoot()
@@ -92,6 +152,10 @@ class CaptureManager(QObject):
         a :class:`foammesh.core.snapshot.SnapshotOptions`.  Returns the file
         written, or None when there was nowhere to write it or the view cannot
         draw (safe mode, a render hold); ``snapshotMessage`` says what happened.
+
+        Inside ``label_pass.deferred_writes`` a PNG or a drawing is not there
+        yet when this returns: ``snapshotMessage`` holds once its writer has ended and
+        :func:`not_written` has nothing to say.
         """
         opts = options.normalised()
         self.snapshotMessage = ''
@@ -103,8 +167,14 @@ class CaptureManager(QObject):
                 self.snapshotMessage = self.tr(
                     'Open a case before taking a snapshot, or choose a folder.')
                 return None
-            directory = ensure_captures_dir(root)
-            where = self.tr('case › captures')
+            try:
+                directory = ensure_captures_dir(root)
+            except OSError as error:                         # DP-8567
+                logger.warning('no snapshot', exc_info=True)
+                self.snapshotMessage = _not_saved(
+                    opts.name or self.tr('The snapshot'), error)
+                return None
+            where = self.folderText()
         suffix = snapshot_core.SUFFIX[opts.format]
         stem = Path(opts.name).stem if opts.name else ''
         if stem:
@@ -119,27 +189,47 @@ class CaptureManager(QObject):
         if (style.font, style.size) != wanted:
             view.setLabelStyle(font=opts.font, size=opts.text_size)
         includes = dict(opts.includes)
-        written = self._writeSnapshot(path, opts, includes)
+        try:
+            written, later = self._writeSnapshot(path, opts, includes)
+        except OSError as error:                             # DP-8124
+            logger.warning('%s was not written', path, exc_info=True)
+            self.snapshotMessage = _not_saved(path, error)
+            return None
         if written is None:
             self.snapshotMessage = self.tr(
                 'The viewport is not drawing, so there is nothing to save. '
                 'A large mesh that has just loaded is still being drawn: '
                 'wait a few seconds and take the snapshot again.')
             return None
+        if not later:
+            self.snapshotMessage = not_written(written)
+            if self.snapshotMessage:
+                return None
         size = self._pixelSize(opts)
         record = self.buildRecord(Path(written).name)
-        from dataclasses import replace
-
         record = replace(record, **snapshot_core.sidecar_fields(opts, size))
-        write_record(sidecar_for(written), record)
+        try:
+            write_record(sidecar_for(written), record)
+        except OSError:                                      # DP-8567
+            logger.warning('%s has no record', written, exc_info=True)
         self.snapshotMessage = snapshot_core.status_line(
             written, opts, size, where)
+        note = getattr(view, 'savedNote', '')
+        if note and not snapshot_core.is_raster(opts.format):
+            self.snapshotMessage += ' ' + note
         self.captured.emit(str(written))
         return Path(written)
 
-    def _writeSnapshot(self, path: Path, opts, includes):
-        with self.labelsFor(includes), self.pictureCaption(includes):
-            return self._writeSnapshotNow(path, opts, includes)
+    def _writeSnapshot(self, path: Path, opts, includes) -> tuple:
+        """The file, and whether another thread still has to write it."""
+        from foammesh.support.whole_files import whole
+        with whole(path) as part, self.labelsFor(includes), \
+                self.pictureCaption(includes):               # DP-7971
+            written = self._writeSnapshotNow(part.path, opts, includes)
+            if not written:
+                part.discard()
+                return None, False
+            return Path(part.named(str(written))), bool(part.writers)
 
     def _labelLayer(self):
         views = getattr(getattr(app, 'window', None), '_qualityViews', None)
@@ -221,15 +311,72 @@ class CaptureManager(QObject):
         style.SetLineSpacing(1.15)
         style.SetFrame(False)
 
+        self._fitCaption(actor, renderer, text)
+
+        def place(*_event):
+            self._placeCaption(actor, renderer)
+
         @contextlib.contextmanager
         def shown():
             renderer.AddViewProp(actor)
+            seen = renderer.AddObserver('StartEvent', place)
             try:
                 yield actor
             finally:
+                renderer.RemoveObserver(seen)
                 renderer.RemoveViewProp(actor)
 
         return shown()
+
+    def _placeCaption(self, actor, renderer) -> None:
+        """DP-8661. Top left, or where it covers no scale, triad, logo or tag
+        and least of the model."""
+        from foammesh.rendering import label_pass
+        from foammesh.rendering.worst_labels import freest_place, model_box
+
+        layout = getattr(self._view, 'pictureLayout', None)
+        found = layout() if callable(layout) else None
+        if found is None or label_pass.capturing():
+            return
+        (_x, _y, width, height), taken, _free = found
+        size = [0.0, 0.0]
+        actor.GetSize(renderer, size)
+        boxes = [(x0, height - y1, x1, height - y0)
+                 for x0, y0, x1, y1 in taken]
+        layer = self._labelLayer()
+        if layer is not None and hasattr(layer, 'boxes'):
+            boxes += layer.boxes()
+        inset, foot = 0.012 * width, 0.025 * height
+        left, bottom = freest_place(
+            size, (inset, foot, width - inset, height - foot), boxes,
+            model_box(renderer), (inset, height - foot - size[1]))
+        actor.GetPositionCoordinate().SetValue(
+            left / width, (bottom + size[1]) / height)
+
+    @staticmethod
+    def _fitCaption(actor, renderer, text) -> None:
+        """DP-8567. A line longer than the view is wide goes on in the next
+        one, and what is then higher than the view is written smaller."""
+        from foammesh.rendering.worst_labels import broken_to
+
+        width, height = renderer.GetSize()
+        if width <= 0 or height <= 0:
+            return
+        size, style = [0.0, 0.0], actor.GetTextProperty()
+
+        def wide(line) -> float:
+            actor.SetInput(line)
+            actor.GetSize(renderer, size)
+            return size[0]
+
+        for points in range(style.GetFontSize(), 5, -1):
+            style.SetFontSize(points)
+            lines = [part for line in text.splitlines()
+                     for part in broken_to(line, 0.976 * width, wide)]
+            actor.SetInput('\n'.join(lines))
+            actor.GetSize(renderer, size)
+            if size[0] <= 0.976 * width and size[1] <= 0.95 * height:
+                return
 
     def _writeSnapshotNow(self, path: Path, opts, includes):
         from .view_capture import composeView
@@ -257,14 +404,12 @@ class CaptureManager(QObject):
 
     def _caseName(self) -> str:
         root = self.caseRoot()
-        return root.name if root is not None else ''
+        return case_name(root) if root is not None else ''
 
     def buildRecord(self, imageName: str, label: str = '') -> CaptureRecord:
-        from datetime import datetime, timezone
-
         return CaptureRecord(
             image=imageName,
-            created=datetime.now(timezone.utc).isoformat(),
+            created=_now(),
             label=label,
             camera=self._camera(),
             visible_actors=self._visibleActors(),
@@ -273,7 +418,8 @@ class CaptureManager(QObject):
             scalar_band=self._scalarBand(),
             mesh_fingerprint=self.meshFingerprint(),
             run_id=self._meshValue('runId'),
-            artifact_id=self._meshValue('artifactId'),
+            artifact_id=(self._meshValue('resultId')
+                         or self._meshValue('artifactId')),
             result=self._meshValue('resultLabel'),
         )
 
@@ -314,35 +460,82 @@ class CaptureManager(QObject):
             'No video encoder found. The frames are kept; encode them with '
             'ffmpeg when you have one.')
 
-    def renderOrbit(self, frames=None, *, label='orbit') -> list[Path]:
+    async def _record(self, title, label, plan, put):
+        """*put* each frame of *plan* on the view and write its picture.
+
+        DP-8125. As Record movie does (DP-8015): the window answers between
+        two frames, is told how far it is, and has Cancel. Returns the
+        pictures, or None after Cancel, which leaves the captures as they
+        were. DP-8712: each picture is taken once all of it is drawn.
+        """
+        from foammesh.core.viewport_state import frame_name
+        from widgets.progress_dialog import ProgressDialog
+
+        root = self.caseRoot()
+        if root is None:
+            return []
+        progress = ProgressDialog(app.window, title, cancelable=True,
+                                  autoCloseOnCancel=False, modal=True)
+        progress.open()
+        record, names = None, []
+        try:
+            with all_or_none(root) as folder:
+                for number, frame in enumerate(plan, 1):
+                    progress.setLabelText(self.tr('Frame {0} of {1}').format(
+                        number, len(plan)))
+                    await asyncio.sleep(BETWEEN_FRAMES)
+                    if progress.isCanceled():
+                        raise _Cancelled
+                    put(frame)
+                    if not await being_drawn.settled(progress.isCanceled):
+                        raise _Cancelled
+                    image = folder / (
+                        frame_name(label, frame.index, len(plan)) + '.png')
+                    if self._view.saveScreenshot(str(image), scale=1) is False:
+                        continue
+                    # The view and the section change; the mesh does not.
+                    now = self.buildRecord(image.name, label) \
+                        if record is None else replace(
+                            record, image=image.name, created=_now(),
+                            camera=self._camera(), section=self._section())
+                    record = now
+                    write_record(sidecar_for(image), now)
+                    names.append(image.name)
+        except _Cancelled:
+            return None
+        finally:
+            progress.close()
+            progress.deleteLater()
+        written = [captures_dir(root) / name for name in names]
+        for path in written:
+            self.captured.emit(str(path))
+        return written
+
+    async def renderOrbit(self, frames=None, *, label='orbit'):
         """A full revolution about the up axis, one PNG per frame."""
-        from foammesh.core.viewport_state import frame_name, orbit_frames
+        from foammesh.core.viewport_state import orbit_frames
 
         plan = frames if frames is not None else orbit_frames()
         camera = self._view.renderer().GetActiveCamera()
         restore = self._view.cameraState()
-        written = []
+
+        def put(frame):
+            camera.Azimuth(frame.azimuth)
+            self._view.refresh()
+
         try:
-            for frame in plan:
-                camera.Azimuth(frame.azimuth)
-                self._view.refresh()
-                path = self.capture(
-                    scale=1, label=label,
-                    stamp=frame_name(label, frame.index, len(plan)))
-                if path is not None:
-                    written.append(path)
+            return await self._record(self.tr('Orbit'), label, plan, put)
         finally:
             self._view.restoreCameraState(restore)
-        return written
 
-    def renderSectionSweep(self, cutTool, frames=None,
-                           *, label='sweep') -> list[Path]:
+    async def renderSectionSweep(self, cutTool, frames=None,
+                                 *, label='sweep'):
         """March the active section plane through the model, one PNG per frame.
 
         Uses the section the user already set up rather than inventing one, so
         the sweep answers the question they were already asking.
         """
-        from foammesh.core.viewport_state import frame_name, sweep_frames
+        from foammesh.core.viewport_state import sweep_frames
 
         panel = cutTool.panel()
         index = panel.activeIndex()
@@ -355,24 +548,21 @@ class CaptureManager(QObject):
         wasEnabled = plane.enabled
         plan = (frames if frames is not None
                 else sweep_frames(bounds, plane.normalised()))
-        written = []
+
+        def put(frame):
+            panel.setPlaneGeometry(index, frame.origin, plane.normal)
+            cutTool._apply()
+
         try:
             if not wasEnabled:
                 panel._planeToggled(index, True)
-            for frame in plan:
-                panel.setPlaneGeometry(index, frame.origin, plane.normal)
-                cutTool._apply()
-                path = self.capture(
-                    scale=1, label=label,
-                    stamp=frame_name(label, frame.index, len(plan)))
-                if path is not None:
-                    written.append(path)
+            return await self._record(self.tr('Section sweep'), label, plan,
+                                      put)
         finally:
             panel.setPlaneGeometry(index, original, plane.normal)
             if not wasEnabled:
                 panel._planeToggled(index, False)
             cutTool._apply()
-        return written
 
     def _meshValue(self, name: str) -> str:
         """Ask the mesh manager one question, tolerating there being none.
@@ -432,11 +622,16 @@ class CaptureManager(QObject):
         try:
             import hashlib
 
+            # DP-8125. A picture and the page that shows it both ask.
+            found = _stat_of(path)
+            if found == self._signed[0]:
+                return self._signed[1]
             digest = hashlib.sha256()
             with open(path, 'rb') as handle:
                 for block in iter(lambda: handle.read(1 << 20), b''):
                     digest.update(block)
-            return f'msh:{digest.hexdigest()}'
+            self._signed = (found, f'msh:{digest.hexdigest()}')
+            return self._signed[1]
         except OSError:
             logger.debug('could not fingerprint the native mesh for a capture',
                          exc_info=True)

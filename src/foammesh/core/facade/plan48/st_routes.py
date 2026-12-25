@@ -44,7 +44,7 @@ OPERATIONS = (
 
 async def _reproducible(session, command) -> object:
     parameters = command.parameters or {}
-    api = _need_panel(session, 'global_sizing', 'the Global sizing page')
+    api = _need_panel(session, 'global_sizing', 'the Sizing page')
     enabled = parameters.get('enabled')
     try:
         done = await asyncio.to_thread(

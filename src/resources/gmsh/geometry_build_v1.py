@@ -17,6 +17,8 @@ what lets the tests drive it with a recording stand-in.
 from __future__ import annotations
 
 import math
+from collections import Counter
+from contextlib import contextmanager
 
 KINDS = (
     'parameter', 'point', 'line', 'circle_arc', 'ellipse_arc', 'spline',
@@ -165,23 +167,70 @@ def _done_geo(gmsh, created=(), **extra):
     return out
 
 
+def _swept(gmsh, out) -> list:
+    """What a sweep of the built-in kernel made, by plain numbers (DP-8508).
+
+    MEASURED: extrude, revolve and extrudeBoundaryLayer of curves answer the
+    curves of the new surfaces with their direction, so -6 is curve 6 run
+    backwards (-1 is curve 1), and a curve two of them share is answered
+    twice. A number whose curve is not in the model stays as it came.
+    """
+    gmsh.model.geo.synchronize()
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    there = {(int(d), int(t)) for d, t in raw.model.getEntities()}
+    rows = [(int(d), int(t)) for d, t in out]
+    return list(dict.fromkeys(
+        (d, abs(t)) if (d, abs(t)) in there else (d, t) for d, t in rows))
+
+
+def _errors(gmsh) -> tuple:
+    """How far Gmsh has told its errors, for :func:`_said_since`."""
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    try:
+        return str(raw.logger.getLastError() or ''), len(raw.logger.get())
+    except Exception:                                      # noqa: BLE001
+        return '', 0
+
+
+def _said_since(gmsh, mark) -> str:
+    """DP-8508. The error Gmsh told after *mark*, or ``''``: its "last error"
+    stays the last one for as long as the program runs."""
+    raw = vars(gmsh).get('_t', gmsh)
+    try:
+        last = str(raw.logger.getLastError() or '')
+        told = [line for line in raw.logger.get()[mark[1]:]
+                if line.startswith('Error')]
+    except Exception:                                      # noqa: BLE001
+        return ''
+    return last if told or last != mark[0] else ''
+
+
 def _require_occ(gmsh, selection=()):
     """Refuse OCC operations on a model that holds only a discrete mesh."""
     if not hasattr(gmsh.model, 'occ'):
         raise BuildError('this Gmsh has no OpenCASCADE kernel')
     for dim, tag in selection:
-        try:
-            kind = gmsh.model.getType(dim, tag)
-        except Exception:                                  # noqa: BLE001
-            kind = ''
-        if kind in ('Discrete surface', 'Discrete curve', 'Discrete volume',
-                    'discrete'):
+        if _of_facets(gmsh, dim, tag):
             raise BuildError(
-                'entity %s%d is a discrete (mesh) entity, which the '
-                'OpenCASCADE kernel cannot transform or combine; build from '
-                'STEP/IGES/BREP geometry or from primitives'
-                % ('PCSV'[dim], tag))
+                '%s%d is part of an imported surface mesh (STL, OBJ, PLY): '
+                'triangles, a discrete entity with no solid that OpenCASCADE '
+                'could cut, join, move or take away. Import that part as '
+                'STEP, IGES or BREP, or use only what was made with Build '
+                'geometry' % ('PCSV'[dim], tag))
     _need_kernel(gmsh, selection, 'occ', 'this operation')
+
+
+def _of_facets(gmsh, dim, tag) -> bool:
+    """Whether the entity is triangles; a body is when its faces are, though
+    Gmsh calls the body itself a volume of the built-in kernel (DP-8476)."""
+    try:
+        faces = [(dim, tag)] if dim < 3 else [
+            (dim, tag), *gmsh.model.getBoundary(
+                [(dim, tag)], combined=False, oriented=False)]
+        return any(str(gmsh.model.getType(*one)).lower().startswith(
+            'discrete') for one in faces)
+    except Exception:                                      # noqa: BLE001
+        return False
 
 
 def _tag(params):
@@ -281,6 +330,32 @@ def follow_operands(gmsh, params, operands) -> dict:
     return params
 
 
+def shaped_faces(gmsh, kind: str, params: dict) -> list:
+    """DP-8324. The faces of the bodies step *kind* cuts back: those of them
+    that are left stay the faces they are. ``[]`` for every other step. The
+    tool of a cut is not in them: it leaves its shape, not its faces.
+    """
+    if kind not in ('fillet', 'chamfer', 'defeature', 'boolean'):
+        return []
+    params = dict(params or {})
+    try:
+        params = follow_operands(gmsh, params, params.pop('operands', None))
+        if kind == 'boolean':
+            bodies = _dimtags(params.get('objects'))
+            if params.get('operation') != 'cut' and params.get('tools'):
+                bodies = bodies + _dimtags(params.get('tools'))
+        else:
+            bodies = [(3, tag) for tag in _tags(params.get('volumes'),
+                                                'volume')]
+        faces = {tag for dim, tag in bodies if dim == 2}
+        faces |= {abs(int(tag)) for body in bodies if body[0] == 3
+                  for _dim, tag in gmsh.model.getBoundary(
+                      [body], combined=False, oriented=False)}
+    except Exception:                                      # noqa: BLE001
+        return []                      # the step itself says what is wrong
+    return sorted(faces)
+
+
 def apply(gmsh, kind: str, params: dict) -> dict:
     """Run one operation on the kernel in ``params['kernel']`` (default
     OpenCASCADE).  An operation the kernel lacks is refused with the reason."""
@@ -300,9 +375,274 @@ def apply(gmsh, kind: str, params: dict) -> dict:
         if handler is None:
             raise BuildError(kernel_refusal(kind, 'geo')
                              or 'unknown geometry operation %r' % kind)
-        return handler(gmsh, params)
+        if kind != 'parameter':
+            _need_no_other_solid(gmsh)
+        _need_present(gmsh, kind, params, 'geo')
+        mark = _errors(gmsh)
+        return _was_made(gmsh, handler(gmsh, params), mark)
     _require_occ(gmsh)
-    return _HANDLERS[kind](gmsh, params)
+    _need_present(gmsh, kind, params, 'occ')
+    with numbers_of_their_own(gmsh):
+        mark = _errors(gmsh)
+        return _was_made(gmsh, _HANDLERS[kind](gmsh, params), mark)
+
+
+#: DP-8480. The parameters that name entities of one dimension by number, and
+#: those that name curve loops (-1) and surface loops (-2).
+_NUMBERS_OF = {
+    'start': 0, 'end': 0, 'center': 0, 'major': 0, 'points': 0,
+    'curves': 1, 'curve': 1, 'path': 1, 'sections': 1, 'direction_curve': 1,
+    'axis_curve': 1, 'surfaces': 2, 'surface': 2, 'exclude': 2,
+    'volumes': 3, 'volume': 3}
+_LOOPS_OF = {'loops': -1, 'trim_wires': -1, 'wires': -1, 'wire': -1,
+             'shells': -2}
+_WORDS = {-2: ('surface loop %s', 'surface loops %s'),
+          -1: ('curve loop %s', 'curve loops %s'),
+          0: ('point P%s', 'points P%s'), 1: ('curve C%s', 'curves C%s'),
+          2: ('surface S%s', 'surfaces S%s'),
+          3: ('volume V%s', 'volumes V%s')}
+
+
+def _numbers(value) -> list:
+    """The whole numbers in a tag, a list of them, a list of such lists or a
+    typed text; what is no number is left to the step to refuse."""
+    if isinstance(value, str):
+        return [abs(int(one)) for one in value.replace(';', ' ')
+                .replace(',', ' ').split() if one.lstrip('-').isdigit()]
+    if isinstance(value, (list, tuple)):
+        return [number for one in value for number in _numbers(one)]
+    return [] if value is None else [abs(int(value))]
+
+
+def _named(params) -> dict:
+    """``{dimension: {tag, ...}}`` of all that a step names (DP-8480)."""
+    out = {}
+    for key in OPERAND_KEYS:
+        for item in params.get(key) or ():
+            out.setdefault(int(item[0]), set()).add(abs(int(item[1])))
+    for key, dim in list(_NUMBERS_OF.items()) + list(_LOOPS_OF.items()):
+        if key in params:
+            # 0 in a field that may be left blank means nothing was given
+            out.setdefault(dim, set()).update(
+                n for n in _numbers(params[key])
+                if n or key not in ('direction_curve', 'axis_curve', 'wire'))
+    return out
+
+
+def _said(dim, tags) -> str:
+    tags = sorted(tags)
+    return _WORDS[dim][len(tags) > 1] % (
+        ', ' + ('' if dim < 0 else 'PCSV'[dim])).join(map(str, tags))
+
+
+def _need_present(gmsh, kind: str, params, kernel: str) -> None:
+    """DP-8480. Refuse a step that names what the model does not have.
+
+    MEASURED on Gmsh 4.15.2: with ``AbortOnError`` 0, as the steps run, an
+    unknown number is a line in Gmsh's log and no error. A defeature of face
+    99 answered an empty list and was listed as a step that made nothing.
+    """
+    space = getattr(gmsh.model, kernel, None)
+    missing = []
+    for dim, tags in _named(params).items():
+        for again in (False, True):
+            try:
+                if again:                   # built, and not yet in the model
+                    space.synchronize()
+                if dim < 0:
+                    last = int(space.getMaxTag(dim))
+                    gone = {t for t in tags if not 0 < t <= last}
+                else:
+                    gone = tags - {int(t) for _d, t
+                                   in gmsh.model.getEntities(dim)}
+            except Exception:                              # noqa: BLE001
+                gone = set()                # nobody can tell: Gmsh says
+            if not gone:
+                break
+        if gone:
+            missing.append((dim, gone))
+    if missing:
+        count = sum(len(tags) for _dim, tags in missing)
+        raise BuildError('%s %s not in the model, so nothing was changed; '
+                         'choose from what the model has now' % (
+                             ' and '.join(_said(*row) for row in missing),
+                             'is' if count == 1 else 'are'))
+    if kind in ('fillet', 'chamfer', 'defeature', 'thick_solid'):
+        _need_on_bodies(gmsh, params)
+
+
+def _need_on_bodies(gmsh, params) -> None:
+    """DP-8480. The edges and faces must be those of the bodies named.
+
+    MEASURED: a fillet of an edge of another body, or a defeature of a face
+    of one, took the body named out of the model and made nothing.
+    """
+    try:
+        bodies = _numbers(params.get('volumes') or params.get('volume'))
+        faces = {abs(int(t)) for body in bodies
+                 for _d, t in gmsh.model.getBoundary(
+                     [(3, body)], combined=False, oriented=False)}
+        edges = {abs(int(t)) for face in faces
+                 for _d, t in gmsh.model.getBoundary(
+                     [(2, face)], combined=False, oriented=False)}
+    except Exception:                                      # noqa: BLE001
+        return
+    named = _named(params)
+    for dim, own in ((1, edges), (2, faces)):
+        other = named.get(dim, set()) - own
+        if other and own:
+            raise BuildError('%s %s no part of %s, so nothing was changed' % (
+                _said(dim, other), 'is' if len(other) == 1 else 'are',
+                _said(3, set(bodies))))
+
+
+def _was_made(gmsh, result, mark=('', 0)):
+    """DP-8480. -1 is Gmsh's number for what it did not make."""
+    numbers = [row[1] for row in result.get('created') or ()] + [
+        result[key] for key in ('loop', 'wire') if result.get(key) is not None]
+    if any(int(number) < 0 for number in numbers):
+        said = _said_since(gmsh, mark)
+        raise BuildError('Gmsh did not make it%s' % (said and ': ' + said))
+    return result
+
+
+def _shape(gmsh, p, make):
+    """DP-8480. ``make(occ, remove the bodies)``, tried on the side first.
+
+    MEASURED: Gmsh takes the body out of the model before it finds that a
+    fillet (of too large a radius), a chamfer or a defeature cannot be made:
+    the body was gone, and a step that made nothing was listed. The trial
+    goes past the log of the calls and is taken away again.
+    """
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    occ = raw.model.occ
+    mark = _errors(gmsh)
+    counted = [occ.getMaxTag(dim) for dim in range(4)]
+    before = {(int(d), int(t)) for d, t in occ.getEntities()}
+    out = [(int(d), int(t)) for d, t in make(occ, False) or ()]
+    # DP-8494. MEASURED: a defeature that cannot take the face away answers
+    # the body itself, which is no trial to be taken back; after a fillet it
+    # answers the same body under a new number.
+    trial = [row for row in out if row not in before]
+    if out and _unchanged(occ, _numbers(p.get('volumes')), out):
+        if trial:
+            _take_back(raw, trial, counted)
+        raise BuildError(
+            'Gmsh cannot take %s away: the surfaces around it do not close '
+            'the gap, so nothing was changed' % _some(
+                2, _numbers(p.get('surfaces'))) if p.get('surfaces')
+            else 'Gmsh answers the same shape, so nothing was changed')
+    if not out:
+        said = _said_since(gmsh, mark)
+        raise BuildError('Gmsh cannot make this shape, so nothing was changed%s'
+                         % (said and ' (%s)' % said))
+    wrong = _no_body(occ, p, trial)
+    _take_back(raw, trial, counted)
+    if wrong:
+        raise BuildError('%s, so nothing was changed; choose a smaller size '
+                         'or fewer edges' % wrong)
+    return make(gmsh.model.occ, bool(p.get('remove_volume', True)))
+
+
+def _unchanged(occ, bodies, made) -> bool:
+    """Whether *made* are the *bodies* with as many faces and as large."""
+    def measure(tags):
+        return sorted((sum(map(len, occ.getSurfaceLoops(tag)[1])),
+                       float(occ.getMass(3, tag))) for tag in tags)
+    old, new = measure(bodies), measure(t for d, t in made if d == 3)
+    return len(old) == len(new) and all(
+        a[0] == b[0] and abs(a[1] - b[1]) <= 1e-9 * abs(a[1])
+        for a, b in zip(old, new))
+
+
+def _no_body(occ, p, made) -> str:
+    """DP-8494. Why the bodies *made* on trial are none, or ``''``.
+
+    MEASURED: a chamfer of four edges of a cube by half its side left a second
+    body of no volume; a fillet of all its edges by 0.6 of its side gave a
+    "volume" of 5e9 for a cube of 1. Neither can be meshed.
+    """
+    volumes = [tag for dim, tag in made if dim == 3]
+    if not volumes:
+        return 'Gmsh makes no volume of this shape'
+    room = 0.
+    for body in _numbers(p.get('volumes')):
+        box = occ.getBoundingBox(3, body)
+        room += math.prod(b - a for a, b in zip(box, box[3:]))
+    sizes = [float(occ.getMass(3, tag)) for tag in volumes]
+    if min(sizes) <= 1e-9 * room:
+        return 'Gmsh would leave a body without a volume'
+    # what is rounded or cut stays inside the box of the body
+    if p.get('curves') and max(sizes) > 1.001 * room:
+        return 'the rounded or cut edges run into each other'
+    return ''
+
+
+def _take_back(raw, out, counted) -> None:
+    """Remove what a trial made. The numbers go on as if there had been no
+    trial: a script of the calls has none. Gmsh counts again at a remove, from
+    the first number allowed."""
+    occ, first = raw.model.occ, 'Geometry.FirstEntityTag'
+    allowed = raw.option.getNumber(first)
+    raw.option.setNumber(first, 1)
+    try:
+        occ.remove(out, True)
+        for dim, last in enumerate(counted):
+            occ.setMaxTag(dim, last)
+    finally:
+        raw.option.setNumber(first, allowed)
+
+
+@contextmanager
+def numbers_of_their_own(gmsh):
+    """DP-8476. What OpenCASCADE makes here gets numbers nothing else has.
+
+    It counts its own shapes alone. MEASURED on Gmsh 4.15.2: a box built
+    beside an STL took the numbers of the STL's volume, faces and edges, and
+    Gmsh keeps the first of a number: the box was in no picture, the mesh
+    without layers left it out and was called good, and with layers the run
+    did not end. ``setMaxTag`` alone does not last: Gmsh counts again whenever
+    a shape is taken away, as a Boolean does, from the first number allowed.
+    """
+    occ, first = gmsh.model.occ, 'Geometry.FirstEntityTag'
+    foreign = {}
+    for dim in range(4):
+        own = set(occ.getEntities(dim))
+        foreign[dim] = max((int(tag) for _dim, tag
+                            in gmsh.model.getEntities(dim)
+                            if (_dim, tag) not in own), default=0)
+    top = max(foreign.values())
+    if not top:
+        yield
+        return
+    before = gmsh.option.getNumber(first)
+    gmsh.option.setNumber(first, max(before, top + 1))
+    try:
+        for dim in range(4):
+            occ.setMaxTag(dim, max(foreign[dim], int(occ.getMaxTag(dim))))
+        yield
+    finally:
+        gmsh.option.setNumber(first, before)
+
+
+def _need_no_other_solid(gmsh) -> None:
+    """DP-8369. Refuse a step of the built-in kernel on an OpenCASCADE model.
+
+    Each kernel numbers what it makes from 1. MEASURED on Gmsh 4.15.2: a
+    square built beside an imported box got the numbers of the edges and faces
+    of that box and was not in the model at all, so it could be neither shown,
+    picked nor meshed, and the next step took the edges of the box for its.
+    """
+    try:
+        held = gmsh.model.occ.getEntities()
+    except Exception:                                      # noqa: BLE001
+        return
+    if held:
+        raise BuildError(
+            'the part in this model is an OpenCASCADE solid, and the '
+            'Built-in kernel cannot build beside one: both number their '
+            'points, curves and surfaces from 1. Choose OpenCASCADE as the '
+            'geometry kernel, or build in a project without an imported part')
 
 
 def entity_kernel(gmsh, dim: int, tag: int) -> str:
@@ -405,10 +745,237 @@ def _through_points(name, minimum, call):
 
 # -- loops, surfaces, volumes ------------------------------------------------ #
 
+def _ring(gmsh, curves, kernel: str) -> list:
+    """DP-8454. *curves* in the order and direction in which they close; a
+    curve walked from its end to its start is negative.
+
+    MEASURED on Gmsh 4.15.2: the built-in kernel takes any list for a loop,
+    and only the mesh says "Curve loop 3 is wrong"; OpenCASCADE finds the
+    directions itself, but not the order. A list that closes as it is given is
+    left as it is. A curve typed with a minus is walked that way or refused.
+    """
+    try:
+        ends = {}
+        for curve in {abs(c) for c in curves}:
+            row = [int(t) for _d, t in gmsh.model.getBoundary(
+                [(1, curve)], combined=False, oriented=True)]
+            ends[curve] = (row[0], row[-1]) if row else (None, None)
+    except Exception:                                      # noqa: BLE001
+        return curves                      # nobody can tell: Gmsh says
+
+    def way(curve):
+        a, b = ends[abs(curve)]
+        return (b, a) if curve < 0 else (a, b)
+
+    def closed(ring):
+        start = at = None
+        for number, curve in enumerate(ring):
+            a, b = way(curve)
+            if number and start != at and a != at:
+                return False
+            if not number or start == at and a != at:
+                start = a                  # the ring before it is closed
+            at = b
+        return start == at
+
+    if closed(curves):
+        return curves
+    met = [end for curve in curves for end in ends[abs(curve)]]
+    loose = sorted({p for p in met if p is not None and met.count(p) % 2})
+    if loose:
+        if kernel == 'occ':
+            return curves     # it joins points of one place: Gmsh says
+        raise BuildError(
+            'the curves do not close into a loop, so nothing was made: it is '
+            'open or branches at %s; choose curves that meet end to end in '
+            'the same points' % _said(0, loose))
+
+    def walk(first):
+        left, ring = list(curves), []
+        while left:
+            one = left.pop(0)
+            ring.append(one if ring else first)
+            start, at = way(ring[-1])
+            while True:
+                step = next((s * c for c in left for s in (1, -1)
+                             if way(s * c)[0] == at), None)
+                if step is None:
+                    break
+                left.remove(step if step in left else -step)
+                ring.append(step)
+                at = way(step)[1]
+        return ring
+
+    typed = [c for c in curves if c < 0]
+    wrong = []
+    for first in (curves[0], -curves[0]):
+        ring = walk(first)
+        against = [c for c in typed if ring.count(c) < typed.count(c)]
+        if not against:
+            return ring
+        wrong = wrong or against
+    raise BuildError(
+        'with a minus on %s the curves do not run round one way, so nothing '
+        'was made; leave every minus out and the directions are found' % (
+            _said(1, {abs(c) for c in wrong})))
+
+
+def _edges_of(gmsh, faces) -> dict:
+    """face -> its curves; a seam is there twice. The tip of a cone and the
+    poles of a sphere are curves of no length in OpenCASCADE, and no edge."""
+    out = {face: [abs(int(t)) for _d, t in gmsh.model.getBoundary(
+        [(2, face)], combined=False, oriented=False)] for face in faces}
+    return {face: [c for c in row if row.count(c) > 1 or gmsh.model.getType(
+        1, c) != 'Unknown'] for face, row in out.items()}
+
+
+def _open_at(gmsh, edges) -> tuple:
+    """DP-8504. What keeps the faces of *edges* from closing round one volume:
+    ``(the curves only one face has, the bodies they make apart)``.
+
+    MEASURED on Gmsh 4.15.2, both kernels: sheets with free edges inside a
+    closed shell are meshed as such, so they are no opening.
+    """
+    left, free = dict(edges), None
+    while True:
+        met = Counter(curve for row in left.values() for curve in row)
+        once = {curve for curve, count in met.items() if count == 1}
+        free = once if free is None else free
+        loose = [f for f, row in left.items() if once.intersection(row)]
+        if not loose:
+            break
+        for face in loose:
+            del left[face]
+    if not left:
+        return free, []
+    boxes = {face: gmsh.model.getBoundingBox(2, face) for face in edges}
+
+    def around(faces):
+        rows = list(zip(*(boxes[face] for face in faces)))
+        return [min(r) for r in rows[:3]] + [max(r) for r in rows[3:]]
+
+    whole = around(edges)
+    slack = 1e-6 * max(b - a for a, b in zip(whole, whole[3:]))
+
+    def holds(faces, box):
+        own = around(faces)
+        return all(a <= b + slack for a, b in zip(own[:3], box)) and all(
+            a >= b - slack for a, b in zip(own[3:], box[3:]))
+
+    if not all(holds(left, boxes[face]) for face in edges):
+        return free, []
+    bodies = []
+    for face, row in left.items():
+        group, own = [face], set(row)
+        for body in [b for b in bodies if own & b[1]]:
+            bodies.remove(body)
+            group, own = body[0] + group, own | body[1]
+        bodies.append((group, own))
+    bodies = [group for group, _own in bodies]
+    apart = not any(holds(group, whole) for group in bodies)
+    return set(), bodies if apart else []
+
+
+def _shell(gmsh, surfaces, kernel: str) -> list:
+    """DP-8504. *surfaces* when they close round a volume, else a refusal.
+
+    MEASURED on Gmsh 4.15.2: both kernels take a shell with a face missing,
+    and only the mesh has no cells. A face named twice drops out of the shell
+    in the built-in kernel; OpenCASCADE takes it once. OpenCASCADE does not
+    join edges that lie in one place but are different curves: the volume is
+    open at all of them. Its fragments do, and the faces keep their numbers.
+    """
+    given = Counter(abs(s) for s in surfaces)
+    try:
+        edges = _edges_of(gmsh, given)
+        if not all(edges.values()):
+            return surfaces                # nobody can tell: Gmsh says
+        curves, bodies = _open_at(gmsh, edges)
+    except Exception:                                      # noqa: BLE001
+        return surfaces
+    twice = [face for face, count in given.items() if count > 1]
+    if kernel == 'geo' and twice:
+        raise BuildError('%s named more than once, so nothing was made; name '
+                         'each surface once' % _are(2, twice))
+    where = ''
+    if curves:
+        where = 'only one of them ends at %s' % _some(1, curves)
+        if kernel == 'occ':
+            where = _join(gmsh, list(given), where, len(curves))
+    elif bodies:
+        raise BuildError(
+            'the surfaces close round %d bodies apart from each other (%s), '
+            'so nothing was made; make a volume of each' % (
+                len(bodies), '; '.join(_some(2, b) for b in bodies[:4])))
+    if where:
+        raise BuildError(
+            'the surfaces do not close round a volume, so nothing was made: '
+            '%s%s' % (where, '' if 'same place' in where else
+                      '; add the surface that is missing' if kernel == 'occ'
+                      else '; add the surface that is missing, or build '
+                      'surfaces that meet from the same curves'))
+    return surfaces
+
+
+def _are(dim, tags) -> str:
+    return '%s %s' % (_some(dim, tags), 'is' if len(tags) == 1 else 'are')
+
+
+def _some(dim, tags) -> str:
+    tags = sorted(tags)
+    return _said(dim, tags[:12]) + (
+        ' and %d more' % (len(tags) - 12) if len(tags) > 12 else '')
+
+
+def _join(gmsh, faces, where: str, loose: int) -> str:
+    """DP-8504. Join the edges of *faces* that lie in one place, when that
+    closes them, and answer ``''``. Else where they are open; the model is
+    then as it was: copies are tried first, past the log of the calls."""
+    raw = vars(gmsh).get('_t', gmsh)
+    occ = raw.model.occ
+    named = [(2, face) for face in faces]
+    counted, made = [occ.getMaxTag(dim) for dim in range(4)], []
+    try:
+        made = occ.copy(named)
+        made, parts = occ.fragment(made, [])
+        occ.synchronize()
+        if any(len(row) != 1 for row in parts):
+            return where                   # they cut each other
+        of = {}
+        for row, face in zip(parts, faces):
+            other = of.setdefault(row[0][1], face)
+            if other != face:
+                return '%s lie in the same place, so name one of them' % (
+                    _some(2, [other, face]))
+        edges = _edges_of(raw, of)
+        curves, bodies = _open_at(raw, edges)
+        if len(curves) == loose:
+            return where                   # no other curves lie there
+        if curves:
+            return 'there is a gap at the edges of %s' % _some(2, {
+                of[f] for f, row in edges.items() if curves.intersection(row)})
+        if bodies:
+            return where
+    except Exception:                                      # noqa: BLE001
+        return where
+    finally:
+        _take_back(raw, made, counted)
+        occ.synchronize()
+    if any(len(gmsh.model.getAdjacencies(2, face)[0]) for face in faces):
+        # faces of a body: a join here would change that body as well
+        raise BuildError(
+            'the surfaces meet, but at curves that are not the same, so '
+            'nothing was made; join them with the bodies they belong to by '
+            'Boolean fragments first, then make the volume')
+    gmsh.model.occ.fragment(named, [])
+    gmsh.model.occ.synchronize()
+    return ''
+
+
 def _curve_loop(gmsh, p):
-    curves = _tags(p.get('curves'), 'curve')
+    curves = _ring(gmsh, _tags(p.get('curves'), 'curve'), 'occ')
     return _done(gmsh, [], loop=int(gmsh.model.occ.addCurveLoop(
-        curves, _tag(p))))
+        curves, _tag(p))), taken=curves)
 
 
 def _plane_surface(gmsh, p):
@@ -424,9 +991,10 @@ def _surface_filling(gmsh, p):
 
 
 def _surface_loop(gmsh, p):
-    surfaces = _tags(p.get('surfaces'), 'surface')
+    surfaces = _shell(gmsh, _tags(p.get('surfaces'), 'surface'), 'occ')
+    # OpenCASCADE turns the surfaces itself and knows no minus (DP-8454).
     return _done(gmsh, [], loop=int(gmsh.model.occ.addSurfaceLoop(
-        surfaces, _tag(p))))
+        [abs(s) for s in surfaces], _tag(p))), taken=surfaces)
 
 
 def _volume(gmsh, p):
@@ -719,6 +1287,7 @@ def _boolean(gmsh, p):
 
 def _delete(gmsh, p):
     selection = _dimtags(p.get('entities'))
+    _require_occ(gmsh, selection)
     gmsh.model.occ.remove(selection, bool(p.get('recursive')))
     return _done(gmsh, [], deleted=_created(selection))
 
@@ -742,6 +1311,7 @@ def _farfield(gmsh, p):
     bodies = gmsh.model.getEntities(3)
     if not bodies:
         raise BuildError('there is no solid to put a farfield around')
+    _require_occ(gmsh, bodies)
     bounds = gmsh.model.getBoundingBox(-1, -1)
     spec = {'shape': p.get('shape') or 'box',
             'padding': p.get('padding', 2.0)}
@@ -912,7 +1482,7 @@ def _offset_curve(gmsh, p):
     if offset == 0:
         raise BuildError('the offset is zero')
     _require_occ(gmsh, [(1, c) for c in curves])
-    loop = int(gmsh.model.occ.addCurveLoop(curves, -1))
+    loop = int(gmsh.model.occ.addCurveLoop(_ring(gmsh, curves, 'occ'), -1))
     out = gmsh.model.occ.offsetCurve(loop, offset)
     return _done(gmsh, [(int(d), int(t)) for d, t in out], loop=loop)
 
@@ -927,8 +1497,8 @@ def _fillet(gmsh, p):
         raise BuildError('give one radius for all curves or one per curve '
                          '(%d curves, %d radii)' % (len(curves), len(radii)))
     _require_occ(gmsh, [(3, v) for v in volumes] + [(1, c) for c in curves])
-    out = gmsh.model.occ.fillet(volumes, curves, radii,
-                                bool(p.get('remove_volume', True)))
+    out = _shape(gmsh, p, lambda occ, remove: occ.fillet(
+        volumes, curves, radii, remove))
     return _done(gmsh, [(int(d), int(t)) for d, t in out])
 
 
@@ -952,8 +1522,8 @@ def _chamfer(gmsh, p):
         distances = distances * len(curves)
     _require_occ(gmsh, [(3, v) for v in volumes] + [(1, c) for c in curves]
                  + [(2, s) for s in surfaces])
-    out = gmsh.model.occ.chamfer(volumes, curves, surfaces, distances,
-                                 bool(p.get('remove_volume', True)))
+    out = _shape(gmsh, p, lambda occ, remove: occ.chamfer(
+        volumes, curves, surfaces, distances, remove))
     return _done(gmsh, [(int(d), int(t)) for d, t in out])
 
 
@@ -992,8 +1562,8 @@ def _defeature(gmsh, p):
     surfaces = _tags(p.get('surfaces'), 'surface')
     _require_occ(gmsh, [(3, v) for v in volumes]
                  + [(2, s) for s in surfaces])
-    out = gmsh.model.occ.defeature(volumes, surfaces,
-                                   bool(p.get('remove_volume', True)))
+    out = _shape(gmsh, p, lambda occ, remove: occ.defeature(
+        volumes, surfaces, remove))
     return _done(gmsh, [(int(d), int(t)) for d, t in out])
 
 
@@ -1025,29 +1595,36 @@ def _surface_from_curves(ns_name):
     def build(gmsh, p):
         curves = _tags(p.get('curves'), 'curve')
         if ns_name == 'occ':
-            _require_occ(gmsh, [(1, c) for c in curves])
+            _require_occ(gmsh, [(1, abs(c)) for c in curves])
         else:
-            _need_kernel(gmsh, [(1, c) for c in curves], 'geo', 'a surface')
+            # a curve given as -4 is walked from its end to its start
+            _need_kernel(gmsh, [(1, abs(c)) for c in curves], 'geo',
+                         'a surface')
         ns = getattr(gmsh.model, ns_name)
+        curves = _ring(gmsh, curves, ns_name)
         loop = int(ns.addCurveLoop(curves, _tag(p)))
         surface = int(ns.addPlaneSurface([loop], -1))
         done = _done if ns_name == 'occ' else _done_geo
-        return done(gmsh, [(2, surface)], loop=loop)
+        return done(gmsh, [(2, surface)], loop=loop, taken=curves)
     return build
 
 
 def _volume_from_surfaces(ns_name):
     def build(gmsh, p):
         surfaces = _tags(p.get('surfaces'), 'surface')
+        given = surfaces
         if ns_name == 'occ':
+            surfaces = [abs(s) for s in surfaces]
             _require_occ(gmsh, [(2, s) for s in surfaces])
         else:
-            _need_kernel(gmsh, [(2, s) for s in surfaces], 'geo', 'a volume')
+            _need_kernel(gmsh, [(2, abs(s)) for s in surfaces], 'geo',
+                         'a volume')
+        _shell(gmsh, given, ns_name)
         ns = getattr(gmsh.model, ns_name)
         shell = int(ns.addSurfaceLoop(surfaces, _tag(p)))
         volume = int(ns.addVolume([shell], -1))
         done = _done if ns_name == 'occ' else _done_geo
-        return done(gmsh, [(3, volume)], loop=shell)
+        return done(gmsh, [(3, volume)], loop=shell, taken=given)
     return build
 
 
@@ -1097,9 +1674,9 @@ def _geo_through_points(name, minimum, call):
 
 
 def _geo_curve_loop(gmsh, p):
-    curves = _tags(p.get('curves'), 'curve')
+    curves = _ring(gmsh, _tags(p.get('curves'), 'curve'), 'geo')
     return _done_geo(gmsh, [], loop=int(gmsh.model.geo.addCurveLoop(
-        curves, _tag(p))))
+        curves, _tag(p))), taken=curves)
 
 
 def _geo_plane_surface(gmsh, p):
@@ -1110,14 +1687,18 @@ def _geo_plane_surface(gmsh, p):
 
 def _geo_surface_filling(gmsh, p):
     loops = _tags(p.get('loops'), 'curve loop')
-    return _done_geo(gmsh, [(2, gmsh.model.geo.addSurfaceFilling(
-        loops, _tag(p)))])
+    tag = int(gmsh.model.geo.addSurfaceFilling(loops, _tag(p)))
+    out = _done_geo(gmsh, [(2, tag)])
+    # DP-8454: a loop of 2 or 5 curves gets a number and no surface.
+    if (2, tag) not in gmsh.model.getEntities(2):
+        out['created'] = [[2, -1]]
+    return out
 
 
 def _geo_surface_loop(gmsh, p):
-    surfaces = _tags(p.get('surfaces'), 'surface')
+    surfaces = _shell(gmsh, _tags(p.get('surfaces'), 'surface'), 'geo')
     return _done_geo(gmsh, [], loop=int(gmsh.model.geo.addSurfaceLoop(
-        surfaces, _tag(p))))
+        surfaces, _tag(p))), taken=surfaces)
 
 
 def _geo_volume(gmsh, p):
@@ -1206,7 +1787,7 @@ def _geo_extrude(gmsh, p):
             vec = [n * distance for n in _surface_normal(gmsh, tag)]
             out.extend(geo.extrude([(dim, tag)], vec[0], vec[1], vec[2],
                                    counts, heights, recombine))
-    return _done_geo(gmsh, [(int(d), int(t)) for d, t in out],
+    return _done_geo(gmsh, _swept(gmsh, out),
                      layers=_layer_total(p), recombine=recombine)
 
 
@@ -1261,7 +1842,7 @@ def _geo_twist(gmsh, p):
     out = gmsh.model.geo.twist(
         selection, x, y, z, dx, dy, dz, ax, ay, az, math.radians(angle),
         counts, heights, bool(p.get('recombine')))
-    return _done_geo(gmsh, [(int(d), int(t)) for d, t in out],
+    return _done_geo(gmsh, _swept(gmsh, out),
                      layers=_layer_total(p))
 
 
@@ -1303,9 +1884,10 @@ def _run_geo_text(gmsh, text: str) -> None:
     path = os.path.join(base, 'sweep_lines.geo')
     with open(path, 'w', encoding='utf-8', newline='\n') as handle:
         handle.write(text)
-    raw = getattr(gmsh, '_t', gmsh)
+    raw = vars(gmsh).get('_t', gmsh)          # past the log
+    import gmsh_startup_v1
     try:
-        raw.merge(path)
+        gmsh_startup_v1.read_file(raw, path)
     except Exception as error:                             # noqa: BLE001
         raise BuildError('Gmsh refused the extrusion: %s' % error) from error
     if write_calls is not None:
@@ -1374,6 +1956,24 @@ def _geo_extrude_keywords(gmsh, p, selection, mode, counts, heights,
                      quadtri=quadtri, scale_last=bool(p.get('scale_last')))
 
 
+def _common_normal(gmsh, selection):
+    """The normal that flat surfaces share, or None (DP-8513).
+
+    Along one normal an ordinary extrusion makes the same body. MEASURED: on
+    one made with ``extrudeBoundaryLayer`` Gmsh grows no boundary layer ("Could
+    not find extruded node"), whatever the thickness or the set of normals.
+    """
+    gmsh.model.geo.synchronize()
+    raw = vars(gmsh).get('_t', gmsh)                    # past the log
+    if any(dim != 2 or raw.model.getType(2, abs(tag)) != 'Plane'
+           for dim, tag in selection):
+        return None
+    ways = [_surface_normal(raw, abs(tag)) for _dim, tag in selection]
+    if not ways or any(math.dist(way, ways[0]) > 1e-9 for way in ways):
+        return None
+    return ways[0]
+
+
 def _extrude_boundary_layer(gmsh, p):
     """Extrusion along the normals of curves or surfaces
     (``geo.extrudeBoundaryLayer``): a boundary-layer-style sweep whose
@@ -1393,10 +1993,16 @@ def _extrude_boundary_layer(gmsh, p):
         counts, fractions = [1], [1.0]
     heights = list(fractions) if view >= 0 else [
         f * thickness for f in fractions]
-    out = gmsh.model.geo.extrudeBoundaryLayer(
-        selection, counts, heights, bool(p.get('recombine')),
-        bool(p.get('second')), view)
-    return _done_geo(gmsh, [(int(d), int(t)) for d, t in out],
+    way = _common_normal(gmsh, selection) if view < 0 else None
+    if way:                                                 # DP-8513
+        out = gmsh.model.geo.extrude(
+            selection, *(c * thickness for c in way), counts, fractions,
+            bool(p.get('recombine')))
+    else:
+        out = gmsh.model.geo.extrudeBoundaryLayer(
+            selection, counts, heights, bool(p.get('recombine')),
+            bool(p.get('second')), view)
+    return _done_geo(gmsh, _swept(gmsh, out),
                      layers=int(sum(counts)), thickness=thickness)
 
 
@@ -1543,6 +2149,7 @@ def sweep_preview(gmsh, kind: str, params: dict) -> dict:
                     'extrude_boundary_layer'):
         raise BuildError('there is no sweep preview for %r' % kind)
     selection = _dimtags(params.get('entities'))
+    _need_present(gmsh, kind, params, kernel)              # DP-8480
     p = _picked(gmsh, params, kernel)
     counts, heights = _layers(p)
     if kind in ('case_2d', 'axisymmetric_wedge'):

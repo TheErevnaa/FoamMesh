@@ -173,6 +173,9 @@ class Construction:
             kind, kwargs = gb.plan(op_id, values, self.parameters)
         except gb.BuildRefusal as error:
             raise ConstructRefusal(str(error)) from error
+        refusal = gb.size_refusal(op_id, kwargs, backwards=False)
+        if refusal:
+            raise ConstructRefusal(refusal)
         session = self._live()
         try:
             return session.call('session.build', kind, **kwargs)

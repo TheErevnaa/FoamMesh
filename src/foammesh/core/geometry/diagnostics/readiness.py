@@ -8,7 +8,12 @@ from .checks import Finding, Severity
 
 
 #: 2 (DP-684): a planar section's outline is not fatal to Gmsh.
-RULES_VERSION = 2
+#: 3 (DP-8065): small CAD faces are counted at the size a repair works at.
+#: 4 (DP-8308): bodies that only touch are no self-intersection.
+#: 5 (DP-8375): nor is a body that lies whole inside another one.
+#: 6 (DP-8448): nor bodies of one STL that share an edge an open surface.
+#: 7 (DP-8389): nor is a surface of few triangles a stray fragment of itself.
+RULES_VERSION = 7
 
 
 class ReadinessState(str, Enum):
@@ -113,6 +118,44 @@ _CONJUGATE_WORDING = {
         'these triangles are the shared faces themselves, tessellated once '
         'per body'),
 }
+
+
+def explain_touching_bodies(findings: list[Finding]) -> list[Finding]:
+    """No self-intersection where the CAD model says two bodies only touch.
+
+    DP-8308. Two bodies that share a round wall are drawn with triangles that
+    need not be the same, and those pass through each other by the height of a
+    facet. The model itself knows better: with every pair of its bodies
+    compared, some touching and none sharing volume, what the shells do to
+    each other is contact. A shell that crosses itself still counts. A body
+    whole inside another, on its walls, stands among the contacts (DP-8375).
+    """
+    by_kind = {finding.kind: finding for finding in findings}
+    overlaps = by_kind.get('overlapping_shells')
+    contacts = by_kind.get('touching_shells')
+    validity = by_kind.get('cad_validity')
+    if (None in (overlaps, contacts, validity) or not overlaps.evaluated
+            or overlaps.count or not contacts.count or validity.count):
+        return list(findings)
+    within_another = any('inside' in pair for pair in
+                         (contacts.details or {}).get('pairs') or ())
+    lies = ' or lie whole inside one another' if within_another else ''
+    out = []
+    for finding in findings:
+        details = finding.details or {}
+        within = int(details.get('within_shell') or 0)
+        if finding.kind == 'self_intersections' and finding.count > within:
+            finding = replace(
+                finding, count=within,
+                severity=Severity.ERROR if within else (
+                    Severity.OK if finding.evaluated else Severity.WARNING),
+                message=(f'{finding.message} The bodies of the CAD model only '
+                         f'touch{lies}: their triangles differ where they '
+                         'meet.'),
+                locations=finding.locations if within else (),
+                details={**details, 'explained_by': 'touching_shells'})
+        out.append(finding)
+    return out
 
 
 def explain_conjugate(findings: list[Finding]) -> list[Finding]:

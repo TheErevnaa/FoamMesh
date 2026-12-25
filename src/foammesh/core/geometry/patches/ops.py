@@ -96,8 +96,11 @@ class PatchSet:
         return p
 
     # operations -----------------------------------------------------------
-    def rename(self, old: str, new: str) -> tuple[str, dict]:
-        p = self.get(old)
+    def rename(self, old: str, new: str,
+               members: list[str] | None = None) -> tuple[str, dict]:
+        """Rename *old*, the one covering *members* where two have the name."""
+        p = next((q for q in self._patches
+                  if q.name == old and q.members == members), self.get(old))
         if p is None:
             raise PatchError(f'no such patch: {old!r}')
         if old != new and self.get(new):

@@ -15,7 +15,15 @@ launch may stop a run.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+
+from foammesh.core import display_unit
+
+#: DP-7993. A mesh of so few cells or fewer, cut from a base grid of FEW_OF
+#: times as many or more, is probably not of the space that was meant.
+FEW_CELLS = 100
+FEW_OF = 100
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,8 @@ class BackgroundEstimate:
     #: DP-7026. What the writer will warn about the zone or the grading, in
     #: its own words: until the run it was said in no place a user reads.
     notes: tuple = ()
+    #: DP-8382. What a Target cell size left on Auto comes to here.
+    auto_cell: float | None = None
 
     @property
     def over_ram(self) -> bool:
@@ -92,7 +102,7 @@ def estimate(db, geometry_bounds, *, available_bytes: int | None = None
     cells = int(plan.get('estimate') or 0)
     ratio, anisotropic = _anisotropy(plan)
     level = int(plan.get('level') or 0)
-    cell = plan.get('cell')
+    cell = _plan_cell(plan)
     limit_place = ''
     if available_bytes is None:
         available_bytes, limit_place = resource_budget.mesher_memory_now()
@@ -107,7 +117,85 @@ def estimate(db, geometry_bounds, *, available_bytes: int | None = None
         available_bytes=int(available_bytes or 0),
         aspect_ratio=ratio, anisotropic=anisotropic, limit_place=limit_place,
         method=str(plan.get('method') or ''), largest_cell=plan.get('largest'),
-        notes=notes)
+        notes=notes, auto_cell=auto_target_cell(db, geometry_bounds))
+
+
+def auto_target_cell(db, geometry_bounds) -> float | None:
+    """DP-8382. The size a Target cell size left on Auto comes to, as the
+    writer works it out: from the block with its standoff, its Hex6 or its
+    Outer domain, or from the fine zone, and not from the bare model.
+
+    DP-8354. A Hex6 keeps its corners, so whole cells fill it at another size
+    than was aimed at (4.44 mm for 4.5). Where Auto is in force the answer is
+    the cell the grid has, its longest edge, as the estimate says it."""
+    from foammesh.core.geometry import BBox
+    from foammesh.openfoam.case_builder import CaseBuilder
+
+    try:
+        builder = CaseBuilder(db, None if geometry_bounds is None else BBox(
+            *(float(value) for value in geometry_bounds)))
+        if (builder._target_mode() and builder._typed_target() is None
+                and builder._authored_background() is None):
+            made = base_cell(db, geometry_bounds)
+            if made is not None:
+                return max(made)
+        return float(builder._auto_target_cell_size(
+            builder._effective_bbox()))
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def base_cell(db, geometry_bounds) -> tuple[float, float, float] | None:
+    """The cell the refinement levels are counted from, per axis in metres.
+
+    DP-8303. The one answer for whoever shows or uses it: read off the block
+    the case builder writes, so the Mesh size choice behind an Auto size, the
+    standoff, a Hex6, the fine zone and the Outer domain are all in it. Where
+    the far field is meshed coarser it is the cell around the bodies, since
+    the levels are raised by as much. For blocks written by hand it is their
+    finest cell. ``None`` when the writer could not make the block.
+    """
+    from foammesh.core.geometry import BBox
+    from foammesh.core.mesh import fine_zone
+    from foammesh.core.mesh.domain_box import authored_base_cell
+    from foammesh.openfoam.case_builder import CaseBuilder
+
+    if db is None:
+        return None
+    try:
+        authored = authored_base_cell(db)
+        if authored is not None:
+            return authored
+        bounds = (None if geometry_bounds is None else
+                  tuple(float(value) for value in geometry_bounds))
+        if bounds is not None and any(
+                bounds[2 * axis] > bounds[2 * axis + 1] for axis in range(3)):
+            return None                 # nothing is imported yet
+        plan = CaseBuilder(
+            db, None if bounds is None else BBox(*bounds)).background_plan()
+        if plan.get('method') == fine_zone.BANDS:
+            cell = (float(plan['cell']),) * 3
+        else:
+            block, counts = plan['block'], plan['counts']
+            share = 2.0 ** int(plan.get('level') or 0)
+            cell = tuple((block[2 * axis + 1] - block[2 * axis])
+                         / counts[axis] / share for axis in range(3))
+    except Exception:                                       # noqa: BLE001
+        return None
+    return cell if all(
+        math.isfinite(size) and size > 0 for size in cell) else None
+
+
+def _plan_cell(plan) -> float | None:
+    """The longest edge of the block's own cells. DP-8354: read off its whole
+    counts; a coarsened Hex6 was planned at a size its corners do not give."""
+    from foammesh.core.mesh import fine_zone
+
+    block, counts = plan.get('block'), plan.get('counts')
+    if not block or not counts or plan.get('method') == fine_zone.BANDS:
+        return plan.get('cell')
+    return max((block[2 * axis + 1] - block[2 * axis]) / counts[axis]
+               for axis in range(3))
 
 
 def _anisotropy(plan) -> tuple[float, bool]:
@@ -130,6 +218,10 @@ def _anisotropy(plan) -> tuple[float, bool]:
 
 
 def _length(value: float) -> str:
+    # DP-8009. In the project's unit, as the fields beside it.
+    text = display_unit.short_length(value, elsewhere=True)
+    if text is not None:
+        return text
     if value >= 1:
         return f'{value:.3g} m'
     return f'{value * 1000:.3g} mm'
@@ -198,6 +290,24 @@ def describe(found: BackgroundEstimate | None, *,
     if warning:
         lines.append(warning)
     return '\n'.join(lines)
+
+
+def uncountable(found: BackgroundEstimate | None) -> str:
+    """Why OpenFOAM cannot make this block at all; '' when it can.
+
+    DP-7665. Its cell numbers end at 2,147,483,647 whatever the memory, so
+    this is no limit on size. ``SAFE_MAX_CELLS`` is the largest count FoamMesh
+    writes for a mesher.
+    """
+    from foammesh.support.resource_budget import SAFE_MAX_CELLS
+
+    if found is None or found.block_cells <= SAFE_MAX_CELLS:
+        return ''
+    size = (f' at a cell size of {_length(found.cell)}' if found.cell else '')
+    return (f'The base grid would have {found.block_cells:,} cells{size}. '
+            'OpenFOAM can number about 2 billion, so it cannot make '
+            'it. Check the cell size and its unit in the Base grid step, and '
+            'set a larger cell or a smaller far field.')
 
 
 def memory_warning(found: BackgroundEstimate | None) -> str:

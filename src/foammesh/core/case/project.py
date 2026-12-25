@@ -16,9 +16,15 @@ Found, in this order (``project_of_case``):
 
 1. the case is a version: its file is ``<project>/FoamMesh/<version>.foammesh``
    (or it is the working folder of such a file, open here);
-2. the case's metadata names one (``provenance['project_folder']``);
+2. the case's metadata names one (``provenance['project_folder']``) and its
+   file lies in that folder;
 3. the case was loaded from a ``.foamcad``: the folder it is in, or that
-   folder's parent when it is named ``FoamCAD`` (user, 2026-12-09, C2a).
+   folder's parent when it is named ``FoamCAD`` (user, 2026-12-09, C2a),
+   again only when the case's file, if it has one, lies in it.
+
+A project file that names a project it does not lie in is a copy a person put
+elsewhere (DP-8442). It is a project of its own: the folder it is in, so its
+versions belong beside it, ``<its folder>/FoamMesh/<model>-vN``.
 
 A plain STEP/STL import has none; its first save asks for a location only,
 and that location becomes the project folder (C3a) -- unless the program that
@@ -150,14 +156,18 @@ def versions(project: str | Path, model: str | None = None) -> list[Path]:
 
 def _numbers_taken(project: str | Path, model: str) -> list[int]:
     """Every ``-vN`` of *model* in ``FoamMesh/``, files and folders alike,
-    so no number is given out twice."""
+    so no number is given out twice. A version file put in the project folder
+    itself counts too: its next version is not another v1 (DP-8442)."""
     root = versions_folder(project)
     wanted = model.lower()
     numbers = []
-    try:
-        children = list(root.iterdir())
-    except OSError:
-        return []
+    children = []
+    for folder in (root, root.parent):
+        try:
+            children += [child for child in folder.iterdir() if folder == root
+                         or child.suffix.lower() == VERSION_SUFFIX]
+        except OSError:
+            continue
     for child in children:
         stem = child.stem if child.suffix.lower() == VERSION_SUFFIX \
             else child.name
@@ -186,16 +196,94 @@ def next_version(project: str | Path, model: str | None) -> Path:
 
 
 def exports_folder(case: str | Path | None) -> Path | None:
-    """Where Export offers to write for the open case (A4):
-    ``<project>/FoamMesh/exports/<version>``; None for a case that is not a
-    version in a project."""
+    """Where Export offers to write for the open case (A4): the folder
+    ``exports/<file name>`` beside its project file, so
+    ``<project>/FoamMesh/exports/<version>`` for a version. None for a case
+    that has no project file."""
     version = version_file(case)
-    if version is None:
-        return None
-    project = project_of_version(version)
-    if project is None:
-        return None
-    return versions_folder(project) / EXPORTS_SUBFOLDER / version.stem
+    return None if version is None else exports_beside(version)
+
+
+def exports_beside(project_file: str | Path) -> Path:
+    """The exports folder of the project file *project_file*."""
+    path = Path(project_file)
+    return path.parent / EXPORTS_SUBFOLDER / path.stem
+
+
+def person_folder(case: str | Path | None, fallback=None) -> Path | None:
+    """DP-7969. Where a file the person asks for is offered and, with no
+    place named, written: never in a folder FoamMesh deletes.
+
+    A case with a project file is worked on in a hidden copy that Close
+    removes: its files go to its exports folder (``exports_folder``). An
+    untitled case is a temporary folder: they go to the exports folder of the
+    project it belongs to, else to *fallback* (a folder, or what answers
+    one). A case that is a folder of the person's own keeps them in its
+    ``exports``."""
+    from .scratch import is_scratch_case, suggested_name
+
+    def otherwise():
+        folder = fallback() if callable(fallback) else fallback
+        return Path(folder) if folder else None
+
+    if not case:
+        return otherwise()
+    folder = exports_folder(case)
+    if folder is not None:
+        return folder
+    if not is_scratch_case(case):
+        return Path(case) / EXPORTS_SUBFOLDER
+    project = project_of_case(case)
+    if project is not None:
+        return (versions_folder(project) / EXPORTS_SUBFOLDER
+                / model_name(suggested_name(case)))
+    return otherwise()
+
+
+def save_start(case: str | Path | None, start: str = '',
+               fallback: str | Path | None = None) -> str:
+    """DP-7969. Where a save dialog opens that was given *start*: a file
+    name alone, or a place in a folder Close deletes, becomes that name in
+    the person's folder. Any other place is kept."""
+    from .scratch import is_scratch_case
+    given = Path(start) if start else Path()
+    if given.is_absolute():
+        goes = case and (version_file(case) is not None
+                         or is_scratch_case(case))
+        if not goes or not (given == Path(case)
+                            or Path(case) in given.parents):
+            return start
+        if given == Path(case):
+            given = Path()
+    folder = person_folder(case, fallback) if case else None
+    if folder is None:
+        return given.name if given.is_absolute() else start
+    return str(folder / given.name)
+
+
+def lend_folder(folder: str | Path) -> list[Path]:
+    """Make *folder* for a dialog to open in; the folders made, for
+    :func:`take_back` when nothing was put there."""
+    made, folder = [], Path(folder)
+    while not folder.exists() and folder.parent != folder:
+        made.append(folder)
+        folder = folder.parent
+    try:
+        if made:
+            made[0].mkdir(parents=True, exist_ok=True)
+    except OSError:
+        take_back(made)
+        return []
+    return made
+
+
+def take_back(made: list[Path]) -> None:
+    """Remove the folders of :func:`lend_folder` that are still empty."""
+    for folder in made:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
 
 
 def make_exports_folder(case: str | Path | None,
@@ -204,8 +292,10 @@ def make_exports_folder(case: str | Path | None,
     in it and it is not there yet (DP-7069); whether it was made. Kept here,
     not in the window, so no view writes the file system (AF8 gate)."""
     folder = exports_folder(case)
-    if folder is None or Path(destination).parent != folder:
+    if folder is None or Path(destination).parent not in (
+            folder, folder.parent):
         return False
+    folder = Path(destination).parent           # DP-8172: also the one above
     if folder.is_dir():
         return False
     folder.mkdir(parents=True, exist_ok=True)
@@ -249,6 +339,18 @@ def version_file(case: str | Path | None) -> Path | None:
         return path
     from . import project_files
     return project_files.file_of(path)
+
+
+#: The folder a project file's working folder is in: ``project_file.work_id``.
+_WORK_HOME = re.compile(r'.-[0-9a-f]{12}$')
+
+
+def is_working_folder(case: str | Path) -> bool:
+    """DP-8547. Whether *case* is where a project file is unpacked while it is
+    open, or is being made; by its name alone."""
+    path = Path(case)
+    return (path.suffix.lower() != VERSION_SUFFIX
+            and _WORK_HOME.search(path.parent.name) is not None)
 
 
 def project_of_version(case: str | Path) -> Path | None:
@@ -296,8 +398,22 @@ def project_of_case(case: str | Path | None) -> Path | None:
     if not case:
         return None
     path = Path(case)
-    return (project_of_version(path) or _recorded(path)
-            or _from_foamcad(path) or _host_project)
+    own = project_of_version(path)
+    if own is not None:
+        return own
+    named = _recorded(path) or _from_foamcad(path)
+    file = version_file(path) if named is not None else None
+    if file is not None and not _lies_in(file, named):
+        return project_root(file.parent)
+    return named or _host_project
+
+
+def _lies_in(file: Path, project: Path) -> bool:
+    """Whether the project file *file* is somewhere in *project*."""
+    try:
+        return Path(project).resolve() in Path(file).resolve().parents
+    except (OSError, RuntimeError):
+        return False
 
 
 def model_of_case(case: str | Path, fallback: str = '') -> str:
@@ -309,8 +425,9 @@ def model_of_case(case: str | Path, fallback: str = '') -> str:
     """
     path = Path(case)
     version = version_file(path)
-    if version is not None and project_of_version(version) is not None:
-        return parse_version(version.stem)[0]
+    named = parse_version(version.stem) if version is not None else None
+    if named is not None:
+        return named[0]
     source = _foamcad_source(path)
     if source:
         return model_name(Path(source).stem)

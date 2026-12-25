@@ -149,8 +149,11 @@ def _candidates(name: str, published: str) -> list[str]:
     the likeliest first."""
     import re
 
+    from foammesh.core.mesh.zone_names import shape_word
+
     name = str(name or '')
-    found = [published, name, zone_split.word(name), name.replace(' ', '_'),
+    found = [published, name, shape_word(name), zone_split.word(name),
+             name.replace(' ', '_'),
              re.sub(r"""[\s"'/;{}]""", '', name)]
     return [item for item in dict.fromkeys(found) if item]
 

@@ -33,6 +33,8 @@ import os
 from pathlib import Path
 import shutil
 
+from foammesh.support.utils import replace_retrying
+
 CHECKPOINT_SCHEMA_VERSION = 1
 
 #: Files that define the boundary GF1 measures. ``neighbour`` is included so a
@@ -150,7 +152,7 @@ class SnapCheckpointStore:
             (staging / 'checkpoint.json').write_text(
                 json.dumps(checkpoint.to_dict(), indent=2, sort_keys=True)
                 + '\n', encoding='utf-8')
-            os.replace(staging, destination)
+            replace_retrying(staging, destination)
         except Exception:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
@@ -170,7 +172,7 @@ class SnapCheckpointStore:
                 'run_id': checkpoint.run_id,
                 'path': checkpoint.fingerprint,
             }, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        os.replace(temporary, self.current_path)
+        replace_retrying(temporary, self.current_path)
 
     # -- resolution -------------------------------------------------------- #
 

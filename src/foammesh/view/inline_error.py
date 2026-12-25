@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QFormLayout, QGridLayout, QLabel, QWidget,
 )
 
+from foammesh.core import display_unit
+
 INVALID_PROPERTY = 'foammeshInvalid'
 _NOTE = 'inlineNote'
 _BANNER = 'inlineBanner'
@@ -62,7 +64,7 @@ class _Follower(QObject):
                         self.field.isVisible():
                     _place(self.field, self.note)
                     self.note.show()
-        except RuntimeError:
+        except (RuntimeError, AttributeError):      # its window is going
             pass
         return False
 
@@ -106,7 +108,7 @@ def _show_note(field: QWidget, text: str, status: str) -> None:
     note = _note_for(field)
     if note is None:
         return
-    note.setText(text)
+    note.setText(display_unit.in_text(text))
     _status(note, status)
     if field.isVisible():
         _place(field, note)
@@ -231,7 +233,7 @@ def show(host: QWidget, message: str, *fields: QWidget) -> None:
         else:
             banner.setGeometry(0, max(host.height() - 24, 0),
                                host.width(), 24)
-    banner.setText(str(message))
+    banner.setText(display_unit.in_text(message))
     _status(banner, 'error')
     banner.setVisible(True)
     _Dismisser.arm(host, banner)

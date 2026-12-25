@@ -7,7 +7,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import QDialog, QTreeWidgetItem, QLabel, QTreeWidget, QWidget, QHBoxLayout, QHeaderView
-from PySide6.QtGui import QColor, QDoubleValidator, QIntValidator
+from PySide6.QtGui import QColor
 
 from vtkmodules.vtkCommonCore import vtkLookupTable
 from vtkmodules.vtkRenderingCore import vtkPolyDataMapper, vtkActor
@@ -20,7 +20,9 @@ from foammesh.view.theming.status_colors import apply_color_swatch
 from foammesh.view.theming.vtk_theme import rgb
 from foammesh.view.theming.patch_palette import active_palette, slot_colour
 from foammesh.rendering.actor_info import applySurfaceMaterial
+from foammesh.rendering.render_style import paintInFront
 from foammesh.support import disposal
+from widgets.layout_widgets import cells
 
 
 def regionPolyData(regionedData, regionId: int):
@@ -154,8 +156,7 @@ class SplitDialog(QDialog):
             if scale is not None:
                 scale.setText(str(end))
         self._ui.featureAngleSlider.setValue(int(angle))
-        self._ui.featureAngleText.setValidator(
-            QIntValidator(MIN_ANGLE, MAX_ANGLE, self._ui.featureAngleText))
+        self._ui.featureAngleText.setNumbers(MIN_ANGLE, MAX_ANGLE, whole=True)
         self._ui.featureAngleText.setText(str(angle))
         self._angleProblem = QLabel(self)
         self._angleProblem.setObjectName('featureAngleProblem')
@@ -167,7 +168,7 @@ class SplitDialog(QDialog):
         self._layOutSegments()
 
         self._ui.minAreaSlider.setRange(0, 100)
-        self._ui.minAreaText.setValidator(QDoubleValidator(0, 100, -1, self._ui.minAreaText))
+        self._ui.minAreaText.setNumbers(0, 100)
 
         # DP-198. Both groups named their unit in their own title --
         # `Feature angle (deg)`, `Area threshold (%)` -- which put it at the
@@ -219,7 +220,7 @@ class SplitDialog(QDialog):
         self._regionedData = None
         self._highlightMapper = vtkPolyDataMapper()
         self._highlightMapper.ScalarVisibilityOff()
-        self._highlightMapper.SetResolveCoincidentTopologyToPolygonOffset()
+        paintInFront(self._highlightMapper)
 
         self._highlightActor = vtkActor()
         self._highlightActor.SetMapper(self._highlightMapper)
@@ -293,10 +294,9 @@ class SplitDialog(QDialog):
         Apply sat at the bottom away from the sliders it re-runs.
         """
         left = self._ui.groupBox.layout()
-        for index in range(left.count()):
-            item = left.itemAt(index)
-            if item is not None and item.spacerItem() is not None:
-                left.removeItem(item)
+        for index, cell in enumerate(cells(left)):
+            if cell.isSpace():
+                left.takeAt(index)
                 break
         left.setStretchFactor(self._ui.groupBox_8, 1)
         tree = self._ui.segments

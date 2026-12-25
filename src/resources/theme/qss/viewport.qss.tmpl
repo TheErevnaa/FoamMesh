@@ -95,7 +95,6 @@ QGroupBox#baseGridFacesBox {
  * its own.  A label named as a page heading belongs in this list. */
 QLabel#engineBranchHeading,
 QLabel#engineTaskTitle,
-QLabel#externalMeshTitle,
 QLabel#fieldGroupHeading,
 QLabel#getStartedNewTitle,
 QLabel#getStartedOpenTitle,
@@ -147,3 +146,18 @@ QPushButton#getStartedButton {
     border-radius: 0;
     padding: 5px 14px;
 }
+QPushButton#getStartedButton:focus { text-decoration: underline; }
+
+/* DP-8622. The legend over the view has sizes of its own (DP-2657, DP-2658):
+ * its mode cells, its metric picker and its scale row stand in 20 px in
+ * either density. A sheet's min-height wins over setFixedHeight, so the one
+ * control height made them 24 or 28 px. 18 + 2 border = 20; the cells fill
+ * their own 20 px frame. */
+Segment > QPushButton { min-height: 0; border: none; padding: 0; }
+QPushButton#legendScaleButton { min-height: 18px; max-height: 18px; padding: 0; }
+QComboBox#legendMetric { min-height: 18px; max-height: 18px; padding: 0 8px; }
+QComboBox#legendMetric:focus { padding: 0 7px; min-height: 16px; max-height: 16px; }
+/* DP-8624. The inspector card's buttons and its limit box: 20 px, the same. */
+QuickButton { min-height: 0; border: none; padding: 0; }
+QLineEdit#inspectorCardLimit { min-height: 18px; max-height: 18px; padding: 0 8px; }
+QLineEdit#inspectorCardLimit:focus { padding: 0 7px; min-height: 16px; max-height: 16px; }

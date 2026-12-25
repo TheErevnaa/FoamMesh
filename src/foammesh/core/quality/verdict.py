@@ -12,7 +12,7 @@ This is the adapter. It lives in core rather than the view because the mapping
 is a judgement, not a rendering: which severity becomes which word, and what
 happens when checkMesh passes a mesh whose indicators are poor.
 
-Three rules govern it:
+Four rules govern it:
 
 * **The report's own severity decides runnability, indicators only worsen it.**
   ``checkMesh`` passing means the solver will start, which is not the same as
@@ -21,6 +21,9 @@ Three rules govern it:
   comes to look fine, which WP8 already forbids for the report document.
 * **An unread or incomplete check is ``unrated``, never ``pass``.** Absence of
   a finding is not a finding of absence.
+* **The level is what a person reads** (DP-7375). The words above stay for
+  stored reports and connected programs; :mod:`core.quality.level` judges the
+  same dictionary into Good, Fair, Poor, Cannot be used or Not checked.
 * **Nothing here is overridable.** "Accept anyway" re-publishes a *generated*
   mesh with a recorded waiver; there is no run behind an opened mesh to accept,
   so the button stays disabled with that stated rather than offering an
@@ -31,6 +34,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from foammesh.core.quality.level import with_level
 from foammesh.core.quantities import count_text
 
 #: ``checkMesh`` severity -> the strip's vocabulary. ``incomplete`` means the
@@ -100,7 +104,19 @@ def verdict_tier_line(verdict) -> str:
     tier = verdict_tier(verdict)
     if not tier or str((verdict or {}).get('verdict') or '') in ('', 'unrated'):
         return ''
-    limit = tier_default_value(TIER_REPORT)
+    # DP-8432. The limit of this check, which its metric row states; the
+    # default was named whatever the case holds.
+    from .level import _number
+    limit = next((number for row in verdict.get('metrics') or ()
+                  if row.get('tier') == TIER_REPORT
+                  and (number := _number(row.get('requestedMinimum')))
+                  is not None), tier_default_value(TIER_REPORT))
+    if verdict.get('ownLimits'):
+        return (
+            f'Judged at the {TIER_NAMES[TIER_REPORT]} tier (non-orthogonality '
+            f'above {limit:g} deg). Judged against the mesher\'s own limits as '
+            f'well, as the Quality step asks: the {TIER_NAMES[TIER_STRICT].lower()}, '
+            'set on Refinement.')
     return (
         f'Judged at the {TIER_NAMES[TIER_REPORT]} tier (non-orthogonality '
         f'above {limit:g} deg). The {TIER_NAMES[TIER_STRICT].lower()} and the '
@@ -125,16 +141,14 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
     to replace the gate's rows with ``[]``; passing them keeps them.
     """
     if report is None:
-        return {
+        return with_level({
             'verdict': 'unrated',
-            'reason': 'This mesh has not been checked. Run Mesh → Mesh '
-                      'check to measure it.',
             'source': 'checkMesh',
             'metrics': [],
             'offending': [],
             'overridable': False,
             'stale': False,
-        }
+        })
 
     result = report.result
     indicators = result.quality_indicators()
@@ -174,8 +188,7 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
         'verdict': verdict,
         'measure': measure,
         'detail': detail,
-        'reason': _reason(result, verdict),
-        'metrics': [_metric(item) for item in indicators],
+        **_facts(result),
         # checkMesh names cell *sets*, not element ids: it writes
         # `constant/polyMesh/sets/…` for the cells that failed. The tab's
         # element table is for the Gmsh gate; the sets are carried separately
@@ -186,8 +199,6 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
         'source': _report_source(report),
         'checkedAt': str(report.checked_at or ''),
         'stale': bool(report.stale),
-        'blocking': list(result.blocking_findings),
-        'advisory': list(result.advisory_findings),
         # DP-542. checkMesh's own tally, carried as its own fact. Its absence
         # let a formally failed check read as `blemish · mesh grades
         # marginal` on the strip and as nothing at all on Export.
@@ -196,6 +207,13 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
         'failedCheckLine': failed_check_line(
             failed_checks, names, only_extra_checks_failed(result)),
     }
+    from .check_artifacts import command_words
+    if '-meshQuality' in command_words(getattr(report, 'command', ())):
+        # DP-7992, DP-8094. The mesher's own limits judged this mesh too.
+        out['ownLimits'] = True
+    if out['source'] == SU2_READINESS_SOURCE and result.verdict:
+        # DP-761. What this check read and what it could not measure.
+        out['checkLine'] = str(result.verdict)
     # Plan 37 F-2. A snappy mesh in more pieces than its seeds ask for is
     # carried as its own fact, with the sentence the QA page and the summary
     # say; only when it is split, so an ordinary verdict is unchanged.
@@ -206,8 +224,10 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
     # finding a user may knowingly accept: the mesh runs, it only does not
     # resolve that region. So a failure whose every blocking finding is a
     # thin region offers Accept anyway; any other blocking finding does not.
+    from .asked_for import may_be_accepted
+
     thin = getattr(result, 'thin_regions', None)
-    if isinstance(thin, dict) and thin.get('thin'):
+    if isinstance(thin, dict) and thin.get('findings'):
         from .thin_regions import is_finding, line as thin_line
 
         out['thinRegions'] = dict(thin)
@@ -215,8 +235,79 @@ def verdict_from_report(report: Any, *, offending=()) -> dict:
         blocking = list(result.blocking_findings)
         out['overridable'] = bool(
             verdict == 'fail' and blocking
-            and all(is_finding(item) for item in blocking))
-    return out
+            and all(is_finding(item) or may_be_accepted(item)
+                    for item in blocking))
+    # DP-7561. The regions or boundaries are not the ones asked for. A mesh
+    # that only lacks a boundary runs, so it may be accepted too.
+    asked = getattr(result, 'asked_for', None)
+    if isinstance(asked, dict) and asked.get('findings'):
+        out['askedFor'] = dict(asked)
+        from .thin_regions import is_finding as is_thin
+
+        out['overridable'] = out['overridable'] or bool(
+            verdict == 'fail' and all(
+                is_thin(item) or may_be_accepted(item)
+                for item in result.blocking_findings))
+    # DP-7807. Steps have not run on it. The mesh runs, so it may be kept.
+    unfinished = getattr(result, 'unfinished', None)
+    if isinstance(unfinished, dict) and unfinished.get('steps'):
+        from foammesh.core.mesh.mesh_stage import is_finding as is_unfinished
+        from .thin_regions import is_finding as is_thin
+
+        out['unfinished'] = dict(unfinished)
+        out['overridable'] = bool(verdict == 'fail' and all(
+            is_unfinished(item) or is_thin(item) or may_be_accepted(item)
+            for item in result.blocking_findings))
+    return with_level(out)
+
+
+def _facts(result: Any) -> dict:
+    """The parts of a result the level is judged from (DP-7375)."""
+    layers = getattr(result, 'layers', None) or {}
+    facts = {
+        'metrics': [_metric(item) for item in result.quality_indicators()],
+        'blocking': list(result.blocking_findings),
+        'advisory': list(result.advisory_findings),
+        'meshCounts': {
+            'faces': getattr(result, 'faces', None),
+            'cells': getattr(result, 'cells', None),
+            'severeNonOrthoFaces': getattr(
+                result, 'severe_non_ortho_faces', None),
+            'directions': getattr(result, 'geometric_directions', None)},
+        'meshWarnings': list(getattr(result, 'check_warnings', None) or ()),
+    }
+    if getattr(result, 'stopped', ''):
+        facts['stopped'] = str(result.stopped)                  # DP-8911
+    if getattr(result, 'left_out', ''):
+        facts['leftOut'] = str(result.left_out)
+    if not getattr(result, 'incomplete', False):
+        from .asked_for import sentences
+
+        # DP-8181. A mention: the mesh runs, and is not Good (DP-8968).
+        absent = sentences(getattr(result, 'asked_for', None))
+        if absent:
+            facts['notInMesh'] = ' '.join(absent)
+        from .checkmesh_parser import not_checked
+
+        if missed := not_checked(result):                       # DP-8424
+            facts['notChecked'] = missed
+    if layers.get('grown'):
+        facts['layersGrown'] = True
+    if layers.get('line'):
+        facts['layerLine'] = str(layers['line'])
+        if layers.get('advice'):
+            facts['layerAdvice'] = str(layers['advice'])
+    return facts
+
+
+def facts_of_result(result: Any) -> dict:
+    """What :func:`core.quality.level.judge` reads of a bare result."""
+    severity = str(getattr(result, 'severity', '') or '')
+    unfinished = getattr(result, 'incomplete', False)
+    return {
+        'verdict': ('unrated' if unfinished
+                    else SEVERITY_VERDICT.get(severity, 'pass')),
+        'source': CHECKMESH_SOURCE, 'checkedAt': 'now', **_facts(result)}
 
 
 def merge_offending(verdict: dict, gate: dict | None) -> dict:
@@ -228,6 +319,34 @@ def merge_offending(verdict: dict, gate: dict | None) -> dict:
     if not gate_rows or (verdict or {}).get('offending'):
         return verdict
     return dict(verdict, offending=gate_rows)
+
+
+def layers_fact(coverage) -> dict | None:
+    """``{'grown', 'line'}`` from a layer record, or ``None`` without one.
+
+    DP-7375. Filed with the check, so every reader of the stored report
+    judges the same mesh the same way.
+    """
+    rows = [row for row in (coverage or {}).get('patches') or ()
+            if isinstance(row, dict)]
+    if not rows:
+        return None
+    from foammesh.core.quality.layer_report import (
+        MERGED_REMEDY, merged_line, not_grown_advice)
+
+    line, advice = layer_shortfall_line(coverage), not_grown_advice(coverage)
+    if merged := merged_line(coverage):                         # DP-8160
+        line = f'{line}; {merged}' if line else merged
+        advice = f'{advice} {MERGED_REMEDY}'.strip()
+    return {'grown': any(_positive(row.get('layers')) for row in rows),
+            'line': line, 'advice': advice}
+
+
+def _positive(value) -> bool:
+    try:
+        return float(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def verdict_with_gate(report: Any, gate: dict | None) -> dict:
@@ -243,8 +362,69 @@ def verdict_with_gate(report: Any, gate: dict | None) -> dict:
 
     gate_rows = (gate or {}).get('offending') or ()
     if report is None and gate:
-        return gate_verdict_dict(gate)
-    return verdict_from_report(report, offending=gate_rows)
+        return with_level(gate_verdict_dict(gate))
+    # DP-8374. The check itself says what is not as asked for.
+    gate = {key: value for key, value in (gate or {}).items()
+            if key != 'asked_for'}
+    verdict = verdict_from_report(report, offending=gate_rows)
+    if gate_verdict_dict(gate).get('verdict') == 'blemish':
+        # DP-7375. Elements below a limit, within the allowance: one mesh gets
+        # one word, whichever check is read. A refused candidate's gate report
+        # may describe another mesh, so only this one is carried.
+        verdict = with_level(dict(verdict, gate=gate_verdict_dict(gate)))
+    return verdict
+
+
+def case_verdict(report: Any, gate: dict | None = None, waivers=(),
+                 coverage=None) -> dict:
+    """The one verdict of a case's mesh, from everything filed about it.
+
+    DP-7375, DP-137. The strip, the Export page, the mesh report and Mesh info
+    each put these four together in their own way, so one mesh could read Good
+    on one and Fair on another.
+    """
+    return apply_layer_coverage(
+        apply_waivers(verdict_with_gate(report, gate), waivers), coverage)
+
+
+def verdict_of_payload(payload, coverage=None) -> dict:
+    """:func:`case_verdict` of what ``quality.report`` answers."""
+    from .checkmesh_service import QualityReport
+
+    data = (payload or {}).get('report')
+    report = QualityReport.from_dict(data) if data else None
+    return case_verdict(report, (payload or {}).get('gate') or None,
+                        (payload or {}).get('waivers') or (), coverage)
+
+
+def stored_case_verdict(case_path) -> dict:
+    """:func:`case_verdict` read from the files of a case."""
+    import json
+    from pathlib import Path
+
+    from foammesh.core.gmsh.quality import REPORT_PATH
+
+    from . import waiver
+    from .checkmesh_service import MeshCheckService
+
+    def document(relative) -> dict:
+        try:
+            found = json.loads(
+                (Path(case_path) / relative).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    report = MeshCheckService.load_report(case_path)
+    gate = document(REPORT_PATH)
+    current = {str(gate.get('report_fingerprint') or '').strip(),
+               str(getattr(report, 'mesh_fingerprint', '') or '').strip()}
+    current.discard('')
+    return case_verdict(
+        report, gate, [item for item in waiver.load_all(case_path)
+                       if str(item.report_fingerprint or '').strip()
+                       in current],
+        document('foammesh/quality/layer-coverage.json'))
 
 
 def layer_shortfall_line(coverage) -> str:
@@ -262,10 +442,15 @@ def layer_shortfall_line(coverage) -> str:
     grown (below the coverage floor, or none at all) is a shortfall; a
     partial one is named as partial; a frozen one was a decision and a
     complete one is fine, so neither is mentioned.
-    """
-    from foammesh.core.quality.layer_report import coverage_rows
 
-    missing, partial = [], []
+    DP-8246. MEASURED on a duct with a porous slab, one layer group over both:
+    the duct had its 2 layers everywhere, the mesh was good, and it was called
+    Poor because the slab has none. No layers can grow on faces inside the
+    mesh, so that is said apart and is no worse than Fair.
+    """
+    from foammesh.core.quality.layer_report import NOT_POSSIBLE, coverage_rows
+
+    missing, partial, never = [], [], []
     for row in coverage_rows(coverage):
         try:
             requested = float(row.get('requested') or 0)
@@ -275,6 +460,8 @@ def layer_shortfall_line(coverage) -> str:
             continue
         if row['verdict'] == 'not grown':
             missing.append(row)
+        elif row['verdict'] == NOT_POSSIBLE:
+            never.append(row)
         elif row['verdict'] == 'partial':
             partial.append(row)
     parts = []
@@ -285,7 +472,13 @@ def layer_shortfall_line(coverage) -> str:
     if partial:
         parts.append('boundary layers partial on ' + ', '.join(
             f"{row['patch']} ({row['achieved_text']} of "
-            f"{row['requested_text']})" for row in partial))
+            f"{row['requested_text']}"
+            + (f", {row['coverage_text']}" if row['thinned'] else '') + ')'
+            for row in partial))
+    if never:
+        parts.append('no boundary layers can grow on ' + ', '.join(
+            f"{row['patch']} ({row['requested_text']} requested)"
+            for row in never))
     return '; '.join(parts)
 
 
@@ -293,29 +486,24 @@ def apply_layer_coverage(verdict: dict, coverage) -> dict:
     """Carry a layer shortfall into the verdict the strip and Export show.
 
     DP-664. A patch whose requested layers were not grown worsens a ``pass``
-    to ``blemish`` -- the mesh still runs, it is not the mesh that was asked
-    for -- and the line is added to the headline and carried as
-    ``layerLine`` for the strip and the Export page. A partial patch is
-    named without changing the word. An unrated verdict stays unrated: there
+    to ``blemish`` and the level to Poor -- the mesh still runs, it is not
+    the mesh that was asked for -- and the line is in the headline and carried
+    as ``layerLine`` for the strip and the Export page. A partial patch is at
+    most Fair (DP-7375). An unrated verdict stays unrated: there
     is no measured mesh for the shortfall to qualify.
     """
-    line = layer_shortfall_line(coverage)
-    if not verdict or not line:
+    fact = layers_fact(coverage)
+    if not verdict or not fact:
         return verdict
+    line = fact['line']
     result = dict(verdict)
-    result['layerLine'] = line
-    if 'not grown' in line and result.get('verdict') == 'pass':
-        result['verdict'] = 'blemish'
-    reason = str(result.get('reason') or '').rstrip()
-    sentence = line[0].upper() + line[1:] + '.'
-    if 'not grown' in line:
-        # DP-782. The shortfall with nothing to change read as a verdict on
-        # the user's geometry; the measured cause and the controls go with it.
-        from foammesh.core.quality.layer_report import NOT_GROWN_REMEDY
-        sentence += ' ' + NOT_GROWN_REMEDY
-    sentence += ' See the Quality step.'
-    result['reason'] = f'{reason} {sentence}'.strip()
-    return result
+    result['layersGrown'] = fact['grown']
+    if line:
+        result['layerLine'] = line
+        result['layerAdvice'] = fact['advice']
+        if 'not grown' in line and result.get('verdict') == 'pass':
+            result['verdict'] = 'blemish'
+    return with_level(result)
 
 
 def failed_check_names(result: Any) -> list[str]:
@@ -342,7 +530,7 @@ def failed_check_names(result: Any) -> list[str]:
         if not detail or detail == ours:
             continue
         text = re.sub(r'^[*\s]+', '', str(detail))
-        head = re.split(r'\s*\(|\s+(?:found|detected)|[:,=]', text, 1)[0]
+        head = re.split(r'\s*\(|\s+(?:found|detected)\b|[:,=]', text, 1)[0]
         name = head.strip().rstrip('.').lower()
         if name and name not in names:
             names.append(name)
@@ -424,7 +612,7 @@ def apply_waivers(verdict: dict, waivers) -> dict:
         key=lambda word: _RANK.get(_WAIVED_VERDICT.get(word, word), 0))
     out['waiver_reason'] = records[0]['reason']
     out['waiver_actor'] = records[0]['actor']
-    return out
+    return with_level(out)
 
 
 #: A waiver spells the gate's severities the way §8.6 does; the strip's
@@ -476,19 +664,6 @@ def _detail(indicator: dict) -> str:
     critical = indicator.get('critical')
     if critical is None:
         return ''
-    units = str(indicator.get('units') or '')
+    units = str(indicator.get('units') or '').replace('m3', 'm³')
     kind = str(indicator.get('critical_kind') or '')
     return f'{kind} {critical:g}{" " + units if units else ""}'.strip()
-
-
-def _reason(result: Any, verdict: str) -> str:
-    """The parser's own prose where it has any; a composed line otherwise."""
-    if result.verdict:
-        return str(result.verdict)
-    if verdict == 'unrated':
-        return 'The checkMesh log was incomplete, so this mesh is unrated.'
-    if result.blocking_findings:
-        return '; '.join(str(item) for item in result.blocking_findings[:3])
-    if result.advisory_findings:
-        return '; '.join(str(item) for item in result.advisory_findings[:3])
-    return 'checkMesh found nothing to report.'

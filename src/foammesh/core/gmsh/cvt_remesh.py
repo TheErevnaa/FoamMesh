@@ -21,13 +21,13 @@ tests all call these functions.
 """
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 import threading
 import weakref
 from pathlib import Path
 
+from foammesh.core.quantities import names_text
+from foammesh.support import resource_module
 from . import plugin_catalogue as catalogue
 
 PLUGIN_NAME = 'CVTRemesh'
@@ -55,7 +55,7 @@ UNKNOWN_SURFACE_RULE = ('Only surfaces of the model can be remeshed; the '
 def unknown_surface_rule(tags) -> str:
     """The chip rule for the unknown surface *tags*, or ``''``."""
     tags = sorted({int(t) for t in tags or ()})
-    return (UNKNOWN_SURFACE_RULE % ', '.join(str(t) for t in tags)
+    return (UNKNOWN_SURFACE_RULE % names_text(str(t) for t in tags)
             if tags else '')
 
 
@@ -89,18 +89,8 @@ def unknown_surfaces(controller, faces) -> list:
 
 def worker():
     """The shared module of the worker, loaded once from the resource tree."""
-    module = sys.modules.get('foammesh._cvt_worker')
-    if module is not None:
-        return module
-    from resources import resource
-
-    location = Path(resource.file('gmsh/cvt_worker_v1.py')).resolve()
-    spec = importlib.util.spec_from_file_location('foammesh._cvt_worker',
-                                                  location)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resource_module.load('foammesh._cvt_worker',
+                                'gmsh/cvt_worker_v1.py')
 
 
 # -- the plugin entry ---------------------------------------------------------- #
@@ -252,8 +242,13 @@ def _live(controller):
     # DP-7169 (lane G2): a finished case's mesh is the accepted run's; open
     # it when the session holds none, as Plugins and Analyse now do.
     load = getattr(controller, 'load_accepted_mesh_if_empty', None)
-    if callable(load):
-        load()
+    if callable(load) and load():
+        # DP-8981. Another mesh: what was made of the one before is no part
+        # of it, and going back would bring that one again.
+        holder = _state(controller)
+        holder['undo'].clear()
+        for entry in holder['runs'].values():
+            entry['stale'] = True
     session = getattr(controller, 'session', None)
     if session is None or not session.alive:
         raise CvtRefusal('there is no mesh yet; generate the surface mesh '
@@ -288,6 +283,10 @@ def measure(controller, faces) -> dict:
             found = session.call('session.cvt_measure', faces=faces)
         except Exception as error:                    # noqa: BLE001
             raise CvtRefusal(_message(error)) from None
+        from . import run_mesh
+        note = run_mesh.older_note(controller)
+    if note:
+        found['note'] = note
     found['defaults'] = dict(worker().CVT_DEFAULTS)
     found['normal_radius_length'] = radius_to_length(
         worker().CVT_DEFAULTS['Normal computation radius'], found['scale'])
@@ -366,6 +365,9 @@ def apply_run(controller, run_id: str, mode: str = 'keep',
         entry = holder['runs'].get(run_id)
         if entry is None:
             raise CvtRefusal('there is no run %s' % run_id)
+        if entry.get('stale'):
+            raise CvtRefusal('the mesh was made again after this remesh; '
+                             'remesh the surfaces again')
         if mode not in ('keep', 'replace'):
             raise CvtRefusal("mode must be 'keep' or 'replace'")
         if mode == 'replace':
@@ -391,10 +393,20 @@ def apply_run(controller, run_id: str, mode: str = 'keep',
             raise CvtRefusal(_message(error)) from None
         entry['applied'] = mode
         holder['undo'].append({'run_id': run_id, 'checkpoint': checkpoint,
-                               'mode': mode})
+                               'builds': _builds(controller),
+                               'mode': mode, 'settings': getattr(
+                                   controller, '_meshed_with', None)})
         done['run_id'] = run_id
         done['checkpoint'] = checkpoint
         return done
+
+
+def _builds(controller) -> int:
+    """How many build steps the log of the model holds."""
+    from .execution import geometry_build_steps
+
+    case = getattr(controller, 'case_path', None)
+    return len(geometry_build_steps(case)) if case is not None else 0
 
 
 def undo(controller) -> dict:
@@ -405,12 +417,20 @@ def undo(controller) -> dict:
         if not holder['undo']:
             raise CvtRefusal('there is no remesh to undo')
         last = holder['undo'][-1]
+        if _builds(controller) > last.get('builds', 0):
+            # DP-7902. The checkpoint is a place in the log of the model:
+            # going back to it drops the build steps made since.
+            from .geometry_build import refuse_while_meshed
+            refuse_while_meshed(controller.case_path,
+                                'geometry (undo of the remesh)')
         try:
             back = session.call('session.checkpoint_restore',
                                 last['checkpoint'])
         except Exception as error:                    # noqa: BLE001
             raise CvtRefusal(_message(error)) from None
         holder['undo'].pop()
+        # the mesh that is back was made with the settings of that time
+        controller._meshed_with = last.get('settings')
         holder['runs'].get(last['run_id'], {})['applied'] = None
         return {'undone': last['run_id'], 'mode': last['mode'],
                 'verified': bool(back.get('verified')),
@@ -473,9 +493,8 @@ def export_surface(controller, run_id: str, path) -> dict:
         lines.append(' endloop')
         lines.append('endfacet')
     lines.append('endsolid cvt_remesh')
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+    from foammesh.support.whole_files import write_text
+    target = write_text(path, '\n'.join(lines) + '\n', newline='\n')
     return {'path': str(target), 'triangles': int(len(tris)), 'run_id': run_id}
 
 
@@ -491,18 +510,21 @@ def summary(report: dict) -> dict:
     after = report.get('after') or report.get('raw') or {}
     dev = report.get('deviation') or {}
     rows = [
-        ('Triangles', before.get('triangles'), after.get('triangles')),
-        ('Points', before.get('points'), after.get('points')),
-        ('Mean edge length', before.get('mean_edge'), after.get('mean_edge')),
-        ('Gamma, minimum', before.get('gamma_min'), after.get('gamma_min')),
-        ('Gamma, mean', before.get('gamma_mean'), after.get('gamma_mean')),
-        ('Area', before.get('area'), after.get('area')),
+        ('Triangles', before.get('triangles'), after.get('triangles'), 0),
+        ('Points', before.get('points'), after.get('points'), 0),
+        ('Mean edge length', before.get('mean_edge'),
+         after.get('mean_edge'), 1),
+        ('Gamma, minimum', before.get('gamma_min'), after.get('gamma_min'), 0),
+        ('Gamma, mean', before.get('gamma_mean'), after.get('gamma_mean'), 0),
+        ('Area', before.get('area'), after.get('area'), 2),
     ]
     return {
-        'rows': [{'name': n, 'before': b, 'after': a} for n, b, a in rows],
+        # 'power': 1 for a length (m), 2 for an area (m²), 0 for a number.
+        'rows': [{'name': n, 'before': b, 'after': a, 'power': p}
+                 for n, b, a, p in rows],
         'deviation': dev,
         'text': ('%s triangles became %s; minimum gamma %s -> %s; the '
-                 'surface moved by at most %s (limit %s)%s.' % (
+                 'surface moved by at most %s m (limit %s m)%s.' % (
                      before.get('triangles'), after.get('triangles'),
                      _fmt(before.get('gamma_min')),
                      _fmt(after.get('gamma_min')), _fmt(dev.get('max')),

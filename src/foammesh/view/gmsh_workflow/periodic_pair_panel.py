@@ -173,9 +173,13 @@ class GmshPeriodicPairPanel(PairFormMixin, ChildControlPanel):
         if check['verified'] is not False:
             then(values)
             return
+        form = self._finishingForm
+        reason = self.tr('Not saved. The transform does not map the source '
+                         'surface onto the target: %s.') % check['reason']
         messages.askQuestion(
             self, self.tr('Transform does not map'), check['question'],
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
             then=lambda answer: then(values)
-            if answer == QMessageBox.StandardButton.Yes else None)
+            if answer == QMessageBox.StandardButton.Yes
+            else self._openAgain(form, reason))

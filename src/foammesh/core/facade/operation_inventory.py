@@ -140,7 +140,8 @@ SERVICE_TO_OPERATIONS: dict[str, tuple[str, ...]] = {
 SUPPLEMENTAL_TO_OPERATION: dict[str, str] = {
     '_removeAction': 'geometry.items.remove',   # geometry page: remove entity
     'editAction': 'geometry.items.patch',       # geometry page: edit entity
-    # DP-2756. The viewport's Snapshot writes into the case's captures folder.
+    # DP-2756. The viewport's Snapshot writes into
+    # `core.capture.captures_dir`: of the case, or of the project's exports.
     'capture': 'presentation.snapshot',
     'cheatSheet': CLIENT_SHELL,                 # viewport shortcut overlay
     # DP-2751. The Fit menu's Fit the selection.

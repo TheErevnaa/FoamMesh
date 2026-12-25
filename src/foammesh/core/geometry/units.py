@@ -85,17 +85,34 @@ class UnitSuggestion:
 
 def _length_text(metres: float) -> str:
     """A length with its unit, to four significant figures (Plan 40 UXB1, #33)."""
+    from foammesh.core.display_unit import significant
     from foammesh.core.quantities import unit_for
     scale, suffix = unit_for(metres)
-    return f'{metres * scale:.4g} {suffix}'
+    return f'{significant(metres * scale)} {suffix}'
 
 
-def suggest_unit(raw_diagonal: float) -> UnitSuggestion:
+def _to_check(d: float, unit: str) -> UnitSuggestion:
+    """*unit* for a diagonal that metres and millimetres both can be."""
+    asMetres, asMillimetres = _length_text(d), _length_text(d / 1000)
+    if unit == 'm':
+        return UnitSuggestion('m', False,
+                              f'Diagonal {asMetres} read as metres; read as '
+                              f'millimetres it would be {asMillimetres}.')
+    return UnitSuggestion('mm', False,
+                          f'Diagonal {asMillimetres} read as millimetres; '
+                          f'read as metres it would be {asMetres}.')
+
+
+def suggest_unit(raw_diagonal: float,
+                 beside: float | None = None) -> UnitSuggestion:
     """Guess the likely import unit from the raw bounding-box diagonal.
 
     Heuristic for typical engineering parts (their real size is ~0.01-10 m):
     interpret the raw number so the part lands in that band. e.g. a diagonal of
     500 is most likely millimetres (0.5 m); 0.5 is likely metres.
+
+    *beside* is the diagonal of the model that is there already, in metres
+    (DP-8385): a body then gets the unit that makes it a part of that model.
 
     The message names the diagonal the way it would read once imported with
     the suggested unit, with its unit and four significant figures, so the
@@ -104,30 +121,59 @@ def suggest_unit(raw_diagonal: float) -> UnitSuggestion:
     d = abs(raw_diagonal)
     if d == 0:
         return UnitSuggestion('m', False, 'Degenerate geometry (zero size).')
-    if 10 < d <= 100:
+    if beside:
+        return _suggest_beside(d, d / abs(beside))
+    if 1 < d <= 100:
         # DP-6125. A raw diagonal of 55 is a 55 m part read as metres and a
         # 55 mm part read as millimetres; the second is far the commoner
         # CFD model (a 50 mm sector came out as "metres, a plausible size").
-        # Millimetres is proposed, and the user is asked to check.
-        return UnitSuggestion('mm', False,
-                              f'Diagonal {_length_text(d / 1000)} read as '
-                              f'millimetres; read as metres it would be '
-                              f'{_length_text(d)}.')
-    if 0.01 <= d <= 10:
+        # Millimetres is proposed, and the user is asked to check. DP-8385:
+        # 1 to 10 stays metres, and is as much a question.
+        return _to_check(d, 'mm' if d > 10 else 'm')
+    if 0.01 <= d <= 1:
         return UnitSuggestion('m', True,
                               f'Diagonal {_length_text(d)} read as metres: '
                               f'a plausible size.')
-    if 10 <= d <= 100_000:
-        return UnitSuggestion('mm', d > 100,
+    if 100 < d <= 100_000:
+        return UnitSuggestion('mm', True,
                               f'Diagonal {_length_text(d / 1000)} read as '
                               f'millimetres: a plausible size.')
     if d < 0.01:
-        return UnitSuggestion('mm', False,
+        # DP-8385. Metres is the larger of the two: read as millimetres the
+        # part would be a thousand times smaller still.
+        return UnitSuggestion('m', False,
                               f'Diagonal {_length_text(d)} read as metres is '
                               f'very small: check the unit.')
     return UnitSuggestion('mm', False,
                           f'Diagonal {_length_text(d / 1000)} read as '
                           f'millimetres is very large: check the unit.')
+
+
+def _suggest_beside(d: float, ratio: float) -> UnitSuggestion:
+    """DP-8385. *ratio*: the body read as metres over the model there is.
+
+    Up to three times the model, metres fits (millimetres would make it
+    thousandths of the model); above, millimetres is nearer to its size.
+    Between 3 and 100 times both are possible, so the user is asked.
+    """
+    if ratio < 1e-3:
+        return UnitSuggestion('m', False,
+                              f'Diagonal {_length_text(d)} read as metres is '
+                              f'very small beside the model: check the unit.')
+    if ratio <= 3:
+        return UnitSuggestion('m', True,
+                              f'Diagonal {_length_text(d)} read as metres: '
+                              f'it fits the size of the model.')
+    if ratio <= 100:
+        return _to_check(d, 'mm')
+    if ratio <= 3000:
+        return UnitSuggestion('mm', True,
+                              f'Diagonal {_length_text(d / 1000)} read as '
+                              f'millimetres: it fits the size of the model.')
+    return UnitSuggestion('mm', False,
+                          f'Diagonal {_length_text(d / 1000)} read as '
+                          f'millimetres is very large beside the model: '
+                          f'check the unit.')
 
 
 def scale_warning(diagonal_m: float) -> str | None:

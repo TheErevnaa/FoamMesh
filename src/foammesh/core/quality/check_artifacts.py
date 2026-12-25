@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import time
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 POINTS = 'points'
 SURFACE = 'surface'
@@ -82,12 +83,15 @@ ARTIFACT_ROOT = Path('foammesh') / 'quality' / 'check-artifacts'
 # Collection -- after a run, in the process that ran it
 # --------------------------------------------------------------------------- #
 
-def _tokens(argv, depth: int = 3) -> list[str]:
+def command_words(argv, depth: int = 3) -> list[str]:
     """The command's words, read through any shell script that launches it.
 
     Plan 37 UF20. On WSL the recorded command is ``wsl.exe ... bash -c
     "<script>"``, and checkMesh's own flags live inside that script (itself
     nesting ``bash -c '...'``), so they are never separate argv items.
+
+    DP-8094. Every reader of a stored command looks for its options here:
+    one that asked the command itself never found them on WSL.
     """
     import shlex
     words: list[str] = []
@@ -95,15 +99,18 @@ def _tokens(argv, depth: int = 3) -> list[str]:
         words.append(item)
         if depth > 0 and any(space in item for space in ' \t\n'):
             try:
-                inner = shlex.split(item)
+                # A ``;`` right behind an option is the shell's, not its.
+                reader = shlex.shlex(item, posix=True, punctuation_chars=True)
+                reader.whitespace_split, reader.commenters = True, ''
+                inner = list(reader)
             except ValueError:
                 inner = item.split()
-            words.extend(_tokens(inner, depth - 1))
+            words.extend(command_words(inner, depth - 1))
     return words
 
 
 def _option(argv, name: str) -> str:
-    argv = _tokens(argv)
+    argv = command_words(argv)
     try:
         return argv[argv.index(name) + 1]
     except (ValueError, IndexError):
@@ -111,7 +118,7 @@ def _option(argv, name: str) -> str:
 
 
 def _has(argv, name: str) -> bool:
-    return name in _tokens(argv)
+    return name in command_words(argv)
 
 
 def artifact_root(case_path, check: str = 'openfoam') -> Path:
@@ -359,7 +366,7 @@ def _write_json(path: Path, document: dict) -> None:
     with temporary.open('w', encoding='utf-8', newline='\n') as handle:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.write('\n')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
 
 
 def _prune(root: Path, *, keep: int, current: str) -> None:

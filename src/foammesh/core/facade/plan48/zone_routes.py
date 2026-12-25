@@ -20,6 +20,10 @@ A plain remote control for the sheet's own controls:
               coupled pair of patches (a rotating mesh)
   ==========  ============================================================
 
+Only the surfaces of the solid that lie inside the mesh, where another body
+that is meshed or the space around the bodies is on their other side, take that
+role (``core/geometry/zone_faces.py``). Its outer walls stay what they are.
+
 The roles are planned and written by ``db/surface_authoring.py`` exactly as
 the surface tab writes them, so the sheet and the tab cannot differ. No
 speed, axis of rotation or resistance is stored: the mesh holds the zone
@@ -42,6 +46,8 @@ from foammesh.core.facade.errors import ValidationFailedError
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
+from foammesh.core.geometry import zone_faces
+from foammesh.core.geometry.rows import add_primitive_surfaces
 from foammesh.db import surface_authoring as authoring
 from foammesh.db import surface_intent as model
 from foammesh.core.import_export.setup_data import (
@@ -100,9 +106,13 @@ OPERATIONS = (
                 'with point1 and point2 on its axis and radius; sphere with '
                 'point1 = centre and radius; metres) named name; a new '
                 'shape is refused on Gmsh. The solid becomes a cell zone. '
-                'Its surfaces become internal faces (mrf, porous) or a '
-                'non-conformal interface between the zone and the region '
-                'around it, the surface on both sides (sliding). Returns '
+                'Its surfaces inside the mesh become internal faces (mrf, '
+                'porous) or a non-conformal interface between the zone and '
+                'the region around it, the surface on both sides (sliding); '
+                'the walls it has at the outside of the mesh stay walls. '
+                'An interface it has with another solid stays an interface; '
+                'sliding makes it part of the sliding one. '
+                'Returns '
                 'geometry_id, surfaces, kind, rotating_part and '
                 'surface_issues (what is still unresolved or not buildable '
                 'on the configured route). An mrf or sliding zone '
@@ -173,6 +183,38 @@ def surface_edit(kind: str, volume_key) -> authoring.SurfaceEdit:
             own_region=model.region_ref(volume_key),
             partner_region=model.SURROUNDING_REGION)
     return authoring.SurfaceEdit(role=model.INTERNAL)
+
+
+def make_zone(session, data, key, kind) -> None:
+    """Give the surfaces of the solid *key* what *kind* asks of them.
+
+    DP-8960. An interface the solid has with another body stays one: the flow
+    goes through it and it bounds the zone (``zone_bodies``). A sliding zone
+    has one interface all round it, which its joined faces become part of.
+    """
+    walls = outer_walls(session, data, key)
+    joined = zone_faces.interfaces_of(data.data(), key)
+    for surface in zone_faces.bounding_surfaces(data.data(), key):
+        role = _text(data.data()['geometry'][surface].get('surfaceRole'))
+        if surface in joined and kind != SLIDING:
+            continue
+        if surface not in walls:
+            api.write(data, [surface], surface_edit(kind, key))
+        elif role in (model.INTERNAL, model.NON_CONFORMAL):
+            # What a zone made before of a wall there is no mesh behind.
+            api.write(data, [surface],
+                      authoring.SurfaceEdit(role=model.EXTERNAL))
+
+
+def outer_walls(session, data, key) -> set[str]:
+    """DP-8944. The surfaces of the solid *key* that are walls of the mesh
+    and stay so when it is made a zone."""
+    from foammesh.core.engine.interface_intent import cuts_one_side
+    from foammesh.core.facade.facade import _session_engine
+
+    return zone_faces.outer_walls(
+        data, data.data(), key,
+        seeded=cuts_one_side(_session_engine(session)))
 
 
 def _vector(parameters, name, shape):
@@ -246,14 +288,7 @@ def _new_solid(session, data, parameters) -> str:
     for path, value in values.items():
         volume.setValue(path, str(value))
     key = data.addElement('geometry', volume)
-    surface = data.newElement('geometry')
-    surface.setValue('gType', 'surface')
-    surface.setValue('volume', key)
-    surface.setValue('name', data.getUniqueValue('geometry', 'name',
-                                                 f'{name}_surface'))
-    surface.setValue('shape', shape)
-    surface.setValue('cfdType', 'boundary')
-    data.addElement('geometry', surface)
+    add_primitive_surfaces(data, key, name, shape)
     return str(key)
 
 
@@ -368,11 +403,14 @@ def handlers():
         if chosen not in (None, '') and parameters.get('shape'):
             raise _refuse('solid_or_shape', 'give geometry_id (a solid of '
                           'the case) or shape (a new one), not both')
-        data = session.state.checkout()
+        data, before = session.state.checkout(), None
         if chosen in (None, ''):
             key = _new_solid(session, data, parameters)
         else:
             key = _existing_solid(data, chosen)
+            # A zone made again starts from what the solid was before it.
+            session.zone_roles.undone(data, key)
+            before = session.zone_roles.held(data.data())
             data.setValue(f'geometry/{key}/cfdType', 'cellZone')
         surfaces = next(row['surfaces'] for row in solids(data.data())
                         if row['geometry_id'] == key)
@@ -380,8 +418,7 @@ def handlers():
             raise _refuse('solid_has_no_surface',
                           'this solid has no surface to make the zone '
                           'boundary of', geometry_id=key)
-        for surface in surfaces:
-            api.write(data, [surface], surface_edit(kind, key))
+        make_zone(session, data, key, kind)
         part = add_rotating_part(data, key, kind)            # DP-7040
         refuse_locked_edit(session, data)
         transaction = session.state.commit(
@@ -389,6 +426,9 @@ def handlers():
             target=f'geometry.items/{key}',
             reason=f'actor={command.actor.id}')
         moved = str(data.remappedKey('geometry', key))
+        if before is not None:                              # DP-8943
+            session.zone_roles.made(key, before, session.zone_roles.held(
+                session.state.db.data()))
         if part.get('added') and moved != str(key):
             # The solid was renumbered at the commit: the part follows it.
             follow = session.state.checkout()

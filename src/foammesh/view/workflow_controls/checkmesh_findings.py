@@ -16,8 +16,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from foammesh.core.quality.level import LEVEL_STATUS
 from foammesh.view.facade_client import query
 from foammesh.view.theming.metrics import GAP_TIGHT
+from foammesh.view.theming.status_colors import set_status
 from foammesh.view.widgets.folded_note import FoldedNote
 
 
@@ -111,6 +113,7 @@ class CheckMeshFindings(QGroupBox):
             (self.tr('Finding'), self.tr('Severity'), self.tr('Detail')))
         self._table.setAccessibleName(self.tr('checkMesh findings and metrics'))
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setTabKeyNavigation(False)
         self._table.verticalHeader().setVisible(False)
         self._table.setWordWrap(True)
         header = self._table.horizontalHeader()
@@ -130,15 +133,30 @@ class CheckMeshFindings(QGroupBox):
                 {'check': self._check} if self._check else {}
             ).payload or {}
         except Exception:                                    # noqa: BLE001
-            return {}
+            payload = {}
+        self._payload = dict(payload)
         return dict(payload.get('report') or {})
+
+    def judged(self) -> dict:
+        """The mesh's one verdict, as the strip shows it (DP-7375)."""
+        from foammesh.core.quality.verdict import verdict_of_payload
+
+        payload = getattr(self, '_payload', None) or {}
+        if not payload.get('report'):
+            return {}
+        try:
+            coverage = query(self._client, 'mesh.layer_coverage').payload
+        except Exception:                                    # noqa: BLE001
+            coverage = None
+        return verdict_of_payload(payload, coverage)
 
     def refresh(self) -> None:
         from foammesh.core.quality.readout import checkmesh_readout
 
         report = self.report()
-        readout = checkmesh_readout(report)
+        readout = checkmesh_readout(report, self.judged())
         self._headline.setText(readout.headline)
+        set_status(self._headline, LEVEL_STATUS.get(readout.level) or None)
         # W-O1. A verdict is a measured result and stays; the sentence that
         # says there is no verdict yet is the state of the case, and it is
         # said by the panel itself rather than by a label standing in the
@@ -146,12 +164,14 @@ class CheckMeshFindings(QGroupBox):
         self._headline.setVisible(bool(report))
         self.setToolTip(readout.headline)
         self.setAccessibleDescription(readout.headline)
-        self._caveat.setText(readout.caveat)
-        self._caveat.setVisible(bool(readout.caveat))
+        said = ' '.join(filter(None, (readout.caveat, readout.mention)))
+        self._caveat.setText(said)
+        set_status(self._caveat, 'warning' if readout.caveat else None)
+        self._caveat.setVisible(bool(said))
         self._table.setRowCount(len(readout.rows))
         for index, row in enumerate(readout.rows):
             for column, value in enumerate(
-                    (row.name, row.verdict, row.detail)):
+                    (row.name, row.shown, row.detail)):
                 self._table.setItem(index, column,
                                     QTableWidgetItem(str(value)))
         self._table.resizeRowsToContents()

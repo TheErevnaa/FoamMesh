@@ -42,6 +42,9 @@ ADVISORY_CHECKS = (
     'highly skew',
     'severely non-orthogonal',
     'high aspect ratio',
+    # DP-7376. The mesher's own limits (``-meshQuality``) are stricter than a
+    # solver needs. A face outside them is a quality finding, not a fault.
+    "mesher's own quality limits",
 )
 
 #: Findings that genuinely stop a run. Anything not recognised is treated as
@@ -147,6 +150,11 @@ class CheckMeshResult:
     faces: int | None = None
     internal_faces: int | None = None
     cells: int | None = None
+    #: How many faces checkMesh calls severely non-orthogonal; ``None`` when
+    #: the log has no such line.
+    severe_non_ortho_faces: int | None = None
+    #: Directions the mesh has geometry in: 3, 2 for a 2D mesh, 1 for a 1D one.
+    geometric_directions: int | None = None
     patches: int | None = None
     max_non_ortho: float | None = None
     avg_non_ortho: float | None = None
@@ -169,6 +177,10 @@ class CheckMeshResult:
     severity: str = 'incomplete'
     incomplete: bool = True
     warnings: list[str] = field(default_factory=list)
+    #: DP-7375. The warnings said while the finished mesh was being checked.
+    #: ``warnings`` also holds what a layer stage or a start-up line said
+    #: before it, which is not about the finished mesh.
+    check_warnings: list[str] = field(default_factory=list)
     failed_check_details: list[str] = field(default_factory=list)
     reported_sets: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
@@ -195,18 +207,43 @@ class CheckMeshResult:
     #: DP-2635. The thin-region judgement a snappy run attaches
     #: (``core/quality/thin_regions.assess``), or ``None``.
     thin_regions: dict | None = None
+    #: DP-7561. Whether the mesh holds the regions and boundaries asked for
+    #: (``core/quality/asked_for.assess``), or ``None``.
+    asked_for: dict | None = None
+    #: DP-7807. The steps that have not run on the mesh, as ``{'steps': [...],
+    #: 'line': str}`` (``core/mesh/mesh_stage.judge``), or ``None``.
+    unfinished: dict | None = None
+    #: DP-7974. What is set and was left out of the mesh because its step is
+    #: skipped, as a sentence, or ``''``.
+    left_out: str = ''
+    #: DP-8911. How a check that did not end well ended, or ``''``
+    #: (``core/quality/check_stopped``).
+    stopped: str = ''
     #: DP-7080. The ``-nonOrthThreshold`` and ``-skewThreshold`` this check
     #: ran with, or ``None`` for OpenFOAM's own (70 and 4). The limits the
     #: metrics are stated and graded against are the ones the user asked
     #: for on the Quality step, not the shipped defaults.
     non_orth_threshold: float | None = None
     skew_threshold: float | None = None
+    #: DP-7375. What the layer record says of this mesh, as
+    #: ``{'grown': bool, 'line': str}`` (``MeshCheckService.persist_result``):
+    #: thin layer cells are not a fault, and layers that are missing are.
+    layers: dict | None = None
 
     def to_dict(self) -> dict:
+        from foammesh.core.quality.level import judge_result
+
+        judged = judge_result(self)
         return {
+            # DP-7375. How good the mesh is, in the word and the sentence
+            # every surface shows. Judged when written and again when read.
+            'level': judged['level'], 'level_line': judged['levelLine'],
             'points': self.points, 'faces': self.faces,
             'internal_faces': self.internal_faces, 'cells': self.cells,
             'patches': self.patches,
+            'severe_non_ortho_faces': self.severe_non_ortho_faces,
+            'geometric_directions': self.geometric_directions,
+            'layers': dict(self.layers) if self.layers else None,
             'max_non_ortho': self.max_non_ortho,
             'avg_non_ortho': self.avg_non_ortho,
             'max_skewness': self.max_skewness,
@@ -228,6 +265,7 @@ class CheckMeshResult:
             'failed_checks': self.failed_checks, 'mesh_ok': self.mesh_ok,
             'severity': self.severity, 'incomplete': self.incomplete,
             'warnings': list(self.warnings),
+            'check_warnings': list(self.check_warnings),
             'failed_check_details': list(self.failed_check_details),
             'reported_sets': list(self.reported_sets),
             'recommendations': list(self.recommendations),
@@ -243,6 +281,10 @@ class CheckMeshResult:
             'retained': dict(self.retained) if self.retained else None,
             'thin_regions': (dict(self.thin_regions) if self.thin_regions
                              else None),
+            'asked_for': dict(self.asked_for) if self.asked_for else None,
+            'unfinished': dict(self.unfinished) if self.unfinished else None,
+            'left_out': self.left_out,
+            'stopped': self.stopped,
             'quality_grade': self.quality_grade,
             'quality_indicators': self.quality_indicators(),
         }
@@ -420,6 +462,11 @@ def _search_float(pattern, text):
 
 
 _FOAM_WARNING_HEADER = re.compile(r'^-->\s*FOAM Warning\s*:?\s*$')
+#: DP-8976. A row of checkMesh's count table ("    internal edges: 10").
+_COUNT_ROW = re.compile(
+    r'^\s*(?:(?:internal )?(?:points|edges|faces)|cells|faces per cell|'
+    r'internal edges using (?:one|two) boundary points?|boundary patches|'
+    r'(?:point|face|cell) zones):\s+-?[\d.]+(?:e[-+]?\d+)?\s*$', re.IGNORECASE)
 
 #: What checkMesh says as a matter of course. These stay in the warning list
 #: -- they were said -- but they do not make a clean mesh a blemished one.
@@ -427,6 +474,12 @@ _HOUSEKEEPING_WARNINGS = (
     re.compile(r'No time specified or available', re.I),
     re.compile(r'^<<\s*Writing\b', re.I),
 )
+
+
+#: DP-7262. ``-meshQuality`` counts the faces outside system/meshQualityDict
+#: as a failed check and says so in this line alone, without the ``***`` of
+#: every other failed check (OpenFOAM 13, ``checkMeshQuality.C``).
+_OWN_LIMITS = re.compile(r'^<<\s*Writing\s+(\d+)\s+faces in error to set\b')
 
 
 def substantive_warnings(warnings) -> list[str]:
@@ -444,6 +497,12 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
     result.cells = _search_int(rf'\bcells:\s*{_INT}', log)
     result.patches = _search_int(rf'\bboundary patches:\s*{_INT}', log)
 
+    # One star only, so it is not among the warnings and not a failed check.
+    result.severe_non_ortho_faces = _search_int(
+        rf'severely non-orthogonal[^:\n]*faces:\s*{_INT}', log)
+    result.geometric_directions = _search_int(
+        rf'Mesh has {_INT} geometric \(non-empty/wedge\) directions', log)
+
     non_ortho = re.search(
         rf'non-orthogonality\D*Max:\s*{_FLOAT}\s*average:\s*{_FLOAT}',
         log, re.I)
@@ -451,10 +510,19 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
         result.max_non_ortho = float(non_ortho.group(1))
         result.avg_non_ortho = float(non_ortho.group(2))
     result.max_skewness = _search_float(rf'\bMax skewness\s*=\s*{_FLOAT}', log)
-    result.max_aspect_ratio = _search_float(rf'\bMax aspect ratio\s*=\s*{_FLOAT}', log)
-    result.max_openness = _search_float(rf'\bMax cell openness\s*=\s*{_FLOAT}', log)
-    result.min_face_area = _search_float(rf'\bMinimum face area\s*=\s*{_FLOAT}', log)
-    result.min_cell_volume = _search_float(rf'\bMin volume\s*=\s*{_FLOAT}', log)
+    # DP-7501. A failed check words its number differently from a passed one
+    # (OpenFOAM 13, ``primitiveMeshCheck.C``): "Max aspect ratio: 5000",
+    # "max cell openness: 0.2", "Minimum area: 0", "Minimum negative volume:
+    # -1e-9". The bad number is the one that matters, so both are read.
+    result.max_aspect_ratio = _search_float(
+        rf'\bMax aspect ratio\s*[=:]\s*{_FLOAT}', log)
+    result.max_openness = _search_float(
+        rf'\bMax cell openness\s*[=:]\s*{_FLOAT}', log)
+    result.min_face_area = _search_float(
+        rf'\b(?:Minimum face area\s*=|face area detected\.\s*Minimum area:)'
+        rf'\s*{_FLOAT}', log)
+    result.min_cell_volume = _search_float(
+        rf'\b(?:Min volume\s*=|Minimum negative volume:)\s*{_FLOAT}', log)
     result.max_cell_volume = _search_float(rf'\bMax volume\s*=\s*{_FLOAT}', log)
     # Plan 37 F-2. "   *Number of regions: 1182" when the mesh is in pieces,
     # "    Number of regions: 1 (OK)." when it is one. With -writeSets each
@@ -487,29 +555,42 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
     elif mesh_ok:
         result.failed_checks = 0
         result.mesh_ok = True
+    else:
+        from . import check_stopped
+
+        check_stopped.read(result, log)                         # DP-8911
 
     lines = log.splitlines()
     index = 0
+    checking = False
     while index < len(lines):
         line = lines[index].strip()
         index += 1
         if not line:
             continue
+        checking = checking or line.startswith('Mesh stats')
         if _FOAM_WARNING_HEADER.match(line):
             # OpenFOAM prints the header on its own line and the message on
             # the lines after it. Keeping just the header recorded a warning
             # that said nothing, and every clean mesh wore a blemish for it.
             body = []
-            while index < len(lines) and lines[index].strip():
+            # DP-8976. The rows of the count table can follow with no blank
+            # line between; they are no part of the message.
+            while (index < len(lines) and lines[index].strip()
+                    and not (body and _COUNT_ROW.match(lines[index]))):
                 body.append(lines[index].strip())
                 index += 1
             message = ' '.join(
                 part for part in body
                 if not part.startswith(('From function', 'in file')))
             result.warnings.append(f'{line} {message}' if message else line)
+            if checking and message:
+                result.check_warnings.append(message)
             continue
         if '***' in line or '<<' in line or re.search(r'\bwarning\b', line, re.I):
             result.warnings.append(line)
+            if checking and '***' not in line and '<<' not in line:
+                result.check_warnings.append(line)
         # "Failed 2 mesh checks." is the tally, not a finding. Counting it as
         # one made every failure look like it had an unrecognised -- and so
         # blocking -- cause.
@@ -519,12 +600,19 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
             detail = re.sub(r'^[*<\s]+|[*<>\s]+$', '', line)
             if detail:
                 result.failed_check_details.append(detail)
+        own_limits = _OWN_LIMITS.match(line)
+        if own_limits:
+            result.failed_check_details.append(
+                "Faces outside the mesher's own quality limits found, "
+                f'number of faces: {own_limits.group(1)}')
         for pattern in (
                 r'\b(?:set|Set)\s+["\']?([A-Za-z_][A-Za-z0-9_.-]*)',
                 r'\bWriting\s+(?:failed\s+)?(?:cells|faces|points)\s+to\s+([A-Za-z_][A-Za-z0-9_.-]*)'):
             result.reported_sets.extend(re.findall(pattern, line))
 
     result.warnings = list(dict.fromkeys(result.warnings))
+    result.check_warnings = substantive_warnings(
+        dict.fromkeys(result.check_warnings))
     result.failed_check_details = list(dict.fromkeys(result.failed_check_details))
     result.reported_sets = list(dict.fromkeys(result.reported_sets))
     for detail in result.failed_check_details:
@@ -532,6 +620,16 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
             result.advisory_findings.append(detail)
         else:
             result.blocking_findings.append(detail)
+    # DP-7262. A failed check no line accounts for is not known to be
+    # harmless, so the tally alone keeps the mesh from passing. It is this
+    # program's sentence, so it stays out of ``failed_check_details``.
+    # DP-7376. Nor is it known to stop a solver: the level is Poor and the
+    # line says to read the log.
+    unexplained = (result.failed_checks or 0) - len(result.failed_check_details)
+    if unexplained > 0:
+        result.advisory_findings.append(
+            f'checkMesh counted {count_text(unexplained, "failed check")} '
+            'that its log does not explain')
 
     # DP-450. Size before faults. checkMesh grades what it looked for and
     # an empty domain is not on its list, so a mesh with no interior arrived
@@ -565,58 +663,41 @@ def parse_checkmesh(log: str) -> CheckMeshResult:
 def _verdict(result: CheckMeshResult) -> str:
     """One line for a status bar, a console, or a report header.
 
-    Two facts, in the order a user needs them: can this mesh be run, and how
-    good is it. Counting findings -- "2 blocking problem(s)" -- says neither,
-    so the problems are named and the quality is graded instead.
-
-    DP-137. The second fact is *not* called "quality" here. The verdict strip
-    a centimetre above this line is labelled ``Quality limits:`` and carries
-    the other scale -- ``pass``/``blemish``/``fail`` -- so a sentence reading
-    ``Quality: marginal`` under a strip reading ``Quality limits: blemish``
-    put one word over two scales and left a user no way to tell which of the
-    two judged the mesh. The grade is named for what it grades instead, and
-    it points at the box by the title that box actually wears.
+    DP-7375. The sentence is the level's (:mod:`core.quality.level`), so the
+    console, the report and the strip cannot describe one mesh in two ways
+    (DP-137).
     """
-    if result.incomplete:
-        return 'Mesh check did not finish — no verdict.'
-    if result.blocking_findings:
-        named = '; '.join(item.rstrip('.') for item in result.blocking_findings[:2])
-        more = (f'; and {len(result.blocking_findings) - 2} more'
-                if len(result.blocking_findings) > 2 else '')
-        return f'Mesh is NOT runnable — {named}{more}.'
+    from foammesh.core.quality.level import judge_result
 
-    grade = result.quality_grade
-    worst = result.worst_indicator
-    if grade == 'good':
-        return 'Mesh is runnable. Every metric grades good.'
-    if worst is None or worst.get('value') is None:
-        # Nothing is bad enough to name -- the grade came from an advisory
-        # finding rather than from a number -- so it is the mesh as a whole
-        # being graded, and "worst metric" would point at a figure that is
-        # fine. The elbow case is exactly this one.
-        return (f'Mesh is runnable. The mesh grades {grade}. '
-                'See the metrics below.')
-    # DP-137. Written the way the strip writes it: direction, figure, unit.
-    # The strip said `max 71.9472 deg` and this line said `71.9472`, so the
-    # same measurement appeared twice in one band in two different shapes.
-    units = str(worst.get('units') or '')
-    figure = '{0} {1:g}{2}'.format(
-        str(worst.get('critical_kind') or '').strip(), worst['value'],
-        ' ' + units if units else '').strip()
-    return (f'Mesh is runnable. Worst metric grades {grade} — '
-            f'{worst["name"]} {figure}. See the metrics below.'
-            + _REMEDY.get(str(worst['name']), ''))
+    return judge_result(result)['levelLine']
 
 
-#: DP-781. The one move that lowers each metric, said where the grade is
-#: read. MEASURED on mesh campaign 0925: S3 (snappy elbow, base cell 0.015 m)
-#: finished at max skewness 4.36 with 2 checkMesh checks failed; S3B, the same
-#: case at 0.01 m, read `Mesh OK`, max skewness 3.04. The remedy lived only in
-#: the Mesh check dialog, which the guided Quality and Export steps never open.
-_FINER = (' Finer cells where the surface bends lower it: a smaller base cell '
-          'size or a higher surface refinement level on snappyHexMesh, a '
-          'smaller target size on Gmsh.')
-_REMEDY = {'skewness': _FINER, 'non-orthogonality': _FINER}
+#: DP-8222. How a check that was left out for want of memory is said.
+NO_MEMORY = 'Not checked, too little memory: '
+
+
+def say_no_memory(result: CheckMeshResult, refusals) -> None:
+    """Put the *refusals* of ``resource_budget.memory_refusal`` on *result*."""
+    if result.incomplete or not refusals:
+        return
+    result.recommendations.extend(
+        f'{NO_MEMORY}{refusal}. Look at the mesh there, or check it again '
+        'with more memory free.' for refusal in refusals)
+    result.verdict = _verdict(result)
+
+
+def not_checked(result: Any) -> str:
+    """What was left out for want of memory, without the numbers, or ``''``.
+
+    DP-8424. It stood in the recommendations only, and the level of the mesh
+    was read as if everything had been looked at.
+    """
+    left = dict.fromkeys(
+        str(text)[len(NO_MEMORY):].split(' needs about ')[0]
+        for text in getattr(result, 'recommendations', None) or ()
+        if str(text).startswith(NO_MEMORY))
+    return (f'{NO_MEMORY}{", ".join(left)}. Check the mesh again with more '
+            'memory free.') if left else ''
 
 
 def empty_mesh_finding(result: CheckMeshResult) -> str | None:
@@ -676,13 +757,15 @@ def _recommendations(result: CheckMeshResult) -> list[str]:
         recommendations.append('Do not run a solver until negative or zero-volume cells are removed.')
     if 'open' in joined or 'illegal' in joined:
         recommendations.append('Inspect the reported sets and patch topology before meshing again.')
-    if result.advisory_findings and not result.blocking_findings:
+    # Concave cells alone are normal and have their own line below.
+    advisory = [item for item in result.advisory_findings
+                if 'concave cell' not in item.lower()]
+    if advisory and not result.blocking_findings:
         recommendations.append(
-            count_text(len(result.advisory_findings), 'quality finding')
-            + agreeing(len(result.advisory_findings), ' comes', ' come')
-            + ' from the exhaustive checks only; the mesh is runnable. '
-            'Improve them if the solver struggles, rather than treating the '
-            'run as blocked.')
+            count_text(len(advisory), 'quality finding')
+            + agreeing(len(advisory), ' does', ' do')
+            + ' not stop a solver. Improve the mesh if the solver struggles, '
+            'rather than treating the run as blocked.')
     if 'concave cell' in joined:
         recommendations.append(
             'Concave cells are inherent to cut-cell meshing at refinement '

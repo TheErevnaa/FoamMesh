@@ -241,6 +241,23 @@ class GmshSizeFieldsPage(GmshTaskPage):
         column.addWidget(self.native_panel)
         return section
 
+    def proceedRefusal(self) -> str:
+        """DP-7794. Why the run would refuse a row of this step, or ''.
+
+        The step was marked done with a Ball without a radius or a size of
+        -5 at a point; only Generate said so. The rows are judged by the
+        checks the run makes, once Proceed has stored them.
+        """
+        native = getattr(self, 'native_panel', None)
+        reason = '' if native is None else native.problem()
+        if reason:
+            return self.tr('Gmsh size fields: {0}.').format(
+                reason.rstrip('.'))
+        at_points = getattr(self, 'point_panel', None)
+        reason = '' if at_points is None else at_points.problem()
+        return self.tr('Size at points: {0}.').format(
+            reason.rstrip('.')) if reason else ''
+
     def sizingBadgePanels(self) -> list:
         """DP-6676. The table whose rows a FoamCAD model fills: its row
         editor shows the ``*`` under the target size, as snappy's does."""
@@ -322,9 +339,12 @@ class GmshSizeFieldsPage(GmshTaskPage):
         models where the names were never in doubt. Until it is repaired the
         DP-470 fix cannot show up on screen, because the widget that would
         display it was replaced by a spin box before the names landed.
+
+        DP-7941. With what is typed kept: read again as stored, a Target
+        size waiting to be saved was Auto after a look at another step.
         """
         super().showEvent(event)
-        self.refresh()
+        self.refresh_keeping_edits()
 
     def refresh(self) -> None:
         super().refresh()

@@ -211,8 +211,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
                        cell_level: str = 'auto',
                        free_bytes: int | None = None,
                        chunk_bytes: int = container.DEFAULT_CHUNK_BYTES,
-                       mesh_layout: dict | None = None
-                       ) -> FoamMeshExport:
+                       mesh_layout: dict | None = None,
+                       extrusion=(), check=None) -> FoamMeshExport:
     """Write the exported OpenFOAM case at *case_root* as *destination*.
 
     *case_root* is a finished authored export; nothing in it is changed.
@@ -223,6 +223,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
     *layer_record* the whole ``quality/layers.json`` document, *foamcad* the
     record of the ``.foamcad`` the geometry came from, and *provenance* what
     ``provenance.json`` takes from the project (``{'sizing': ...}``).
+    *check* (DP-7747) is called while the mesh is packed; what it raises
+    stops the export, and no file is left.
 
     Raises :class:`FoamMeshExportError` ``verification_failed`` and writes
     nothing when the exported mesh does not carry what was authored.
@@ -233,7 +235,7 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
         case_root, source_case=source_case, db=db, couplings=couplings,
         route=route, setup=setup, check_mesh=check_mesh, layers=layers,
         cell_level=cell_level, free_bytes=free_bytes,
-        mesh_layout=mesh_layout)
+        mesh_layout=mesh_layout, extrusion=extrusion)
     failures = (document.get('validation') or {}).get('failures') or []
     if failures:
         raise FoamMeshExportError(
@@ -242,6 +244,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
             '.foammesh was written: '
             + '; '.join(item.get('message', '') for item in failures),
             failures)
+    v1.note_stopped_check(                                      # DP-8911
+        document, (check_mesh or {}).get('stopped'))
     problems = v2.schema_problems(document)
     if problems:
         raise FoamMeshExportError(
@@ -268,7 +272,8 @@ def pack_openfoam_case(case_root, destination, *, source_case=None, db=None,
                                                    byPatch=layers)
                                 if layer_record else layers)
             for relative, path in _mesh_files(case_root):
-                writer.add_file(f'{v2.OPENFOAM_ROOT}/{relative}', path)
+                writer.add_file(f'{v2.OPENFOAM_ROOT}/{relative}', path,
+                                check=check)
             entries = writer.names
         # Read back what was written before it is called an export.
         with container.FoamMeshFile(destination) as written:
@@ -312,8 +317,16 @@ def su2_document(su2_path, *, source_case=None, db=None,
             'manifest_invalid', f'the SU2 export wrote no readable hand-off '
             f'record beside {su2_path.name}: {error}') from error
     regions = v1._region_records(db) if db is not None else {}
+    # DP-7741. The set-up data and the inside point go with the mesh, as they
+    # do in an OpenFOAM file. (The run's own .su2 is a mesh that never moved.)
+    matrix = v2._mesh_frame(source_case)
     if setup is None and db is not None:
-        setup = v2.setup_from_project(db)
+        setup = v2.setup_from_project(db, matrix)
+    if matrix is not None:
+        inside = v1.inside_points(source_case, regions)
+        regions = {name: {**record, 'insidePoint': list(
+            inside.get(name) or ()) or record.get('insidePoint')}
+                   for name, record in regions.items()}
     details = {region['name']: su2_details.measure(su2_path)
                for region in document.get('regions') or ()}
     upgraded = v2.upgrade(document, details=details, setup=setup,
@@ -336,14 +349,15 @@ def su2_document(su2_path, *, source_case=None, db=None,
 def pack_su2(su2_path, destination, *, source_case=None, db=None,
              setup: dict | None = None, check_mesh: dict | None = None,
              foamcad: dict | None = None, provenance: dict | None = None,
-             chunk_bytes: int = container.DEFAULT_CHUNK_BYTES
-             ) -> FoamMeshExport:
+             chunk_bytes: int = container.DEFAULT_CHUNK_BYTES,
+             check=None) -> FoamMeshExport:
     """Write the exported SU2 file at *su2_path* as *destination* (R16).
 
     One mesh per file: ``handoff.json`` (target ``su2``), ``provenance.json``,
     ``quality/checkMesh.json`` when a check is given, and
     ``su2/<name>.su2``. Refused, with nothing written, when the SU2 export's
-    final check failed or the manifest does not match its schema.
+    final check failed or the manifest does not match its schema. *check*
+    (DP-7843) is called while the mesh is packed; what it raises ends it.
     """
     from foammesh.core.import_export import foammesh_records as records
 
@@ -381,7 +395,8 @@ def pack_su2(su2_path, destination, *, source_case=None, db=None,
                                         provenance))
             if check_mesh is not None:
                 writer.add_json(CHECK_MESH_ENTRY, check_mesh)
-            writer.add_file(f'{v2.SU2_ROOT}/{su2_path.name}', su2_path)
+            writer.add_file(f'{v2.SU2_ROOT}/{su2_path.name}', su2_path,
+                            check=check)
             entries = writer.names
         with container.FoamMeshFile(destination) as written:
             written.verify()

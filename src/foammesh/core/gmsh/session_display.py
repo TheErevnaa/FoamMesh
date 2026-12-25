@@ -22,6 +22,8 @@ from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.gmsh import element_quality
+
 # --------------------------------------------------------------------------- #
 # Element kinds
 # --------------------------------------------------------------------------- #
@@ -44,8 +46,9 @@ _FAMILY_OF_TYPE = {1: 'Line', 2: 'Triangle', 3: 'Quadrangle',
                    11: 'Tetrahedron', 12: 'Hexahedron', 13: 'Prism',
                    14: 'Pyramid', 15: 'Point', 16: 'Quadrangle',
                    17: 'Hexahedron', 18: 'Prism', 19: 'Pyramid',
-                   21: 'Triangle', 23: 'Triangle', 25: 'Triangle',
-                   26: 'Line', 27: 'Line', 28: 'Line',
+                   **{code: element_quality.family_of(name) for code, name
+                      in element_quality.ELEMENT_TYPE_NAMES.items()
+                      if code > 19},
                    # Plan 48 TL (DP-4450): MSH_TRIH_4, the four-node trihedron
                    # (apex, then the three nodes it points at)
                    140: 'Trihedron'}
@@ -109,6 +112,10 @@ class MeshArrays:
     columns: dict = field(default_factory=dict)
     #: Face streams of the polyhedral cells (snappyHexMesh / polyMesh), if any.
     polyhedra: 'PolyhedraFaces | None' = None
+    #: Per-node columns: ``gmshNodeTag`` and what the node belongs to.
+    node_columns: dict = field(default_factory=dict)
+    #: Finds the node numbers when they are first asked for (OpenFOAM).
+    number_nodes: object = None
 
     @property
     def cell_count(self) -> int:
@@ -119,6 +126,23 @@ class MeshArrays:
         if found is None:
             return np.full(self.cell_count, default, dtype=np.int64)
         return found
+
+    def element_numbers(self) -> np.ndarray:
+        """The number of each element: the tag Gmsh gave it, else that of
+        the cell in the mesh, or of the face in its patch."""
+        for name in ('gmshElementTag', 'elementNumber'):
+            if name in self.columns:
+                return self.columns[name].astype(np.int64)
+        return np.arange(self.cell_count, dtype=np.int64)
+
+    def node_numbers(self):
+        """The number of each node (-1: not known), or None when nothing
+        says it."""
+        if self.number_nodes is not None:
+            self.node_columns['gmshNodeTag'] = self.number_nodes(self.points)
+            self.number_nodes = None
+        found = self.node_columns.get('gmshNodeTag')
+        return None if found is None else found.astype(np.int64)
 
     def nodes_of(self, cell: int) -> np.ndarray:
         return self.connectivity[self.offsets[cell]:self.offsets[cell + 1]]
@@ -147,22 +171,28 @@ def read_arrays(path) -> MeshArrays:
     if grid is None or grid.GetNumberOfCells() < 1:
         raise ValueError(f'{Path(path).name} holds no elements to display')
     cells = grid.GetCells()
-    columns = {}
-    data = grid.GetCellData()
-    for index in range(data.GetNumberOfArrays()):
-        array = data.GetArray(index)
-        if array is not None and array.GetNumberOfComponents() == 1:
-            columns[array.GetName()] = vtk_to_numpy(array).copy()
+
+    def columns_of(data) -> dict:
+        found = {}
+        for index in range(data.GetNumberOfArrays()):
+            array = data.GetArray(index)
+            if array is not None and array.GetNumberOfComponents() == 1:
+                found[array.GetName()] = vtk_to_numpy(array).copy()
+        return found
+
     return MeshArrays(
         points=vtk_to_numpy(grid.GetPoints().GetData()).astype(np.float64),
         offsets=vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64),
         connectivity=vtk_to_numpy(cells.GetConnectivityArray()).astype(
             np.int64),
-        columns=columns)
+        columns=columns_of(grid.GetCellData()),
+        node_columns=columns_of(grid.GetPointData()))
 
 
 def read_group_names(path) -> dict:
-    """Physical group tag -> name from ``mesh.names.json`` beside *path*."""
+    """The names of the physical groups from ``mesh.names.json`` beside
+    *path*: by ``(dimension, tag)``, and by the tag alone (every name of it,
+    for what is told of a tag of any dimension)."""
     import json
 
     try:
@@ -174,9 +204,15 @@ def read_group_names(path) -> dict:
     names = {}
     for key, name in table.items():
         try:
-            names[int(str(key).split(':')[-1])] = str(name)
+            dim, tag = (int(part) for part in str(key).split(':'))
         except ValueError:
             continue
+        if not str(name):
+            continue
+        names[(dim, tag)] = str(name)
+        known = names.get(tag)
+        names[tag] = str(name) if known in (None, str(name)) \
+            else f'{known} / {name}'
     return names
 
 
@@ -375,7 +411,7 @@ class DisplayOptions:
     label_type: int = 0             # Mesh.LabelType
     label_sampling: int = 1         # Mesh.LabelSampling (one label in N)
     label_kinds: tuple = ('Tetrahedra', 'Hexahedra', 'Prisms', 'Pyramids',
-                          'Triangles', 'Quadrangles', 'Lines')
+                          'Triangles', 'Quadrangles', 'Lines', POLYHEDRA)
     normals: float = 0.0            # Mesh.Normals (length, 0 = off)
     tangents: float = 0.0           # Mesh.Tangents (length, 0 = off)
     voronoi: bool = False           # Mesh.Voronoi
@@ -1016,53 +1052,126 @@ def voronoi_segments(arrays: MeshArrays, tets) -> np.ndarray:
 # Labels (I-03)
 # --------------------------------------------------------------------------- #
 
-def element_label_rows(arrays: MeshArrays, cells, label_type: int,
-                       names=None) -> tuple:
-    """``(positions (n, 3), texts)`` for the element labels of ``Mesh.LabelType``."""
+def _tagged(dims, tags) -> list:
+    """``S4``: an entity by the letter of its dimension and its tag."""
+    dims = np.asarray(dims, dtype=np.int64)
+    words = np.char.add(np.array(list('PCSV'))[np.clip(dims, 0, 3)],
+                        np.asarray(tags, dtype=np.int64).astype(str))
+    return np.where(dims < 0, '-', words).tolist()
+
+
+def _group_words(dims, codes, names) -> list:
+    """The name of each physical group, else its number; ``-`` for none.
+
+    Gmsh numbers the groups of each dimension by themselves: surface group 1
+    and volume group 1 are two groups with two names."""
+    names = names or {}
+    by_dimension = any(isinstance(key, tuple) for key in names)
+    pairs, inverse = np.unique(np.stack([
+        np.asarray(dims, dtype=np.int64), np.asarray(codes, dtype=np.int64)],
+        axis=1), axis=0, return_inverse=True)
+    words = np.array([
+        '-' if not code else
+        names.get((dim, code) if by_dimension else code) or str(code)
+        for dim, code in pairs.tolist()], dtype=object)
+    return words[np.asarray(inverse).reshape(-1)].tolist() \
+        if len(pairs) else []
+
+
+def _places(points) -> list:
+    # Eight digits: at four, nodes 0.01 apart at 170 had one text.
+    return ['%.8g, %.8g, %.8g' % tuple(row)
+            for row in np.asarray(points).tolist()]
+
+
+def element_labels(arrays: MeshArrays, cells, label_type: int, names=None,
+                   foam: bool = False, centres=None) -> tuple:
+    """``(positions (n, 3), texts)`` for the element labels of
+    ``Mesh.LabelType``; numbers come as an integer array.
+
+    *foam*: the arrays are of an OpenFOAM mesh, where the types are Number,
+    Patch, Zone, Processor and Coordinates. *centres*: those of the cells,
+    where they are known."""
     # Plan 48 GM11a (DP-4454): the texts of one label type are built in bulk
     # (numpy columns), not by a Python loop over the elements.
     cells = np.asarray(cells, dtype=np.int64)
-    centre = arrays.centres()[cells]
-    names = names or {}
+    centre = arrays.centres()[cells] if centres is None else centres
     if label_type == 0:
-        texts = arrays.column('gmshElementTag')[cells].astype(np.int64) \
-            .astype(str).tolist()
-    elif label_type == 1:
-        dim = arrays.column('gmshEntityDim')[cells].astype(np.int64)
-        entity = arrays.column('gmshEntityTag')[cells].astype(np.int64)
-        texts = np.char.add(np.array(list('PCSV'))[dim],
-                            entity.astype(str)).tolist()
-    elif label_type == 2:
-        codes, inverse = np.unique(
-            arrays.column('gmshPhysical')[cells].astype(np.int64),
-            return_inverse=True)
-        words = np.array([names.get(int(c)) or (str(int(c)) if c else '-')
-                          for c in codes], dtype=object)
-        texts = words[np.asarray(inverse).reshape(-1)].tolist() \
-            if len(codes) else []
-    elif label_type == 3:
-        texts = arrays.column('gmshPartition')[cells].astype(np.int64) \
-            .astype(str).tolist()
-    elif label_type == 4:
-        texts = ['%.4g, %.4g, %.4g' % tuple(row) for row in centre.tolist()]
-    else:
+        return centre, arrays.element_numbers()[cells]
+    if label_type == 3:
+        return centre, arrays.column('gmshPartition')[cells].astype(np.int64)
+    if label_type == 4:
+        return centre, _places(centre)
+    if label_type not in (1, 2):
         raise ValueError('unknown label type')
-    return centre, texts
+    dims = arrays.column('gmshEntityDim')[cells].astype(np.int64)
+    if foam:
+        # A face has a patch and no zone, a cell a zone and no patch.
+        codes = np.where(dims == (2 if label_type == 1 else 3),
+                         arrays.column('gmshPhysical')[cells], 0)
+        return centre, _group_words(dims, codes, names)
+    if label_type == 1:
+        return centre, _tagged(dims, arrays.column('gmshEntityTag')[cells])
+    return centre, _group_words(dims, arrays.column('gmshPhysical')[cells],
+                                names)
+
+
+def element_label_rows(arrays: MeshArrays, cells, label_type: int,
+                       names=None) -> tuple:
+    """:func:`element_labels` with every text a string."""
+    where, texts = element_labels(arrays, cells, label_type, names)
+    return where, [str(text) for text in texts]
+
+
+def node_labels(arrays: MeshArrays, cells, label_type: int,
+                names=None) -> tuple:
+    """Labels at the nodes of *cells*: what Gmsh says of the node for this
+    label type (its entity, group or partition where the hand-over has them),
+    else its number; or its coordinates. A node held twice (the points of an
+    OpenFOAM patch are the mesh's own) is marked once."""
+    used, numbers = labelled_nodes(arrays, cells, label_type)
+    return arrays.points[used], node_texts(arrays, used, numbers, label_type,
+                                           names)
+
+
+def labelled_nodes(arrays: MeshArrays, cells, label_type: int) -> tuple:
+    """``(nodes, numbers)``: the nodes of *cells* that get a label."""
+    used = nodes_used(arrays, cells)
+    numbers = arrays.node_numbers()
+    if numbers is not None:
+        numbers = numbers[used]
+        known = numbers >= 0
+        first = np.zeros(len(used), dtype=bool)
+        first[np.flatnonzero(known)[
+            np.unique(numbers[known], return_index=True)[1]]] = True
+        keep = first | ~known if label_type == 4 else first
+        used, numbers = used[keep], numbers[keep]
+    else:
+        numbers = used.astype(np.int64) + 1
+    return used, numbers
+
+
+def node_texts(arrays: MeshArrays, used, numbers, label_type: int,
+               names=None):
+    """What the labels of the nodes *used*, numbered *numbers*, say."""
+    if label_type == 4:
+        return _places(arrays.points[used])
+    owner = arrays.node_columns
+    if label_type in (1, 2, 3) and 'gmshNodeEntityDim' in owner:
+        dims = owner['gmshNodeEntityDim'][used]
+        if label_type == 1:
+            return _tagged(dims, owner['gmshNodeEntityTag'][used])
+        if label_type == 2:
+            return _group_words(
+                dims, owner['gmshNodePhysical'][used], names)
+        return owner['gmshNodePartition'][used].astype(np.int64)
+    return numbers
 
 
 def node_label_rows(arrays: MeshArrays, cells, label_type: int) -> tuple:
-    """Labels at the nodes of *cells*: the node number (its index plus one,
-    the hand-over keeps Gmsh's order) or its coordinates."""
-    cells = np.asarray(cells, dtype=np.int64)
-    used = np.unique(np.concatenate(
-        [arrays.nodes_of(int(c)) for c in cells])) if len(cells) else \
-        np.zeros(0, dtype=np.int64)
-    if label_type == 4:
-        texts = ['%.4g, %.4g, %.4g' % tuple(row)
-                 for row in arrays.points[used].tolist()]
-    else:
-        texts = (used.astype(np.int64) + 1).astype(str).tolist()
-    return arrays.points[used], texts
+    """:func:`node_labels` with every text a string."""
+    where, texts = node_labels(arrays, cells, label_type)
+    return where, [str(text) for text in texts]
 
 
 # --------------------------------------------------------------------------- #
@@ -1233,7 +1342,7 @@ RASTER_FORMATS = {'PNG': '.png', 'JPEG': '.jpg'}
 
 def export_view(render_window, path, fmt: str, *, scale: int = 1,
                 hide=(), font: str | None = None,
-                transparent: bool = False) -> Path:
+                transparent: bool = False, notes: list | None = None) -> Path:
     """Write the render window to *path* as PNG, JPEG, SVG, PDF, EPS or PS.
 
     Vector formats are written by :mod:`.vector_export` from the geometry on
@@ -1241,6 +1350,10 @@ def export_view(render_window, path, fmt: str, *, scale: int = 1,
     set to the format.  Raster formats draw the labels at the picture's size
     (:mod:`foammesh.rendering.label_pass`): VTK's own tiling leaves text at
     screen size.  *hide* are props left out; *font* is the label font key.
+    What the format cannot hold is said in *notes* (DP-8137).
+
+    Inside ``label_pass.deferred_writes`` a drawing is read here, and made
+    and written by the thread of the block (DP-8740).
     """
     fmt = fmt.upper()
     path = Path(path)
@@ -1259,11 +1372,19 @@ def export_view(render_window, path, fmt: str, *, scale: int = 1,
 
     suffix, write = vector_export.WRITERS[fmt]
     width, height = (int(v) for v in render_window.GetSize())
-    renderer = render_window.GetRenderers().GetFirstRenderer()
-    scene = vector_export.scene_of(renderer, max(width, 1), max(height, 1),
-                                   font=font, hide=hide,
-                                   transparent=transparent)
-    return write(scene, path.with_suffix(suffix))
+    scene, build = vector_export.read_window(
+        render_window, max(width, 1), max(height, 1), font=font, hide=hide,
+        transparent=transparent)
+    said = vector_export.not_held(scene, fmt)
+    if said and notes is not None:
+        notes.append(said)
+    from foammesh.rendering import label_pass
+
+    target = path.with_suffix(suffix)
+    if not label_pass.write_later(target,
+                                  lambda inside: write(build(), inside)):
+        write(build(), target)
+    return target
 
 
 # --------------------------------------------------------------------------- #
@@ -1417,6 +1538,11 @@ def oc_get(name: str):
 #: with a ``(read, write)`` pair of plain functions.
 SETTINGS_KEY = 'gmshDisplay/settings'
 _STORE = None
+
+
+#: DP-8328. Where the model is drawn, not how: set for one model, to see it
+#: beside its mesh. A window starts without them, whatever was kept.
+PLACE_OPTIONS = ('Geometry.OffsetX', 'Geometry.OffsetY', 'Geometry.OffsetZ')
 
 
 def _qsettings():

@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import os
 
+import mesh_unit_v1
+
 #: Mirrors ``AUTO_FORMAT_CODE`` of ``runner_v1`` (a part cannot import it).
 AUTO_FORMAT_CODE = 10
 PUBLISHER_SUFFIX = '.publisher.msh'
@@ -165,8 +167,9 @@ def _write_user_msh(run, msh, chosen, export=None) -> dict:
     option.setNumber('Mesh.Format', AUTO_FORMAT_CODE)
     try:
         os.makedirs(os.path.dirname(str(msh)) or '.', exist_ok=True)
-        _write_scaled(run, export or {}, lambda: run.gmsh.write(str(msh)),
-                      _file_unit_scale(export or {}))
+        scale = _file_unit_scale(export or {})
+        _write_scaled(run, export or {}, lambda: _write_whole(
+            run.gmsh, msh, 1.0 / scale if scale else 1.0), scale)
     except Exception as error:                               # noqa: BLE001
         run.warnings.append(f'msh export failed: {error}')
         return {'path': str(msh), 'error': str(error)[:300]}
@@ -176,6 +179,15 @@ def _write_user_msh(run, msh, chosen, export=None) -> dict:
             'format': 'msh%g' % version, 'binary': binary,
             'options': {name: float(value) for name, value in chosen.items()},
             'hidden': False}
+
+
+def _write_whole(gmsh, msh, metres) -> None:
+    """DP-7401, DP-7403. The file as Gmsh writes it, its periodic transforms
+    in the unit of its nodes, and that unit said in it."""
+    gmsh.write(str(msh))
+    factor = gmsh.option.getNumber('Mesh.ScalingFactor')
+    for path in mesh_unit_v1.written_files(msh):
+        mesh_unit_v1.finish_msh(path, factor, metres)
 
 
 def _record_pins(run, export) -> None:

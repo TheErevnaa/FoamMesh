@@ -7,10 +7,12 @@ import shutil
 from pathlib import Path
 from types import MappingProxyType
 
+from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
 from foammesh.core.quality import MeshCheckService
 from foammesh.core.quantities import aligned, count_text
 from foammesh.core.shell import CapabilityRegistry
 from foammesh.openfoam.case_builder import CaseBuilder
+from foammesh.support.utils import MeshInUseError, remove_whole_tree
 
 from .base import EngineProbe, StageDefinition, StageRun
 from .contracts import (
@@ -549,12 +551,12 @@ class SnappyMeshingEngine:
             EngineTaskStateStore,
         )
 
-        from .contracts import TaskState
-
         try:
-            graph = EngineTaskStateStore(
-                case_path, self.workflow_descriptor()).load()
-            return graph.state('snappy.layers') is TaskState.SKIPPED
+            store = EngineTaskStateStore(case_path, self.workflow_descriptor())
+            # DP-7974. A check on the snapped mesh marks the step it was
+            # reached past as skipped too, and that is nobody's choice.
+            # DP-8012: the person's stays through an unlock and a new mesh.
+            return 'snappy.layers' in store.load().skipped_by_person()
         except Exception:  # noqa: BLE001 - the tree is advisory here
             return False
 
@@ -627,7 +629,7 @@ class SnappyMeshingEngine:
         if seal.get('configuration_sha256') != current.get(
                 'configuration_sha256'):
             return ('the case settings changed while the run was in progress, '
-                    'so its dictionaries no longer describe one revision')
+                    'so its steps did not all read the same settings')
         if seal.get('prepared_revision') != current.get('prepared_revision'):
             return ('the prepared geometry changed while the run was in '
                     'progress')
@@ -645,6 +647,18 @@ class SnappyMeshingEngine:
         builder = CaseBuilder(db, _unit_bbox())
         builder.load_case_context(case_path)
         return builder.mark_stage_run(case_path, stage)
+
+    @staticmethod
+    def mark_stages_run(db, case_path, stages):
+        """DP-8935. Steps of a run that has not ended yet. It ends with the
+        whole record, which is where a case without its settings is refused."""
+        if not (Path(case_path) / 'system'
+                / 'foammesh-dictionaries-manifest.json').is_file():
+            return None
+        CaseBuilder.snapshot_run_dictionaries(case_path)
+        builder = CaseBuilder(db, _unit_bbox())
+        builder.load_case_context(case_path)
+        return builder._mark_stages_run(case_path, tuple(stages))
 
     @staticmethod
     def requested_layer_counts(db, case_path) -> dict:
@@ -670,6 +684,75 @@ class SnappyMeshingEngine:
         builder = CaseBuilder(db, _unit_bbox())
         builder.load_case_context(case_path)
         return {str(name) for name in builder.frozen_layer_patches()}
+
+    @staticmethod
+    def baffle_patches(db, case_path) -> set:
+        """Both patches of every baffle; no layer grows on them (DP-7678)."""
+        builder = CaseBuilder(db, _unit_bbox())
+        builder.load_case_context(case_path)
+        return set(builder.baffle_patch_names(builder._refinement_surfaces()))
+
+    @staticmethod
+    def shared_face_patches(db, case_path) -> set:
+        """Both sides of every face zone inside the mesh; no layer grows on
+        them either (DP-7802)."""
+        builder = CaseBuilder(db, _unit_bbox())
+        builder.load_case_context(case_path)
+        return set(builder.baffle_patch_names(
+            builder._refinement_surfaces(), 'internal'))
+
+    @staticmethod
+    def shared_walls(db, case_path):
+        """What gives a face where walls of two parts lie on each other the
+        name of the part it is on (DP-8166)."""
+        from foammesh.openfoam.shared_wall_names import SharedWalls
+
+        builder = CaseBuilder(db, _unit_bbox())
+        builder.load_case_context(case_path)
+        return SharedWalls(builder.shared_walls())
+
+    @staticmethod
+    def joined_bodies(db) -> list[set]:
+        """The rows of the bodies that are one space of the mesh (DP-8943,
+        DP-8960)."""
+        return CaseBuilder(db, None).spaces_of_the_zones()
+
+    @staticmethod
+    def drawn_walls(db) -> list:
+        """``(name, patch)`` of every drawn shape written as a wall
+        (DP-7805)."""
+        builder = CaseBuilder(db, _unit_bbox())
+        return [(str(builder._item_value(surface, 'name', patch)), patch)
+                for surface, patch in builder._drawn_walls()]
+
+    @staticmethod
+    def background_box(db, prepared_geometry):
+        """The bounds of the background grid, or ``None`` without one."""
+        builder = CaseBuilder(db, None)
+        builder._take_the_box_of(prepared_geometry)
+        grid, _coarser = builder._grid_the_levels_halve()
+        return None if grid is None else grid.bounds
+
+    @staticmethod
+    def drawn_wall_shapes(db) -> list:
+        """``(key of the shape, name, shape)`` of the :meth:`drawn_walls`
+        that enclose something (DP-8321); :meth:`drawn_surface` of each."""
+        builder = CaseBuilder(db, _unit_bbox())
+        volumes = [(builder._owning_volume(surface), surface, patch)
+                   for surface, patch in builder._drawn_walls()]
+        shapes = [(str(builder._item_value(surface, 'volume')),
+                   str(builder._item_value(volume, 'name', patch)),
+                   builder._drawn_shape(volume))
+                  for volume, surface, patch in volumes]
+        return [row for row in shapes
+                if builder.drawn_shape_triangles(row[2]) is not None]
+
+    @staticmethod
+    def drawn_surface(shape: dict):
+        """The surface of a shape :meth:`drawn_wall_shapes` told."""
+        from foammesh.openfoam.shared_wall_names import _surface
+
+        return _surface(CaseBuilder.drawn_shape_triangles(shape))
 
     @staticmethod
     def mark_pipeline_run(db, case_path):
@@ -766,7 +849,8 @@ class SnappyMeshingEngine:
             'omitted': (),
         }
 
-    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None):
+    def requested_cell_size(self, db, *, bounds=None, hex_bounds=None,
+                            case_path=None):
         """The finest cell the castellation was told to make (Plan 30 F-14).
 
         The base-grid cell divided by two to the power of the deepest surface
@@ -800,6 +884,26 @@ class SnappyMeshingEngine:
         """
         value = _db_value(db)
         mode = str(value('baseGrid/sizingMode', 'counts') or 'counts')
+        # DP-8303. The cell of the block the writer makes round *bounds*,
+        # standoff and Outer domain included; worked out here only where
+        # there is no such block.
+        from foammesh.core.mesh.background_estimate import base_cell
+        written = base_cell(db, bounds) if bounds is not None else None
+        if written is not None:
+            if mode != 'target_size' or len({f'{size:.4g}'
+                                             for size in written}) > 1:
+                from foammesh.core.mesh.domain_box import has_authored_blocks
+                counts = '×'.join(str(value(f'baseGrid/numCells{axis}'))
+                                  for axis in 'XYZ')
+                return (float(sum(written) / len(written)),
+                        'base-grid cell ' + ' × '.join(aligned(written))
+                        + ('' if mode == 'target_size'
+                           or has_authored_blocks(db)
+                           else f' from counts {counts}'))
+            stored = value('baseGrid/targetCellSize')
+            auto = stored is None or str(stored).strip() == ''
+            return written[0], (f'base-grid target cell size {written[0]:.4g}'
+                                + (' (Auto)' if auto else ''))
         if mode == 'target_size':
             stored = value('baseGrid/targetCellSize')
             if stored is None or str(stored).strip() == '':
@@ -888,6 +992,7 @@ class SnappyMeshingEngine:
                     level, by_geometry.get(geometry_id, 0))
         return {'by_patch': by_patch, 'by_geometry': by_geometry}
 
+    @replaces_case_mesh(first_case)
     def reset_stage(self, case_path, stage: str) -> dict:
         """Forget a recorded stage run and put the mesh back to its input.
 
@@ -908,16 +1013,22 @@ class SnappyMeshingEngine:
         if stage not in CaseBuilder.STAGE_ORDER:
             raise ValueError(f'unknown mesh stage: {stage}')
         builder = CaseBuilder(None, _unit_bbox())
-        forgotten = builder.clear_stage_runs(case, stage)
 
         mesh = case / 'constant' / 'polyMesh'
         restored = None
         if stage == 'blockMesh':
-            shutil.rmtree(mesh, ignore_errors=True)
+            # DP-7261. A mesh that stayed was forgotten all the same; the
+            # stages are forgotten only once it is gone.
+            if not remove_whole_tree(mesh):
+                raise MeshInUseError(
+                    'the mesh could not be deleted because a file in it is '
+                    'in use; nothing was reset. Close the program that has '
+                    'it open, then reset the step again')
             for processor in case.glob('processor*'):
                 shutil.rmtree(processor, ignore_errors=True)
         else:
             restored = self._restore_kept_input(case, stage)
+        forgotten = builder.clear_stage_runs(case, stage)
 
         return {
             'stage': stage,
@@ -944,7 +1055,13 @@ class SnappyMeshingEngine:
         folder = stage_snapshots.stages_root(case) / holder / predecessor
         if not stage_snapshots.live_mesh_is(case, predecessor, holder):
             try:
-                stage_snapshots.restore(case, predecessor, holder)
+                stage_snapshots.restore(case, predecessor, holder,
+                                        inputs_stay=True)
+            except PermissionError as error:                   # DP-7261
+                raise MeshInUseError(
+                    'the mesh could not be replaced because a file in it is '
+                    'in use; nothing was reset. Close the program that has '
+                    'it open, then reset the step again') from error
             except (stage_snapshots.SnapshotError, OSError):
                 __import__('logging').getLogger(__name__).warning(
                     'the kept %s was not restored by the reset',
@@ -959,8 +1076,8 @@ class SnappyMeshingEngine:
         manifest = case / 'system' / 'foammesh-dictionaries-manifest.json'
         if not manifest.is_file():
             raise ValueError(
-                'generated dictionary manifest is required; generate the '
-                'current FoamMesh dictionaries before running a Snappy stage')
+                'The settings of this mesh are not written to the case yet. '
+                'Run Base grid first.')
         builder.load_case_context(case)
         builder.require_current_stage_dependencies(
             case, definition.stage)
@@ -992,7 +1109,7 @@ class SnappyMeshingEngine:
     #: that owns the refinement groups, so the fix is on the page that says it.
     UNREFINED_SURFACES_TASK = 'snappy.castellation'
 
-    def derivation_warnings(self, db, *, bbox=None) -> dict:
+    def derivation_warnings(self, db, *, bbox=None, case_path=None) -> dict:
         """Say which surfaces are written unrefined, at feature level 0.
 
         Plan 37 #2(b). MEASURED: a new case writes every surface at level
@@ -1066,3 +1183,60 @@ def _unit_bbox():
     # bounds are not consulted by ``snappy_hex_mesh_dict`` today.
     from foammesh.core.geometry import BBox
     return BBox(0, 1, 0, 1, 0, 1)
+
+
+def drawn_boundaries(document) -> tuple[tuple[str, str], ...]:
+    """DP-8393. ``(patch, category)`` of every drawn shape that is a boundary
+    of the mesh. It is in no file, so no surface group names it."""
+    return CaseBuilder(document, None).drawn_boundaries()
+
+
+def patch_names(document, groups=()) -> tuple[str, ...]:
+    """DP-8304. The patches the writer matches a pattern with, for a page;
+    *groups* are the surface groups of the prepared or the next geometry."""
+    builder = CaseBuilder(document, None)
+    builder.take_groups(groups)
+    return builder.known_patch_names()
+
+
+def drawn_patches(document) -> dict[str, str]:
+    """``{key of the drawn shape: its patch}`` of the drawn walls."""
+    return CaseBuilder(document, None).drawn_patches()
+
+
+def layer_pattern_notes(document, groups=()) -> tuple[str, ...]:
+    """DP-8522. A sentence for each layer group with a name in its pattern
+    that no boundary has; *groups*: see :func:`patch_names`."""
+    builder = CaseBuilder(document, None)
+    builder.take_groups(groups)
+    return builder.layer_pattern_notes()
+
+
+def layer_wall_cell(document, bounds, walls=(), pattern='',
+                    groups=()) -> float | None:
+    """DP-8186. The smallest cell of *document* at *walls* or at the patches
+    of *pattern*, for a page: the writer of the case is not for the window.
+    *bounds*: those of the model, or ``None``; *groups*: see
+    :func:`patch_names`. ``None`` too while the levels
+    of a large geometry are being read (:func:`read_wall_levels`)."""
+    from foammesh.core.geometry import BBox
+    from foammesh.openfoam.volume_level_at_walls import NotKnownYet
+    try:
+        builder = CaseBuilder(
+            document, None if bounds is None else BBox(*bounds))
+        builder.take_groups(groups)
+        return builder.layer_wall_cell(walls, pattern, wait=False)
+    except NotKnownYet:
+        read_wall_levels(document, bounds)
+        return None
+
+
+def read_wall_levels(document, bounds) -> None:
+    """DP-8223. Begin to read what `layer_wall_cell` needs of a large
+    geometry, beside the window; nothing is done for what is known."""
+    from foammesh.core.geometry import BBox
+    asked = CaseBuilder(
+        document, None if bounds is None else BBox(*bounds)
+    ).volume_levels_asked()
+    if asked is not None and asked.is_large():
+        asked.begin()

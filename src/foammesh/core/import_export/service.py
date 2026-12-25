@@ -1,7 +1,6 @@
 """One staged, history-recording service boundary for every export format."""
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
 import uuid
@@ -24,11 +23,20 @@ from foammesh.core.export.openfoam import (
     missing_poly_mesh_files as missing_poly_mesh_files,
     validate_case,
 )
-from foammesh.core.export.msh_interchange import write_msh_interchange
+from foammesh.core.export.msh_interchange import (
+    MshInterchangeError, write_msh_interchange)
+from foammesh.core.export.source_mesh import msh_problems
 from foammesh.core.export.vtk_export import (
-    load_case_blocks, load_case_dataset, read_vtu_counts, write_vtu,
+    load_case_blocks, load_case_dataset, native_vtu_problems, read_vtu_counts,
+    vtu_problems, write_vtu,
 )
 from foammesh.core.format_registry import format_spec
+from foammesh.core.import_export.case_mesh import (
+    changed_note, changed_run, file_digest, mesh_changed_after,
+    msh_file_format, region_cells)
+from foammesh.core.quantities import count_text, names_text
+from foammesh.support import long_paths
+from foammesh.support.utils import replace_retrying
 
 
 FLUENT_EXPORT_UTILITY = 'foamMeshToFluent'
@@ -192,6 +200,145 @@ class NativeExportResult:
     destination: Path
     warnings: tuple[str, ...]
 
+    def to_dict(self) -> dict:
+        return {'source': str(self.source),
+                'destination': str(self.destination),
+                'warnings': list(self.warnings)}
+
+
+def _recorded_msh_identity(statistics) -> dict:
+    """What the run's mesh read back as when the run wrote it.
+
+    DP-7276. The runner reads back the ``.msh`` it wrote for FoamMesh. That
+    is ``mesh.msh`` itself in a plain run, and the hidden copy beside it
+    (row ``publisher_msh``) when the user's file has format options or a unit
+    of its own: then the ``msh`` row carries no identity.
+    """
+    outputs = dict(dict(statistics or {}).get('outputs') or {})
+    for row in ('msh', 'publisher_msh'):
+        identity = dict((outputs.get(row) or {}).get('identity') or {})
+        if identity:
+            return identity
+    return {}
+
+
+def _conversion_input(artifact) -> tuple[Path, float]:
+    """``(file to convert, coordinate scale)`` for the accepted run's mesh.
+
+    DP-7276. The hidden copy is converted when the run wrote one: it is the
+    file the recorded identity describes, and it always holds the names. The
+    user's own file may not (MEASURED with Gmsh 4.15.2: MSH 1 keeps numbers
+    only, and "save all" at MSH 2.2 drops every name). The copy is in metres,
+    so a unit chosen for the mesh file is applied here, and the exported
+    file is in the same unit as ``mesh.msh``.
+    """
+    from foammesh.core.gmsh.publish import publisher_source
+
+    source = Path(artifact.get('path') or '')
+    statistics = dict(
+        (artifact.get('run_manifest') or {}).get('statistics') or {})
+    recorded = dict(
+        dict(statistics.get('outputs') or {}).get('publisher_msh') or {})
+    copy = publisher_source(source)
+    if (copy == source or not recorded
+            or recorded.get('bytes') != copy.stat().st_size):
+        return source, 1.0
+    scaling = dict(statistics.get('unitScaling') or {})
+    return copy, float(scaling.get('unitsPerMetre') or 1.0)
+
+
+def _run_file_error(artifact) -> str:
+    """Why the file :func:`_conversion_input` names is not the run's, or ``''``.
+
+    DP-7355. Where the run wrote a copy in metres, ``mesh.msh`` is in the
+    person's own format and unit, and the copy is the one that counts.
+    """
+    from foammesh.core.gmsh.publish import publisher_copy_path
+
+    recorded = dict(dict(dict((artifact.get('run_manifest') or {}).get(
+        'statistics') or {}).get('outputs') or {}).get('publisher_msh') or {})
+    path = Path(artifact['path'])
+    path = publisher_copy_path(path) if recorded else path
+    if not path.is_file():
+        return f'{path.name} is no longer there'
+    if (recorded.get('bytes') != path.stat().st_size if recorded
+            else file_digest(path) != artifact.get('sha256')):
+        return f'{path.name} has changed since it was written'
+    return ''
+
+
+#: DP-7277. Said when an OpenFOAM section mesh is written as SU2.
+_ONE_CELL_THICK_SU2 = (
+    'this mesh is a two-dimensional case meshed for OpenFOAM, so the SU2 file '
+    'is three-dimensional and one cell thick, with the two sides ({sides}) as '
+    'markers. For a two-dimensional SU2 mesh, choose SU2 as the target solver '
+    'and mesh again')
+
+
+#: DP-7355. What the result of an SU2 file written from the run's mesh says.
+_SU2_WHOLE_CELLS = (
+    'The SU2 file holds the mesh as Gmsh run {run} made it, with {cells}. In '
+    'the OpenFOAM mesh of the case some cells at its edges are merged into '
+    'polyhedra, which SU2 cannot read.')
+#: DP-7355. The way out where that mesh cannot be used.
+_SU2_MESH_AGAIN = 'Choose SU2 as the target solver and mesh again.'
+
+
+#: DP-7500. The same mesh in a file with no SU2 target to advise.
+_ONE_CELL_THICK = (
+    'this mesh is two-dimensional, so the file is one cell thick, with the '
+    'two sides ({sides}) as surfaces')
+#: DP-7500. The end of a refusal of a mesh changed after its run.
+_CHANGED_WAY_OUT = (
+    'Restore the mesh the run made, or mesh again, to write this format')
+
+
+def su2_name_in(destination) -> str:
+    """The name of the SU2 file inside the FoamMesh file *destination*."""
+    # DP-8172. A long name is in the path of the files of the hand-off.
+    return f'{_mesh_name_su2_reads(Path(destination).stem)[:80]}.su2'
+
+
+def _mesh_name_su2_reads(stem: str) -> str:
+    """DP-7388. *stem* as a file name SU2 and SU2Flow take: letters, digits
+    and ``_ . + -``. A name that is one already is kept."""
+    import re
+    import unicodedata
+
+    if re.fullmatch(r'[A-Za-z0-9_.+-]+', stem):
+        return stem
+    plain = unicodedata.normalize('NFKD', stem).encode('ascii', 'ignore')
+    return re.sub(r'[^A-Za-z0-9_.+-]+', '_', plain.decode('ascii')).strip(
+        '_.+- ') or 'mesh'
+
+
+def _scale_points(dataset, factor: float) -> None:
+    """Multiply the points of a grid read for one export by *factor*."""
+    if factor == 1.0:
+        return
+    from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+    from vtkmodules.vtkCommonCore import vtkPoints
+
+    points = vtkPoints()
+    points.SetData(numpy_to_vtk(
+        vtk_to_numpy(dataset.GetPoints().GetData()).astype('float64') * factor,
+        deep=True))
+    dataset.SetPoints(points)
+
+
+def _one_cell_thick_warning(case: Path, text=_ONE_CELL_THICK_SU2
+                            ) -> tuple[str, ...]:
+    """The warning for the file of a 2D or wedge OpenFOAM mesh, if any."""
+    from foammesh.core.import_export.handoff import read_boundary
+
+    sides = [str(patch.get('name'))
+             for patch in read_boundary(Path(case) / 'constant' / 'polyMesh')
+             if patch.get('type') in ('empty', 'wedge')
+             and patch.get('nFaces')]
+    if not sides:
+        return ()
+    return (text.format(sides=names_text(sides)),)
+
 
 def _classified(error: RuntimeError) -> ValueError:
     """Carry the converter's classification onto the refusal it becomes.
@@ -206,6 +353,52 @@ def _classified(error: RuntimeError) -> ValueError:
     refusal = ValueError(str(error))
     refusal.kind = getattr(error, 'kind', 'failed')
     return refusal
+
+
+def _writer_rule(entry_id: str, mesh_file, error: ValueError) -> ValueError:
+    """DP-7507. *error*, or the reason *entry_id* cannot hold this mesh.
+
+    The writer panel of the Export page refuses such a mesh by the measured
+    table of formats before it writes, this form by reading the file back.
+    Where the file did not come back whole and the table says why, the form
+    says the same.
+    """
+    from foammesh.core.gmsh import export_writers as writers
+    from foammesh.core.mesh.census import element_census
+
+    try:
+        census = element_census(mesh_file)
+        families = [name for counts in (census.volume_by_family,
+                                        census.surface_by_family)
+                    for name, count in counts.items() if count]
+        reason = writers.refusal(entry_id, writers.MeshFacts(
+            nodes=census.point_count, order=census.element_order,
+            dimension=census.dimension, families=tuple(
+                writers.QUAD if name == 'quadrilateral' else name
+                for name in families)))
+    except Exception:                                        # noqa: BLE001
+        return error
+    if not reason:
+        return error
+    if writers.CONVERSIONS['first_order_copy'][0] in reason:
+        reason += ' That choice is under Write mesh on the Export page.'
+    refusal = ValueError(reason)
+    refusal.kind = getattr(error, 'kind', _gmsh.MALFORMED)
+    return refusal
+
+
+def _su2_handoff(target: Path, **about) -> dict:
+    """Write the hand-off beside the new ``.su2`` at *target*.
+
+    DP-8110. When it cannot be written (an older one is open in another
+    program) the mesh goes too: a failed export leaves nothing.
+    """
+    from foammesh.core.import_export.handoff import write_su2_handoff
+    try:
+        return write_su2_handoff(target, **about).summary()
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def path_bytes(path: Path) -> int:
@@ -261,6 +454,29 @@ def _kept_run_id(case_path) -> str:
     return ''
 
 
+def _split_boundary(names, surface_roles: dict) -> tuple[list, int]:
+    """``(boundary names, nodes added)`` after the run split its surfaces.
+
+    DP-7268. A run made before the fix recorded its boundary names and its
+    node count before it split a baffle, a fan or a porous sheet into two
+    sides. What it split is in the same record, so the finished mesh can be
+    described from it. A record that already holds the sides is left alone.
+    """
+    names = list(names)
+    added = 0
+    for jump in surface_roles.get('jumps') or ():
+        if jump.get('name') in names:
+            names.remove(jump['name'])
+            names.extend(str(side) for side in jump.get('sides') or ())
+            added += int(jump.get('duplicatedNodes') or 0)
+    for baffle in surface_roles.get('baffles') or ():
+        if baffle.get('name') in names and baffle.get('slave') \
+                and baffle['slave'] not in names:
+            names.append(str(baffle['slave']))
+            added += int(baffle.get('duplicatedNodes') or 0)
+    return names, added
+
+
 def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
     """Hold an SU2 file against the identity the run recorded for it.
 
@@ -296,7 +512,7 @@ def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
     duplicated = sorted({name for name in markers if markers.count(name) > 1})
     if duplicated:
         problems.append('the copied file names the boundary '
-                        + ', '.join(duplicated) + ' more than once')
+                        + names_text(duplicated) + ' more than once')
 
     # DP-63. The names the run grouped its boundary into, which is what a
     # marker is. This used to read `boundarySurfaces`, the count of surface
@@ -306,17 +522,19 @@ def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
     # marker instead of six. MEASURED on `test_cases/gmsh/pipe_stl_su2`.
     expected_names = [str(name) for name in (groups.get('boundaryGroupNames') or ())
                       if str(name).strip()]
+    expected_names, split_nodes = _split_boundary(
+        expected_names, dict(statistics.get('surfaceRoles') or {}))
     if expected_names and markers:
         missing = sorted(set(expected_names) - set(str(name) for name in markers))
         extra = sorted(set(str(name) for name in markers) - set(expected_names))
         if missing:
             problems.append(
-                'the run named the boundary ' + ', '.join(missing)
+                'the run named the boundary ' + names_text(missing)
                 + ' and the copied file does not carry '
                 + ('them' if len(missing) > 1 else 'it'))
         if extra:
             problems.append(
-                'the copied file names the boundary ' + ', '.join(extra)
+                'the copied file names the boundary ' + names_text(extra)
                 + ' and the run recorded no such patch')
     else:
         # A manifest from before the names were recorded. A group is one or
@@ -329,7 +547,7 @@ def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
             problems.append(
                 f'the run meshed {expected_markers} boundary surfaces but the '
                 f'copied file carries {len(markers)} markers '
-                f'({", ".join(str(name) for name in markers)}), which is more '
+                f'({names_text(str(name) for name in markers)}), which is more '
                 f'boundary than the run had to give it')
 
     expected_cells = mesh.get('cells')
@@ -339,20 +557,26 @@ def _su2_identity_problems(census, document: dict) -> tuple[list, list]:
                 f'the run wrote {expected_cells} cells but the copied file '
                 f'holds {census.volume_count}')
 
-    expected_nodes = mesh.get('nodes')
-    if isinstance(expected_nodes, int) and expected_nodes > 0:
-        if census.point_count != expected_nodes:
-            warnings.append(
-                f'the run recorded {expected_nodes} nodes and the exported '
-                f'file holds {census.point_count}')
+    # DP-7491. A layer leaves CAD points behind that no surface uses (two on
+    # a pipe). Gmsh counts the node on each and writes neither, so a file is
+    # whole with the nodes the run's own mesh file read back with.
+    counts = [count + split_nodes for count in (
+        _recorded_msh_identity(statistics).get('nodes'), mesh.get('nodes'))
+        if isinstance(count, int) and count > 0]
+    if counts and census.point_count not in counts:
+        warnings.append(
+            f'the run recorded {counts[0]} nodes and the exported '
+            f'file holds {census.point_count}')
     return problems, warnings
 
 
 class ImportExportService:
     """Single service boundary for menu and authored-workflow export callers."""
 
-    def __init__(self, utilities: dict[str, str] | None = None):
+    def __init__(self, utilities: dict[str, str] | None = None, *,
+                 staging_id: str = ''):
         self._utilities = dict(utilities or {})
+        self._staging_id = staging_id
 
     def formats(self, *, case_path=None):
         """Every format, with a readiness report for this case's mesh.
@@ -417,6 +641,10 @@ class ImportExportService:
             newest = accepted_run_engine(Path(case_path))
             if newest is None or \
                     str(artifact.get('run_id')) != newest['run_id']:
+                return None
+            if mesh_changed_after(case_path, artifact.get('run_manifest')):
+                # DP-7500. The case was scaled, moved, repaired, restored or
+                # imported over since; this file is the mesh before that.
                 return None
             return artifact
         except Exception:                                    # noqa: BLE001
@@ -484,6 +712,44 @@ class ImportExportService:
         except Exception:                                    # noqa: BLE001
             return None
 
+    @classmethod
+    def su2_run_mesh(cls, case_path) -> tuple[dict | None, str]:
+        """``(the run's mesh, reason)`` for a case SU2 cannot read.
+
+        DP-7355. The mesh Gmsh made has no polyhedra: publishing it for
+        OpenFOAM merges cells at its edges. The SU2 file is written from the
+        run's ``mesh.msh`` while the case still holds the mesh it was
+        published as, asked as the other Gmsh formats ask it. ``(None, '')``
+        when the mesh in the case can be read by SU2 as it is, or there is
+        none; otherwise the reason is the whole refusal.
+        """
+        census = cls._census(case_path)
+        if census is None or not census.reason:
+            return None, ''
+        from foammesh.core.gmsh.manifest import accepted_run_engine
+        run_id = (accepted_run_engine(case_path) or {}).get('run_id', '')
+        artifact = cls.native_msh_artifact(case_path)
+        document = (artifact or {}).get('run_manifest') or {}
+        advice = _SU2_MESH_AGAIN
+        if (artifact is None or artifact.get('run_id') != run_id
+                or not dict(dict(document.get('publication') or {}).get(
+                    'export') or {}).get('checksums')):
+            # The reader answers with an older run's file where this has none.
+            reason = (f'Gmsh run {run_id} made this mesh, and its file with '
+                      'the cells as they were is no longer there')
+        elif mesh_changed_after(case_path, document):
+            reason = (f'Gmsh run {run_id} made a mesh without them, and '
+                      f'{changed_note(run_id)}')
+            advice = ('Restore the mesh the run made, or choose SU2 as the '
+                      'target solver and mesh again.')
+        else:
+            reason = _run_file_error(artifact)
+            if not reason:
+                return artifact, ''
+            reason = (f'Gmsh run {run_id} made a mesh without them, but '
+                      f'its file cannot be used: {reason}')
+        return None, f'{census.reason}. {reason}. {advice}'
+
     def gmsh_conversion_source(self, case_path):
         """``(artifact, reason)`` for the Gmsh conversion route on this case.
 
@@ -498,6 +764,9 @@ class ImportExportService:
         artifact = self.native_msh_artifact(case_path)
         if artifact is None:
             return None, NO_ACCEPTED_RUN
+        if mesh_changed_after(case_path, artifact.get('run_manifest')):
+            # DP-7500. The run's file is not the mesh of the case any more.
+            return None, changed_note(artifact.get('run_id', ''))
         from foammesh.core.gmsh.manifest import artifact_provenance_error
         problem = artifact_provenance_error(artifact)
         if problem:
@@ -533,7 +802,9 @@ class ImportExportService:
         su2_refusal = (self.su2_route_refusal(case_path)
                        if case_path is not None else '')
         conversion_source, conversion_reason = self.gmsh_conversion_source(case_path)
-        for fmt, report in self.formats(case_path=case_path):
+        changed = changed_run(case_path) if case_path is not None else None
+        reports = self.formats(case_path=case_path)
+        for fmt, report in reports:
             spec = capability(fmt)
             entry = ExportEntry(
                 entry_id=fmt.value, label=spec.display_name or fmt.value,
@@ -562,6 +833,21 @@ class ImportExportService:
                     source_path=str(native_su2.get('path', '')),
                     notes=(f'Copies mesh.su2 written by Gmsh run '
                            f'{native_su2.get("run_id", "")}.').strip())
+            if (fmt is ExportFormat.SU2 and native_su2 is None
+                    and not su2_refusal and case_path is not None):
+                # DP-7355. The run's own mesh, where SU2 cannot read the
+                # merged cells of the one in the case.
+                run_mesh, reason = self.su2_run_mesh(case_path)
+                if run_mesh is not None:
+                    entry = replace(
+                        entry, available=True, reason='',
+                        source_path=str(run_mesh.get('path', '')),
+                        notes=(f'Written from the mesh Gmsh run '
+                               f'{run_mesh.get("run_id", "")} made, before '
+                               'cells at its edges were merged for '
+                               'OpenFOAM.'))
+                elif reason:
+                    entry = replace(entry, available=False, reason=reason)
             if fmt is ExportFormat.SU2 and su2_refusal:
                 # DP-5753. Listed and disabled with the reason, not hidden: a
                 # snappyHexMesh project still sees SU2 and why it is not on
@@ -581,6 +867,9 @@ class ImportExportService:
                     source_path=str(conversion_source.get('path', '')),
                     notes=self._conversion_entry(
                         'cgns', case_path, conversion_source, '').notes)
+            if changed is not None and fmt in (
+                    ExportFormat.GMSH, ExportFormat.CGNS):
+                entry = self._changed_entry(entry, reports, changed)
             entries.append(entry)
         if str(target_solver or '') == 'su2':
             # R16. A case meshed for SU2 packs its SU2 mesh: the entry is
@@ -596,17 +885,33 @@ class ImportExportService:
                        if item.entry_id == 'foammesh' else item
                        for item in entries]
         for entry_id in ('med', 'unv'):
-            entries.append(self._conversion_entry(
-                entry_id, case_path, conversion_source, conversion_reason))
+            entry = self._conversion_entry(
+                entry_id, case_path, conversion_source, conversion_reason)
+            entries.append(entry if changed is None else
+                           self._changed_entry(entry, reports, changed))
         entries.append(self._utility_entry(
             'openfoam_format', 'OpenFOAM ASCII/binary conversion (in place)',
             FORMAT_CONVERT_UTILITY, destination='in_case', maturity='stable',
             notes='Rewrites case IO objects via foamFormatConvert using controlDict write settings.'))
         entries.append(self._utility_entry(
             'fluent', 'Fluent mesh (.msh) via foamMeshToFluent',
-            FLUENT_EXPORT_UTILITY, destination='in_case', maturity='stable',
-            notes='Writes fluentInterface/<case>.msh next to the case; documented Fluent limitations apply.'))
+            FLUENT_EXPORT_UTILITY, destination='file', maturity='stable',
+            notes='Documented Fluent limitations apply.'))
         return tuple(entries)
+
+    @staticmethod
+    def _changed_entry(entry, reports, run) -> ExportEntry:
+        """DP-7500. *entry* when it is written from the mesh in the case,
+        which is no longer the one *run* made: offered exactly when that mesh
+        can be written as ``.msh``, which it is converted from."""
+        report = next(item for fmt, item in reports
+                      if fmt is ExportFormat.GMSH)
+        reason = '; '.join(report.errors)
+        note = changed_note(run.get('run_id', ''))
+        return replace(
+            entry, available=not reason, source='derived', source_path='',
+            reason=f'{reason} {_CHANGED_WAY_OUT}.' if reason else '',
+            notes=f'Written from the mesh in the case: {note}.')
 
     @staticmethod
     def _foammesh_entry(report, target_solver: str) -> ExportEntry:
@@ -634,12 +939,18 @@ class ImportExportService:
             suffix=registry_spec.extensions[0] if registry_spec.extensions else '',
             notes=registry_spec.notes or notes)
 
-    def export_native_case(self, source: str | Path, destination: str | Path) -> NativeExportResult:
+    def export_native_case(self, source: str | Path, destination: str | Path,
+                           *, check=lambda: None, committing=lambda: None,
+                           ) -> NativeExportResult:
+        """Copy the case to *destination*. *check* is asked before each file
+        and *committing* before the copy gets its name; either may raise
+        (a Cancel), and then nothing is left (DP-8821)."""
         source_path = Path(source).resolve()
         destination_path = Path(destination).resolve()
         if source_path == destination_path or destination_path.is_relative_to(source_path):
             raise ValueError('export destination must not be the source or a child of it')
-        if destination_path.exists():
+        from foammesh.core.import_export.overwrite import is_free
+        if not is_free(destination_path):                       # DP-8755
             raise FileExistsError(f'export destination already exists: {destination_path}')
         # A mesh that was written halfway -- a run killed between `owner` and
         # `neighbour`, a copy that ran out of disk -- used to export without a
@@ -663,17 +974,31 @@ class ImportExportService:
                 'case as it is; use the OpenFOAM case export '
                 '(case.export.authored), which converts it to ASCII')
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        staging = destination_path.with_name(f'.{destination_path.name}.foammesh-export-{uuid.uuid4().hex}')
+        staging = long_paths.beside(
+            destination_path, 'export', deepest=max(
+                long_paths.deepest_in(source_path / name) + 1 + len(name)
+                for name in ('0', 'constant', 'system')))
+
+        def copied(one, other):
+            check()
+            return shutil.copy2(one, other)
         try:
             staging.mkdir()
             for name in ('0', 'constant', 'system'):
                 source_item = source_path / name
                 if source_item.is_dir():
-                    shutil.copytree(source_item, staging / name, copy_function=shutil.copy2)
+                    shutil.copytree(source_item, staging / name, copy_function=copied)
             foam_marker = source_path / 'case.foam'
             if foam_marker.is_file():
                 shutil.copy2(foam_marker, staging / foam_marker.name)
-            os.replace(staging, destination_path)
+            from foammesh.core.import_export.foammesh_records import engine_of
+            if engine_of(None, source_path) == 'snappy':        # DP-8965
+                from foammesh.core.mesh import empty_zones
+                empty_zones.leave_out([staging / 'constant' / 'polyMesh'])
+            committing()
+            if destination_path.is_dir():
+                destination_path.rmdir()                        # it is empty
+            replace_retrying(staging, destination_path)
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -687,8 +1012,11 @@ class ImportExportService:
         case = Path(case_path).resolve()
         target = self._prepare_file_destination(destination, '.vtu')
         dataset, source = self._native_msh_dataset(case)
+        scale = 1.0
         if dataset is None:
             dataset = load_case_dataset(case)
+            scale = self._file_units_per_metre(case)
+            _scale_points(dataset, scale)
         expected = (dataset.GetNumberOfPoints(), dataset.GetNumberOfCells())
         with self._staged(target) as staging:
             write_vtu(dataset, staging)
@@ -697,6 +1025,12 @@ class ImportExportService:
                 raise ValueError(
                     f'VTU validation failed: wrote {expected} points/cells '
                     f'but read back {actual}')
+            # DP-7485. The counts are the dataset's own; the mesh is the case's.
+            problems = (native_vtu_problems(staging, source) if source
+                        else vtu_problems(staging, case, scale=scale))
+            if problems:
+                raise ValueError(
+                    'VTU validation failed: ' + '; '.join(problems))
         outcome = ExportOutcome(ExportFormat.VTK.value, case, target, path_bytes(target))
         details = {'points': actual[0], 'cells': actual[1]}
         if source:
@@ -705,17 +1039,36 @@ class ImportExportService:
                             total_bytes=outcome.total_bytes, details=details)
         return outcome
 
+    @classmethod
+    def _file_units_per_metre(cls, case: Path) -> float:
+        """How many of the chosen file units one metre of the polyMesh is.
+
+        DP-7363. The Export page says the files written for the user are in
+        the chosen unit, and only the OpenFOAM and SU2 files stay in metres.
+        The unit is the Gmsh run's, so a mesh of another route keeps its own.
+        """
+        if cls.su2_route_refusal(case):
+            return 1.0
+        document = (cls.native_msh_artifact(case) or {}).get('run_manifest')
+        scaling = dict(dict((document or {}).get('statistics') or {}).get(
+            'unitScaling') or {})
+        return float(scaling.get('unitsPerMetre') or 1.0)
+
     def _native_msh_dataset(self, case: Path):
-        """``(volume grid, path)`` read from the accepted run's ``mesh.msh``
+        """``(grid of cells, path)`` read from the accepted run's ``mesh.msh``
         when the case has no published polyMesh, else ``(None, '')``.
 
         DP-6473. MEASURED (walk ``g-su2``): an SU2-target Gmsh run publishes
         no polyMesh (Plan 28), and the VTU export, which read only the
         polyMesh, was refused. The run's own mesh is written instead. A case
         with a polyMesh (every OpenFOAM target) is read as before.
+
+        DP-7361. The cells of a two-dimensional run are its faces. Only the
+        run's own record says so: a 3D mesh without volume cells is refused.
         """
         mesh = case / 'constant' / 'polyMesh'
-        if (mesh / 'points').exists() or (mesh / 'faces').exists():
+        if any((mesh / name).exists() for name in
+               ('points', 'faces', 'points.gz', 'faces.gz')):  # DP-7426
             return None, ''
         artifact = self.native_msh_artifact(case)
         if artifact is None:
@@ -724,9 +1077,14 @@ class ImportExportService:
         problem = artifact_provenance_error(artifact)
         if problem:
             raise ValueError(problem)
-        from foammesh.core.mesh.msh_scene import read_msh_scene
+        from foammesh.core.mesh.msh_scene import read_msh_scene, section_grid
         path = str(artifact.get('path') or '')
-        grid = read_msh_scene(path).vtk_mesh['']['internalMesh']
+        mesh = dict(dict((artifact.get('run_manifest') or {}).get(
+            'statistics') or {}).get('mesh') or {})
+        if mesh.get('dimension') == 2:
+            return section_grid(path), path
+        scene = read_msh_scene(path, file_unit=True)
+        grid = scene.vtk_mesh['']['internalMesh']
         return grid, path
 
     @staticmethod
@@ -760,7 +1118,7 @@ class ImportExportService:
             if lost:
                 problems.append(
                     'these names did not survive the conversion: '
-                    + ', '.join(lost))
+                    + names_text(lost))
         elif census.get('groups'):
             warnings.append(
                 f'{recorded}, so the '
@@ -779,7 +1137,8 @@ class ImportExportService:
         put to a file this application converted rather than copied. The run
         recorded what it meshed -- ``statistics.mesh`` -- and what its own
         ``.msh`` read back as, group names included, in
-        ``statistics.outputs.msh.identity``. A conversion that dropped a patch
+        the identity in ``statistics.outputs``
+        (:func:`_recorded_msh_identity`). A conversion that dropped a patch
         name is refused here rather than handed over as a mesh whose
         boundaries the receiving solver cannot tell apart.
 
@@ -788,8 +1147,7 @@ class ImportExportService:
         """
         statistics = dict((artifact.get('run_manifest') or {}).get('statistics') or {})
         mesh = dict(statistics.get('mesh') or {})
-        identity = dict(
-            (dict(statistics.get('outputs') or {}).get('msh') or {}).get('identity') or {})
+        identity = _recorded_msh_identity(statistics)
         expected_names = [
             str(name).strip()
             for name in (dict(identity.get('expected') or {}).get('groups')
@@ -802,10 +1160,15 @@ class ImportExportService:
         # so every MED, UNV and CGNS export of it was refused.
         nodes = identity.get('nodes') or mesh.get('nodes')
         cells = identity.get('cells') or mesh.get('cells')
-        return self._identity_problems(
+        problems, warnings = self._identity_problems(
             census, nodes=nodes, cells=cells,
             names=expected_names, wrote='the run wrote',
             recorded='the run recorded no group names for its mesh')
+        if not cells and not census.get('cells'):
+            # DP-7275. Nothing was recorded to compare with, and there is
+            # still no mesh to hand over.
+            problems.append('the converted file holds no cells')
+        return problems, warnings
 
     def _export_by_gmsh_conversion(self, case_path, destination, *,
                                    entry_id: str) -> ExportOutcome:
@@ -820,25 +1183,44 @@ class ImportExportService:
         """
         registry_id, suffix = GMSH_CONVERSION_FORMATS[entry_id]
         case = Path(case_path).resolve()
+        run = changed_run(case)
+        if run is not None:
+            return self._export_changed_mesh(
+                case, self._prepare_file_destination(destination, suffix), run,
+                entry_id=entry_id, registry_id=registry_id)
         artifact, reason = self.gmsh_conversion_source(case)
         if artifact is None:
             raise ValueError(f'{entry_id} export is not available: {reason}')
         source = Path(artifact.get('path') or '')
+        converted, scale = _conversion_input(artifact)
+        mesh = dict(dict((artifact.get('run_manifest') or {}).get('statistics')
+                         or {}).get('mesh') or {})
+        options = {}
+        if mesh.get('dimension') == 2:
+            # DP-7275. The cells of a two-dimensional run are its faces. The
+            # run's record says so; a 3D run is never judged by its faces.
+            options['dimension'] = 2
+        if scale != 1.0:
+            options['scale'] = scale
         target = self._prepare_file_destination(destination, suffix)
         with self._staged(target) as staging:
             try:
-                census = _gmsh.convert_and_census(source, staging)
+                census = _gmsh.convert_and_census(converted, staging,
+                                                  **options)
             except RuntimeError as error:
                 # The caller's contract is OSError/ValueError; a runtime that
                 # would not start is a refusal with a reason, not a traceback.
                 # EXPORT-01: the word the converter classified this failure
                 # with travels with the refusal, so the reader is told the
                 # conversion was interrupted rather than that the mesh is bad.
-                raise _classified(error) from error
+                refusal = _classified(error)
+                if refusal.kind == _gmsh.MALFORMED:
+                    refusal = _writer_rule(entry_id, converted, refusal)
+                raise refusal from error
             problems, warnings = self._conversion_identity_problems(census, artifact)
             if problems:
-                raise ValueError(
-                    f'{entry_id} validation failed: ' + '; '.join(problems))
+                raise _writer_rule(entry_id, converted, ValueError(
+                    f'{entry_id} validation failed: ' + '; '.join(problems)))
         outcome = ExportOutcome(entry_id, source, target, path_bytes(target),
                                 tuple(warnings))
         # DP-244. The same four layout details DP-229 gave the authored
@@ -881,7 +1263,8 @@ class ImportExportService:
         accepted Gmsh run to convert, that is the route taken.
         """
         artifact, _reason = self.gmsh_conversion_source(case_path)
-        if artifact is not None:
+        if artifact is not None or (
+                _gmsh.is_available() and changed_run(case_path) is not None):
             return self._export_by_gmsh_conversion(
                 case_path, destination, entry_id='cgns')
         case = Path(case_path).resolve()
@@ -926,7 +1309,7 @@ class ImportExportService:
     def _copy_native_su2(self, case: Path, artifact: dict,
                          destination, *, run=None,
                          notes: tuple[str, ...] = (),
-                         record: bool = True) -> ExportOutcome:
+                         record: bool = True, db=None) -> ExportOutcome:
         """Hand over the ``mesh.su2`` the accepted run wrote, checked twice.
 
         Plan 31 CP-05 item 5. Two things had to become true here. The copy is
@@ -938,7 +1321,7 @@ class ImportExportService:
         marker set.
         """
         from foammesh.core.gmsh.manifest import (
-            artifact_provenance_error, recorded_mesh_layout)
+            artifact_provenance_error, recorded_mesh_layout, su2_check)
         from foammesh.core.import_export.authored import export_layout_details
         from foammesh.core.mesh.census import su2_element_census
 
@@ -959,11 +1342,14 @@ class ImportExportService:
                        or f'{source.name} holds no volume elements'))
             problems, warnings = _su2_identity_problems(
                 census, artifact.get('run_manifest') or {})
+            # DP-8892. The file of a section that is not in the XY plane.
+            flat = su2_check().area_problem(staging)
+            if flat:
+                problems = [*problems, flat]
             if problems:
                 raise ValueError('SU2 validation failed: ' + '; '.join(problems))
-        from foammesh.core.import_export.handoff import write_su2_handoff
-        handoff = write_su2_handoff(target, case_path=case, run=run,
-                                    notes=notes).summary()
+        handoff = _su2_handoff(target, case_path=case, run=run,
+                               notes=notes, db=db)
         outcome = ExportOutcome(ExportFormat.SU2.value, source, target,
                                 path_bytes(target),
                                 tuple(census.warnings) + tuple(warnings),
@@ -993,7 +1379,7 @@ class ImportExportService:
         return outcome
 
     def export_su2(self, case_path: str | Path, destination: str | Path, *,
-                   record: bool = True) -> ExportOutcome:
+                   record: bool = True, db=None) -> ExportOutcome:
         """Export the case as an SU2 native mesh, boundary markers included.
 
         Plan 30 WP-07 (F-08). When a Gmsh run wrote ``mesh.su2``, that file is
@@ -1002,7 +1388,9 @@ class ImportExportService:
         would hand the user a different mesh under the same name. The VTK
         writer in ``su2_export`` stays as the fallback for a Gmsh run that
         wrote no ``mesh.su2`` (one aimed at OpenFOAM, whose mesh is the
-        polyMesh it published).
+        polyMesh it published). DP-7355: where cells of that polyMesh were
+        merged into polyhedra, the file is written from the mesh of the run,
+        which the polyMesh was made from (:meth:`su2_run_mesh`).
 
         DP-5753. That fallback used to be described as "the only route a
         snappyHexMesh case has", and it was reached by one: SU2 is a Gmsh-route
@@ -1012,61 +1400,101 @@ class ImportExportService:
         Plan 49 SR6 (DP-5765). Authored intent an SU2 file cannot express --
         a region interface, an internal face -- is refused, named, before
         anything is written; the result says the markers are not coupling;
-        and the hand-off sidecar is written beside the ``.su2``.
+        and the hand-off sidecar is written beside the ``.su2``. *db* is a
+        :func:`handoff.snapshot_project` reading of the project; the purposes
+        the user gave the surfaces are written from it (DP-7392).
         """
         from foammesh.core.export.su2_export import (
             Su2ExportError, validate_against, write_su2_from_case,
         )
         from foammesh.core.gmsh.manifest import accepted_run_engine
         from foammesh.core.import_export.handoff import (
-            su2_intent_refusal, su2_notes, write_su2_handoff)
+            mesh_frame, su2_intent_refusal, su2_mesh_refusal,
+            su2_missing_boundaries, su2_notes)
 
         case = Path(case_path).resolve()
         refusal = self.su2_route_refusal(case)
         if refusal:
             raise ValueError(refusal)
         run = accepted_run_engine(case)
-        refusal = su2_intent_refusal(case, run)
+        native = self.native_su2_artifact(case)
+        # DP-7272. The recorded interfaces are the polyMesh's. The run's own
+        # mesh.su2 is another mesh, and its job says what it was made with.
+        refusal = su2_intent_refusal(None if native is not None else case,
+                                     run) or su2_mesh_refusal(
+                                         run, native is not None)
         if refusal:
             raise ValueError(refusal)
-        notes = tuple(su2_notes(run))
-        native = self.native_su2_artifact(case)
+        refusal, without = su2_missing_boundaries(case)
+        if refusal:
+            raise ValueError(refusal)
+        # DP-7741. The run's own file is the mesh as it was made; the case's
+        # may have been scaled, moved or turned since, its pairs with it.
+        frame = None if native is not None else mesh_frame(case)
+        notes = tuple(su2_notes(run, frame)) + ((without,) if without else ())
         if native is not None:
             return self._copy_native_su2(case, native, destination,
-                                         run=run, notes=notes, record=record)
+                                         run=run, notes=notes, record=record,
+                                         db=db)
+        # DP-7355. The mesh Gmsh made, where cells of the one in the case were
+        # merged for OpenFOAM.
+        run_mesh, unreadable = self.su2_run_mesh(case)
+        if unreadable:
+            raise ValueError(unreadable)
         target = self._prepare_file_destination(destination, '.su2')
         with self._staged(target) as staging:
             try:
-                report = write_su2_from_case(case, staging)
+                if run_mesh is not None:
+                    from foammesh.core.export.su2_from_run import (
+                        write_su2_from_run)
+                    from foammesh.core.gmsh.publish import publisher_source
+                    report = write_su2_from_run(
+                        case, publisher_source(run_mesh['path']), staging)
+                else:
+                    report = write_su2_from_case(case, staging)
             except Su2ExportError as error:
-                raise ValueError(str(error)) from error
+                raise ValueError(
+                    str(error) if run_mesh is None
+                    else f'{error}. {_SU2_MESH_AGAIN}') from error
             # Read the file back independently; the exporter's own count proves
-            # nothing about what reached the disk.
-            ok, problems = validate_against(
-                staging, points=report.points, cells=report.elements,
-                boundary_faces=report.marker_elements)
+            # nothing about what reached the disk. ``write_su2_from_run`` has.
+            ok, problems = (True, ()) if run_mesh is not None else (
+                validate_against(
+                    staging, points=report.points, cells=report.elements,
+                    boundary_faces=report.marker_elements, case=case))
             if not ok:
                 raise ValueError('SU2 validation failed: ' + '; '.join(problems))
-        handoff = write_su2_handoff(target, case_path=case, run=run,
-                                    notes=notes).summary()
+        if run_mesh is not None:
+            notes += (_SU2_WHOLE_CELLS.format(
+                run=run_mesh['run_id'],
+                cells=count_text(report.elements, 'cell')),)
+        handoff = _su2_handoff(target, case_path=case, run=run,
+                               notes=notes, db=db, frame=frame)
+        # DP-7277. What the writer had to say, and that a 2D OpenFOAM case is
+        # a solid slab in this file, were dropped here.
+        warnings = tuple(report.warnings) + _one_cell_thick_warning(case)
         outcome = ExportOutcome(ExportFormat.SU2.value, case, target,
-                                path_bytes(target), notes=notes,
+                                path_bytes(target), warnings, notes=notes,
                                 handoff=handoff)
         if not record:
             return outcome
         record_export_event(case, entry_id=outcome.entry_id, destination=target,
                             total_bytes=outcome.total_bytes,
+                            warnings=outcome.warnings,
                             details={'points': report.points,
                                      'elements': report.elements,
                                      'markers': list(report.markers),
-                                     'handoff': handoff})
+                                     'handoff': handoff,
+                                     **({'run_id': run_mesh['run_id']}
+                                        if run_mesh is not None else {})})
         return outcome
 
     def export_foammesh_su2(self, case_path: str | Path,
                             destination: str | Path, *, db=None,
                             foamcad: dict | None = None,
                             provenance: dict | None = None,
-                            deliver=None) -> dict:
+                            deliver=None, exported: dict | None = None,
+                            check=None) -> dict:
         """Write the SU2 mesh as one encrypted ``.foammesh`` (R16).
 
         ``plans/FOAMCAD_HANDOFF_2_FOAMMESH_SIDE.md``: a case whose target
@@ -1083,10 +1511,14 @@ class ImportExportService:
         the written file and keeps it in the project file; it answers
         ``{path, ...}``, and that path is what the history and the answer
         name.
-        """
-        import uuid
 
+        DP-7843. *exported* is the answer of an :meth:`export_su2` made
+        already, whose file is packed as it is (and left to its owner);
+        *check* is called while the file is packed, and what it raises ends
+        the export.
+        """
         from foammesh.core.import_export import foammesh_export
+        from foammesh.core.mesh import su2_details
 
         case = Path(case_path).resolve()
         destination = Path(destination)
@@ -1103,16 +1535,25 @@ class ImportExportService:
                 f'the folder {destination.parent} does not exist, so '
                 f'{destination.name} cannot be written there. Nothing has '
                 f'been exported.')
-        staging = destination.parent / (
-            f'.{destination.stem}.foammesh-staging-{uuid.uuid4().hex[:12]}')
+        staging = long_paths.beside(destination, 'staging')
         staging.mkdir()
         try:
-            outcome = self.export_su2(
-                case, staging / f'{destination.stem}.su2', record=False)
+            if exported is None:
+                outcome = self.export_su2(
+                    case, staging / su2_name_in(destination),
+                    record=False, db=db)
+                su2, warned, notes = (
+                    outcome.destination, outcome.warnings, outcome.notes)
+            else:
+                su2, warned, notes = (
+                    Path(exported['destination']),
+                    exported.get('warnings') or (),
+                    exported.get('notes') or ())
+            two_dimensional = su2_details.dimension(su2) == 2
             try:
                 packed = foammesh_export.pack_su2(
-                    outcome.destination, destination, source_case=case,
-                    db=db, foamcad=foamcad, provenance=provenance)
+                    su2, destination, source_case=case, db=db,
+                    foamcad=foamcad, provenance=provenance, check=check)
             except foammesh_export.FoamMeshExportError as error:
                 raise ValueError(error.message) from error
         finally:
@@ -1121,18 +1562,25 @@ class ImportExportService:
         if deliver is not None:
             kept = deliver(destination)
             destination = Path(kept['path'])
+            # DP-7765. The project went into the file after it was packed.
+            packed = replace(packed, path=destination,
+                             total_bytes=destination.stat().st_size)
         handoff = packed.summary()
+        # DP-7277. The SU2 export's own warnings, then the packer's.
+        warnings = list(dict.fromkeys(
+            [*warned, *(handoff.get('warnings') or ())]))
         entry = record_export_event(
             case, entry_id=foammesh_export.ENTRY_ID, destination=destination,
             total_bytes=packed.total_bytes,
-            warnings=handoff.get('warnings') or (),
+            warnings=warnings,
             details={'entry_point': 'su2_export', 'handoff': handoff,
-                     'notes': list(outcome.notes)})
+                     'notes': list(notes)})
         return {'destination': str(destination),
                 'history_entry_id': entry.entry_id,
                 'total_bytes': packed.total_bytes,
-                'two_dimensional': False,
-                'notes': list(outcome.notes),
+                'two_dimensional': two_dimensional,
+                'warnings': warnings,
+                'notes': list(notes),
                 'handoff': handoff,
                 **({'project_file': kept} if kept is not None else {})}
 
@@ -1162,26 +1610,14 @@ class ImportExportService:
         artifact, _reason = self.gmsh_conversion_source(case)
         if artifact is not None:
             return self._copy_native_msh(case, artifact, target, report)
-        interior, patches = load_case_blocks(case)
-        with self._staged(target) as staged_target:
-            with tempfile.TemporaryDirectory(prefix='foammesh-gmsh-') as work:
-                written = write_msh_interchange(
-                    interior, patches, Path(work) / 'interchange.msh')
-                try:
-                    census = _gmsh.convert_and_census(
-                        written.path, staged_target, save_all=True)
-                except RuntimeError as error:
-                    # The caller's contract is OSError/ValueError; a runtime
-                    # that would not start is a refusal with a reason.
-                    raise _classified(error) from error
-            if path_bytes(staged_target) == 0:
-                raise ValueError('Gmsh writer produced an empty file')
-            problems, identity_warnings = self._identity_problems(
-                census, nodes=written.nodes, cells=written.cells,
-                names=written.groups, wrote='the published mesh holds',
-                recorded='the published mesh names no patches')
-            if problems:
-                raise ValueError('gmsh validation failed: ' + '; '.join(problems))
+        run = changed_run(case)
+        if run is not None:
+            return self._export_changed_mesh(
+                case, target, run, entry_id=ExportFormat.GMSH.value,
+                registry_id='mesh.gmsh.export',
+                warnings=tuple(report.warnings))
+        written, census, identity_warnings = self._convert_case_mesh(
+            case, target, entry_id='gmsh')
         warnings = tuple(report.warnings) + tuple(identity_warnings)
         outcome = ExportOutcome(ExportFormat.GMSH.value, case, target, path_bytes(target), warnings)
         record_export_event(case, entry_id=outcome.entry_id, destination=target,
@@ -1190,6 +1626,109 @@ class ImportExportService:
                                      'cells': census.get('cells'),
                                      'groups': list(census.get('groups') or ()),
                                      'boundary_faces': written.boundary_faces})
+        return outcome
+
+    def _convert_case_mesh(self, case: Path, target: Path, *, entry_id: str,
+                           regions=None, scale: float = 1.0,
+                           msh_format=None) -> tuple:
+        """Write *target* from ``constant/polyMesh`` through Gmsh, checked.
+
+        ``(what was written, census of the file, warnings)``.
+        """
+        interior, patches = load_case_blocks(case)
+        options = {'scale': scale} if scale != 1.0 else {}
+        with self._staged(target) as staged_target:
+            from foammesh.support import temp_folders
+            with tempfile.TemporaryDirectory(
+                    prefix='gmsh-', dir=temp_folders.session_folder()) as work:
+                written = write_msh_interchange(
+                    interior, patches, Path(work) / 'mesh.msh',  # DP-8280: a MED says it
+                    regions=regions)
+                # DP-7485. The counts can be right and the mesh another one.
+                problems = msh_problems(case, written.path)
+                if problems:
+                    raise ValueError(f'{entry_id} validation failed: '
+                                     + '; '.join(problems))
+                kept = msh_format is not None and (
+                    msh_format[0] >= 4 or
+                    msh_format[0] >= 2 and written.all_named)
+                if kept:
+                    options['msh_format'] = msh_format
+                try:
+                    census = _gmsh.convert_and_census(
+                        written.path, staged_target,
+                        save_all=not written.all_named, **options)
+                except RuntimeError as error:
+                    # The caller's contract is OSError/ValueError; a runtime
+                    # that would not start is a refusal with a reason.
+                    refusal = _classified(error)
+                    if refusal.kind == _gmsh.MALFORMED:
+                        refusal = _writer_rule(entry_id, written.path, refusal)
+                    raise refusal from error
+            if path_bytes(staged_target) == 0:
+                raise ValueError('Gmsh writer produced an empty file')
+            problems, warnings = self._identity_problems(
+                census, nodes=written.nodes, cells=written.cells,
+                names=written.groups, wrote='the published mesh holds',
+                recorded='the published mesh names no patches')
+            if entry_id == ExportFormat.GMSH.value:
+                problems += msh_problems(case, staged_target, scale=scale)
+            if problems:
+                raise ValueError(
+                    f'{entry_id} validation failed: ' + '; '.join(problems))
+        if msh_format is not None and not kept:
+            warnings = (*warnings, (
+                f'the file is MSH 4.1, not the MSH {msh_format[0]:g} chosen '
+                'for the run: that version would lose the names of this mesh'))
+        return written, census, tuple(warnings)
+
+    def _export_changed_mesh(self, case: Path, target: Path, run: dict, *,
+                             entry_id: str, registry_id: str,
+                             warnings: tuple = ()) -> ExportOutcome:
+        """DP-7500. The mesh in the case, when it is not *run*'s any more.
+
+        Scale, Translate, Rotate, a repair, Restore and an import change
+        ``constant/polyMesh`` and leave the run's ``mesh.msh`` as it was. The
+        file is then written from the polyMesh, with the patch names it has
+        now, the region names it still knows, and in the unit the files of
+        this case are written in.
+        """
+        from foammesh.core.import_export.authored import export_layout_details
+
+        run_id = run.get('run_id', '')
+        regions, lost = region_cells(case, run)
+        chosen = ({'msh_format': msh_file_format(run.get('path'))}
+                  if entry_id == ExportFormat.GMSH.value else {})
+        try:
+            written, census, found = self._convert_case_mesh(
+                case, target, entry_id=entry_id, regions=regions,
+                scale=self._file_units_per_metre(case), **chosen)
+        except MshInterchangeError as error:
+            raise ValueError(
+                f'{changed_note(run_id)}, so {entry_id} is written from the '
+                f'mesh in the case, and it cannot be: {error} '
+                f'{_CHANGED_WAY_OUT}.') from error
+        if lost:
+            warnings += (
+                'the mesh in the case no longer says which cells belong to '
+                + names_text(lost)
+                + ', so the file does not name them',)
+        warnings = (*warnings, *found,
+                    *_one_cell_thick_warning(case, _ONE_CELL_THICK))
+        outcome = ExportOutcome(
+            entry_id, case, target, path_bytes(target), warnings,
+            notes=(f'Written from the mesh in the case: '
+                   f'{changed_note(run_id)}.',))
+        record_export_event(
+            case, entry_id=entry_id, destination=target,
+            total_bytes=outcome.total_bytes, warnings=warnings,
+            details={'points': census.get('nodes'),
+                     'cells': census.get('cells'),
+                     'groups': list(census.get('groups') or ()),
+                     'boundary_faces': written.boundary_faces,
+                     'format': registry_id, 'source': 'derived',
+                     **export_layout_details('mesh-on-disk', run_id, 1,
+                                             False)})
         return outcome
 
     def _copy_native_msh(self, case: Path, artifact: dict, target: Path,
@@ -1218,8 +1757,7 @@ class ImportExportService:
         statistics = dict(
             (artifact.get('run_manifest') or {}).get('statistics') or {})
         mesh = dict(statistics.get('mesh') or {})
-        identity = dict((dict(statistics.get('outputs') or {}).get('msh')
-                         or {}).get('identity') or {})
+        identity = _recorded_msh_identity(statistics)
         groups = [str(name).strip()
                   for name in (dict(identity.get('expected') or {}).get('groups')
                                or identity.get('groups') or ())
@@ -1241,8 +1779,18 @@ class ImportExportService:
         return outcome
 
     @staticmethod
+    def staging_path(target: Path, token: str) -> Path:
+        """Where an export of *target* is written until it is good.
+
+        DP-7746. With a *token* of its own a caller that stops the process
+        of an export knows which file it left.
+        """
+        return long_paths.beside(
+            target, 'export', token=token, suffix=target.suffix,
+            deepest=len('.part.d/mesh.cgns'))
+
     @contextmanager
-    def _staged(target: Path):
+    def _staged(self, target: Path):
         """Write beside the destination; move it into place only when good.
 
         Plan 31 CP-05 item 7 -- an export has to be atomic from where the user
@@ -1253,11 +1801,11 @@ class ImportExportService:
         The staging file keeps the user's own suffix, because the Gmsh and
         CGNS writers decide their format from it.
         """
-        staging = target.with_name(
-            f'.{target.stem}.foammesh-export-{uuid.uuid4().hex}{target.suffix}')
+        staging = self.staging_path(
+            target, self._staging_id or uuid.uuid4().hex)
         try:
             yield staging
-            os.replace(staging, target)
+            replace_retrying(staging, target)
         except BaseException:
             staging.unlink(missing_ok=True)
             raise

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from vtkmodules.vtkCommonDataModel import vtkPolyData
@@ -137,6 +137,21 @@ def _edge_use_census(polydata, cell_ids=None) -> Counter:
     return uses
 
 
+def _shared_edge_repairs(polydata, shared) -> tuple:
+    """DP-8887. What mends edges *shared* by more than two triangles: a
+    triangle drawn twice goes, and a loose fin. Where walls only meet (a
+    baffle, one wall between two regions) there is no fault to mend."""
+    if not shared:
+        return ()
+    from .repair import loose_fins
+    drawn = Counter(
+        tuple(sorted(cell.GetPointId(i) for i in range(3)))
+        for cell in map(polydata.GetCell, range(polydata.GetNumberOfCells()))
+        if cell.GetNumberOfPoints() == 3)
+    return ((('tess.dedupe',) if any(n > 1 for n in drawn.values()) else ())
+            + (('tess.fix_nonmanifold',) if loose_fins(polydata) else ()))
+
+
 def surface_not_closed(polydata) -> Finding:
     """Edges that are not shared by exactly two triangles.
 
@@ -159,7 +174,7 @@ def surface_not_closed(polydata) -> Finding:
     boundary = sum(1 for count in unclosed.values() if count < 2)
     shared = len(unclosed) - boundary
     repairs = ((('tess.fill_holes',) if boundary else ())
-               + (('tess.fix_nonmanifold',) if shared else ()))
+               + _shared_edge_repairs(polydata, shared))
     parts = []
     if boundary:
         parts.append(f'{count_text(boundary, "edge")} with one triangle')
@@ -167,7 +182,8 @@ def surface_not_closed(polydata) -> Finding:
         parts.append(f'{count_text(shared, "edge")} with more than two')
     return Finding(
         'surface_not_closed', len(unclosed),
-        Severity.OK if not unclosed else Severity.ERROR,
+        Severity.OK if not unclosed else
+        Severity.ERROR if repairs else Severity.WARNING,
         'Every edge is shared by exactly two triangles, so the surface '
         'bounds a volume.' if not unclosed else
         f'The surface does not bound a volume: {", ".join(parts)}.',
@@ -260,12 +276,15 @@ def non_manifold_edges(polydata) -> Finding:
             incidence[tuple(sorted((start, end)))].append(face_id)
     edge_faces = [{'point_ids': list(edge), 'face_ids': faces[:50]}
                   for edge, faces in incidence.items() if len(faces) > 2]
+    repairs = _shared_edge_repairs(polydata, count)
     return Finding(
-        'non_manifold_edges', count, Severity.OK if count == 0 else Severity.ERROR,
+        'non_manifold_edges', count,
+        Severity.OK if count == 0 else
+        Severity.ERROR if repairs else Severity.WARNING,
         'No non-manifold edges.' if count == 0 else
         f'{count_text(count, "non-manifold edge")}; region selection may be '
         'ambiguous.',
-        _samples(output), repairable_by=('tess.fix_nonmanifold',),
+        _samples(output), repairable_by=repairs,
         engine_impact={'snappy': 'Non-manifold edges can leak or split regions.'},
         details={'edge_faces': edge_faces[:50]})
 
@@ -413,7 +432,7 @@ def orientation(polydata) -> Finding:
     which checkMesh read as 342 open cells. Both readings are errors now.
     """
     edge_directions: defaultdict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-    signed_volume = 0.0
+    signed_volume = area = 0.0
     for cell_id in range(polydata.GetNumberOfCells()):
         cell = polydata.GetCell(cell_id)
         if cell.GetNumberOfPoints() != 3:
@@ -421,6 +440,9 @@ def orientation(polydata) -> Finding:
         ids = [cell.GetPointId(i) for i in range(3)]
         points = [polydata.GetPoint(i) for i in ids]
         signed_volume += _dot(points[0], _cross(points[1], points[2])) / 6.0
+        area += math.hypot(*_cross(
+            *([a - b for a, b in zip(points[corner], points[0])]
+              for corner in (1, 2)))) / 2.0
         for start, end in zip(ids, ids[1:] + ids[:1]):
             edge_directions[tuple(sorted((start, end)))].append((start, end))
     disagreements = sum(1 for values in edge_directions.values()
@@ -436,7 +458,19 @@ def orientation(polydata) -> Finding:
         'inconsistent_orientation', count, severity,
         _orientation_sentence(disagreements, inward),
         repairable_by=('tess.orient',),
-        engine_impact={'snappy': 'Inconsistent normals impair inside/outside classification.'})
+        engine_impact={'snappy': 'Inconsistent normals impair inside/outside classification.'},
+        details=_enclosed(polydata, edge_directions, signed_volume, area))
+
+
+def _enclosed(polydata, edges, volume, area) -> dict | None:
+    """DP-8967. The volume and area of a surface that closes (each edge run
+    as often one way as the other, so bodies that touch count as well), and
+    the size it had, for the automatic base cell (`core/mesh/body_bore`)."""
+    if not edges or not area > 0.0 or not volume or any(
+            2 * runs.count(runs[0]) != len(runs) for runs in edges.values()):
+        return None
+    return {'enclosed': {'volume': abs(volume), 'area': area,
+                         'diagonal': _diag(polydata)}}
 
 
 def shells_and_fragments(polydata) -> Finding:
@@ -460,6 +494,10 @@ def shells_and_fragments(polydata) -> Finding:
         region_metrics.append({'region_id': region, 'cells': cell_count, 'area': area})
     small_limit = max(10, int(polydata.GetNumberOfCells() * .001))
     fragments = sum(1 for size in sizes if size < small_limit)
+    if fragments and fragments == regions:
+        # DP-8389. Stray is what lies beside a larger piece. A wall of two
+        # triangles was a fragment, and the repair took all of it away.
+        fragments -= 1
     return Finding(
         'small_fragments', fragments,
         Severity.WARNING if fragments else (Severity.INFO if regions > 1 else Severity.OK),
@@ -653,6 +691,11 @@ def fluid_seed(polydata, closure=None) -> Finding:
     enclosed.Update()
     working = next((candidate_values[i] for i in range(len(candidate_values))
                     if enclosed.IsInside(i)), None)
+    searched = working is None
+    if searched:
+        # DP-8958. A thin bent body misses every one of them.
+        from foammesh.core.geometry.clear_point import inside_point
+        working = (inside_point(polydata) or (None,))[0]
     found = working is not None
     return Finding(
         'fluid_seed', 0 if found else 1, Severity.OK if found else Severity.ERROR,
@@ -660,7 +703,8 @@ def fluid_seed(polydata, closure=None) -> Finding:
         (working,) if working else (), repairable_by=(),
         engine_impact={'snappy': 'Internal meshing requires a valid locationInMesh seed.'},
         details={'candidates_tested': len(candidate_values),
-                 'working_seed': list(working) if working else None})
+                 'working_seed': list(working) if working else None,
+                 **({'searched': True} if searched and found else {})})
 
 
 def _within_shell_intersections(polydata, budget, *, sample_limit: int = 50):
@@ -829,6 +873,163 @@ def _crossing_confirmed(left, right) -> bool:
         if np.all(values >= -eps) or np.all(values <= eps):
             return False
     return True
+
+
+def _triangle_corners(polydata):
+    """The triangles of *polydata* as an ``(n, 3, 3)`` array, or ``None``
+    when it holds anything else."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    polys = polydata.GetPolys()
+    cells = int(polydata.GetNumberOfCells())
+    if not cells or polys is None or polys.GetNumberOfCells() != cells:
+        return None
+    offsets = vtk_to_numpy(polys.GetOffsetsArray())
+    if not np.all(np.diff(offsets) == 3):
+        return None
+    points = vtk_to_numpy(polydata.GetPoints().GetData()).astype(float)
+    return points[vtk_to_numpy(polys.GetConnectivityArray()).reshape(-1, 3)]
+
+
+def _near_pairs(first, second, surface, reach, budget):
+    """The triangles of *first* and of *second* (whose surface is *surface*)
+    whose boxes meet within *reach*, as two index arrays, a part at a time."""
+    import numpy as np
+    from vtkmodules.vtkCommonCore import vtkIdList
+    from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+
+    low, high = first.min(axis=1) - reach, first.max(axis=1) + reach
+    other_low, other_high = second.min(axis=1), second.max(axis=1)
+    near = np.flatnonzero(
+        np.all(low <= other_high.max(axis=0), axis=1)
+        & np.all(high >= other_low.min(axis=0), axis=1))
+    locator = vtkStaticCellLocator()
+    locator.SetNumberOfCellsPerNode(4)
+    locator.SetDataSet(surface)
+    locator.BuildLocator()
+    found = vtkIdList()
+    ones, others, held = [], [], 0
+    for index in near:
+        bounds = np.stack((low[index], high[index]), 1).ravel()
+        locator.FindCellsWithinBounds(bounds, found)
+        ids = np.fromiter((found.GetId(slot) for slot in
+                           range(found.GetNumberOfIds())), dtype=np.int64)
+        ids = ids[np.all(other_low[ids] <= high[index], axis=1)
+                  & np.all(other_high[ids] >= low[index], axis=1)]
+        ones.append(np.full(ids.size, index))
+        others.append(ids)
+        held += ids.size
+        if held >= 50_000:
+            budget.check_in(progress='the walls of two shells that touch')
+            yield np.concatenate(ones), np.concatenate(others)
+            ones, others, held = [], [], 0
+    if held:
+        yield np.concatenate(ones), np.concatenate(others)
+
+
+def _shared_length(first, second):
+    """How long the line is that each triangle of *first* shares with its
+    own of *second*, when each has corners on both sides of the other. No
+    length: an edge of one only meets an edge of the other in a point."""
+    import numpy as np
+
+    normals = [np.cross(item[:, 1] - item[:, 0], item[:, 2] - item[:, 0])
+               for item in (first, second)]
+    line = np.cross(*normals)
+    line /= np.maximum(np.linalg.norm(line, axis=1), 1e-300)[:, None]
+    ends = []
+    for one, other, normal in ((first, second, normals[1]),
+                               (second, first, normals[0])):
+        away = np.einsum('ijk,ik->ij', one - other[:, :1], normal)
+        after = np.roll(away, -1, axis=1)
+        cut = (away * after <= 0) & (away != after)
+        share = away / np.where(cut, away - after, 1)
+        along = np.einsum('ijk,ik->ij', one - first[:, :1], line)
+        at = along + share * (np.roll(along, -1, axis=1) - along)
+        ends.append((np.where(cut, at, np.inf).min(axis=1),
+                     np.where(cut, at, -np.inf).max(axis=1)))
+    (low, high), (other_low, other_high) = ends
+    return np.minimum(high, other_high) - np.maximum(low, other_low)
+
+
+def _only_touch(left, right, budget) -> bool:
+    """Whether two shells whose surfaces meet lie on each other and no more.
+
+    DP-8308. The intersection filter draws a curve where a wall of one shell
+    ends on a wall of the other, so a box standing on a cube was counted as
+    four self-intersections and a wrap was advised, which would have melted
+    the two bodies together. They cross when
+
+    * a triangle of one passes through a triangle of the other;
+    * the shells are closed and one goes on inside the other: two boxes with
+      sides in common planes share volume, and every triangle of one only
+      touches those of the other. One that lies whole in the other, a bed
+      from wall to wall of a hall, is as two bodies side by side (DP-8447):
+      it is cut out of the other (DP-8410);
+    * a shell is open, has no inside, and each has triangles on both sides of
+      a triangle of the other: two sheets drawn to the line they cross in.
+
+    What cannot be read is no touch: the count stands.
+    """
+    from .budget import BudgetExceeded, Cancelled
+
+    try:
+        return passes_through(
+            left, right, budget,
+            closed=all(is_watertight(shell) for shell in (left, right))
+        ) is False
+    except (BudgetExceeded, Cancelled):
+        return False
+
+
+def passes_through(left, right, budget, *, closed=True) -> bool | None:
+    """Whether two shells cross, as :func:`_only_touch` reads it; ``None``
+    for a surface that is not of triangles. Only the triangles of the one that
+    are where the other is are looked at. Raises when *budget* is spent."""
+    import numpy as np
+
+    from ..body_overlap import goes_on_inside, lies_inside
+
+    first, second = _triangle_corners(left), _triangle_corners(right)
+    if first is None or second is None:
+        return None
+    eps = 1e-6 * max(float(np.abs(first).max()), float(np.abs(second).max()))
+
+    def sides(triangles, planes):
+        """Which triangles have a corner above, and which below, the plane of
+        the other of its pair; neither for a plane of no area."""
+        normal = np.cross(planes[:, 1] - planes[:, 0],
+                          planes[:, 2] - planes[:, 0])
+        size = np.linalg.norm(normal, axis=1)
+        normal /= np.where(size > 0, size, 1)[:, None]
+        away = np.einsum('ijk,ik->ij', triangles - planes[:, :1], normal)
+        return (away > eps).any(axis=1), (away < -eps).any(axis=1)
+
+    meets = np.zeros(len(first), bool), np.zeros(len(second), bool)
+    above = np.zeros(len(first), bool), np.zeros(len(second), bool)
+    below = np.zeros(len(first), bool), np.zeros(len(second), bool)
+    for one, other in _near_pairs(first, second, right, eps, budget):
+        a, b = first[one], second[other]
+        b_up, b_down = sides(b, a)
+        a_up, a_down = sides(a, b)
+        both = b_up & b_down & a_up & a_down
+        if np.any(_shared_length(a[both], b[both]) > eps):
+            return True
+        for slot, ids, up, down in ((0, one, b_up, b_down),
+                                    (1, other, a_up, a_down)):
+            meets[slot][ids] = True
+            above[slot][ids[up]] = True
+            below[slot][ids[down]] = True
+    if closed:
+        if not (goes_on_inside(left, np.flatnonzero(meets[0]), right, budget)
+                or goes_on_inside(right, np.flatnonzero(meets[1]), left,
+                                  budget)):
+            return False
+        # Both ways it is the same body twice.
+        return (lies_inside(left, right, budget)
+                == lies_inside(right, left, budget))
+    return all(np.any(above[slot] & below[slot]) for slot in (0, 1))
 
 
 def _cancelled_before_pairs(count, total_pairs, region):
@@ -1148,6 +1349,7 @@ def self_intersections(polydata, *, triangle_limit: int | None = None,
     found_at: dict[tuple[int, int], list] = {}
     done_units = 0.0
     tested = 0
+    touching = 0
 
     def sampled_locations():
         points = []
@@ -1225,6 +1427,10 @@ def self_intersections(polydata, *, triangle_limit: int | None = None,
                  'limited_by': budget.limited_by,
                  'reason': 'a single shell pair exceeded the budget'})
         found, sampled = outcome
+        if found and _only_touch(shells.shell(left), shells.shell(right),
+                                 budget):
+            found, sampled = 0, []
+            touching += 1
         tested += 1
         intersections += found
         if found or sampled:
@@ -1244,6 +1450,9 @@ def self_intersections(polydata, *, triangle_limit: int | None = None,
     said = (f'{count_text(intersections, "pairwise shell intersection curve")}'
             f'; {count_text(crossings, "self-intersecting triangle pair")} '
             f'within a shell.')
+    if touching:
+        said += (f' {count_text(touching, "shell pair")} '
+                 f'{agreeing(touching, "touches", "touch")} without crossing.')
     if within is None:
         curves = count_text(intersections, 'pairwise shell intersection curve')
         why = within_budget.not_evaluated_reason('within-shell triangles')
@@ -1265,10 +1474,116 @@ def self_intersections(polydata, *, triangle_limit: int | None = None,
         details={'pairs_tested': total_pairs, 'workload': budget.workload,
                  'shells': count, 'pairs_by_bounds': by_bounds,
                  'pairs_intersected': tested,
+                 'pairs_touching': touching,
                  'within_shell_evaluated': within is not None,
                  'within_shell': crossings,
                  'triangles_tested': 0 if within is None else within[2]},
         engine_impact={'snappy': 'Intersecting skins can make region selection ambiguous.'})
+
+
+def bodies_that_share_edges(polydata, closure) -> dict:
+    """``{name: triangle ids}`` of the closed bodies of one surface file that
+    share whole edges, or ``{}`` when they cannot be told apart for sure.
+
+    DP-8448. MEASURED on a bed at the end of its hall and on two equal boxes
+    side by side, one STL each: "The surface does not bound a volume: 5 edges
+    with more than two" and "2 duplicate triangles", with repairs that would
+    have taken the wall out of one of the two. *closure* is the finding of
+    :func:`surface_not_closed`; an edge with one triangle is a real hole.
+    """
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    from ..domain_topology import _classifier
+
+    details = closure.details or {}
+    corners = _triangle_corners(polydata)
+    if (corners is None or details.get('edges_with_one_triangle')
+            or not details.get('edges_with_more_than_two')):
+        return {}
+    faces = vtk_to_numpy(
+        polydata.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    return {f'body {at}': run for at, run in enumerate(
+        _classifier().closed_runs(faces.tolist()), 1)}
+
+
+#: DP-8448. What to do where bodies that touch cannot be told apart.
+TOUCHING_BODIES_ADVICE = (
+    'If these are closed bodies that touch, import them as STEP, or each '
+    'body from a file of its own.')
+
+
+def with_bodies_told_apart(findings, polydata) -> list:
+    """*findings* on a surface file, its bodies that share edges read one by
+    one (DP-8448); an error that stays says what to do about it."""
+    closure = next((item for item in findings
+                    if item.kind == 'surface_not_closed'), None)
+    details = getattr(closure, 'details', None) or {}
+    if (details.get('edges_with_one_triangle')
+            or not details.get('edges_with_more_than_two')):
+        return list(findings)
+    bodies = bodies_that_share_edges(polydata, closure)
+    if bodies:
+        apart = _bodies_apart(polydata, bodies)
+        crossed = self_intersections(apart)
+        if not crossed.count:
+            again = {'self_intersections': crossed,
+                     'inconsistent_orientation': orientation(apart),
+                     'fluid_seed': fluid_seed(apart)}
+            return [again.get(item.kind, item) for item in findings] + [
+                region_shells(polydata, bodies)]
+    return [replace(item, message=f'{item.message} {TOUCHING_BODIES_ADVICE}')
+            if item is closure else item for item in findings]
+
+
+def self_intersections_of_bodies(findings, polydata, region_cells) -> list:
+    """*findings* with the self-intersections counted body by body.
+
+    DP-8308. Two bodies of one import that meet in a corner share its point,
+    so the shells were read as one, and the walls that lie on each other as a
+    shell folded onto itself. *region_cells* says which triangles are whose.
+    """
+    crossed = any(item.kind == 'self_intersections' and item.count
+                  for item in findings)
+    apart = (_bodies_apart(polydata, region_cells)
+             if crossed and len(region_cells) > 1 else None)
+    if apart is None:
+        return list(findings)
+    return [self_intersections(apart) if item.kind == 'self_intersections'
+            else item for item in findings]
+
+
+def _bodies_apart(polydata, region_cells):
+    """*polydata* with no point in common between two bodies, or ``None``
+    when *region_cells* does not hold every triangle."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import (
+        numpy_to_vtk, numpy_to_vtkIdTypeArray)
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray
+
+    parts = [np.asarray(list(cells), dtype=np.int64)
+             for cells in region_cells.values()]
+    corners = _triangle_corners(polydata)
+    if (corners is None or
+            sum(part.size for part in parts) != polydata.GetNumberOfCells()):
+        return None
+    points, triangles, base = [], [], 0
+    for part in parts:
+        used, ids = np.unique(corners[part].reshape(-1, 3), axis=0,
+                              return_inverse=True)
+        points.append(used)
+        triangles.append(ids.reshape(-1) + base)
+        base += len(used)
+    apart, holder, cells = vtkPolyData(), vtkPoints(), vtkCellArray()
+    holder.SetData(numpy_to_vtk(np.concatenate(points), deep=True))
+    ids = np.concatenate(triangles).astype(np.int64)
+    cells.SetData(
+        numpy_to_vtkIdTypeArray(np.arange(0, ids.size + 1, 3, dtype=np.int64),
+                                deep=True),
+        numpy_to_vtkIdTypeArray(ids, deep=True))
+    apart.SetPoints(holder)
+    apart.SetPolys(cells)
+    return apart
 
 
 def _intersect_pair(left, right, budget):
@@ -1314,7 +1629,10 @@ def _intersect_pair(left, right, budget):
 
     from vtkmodules.vtkIOXML import vtkXMLPolyDataWriter
 
-    with tempfile.TemporaryDirectory(prefix='foammesh-intersect-') as scratch:
+    from foammesh.support import temp_folders
+
+    with tempfile.TemporaryDirectory(
+            prefix='intersect-', dir=temp_folders.session_folder()) as scratch:
         root = Path(scratch)
         for name, data in (('left.vtp', left), ('right.vtp', right)):
             writer = vtkXMLPolyDataWriter()

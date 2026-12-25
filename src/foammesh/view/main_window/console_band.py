@@ -50,6 +50,9 @@ MINIMISED_HEIGHT = 28
 #: Section 3: the Mesh quality tab opens at this height.
 QUALITY_HEIGHT = 280
 QUALITY_TAB_KEY = 'quality'
+#: DP-8199. Mesh info too: at 144 px its Summary table was 8 px high.
+#: DP-8270. And Mesh check: its texts were cut at the second line.
+TALL_TAB_KEYS = (QUALITY_TAB_KEY, 'mesh_info', 'mesh_check')
 SIDE_GRIP_WIDTH = 6
 
 
@@ -307,13 +310,13 @@ class ConsoleBandController(OutputBandController):
     def _persist(self) -> None:
         self._save(self._console)
 
-    def _on_quality_tab(self) -> bool:
-        return self._current_tab_key() == QUALITY_TAB_KEY
+    def _on_tall_tab(self) -> bool:
+        return self._current_tab_key() in TALL_TAB_KEYS
 
     def target_height(self) -> int:
         """What the band's height should be right now, open."""
         height = self._console.resolved_height(self._window_height())
-        if self._on_quality_tab():
+        if self._on_tall_tab():
             height = max(height, QUALITY_HEIGHT)
         return height
 
@@ -326,7 +329,7 @@ class ConsoleBandController(OutputBandController):
         total = sum(sizes[:2])
         if total <= 0:
             total = self._viewport_total()
-        if height is None and self._on_quality_tab():
+        if height is None and self._on_tall_tab():
             # MF27: a band that opens (or is re-sized) straight onto the Mesh
             # quality tab is raised to 280 here, not in tab_changed; remember
             # it, so leaving the tab folds back to the console's own height.
@@ -350,7 +353,7 @@ class ConsoleBandController(OutputBandController):
         """``reveal`` (Details) grows the band through the console's own
         height rule. On the Mesh quality tab the raise is for this visit:
         leaving the tab folds back to the console's own height."""
-        if self._on_quality_tab():
+        if self._on_tall_tab():
             own = clamp_height(
                 self._console.resolved_height(self._window_height()))
             if own < height:
@@ -374,7 +377,7 @@ class ConsoleBandController(OutputBandController):
         clamped = clamp_height(height)
         if clamped != height:
             self._apply_height(clamped)
-        if self._on_quality_tab():
+        if self._on_tall_tab():
             # Dragged on the quality tab: this visit only; the console's own
             # height is what the tab folds back to.
             self._geometry_changed()
@@ -577,7 +580,7 @@ class ConsoleBandController(OutputBandController):
         when the reader leaves it."""
         if not self._open or self._focus:
             return
-        if self._on_quality_tab():
+        if self._on_tall_tab():
             if self._splitter.sizes()[1] < QUALITY_HEIGHT:
                 self._quality_raised = True
                 self._apply_height()

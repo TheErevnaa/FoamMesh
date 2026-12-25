@@ -70,6 +70,8 @@ class MeshSettingsHeader(QWidget):
         self._cores.setAutoRaise(True)
         self._cores.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._cores.setAccessibleName(self.tr('Cores'))
+        self._cores.edited_fields = ('mesh.execution.mode',
+                                     'mesh.execution.max_cpu_cores')
         menu = QMenu(self._cores)
         menu.setObjectName('meshSettingsCoresMenu')
         body = QWidget(menu)

@@ -113,6 +113,20 @@ class CreateZonesDict(DictionaryFile):
 
         return self
 
+    def names(self):
+        """The names of the zones the dictionary makes."""
+        return [name for name in (self._data or {})
+                if name != REMOVE_REGION_ZONES]
+
+    def leaveOut(self, names):
+        """Do not make the zones *names*: the mesh has them already, or its
+        mesher has to make them (DP-7801)."""
+        for name in names:
+            (self._data or {}).pop(name, None)
+        if not self._data:
+            self._data = None
+        return self
+
     def generatesZones(self):
         """Whether any generator makes a zone, rather than only removing.
 

@@ -39,6 +39,14 @@ SESSION_IDLE_SECONDS = 4 * 3600.0
 MAX_SESSIONS = 32
 
 
+def same_secret(given, held) -> bool:
+    """Whether *given* is *held*, in constant time. Compared as bytes:
+    ``compare_digest`` raises for a text with letters outside ASCII, and a
+    wrong token was answered as a fault of FoamMesh (DP-7767)."""
+    return secrets.compare_digest(
+        *(str(value).encode('utf-8', 'surrogatepass') for value in (given, held)))
+
+
 class TooManyChallenges(RuntimeError):
     """More challenges wait for an answer than :data:`MAX_OUTSTANDING_CHALLENGES`."""
 
@@ -115,10 +123,21 @@ class ClientTrust:
         now = self.clock()
         self._forget_idle(now)
         for held in self._sessions:
-            if secrets.compare_digest(session, held):
+            if same_secret(session, held):
                 self._sessions[held] = now
                 return True
         return False
+
+    def session_held(self, session: str | None) -> bool:
+        """Whether *session* is a live session token, without using it.
+
+        DP-7290. For a stream that asks again while it runs: asking must not
+        keep alive a session nobody uses.
+        """
+        if session is None:
+            return False
+        self._forget_idle(self.clock())
+        return any([same_secret(session, held) for held in self._sessions])
 
     def revoke(self, session: str | None = None) -> None:
         """Forget *session*, or every session when none is named (DP-6565)."""
@@ -126,5 +145,5 @@ class ClientTrust:
             self._sessions.clear()
             return
         for held in list(self._sessions):
-            if secrets.compare_digest(str(session), held):
+            if same_secret(session, held):
                 del self._sessions[held]

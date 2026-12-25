@@ -39,6 +39,13 @@ import math
 #: leans by the corner angle, and must not be walked across this face.
 LEAN = math.sin(math.radians(20.0))
 
+#: DP-8016. A wall edge or wall node that passes a rim point or rim edge by
+#: less than this share of the wall edge is brought onto it, where the wall is
+#: flat there. MEASURED on half a baffle in a duct: a wall edge 1.5 um beside
+#: the baffle's corner was cut at its own crossing, both ends stayed corners
+#: of the patches, and the mesh had 27 cells without volume between them.
+SNAP = 0.05
+
 
 def _sub(left, right):
     return (left[0] - right[0], left[1] - right[1], left[2] - right[2])
@@ -251,6 +258,83 @@ class _Imprint:
         self.created[self.next_node] = owner
         return self.next_node
 
+    # -- DP-8016: wall edges and nodes that pass close by ----------------- #
+
+    def _flat_at(self, point, indices) -> bool:
+        """Does *point* lie in the plane of each of these triangles, all of
+        one surface?"""
+        return len({self.walls.owners[index] for index in indices}) == 1 \
+            and all(_distance_to_plane(point, [
+                self.coordinates[node] for node in self.walls.triangles[index]
+            ])[0] <= self.tolerance for index in indices)
+
+    def _turn_over(self, index, triangles, share) -> bool:
+        """Would one of *triangles*, made of triangle *index*, face the other
+        way or have less than *share* of its area?"""
+        def normal(nodes):
+            first, second, third = (self.coordinates[node] for node in nodes)
+            return _cross(_sub(second, first), _sub(third, first))
+        before = normal(self.walls.triangles[index])
+        return any(_dot(normal(made), before) <= share * _dot(before, before)
+                   for made in triangles)
+
+    def _bring_node(self, old, node) -> bool:
+        """Put *node* in the place of wall node *old*, if the wall keeps its
+        shape and *old* is no point of a rim."""
+        users = sorted(self.walls.around.get(old, ()))
+        if not users or old in self.on_wall or self.sheets.around.get(old):
+            return False
+        if not self._flat_at(self.coordinates[node], users) or any(
+                self._turn_over(index, [tuple(
+                    node if corner == old else corner
+                    for corner in self.walls.triangles[index])], 0.25)
+                for index in users):
+            return False
+        first = len(self.walls.triangles)
+        self.walls.rename(old, node)
+        for index in range(first, len(self.walls.triangles)):
+            self._grid(index)
+        return True
+
+    def _split_beside(self, first, second, node) -> bool:
+        """Split wall edge (*first*, *second*) at *node*, which lies beside
+        it, if the wall keeps its shape."""
+        users = sorted(self.walls.edges.get(_key(first, second), ()))
+        if len(users) != 2 \
+                or not self._flat_at(self.coordinates[node], users):
+            return False
+        for index in users:
+            triangle = self.walls.triangles[index]
+            if self._turn_over(index, [tuple(
+                    node if corner == end else corner for corner in triangle)
+                    for end in (first, second)], 1e-3):
+                return False
+        self._wall_split_edge(first, second, node)
+        return True
+
+    def _bring_wall(self, index, node) -> bool:
+        """Bring a corner or an edge of wall triangle *index* to *node*, which
+        lies in it, if one passes it that closely."""
+        point = self.coordinates[node]
+        triangle = self.walls.triangles[index]
+        corners = [self.coordinates[corner] for corner in triangle]
+        nodes, edges = [], []
+        for edge in range(3):
+            start, end = corners[edge], corners[(edge + 1) % 3]
+            near = SNAP * _norm(_sub(end, start))
+            for place in (edge, (edge + 1) % 3):
+                distance = _norm(_sub(point, corners[place]))
+                if distance <= near:
+                    nodes.append((distance, triangle[place]))
+            fraction, distance = _closest_on_segment(point, start, end)
+            if distance <= near and 0.0 < fraction < 1.0:
+                edges.append((distance, triangle[edge],
+                              triangle[(edge + 1) % 3]))
+        return any(self._bring_node(old, node)
+                   for _distance, old in sorted(set(nodes))) or any(
+            self._split_beside(first, second, node)
+            for _distance, first, second in sorted(edges))
+
     # -- step 1: rim points onto the walls ------------------------------ #
 
     def place(self, node):
@@ -295,7 +379,7 @@ class _Imprint:
             return where
         if kind == 'edge':
             self._wall_split_edge(where[0], where[1], node)
-        else:
+        elif not self._bring_wall(where, node):
             self._wall_split_triangle(where, node)
         self.on_wall.add(node)
         return node
@@ -404,7 +488,12 @@ class _Imprint:
                 owner = self.walls.owners[next(iter(
                     self.walls.edges[_key(u, v)]))]
                 node = self._new_node(point, owner)
-                self._wall_split_edge(u, v, node)
+                near = SNAP * _norm(_sub(self.coordinates[v],
+                                         self.coordinates[u]))
+                if not any(self._bring_node(end, node) for end in (u, v)
+                           if _norm(_sub(point, self.coordinates[end]))
+                           <= near):
+                    self._wall_split_edge(u, v, node)
             self.sheets.split_edge(first, second, node)
             self.split_rims += 1
             self.on_wall.add(node)

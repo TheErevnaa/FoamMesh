@@ -89,7 +89,7 @@ def _bounding_solids(document, volume, entries) -> dict:
     the solids of the body's own surfaces are read; a surface whose solid
     cannot be named takes its whole file, as before.
     """
-    from .patches import manifest
+    from .patches import cad_faces, manifest
 
     wanted: dict = {}
     for row in _bounding_rows(document, volume):
@@ -102,13 +102,17 @@ def _bounding_solids(document, volume, entries) -> dict:
             records = manifest.records(entry)
         except Exception:  # noqa: BLE001 - the whole file, as before
             records = []
-        names = [_text(item.get('name')) for item in records
-                 if token and _text(item.get('patch_uuid')) == token]
+        # DP-7990. By the solid the file holds it under. The name shown is
+        # another one after a rename, and may be on two boundaries.
+        solids = [_text(ref.get('original_name')) for item in records
+                  if token and _text(item.get('patch_uuid')) == token
+                  for member in manifest.members_of(item)
+                  for ref in cad_faces.references(member)]
         path = str(artifact)
-        if len(names) != 1 or not names[0] or wanted.get(path, ()) is None:
+        if not solids or not all(solids) or wanted.get(path, ()) is None:
             wanted[path] = None
         else:
-            wanted.setdefault(path, set()).add(names[0])
+            wanted.setdefault(path, set()).update(solids)
     return wanted
 
 
@@ -217,15 +221,17 @@ def _gmsh_names(document) -> dict:
             and str(item.get('name') or '').strip()}
 
 
-def body_regions(document, case_path=None) -> dict[str, str]:
-    """``{volume key: mesh region name}`` for every body a relation names.
+def body_regions(document, case_path=None, *, volumes=None) -> dict[str, str]:
+    """``{volume key: mesh region name}`` for every body a relation names,
+    or for the bodies *volumes* when those are given.
 
     *document* is the plain project document; *case_path* finds the geometry
     store, without which only the name and the Gmsh solid are tried.
     """
     document = document if isinstance(document, dict) else {}
     regions = model.mesh_region_names(document)
-    bodies = referenced_bodies(document)
+    bodies = (referenced_bodies(document) if volumes is None
+              else [str(key) for key in volumes])
     if not regions or not bodies:
         return {}
     geometry = document.get('geometry') or {}
@@ -275,8 +281,11 @@ def body_regions(document, case_path=None) -> dict[str, str]:
                 # id alone, so it is found even without the store (the Gmsh
                 # job's own gate passes no case path).
                 entry = entries.get(geometry_id) or {'geometry_id': geometry_id}
-                tokens.extend(_text(item.get('region_uuid'))
-                              for item in entry_regions(entry))
+                solids = [_text(item.get('region_uuid'))
+                          for item in entry_regions(entry)]
+                # DP-8256. Nor is a solid of the file with no control at all.
+                if tokens[0] not in solids:
+                    tokens.extend(solids)
             names = {typed[token] for token in tokens if token in typed}
             if len(names) == 1:
                 found = _by_name(next(iter(names)), regions)

@@ -60,14 +60,40 @@ def case_session_of(client=None):
 _latest: dict = {}
 
 
+def of_the_window(api) -> tuple:
+    """*api* with the project client of the window it is in: a panel serves
+    the cases of its own window only."""
+    return api, _window_client()
+
+
+def _window_client():
+    try:
+        from foammesh.app import app
+        return getattr(app, 'facadeClient', None)
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def latest_panel(held: dict, name: str, session):
+    """The live panel announced last in *held*, when the window it is in
+    shows the case of *session* now; else None."""
+    api, client = held.get(name) or (None, None)
+    if (api is None or session is None or client is not _window_client()
+            or not _panel_alive(api) or case_session_of() is not session):
+        return None
+    return api
+
+
 def register(session, attribute: str, api) -> None:
     """Make *api* the panel the routes call for *session*."""
     setattr(session, attribute, api)
-    _latest[attribute] = api
+    _latest[attribute] = of_the_window(api)
 
 
 def _panel_alive(api) -> bool:
     panel = getattr(api, '_panel', None)
+    if panel is None:
+        panel = getattr(api, '_page', None)
     if panel is None:
         return False
     try:
@@ -81,7 +107,7 @@ def unregister(session, attribute: str, api) -> None:
     """Forget *api* (only if it is still the registered one)."""
     if getattr(session, attribute, None) is api:
         setattr(session, attribute, None)
-    if _latest.get(attribute) is api:
+    if (_latest.get(attribute) or (None,))[0] is api:
         _latest.pop(attribute, None)
 
 
@@ -97,16 +123,22 @@ def window_api(session, attribute: str):
     api = getattr(session, attribute, None)
     if api is not None:
         return api
-    latest = _latest.get(attribute)
-    if latest is None or not _panel_alive(latest):
-        return None
-    if session is None or case_session_of() is not session:
-        return None
-    setattr(session, attribute, latest)
+    latest = latest_panel(_latest, attribute, session)
+    if latest is not None:
+        setattr(session, attribute, latest)
     return latest
 
 
-def begin_session_action(controller, name: str):
+async def follow_model(session) -> None:
+    """DP-8589. A route changed the model: an open window shows it so."""
+    follow = getattr(window_api(session, ENTITY_ATTRIBUTE), 'follow_model',
+                     None)
+    if follow is not None:
+        await asyncio.to_thread(follow)
+
+
+def begin_session_action(controller, name: str, *, cancel=None,
+                         putting_back: bool = False):
     """Start the run entry of a Gmsh session action (Plan 42 SG16).
 
     The Generate panel and an API run both use it, so the Live run panel,
@@ -119,12 +151,28 @@ def begin_session_action(controller, name: str):
     publish = None
     try:
         from foammesh.app import app
-        publish = app.events.publish
+        # DP-8552. Also asked for on a worker: the window is told on its own.
+        publish = app.publishFromAnyThread
     except Exception:                                    # noqa: BLE001
         pass
     return session_actions.begin(
-        controller.case_path, name, cancel=controller.cancel,
-        publish=publish)
+        controller.case_path, name, cancel=cancel or controller.cancel,
+        publish=publish, putting_back=putting_back)
+
+
+def begin_putting_back(controller):
+    """DP-8452. The entry of the model being put back after a stop: it is
+    said for as long as it takes, and Cancel ends it."""
+    return begin_session_action(
+        controller, 'Putting the model back', putting_back=True,
+        cancel=getattr(controller, 'stop_recovering', None))
+
+
+def ending(cancelled: str, problem: str) -> str:
+    """What is said when the model is back, or *problem* when it is not."""
+    if not problem:
+        return cancelled + '; the session was rebuilt from its log.'
+    return f'{cancelled}. {problem[:1].upper()}{problem[1:].rstrip(".")}.'
 
 
 # -- schemas --------------------------------------------------------------------- #
@@ -351,6 +399,8 @@ async def _call(session, attribute, what, method, *args, **kwargs):
         return await asyncio.to_thread(
             lambda: getattr(api, method)(*args, **kwargs))
     except ValueError as error:
+        from foammesh.core.facade.plan48.gm5_routes import locked_refusal
+        locked_refusal(session, error)
         raise ValidationFailedError(str(error)) from error
 
 
@@ -529,23 +579,47 @@ async def _g_add(session, command):
         session, 'add_group', p.get('name'), _entities_param(p)))
 
 
+def _group_of(p) -> tuple[int, int]:
+    """DP-7654. The group *p* names, or a refusal that says what is missing:
+    without ``dim`` the call failed with a bare KeyError."""
+    found = []
+    for key in ('dim', 'tag'):
+        value = p.get(key)
+        if value is None:
+            raise ValidationFailedError(
+                f'{key} is missing: name the group by its dim (0 to 3) and '
+                'its tag', details={'parameter': key})
+        try:
+            if isinstance(value, bool) or int(value) != float(value):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValidationFailedError(
+                f'{key} must be a whole number, not {value!r}',
+                details={'parameter': key}) from None
+        found.append(int(value))
+    return found[0], found[1]
+
+
 async def _g_set_members(session, command):
     p = _parameters(command)
     return _result(session, command, await _entity_call(
-        session, 'set_members', int(p['dim']), int(p['tag']),
-        _entities_param(p)))
+        session, 'set_members', *_group_of(p), _entities_param(p)))
 
 
 async def _g_rename(session, command):
     p = _parameters(command)
+    group = _group_of(p)
+    if p.get('name') is None:
+        raise ValidationFailedError('name is missing: the new name of the '
+                                    'group', details={'parameter': 'name'})
     return _result(session, command, await _entity_call(
-        session, 'rename_group', int(p['dim']), int(p['tag']), p['name']))
+        session, 'rename_group', *group, p['name']))
 
 
 async def _g_remove(session, command):
     p = _parameters(command)
     return _result(session, command, await _entity_call(
-        session, 'remove_group', int(p['dim']), int(p['tag'])))
+        session, 'remove_group', *_group_of(p)))
 
 
 async def _s_list(session, command):

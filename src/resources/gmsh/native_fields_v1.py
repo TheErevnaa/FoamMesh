@@ -26,9 +26,18 @@ unchanged reads the field exactly as the mesher does.
 """
 from __future__ import annotations
 
+import math
 import os
 import random
+import shutil
 import tempfile
+
+try:
+    import expression_text
+except ImportError:                                     # pragma: no cover
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import expression_text
 
 #: Combiners for the background, by the family of the fields combined.
 COMBINERS = {'min': 'Min', 'max': 'Max'}
@@ -156,12 +165,14 @@ def load_size_data(gmsh, ref, *, check_overlap: bool = True) -> dict:
             facts.update(_model_stats(gmsh, chosen))
             return facts
         if suffix == '.msh':
-            temp = os.path.join(tempfile.mkdtemp(prefix='sizedata_'), 'd.pos')
+            folder = tempfile.mkdtemp(prefix='sizedata_')
+            temp = os.path.join(folder, 'd.pos')
             gmsh.view.write(chosen, temp)
             _back(gmsh, current, hidden, drop=True)
             hidden = None
             before2 = set(gmsh.view.getTags())
             gmsh.merge(temp)
+            shutil.rmtree(folder, ignore_errors=True)
             new = [t for t in gmsh.view.getTags() if t not in before2]
             chosen = new[0] if new else chosen
         facts = _to_list_view(gmsh, chosen, step, factor, ref)
@@ -321,6 +332,12 @@ def build(gmsh, nodes) -> dict:
     models: list = []
     data: dict = {}
     order = build_order(nodes)
+    try:
+        # DP-8262. Read by Gmsh, a wrong expression ends the process.
+        expression_text.check(nodes)
+        expression_text.check_points(nodes, _corners(gmsh, nodes))
+    except expression_text.ExpressionError as error:
+        raise BuildError(str(error)) from error
     remove_data(gmsh, _MADE['views'], _MADE['models'])
     _MADE['views'], _MADE['models'] = views, models
     _MADE['data'] = data
@@ -331,6 +348,16 @@ def build(gmsh, nodes) -> dict:
         remove_data(gmsh, views, models)
         _MADE['views'], _MADE['models'] = [], []
         raise
+
+
+def _corners(gmsh, nodes) -> list:
+    """The points of the model, for an expression that may have no value."""
+    if not any(n.get('enabled', True) and expression_text.may_end(str(text))
+               for n in nodes if n['type'] in expression_text.EXPRESSIONS
+               for _option, text in n.get('strings') or ()):
+        return []
+    return [tuple(gmsh.model.getValue(0, tag, []))
+            for _dim, tag in gmsh.model.getEntities(0)]
 
 
 def _build(gmsh, nodes, order, tags, applied, views, models, data) -> dict:
@@ -360,6 +387,9 @@ def _build(gmsh, nodes, order, tags, applied, views, models, data) -> dict:
                 applied.append((name, option, float(value),
                                 field.getNumber(tag, option)))
             for option, value in node.get('strings') or ():
+                if option in expression_text.EXPRESSIONS.get(
+                        node['type'], ()):
+                    continue                    # below, once all have tags
                 field.setString(tag, option, str(value))
                 applied.append((name, option, str(value),
                                 field.getString(tag, option)))
@@ -387,6 +417,18 @@ def _build(gmsh, nodes, order, tags, applied, views, models, data) -> dict:
             raise BuildError(
                 f'size field {name!r} ({node["type"]}) was rejected by '
                 f'Gmsh: {_reason(error)}') from error
+    places = [tags.get(n['name'], 0) for n in nodes]
+    for node in order:
+        name, tag = node['name'], tags[node['name']]
+        for option, text in node.get('strings') or ():
+            if option not in expression_text.EXPRESSIONS.get(
+                    node['type'], ()):
+                continue
+            sent = expression_text.numbered(str(text), places)
+            field.setString(tag, option, sent)
+            kept = field.getString(tag, option)
+            applied.append((name, option, str(text),
+                            str(text) if kept == sent else kept))
     background = [tags[n['name']] for n in nodes
                   if n.get('enabled', True) and n.get('background')
                   and n['type'] != 'BoundaryLayer']
@@ -423,6 +465,38 @@ def set_background(gmsh, tags, *, combiner: str = 'min',
         field.setNumbers(chosen, 'FieldsList', [float(t) for t in tags])
     field.setAsBackgroundMesh(chosen)
     return chosen
+
+
+def outer_domain(gmsh, growth, automatic=None) -> dict:
+    """DP-7715. The fields that let cells grow to an outer domain.
+
+    ``limit`` is the largest size at each distance from the bodies.
+    ``automatic`` is the automatic size field *automatic* going on at its own
+    rate where its largest size ends (the tag itself when it does not).
+    """
+    field = gmsh.model.mesh.field
+
+    def box(inside, reach):
+        tag = field.add('Box')
+        for name, value in zip(('XMin', 'YMin', 'ZMin'), growth['low']):
+            field.setNumber(tag, name, float(value))
+        for name, value in zip(('XMax', 'YMax', 'ZMax'), growth['high']):
+            field.setNumber(tag, name, float(value))
+        field.setNumber(tag, 'VIn', float(inside))
+        field.setNumber(tag, 'VOut', float(growth['far']))
+        field.setNumber(tag, 'Thickness', float(reach))
+        return tag
+
+    limit = box(growth['near'], growth['reach'])
+    made = [limit]
+    if automatic is not None and growth.get('fieldReach'):
+        rising = box(0.0, growth['fieldReach'])
+        larger = field.add('Max')
+        field.setNumbers(larger, 'FieldsList',
+                         [float(automatic), float(rising)])
+        made += [rising, larger]
+        automatic = larger
+    return {'limit': limit, 'automatic': automatic, 'made': made}
 
 
 def remove(gmsh, tags) -> None:
@@ -515,7 +589,8 @@ def preview(gmsh, *, dim: int = 2, limit: int = 20000, seed: int = 1) -> dict:
         option.setNumber('Mesh.MeshSizeFactor', 1)
         gmsh.model.mesh.setSizeCallback(record)
         try:
-            gmsh.model.mesh.generate(max(1, min(int(dim), 2)))
+            from stages.threads import draw
+            draw(gmsh, max(1, min(int(dim), 2)))
         except Exception as caught:                   # noqa: BLE001
             error = _reason(caught)
     finally:
@@ -526,7 +601,8 @@ def preview(gmsh, *, dim: int = 2, limit: int = 20000, seed: int = 1) -> dict:
         for name, value in saved.items():
             option.setNumber(name, value)
         try:
-            gmsh.model.mesh.clear()
+            from session_mesh_v1 import empty_mesh
+            empty_mesh(gmsh)                               # DP-8326
         except Exception:                             # noqa: BLE001
             pass
     return {'points': [list(p) for p in points], 'sizes': list(sizes),
@@ -551,9 +627,137 @@ def preview_field(gmsh, tag, *, dim: int = 2, limit: int = 20000,
     return result
 
 
+#: DP-8495. The model that holds points while their sizes are read.
+SIZES_AT = '__sizesAt__'
+
+#: DP-8495. How many points, about, show a field on an imported surface mesh.
+FACE_POINTS = 2000
+
+
+def _over_faces(gmsh, at: dict) -> list:
+    """DP-8495. Points over the triangles of an imported surface mesh.
+
+    A flat side of an STL file is two triangles, so its corners say nothing
+    of the sizes between them. ``[]`` where the nodes *at* are close enough
+    as they are, and for a mesh that Gmsh made.
+
+    DP-8523. The boundary layers extruded from the imported faces are faces
+    of the model too, without a mesh yet: the imported ones count alone.
+    """
+    model = gmsh.model
+    faces = [tag for dim, tag in model.getEntities(2)
+             if model.getType(dim, tag) == 'Discrete surface']
+    if (not faces or len(at) >= FACE_POINTS
+            or any(len(tags) for tags in model.mesh.getElements(3)[1])):
+        return []
+    nodes = [node for face in faces
+             for node in model.mesh.getElementsByType(2, face)[1]]
+    corners = [[at.get(int(node)) for node in nodes[i:i + 3]]
+               for i in range(0, len(nodes), 3)]
+    corners = [each for each in corners if None not in each]
+    sized = []
+    for a, b, c in corners:
+        # The longest side, and how far the third corner is from it.
+        a, b, c = max(((a, b, c), (b, c, a), (c, a, b)),
+                      key=lambda each: math.dist(each[0], each[1]))
+        long = math.dist(a, b)
+        if long > 0:
+            along = sum((q - p) * (r - p)
+                        for p, q, r in zip(a, b, c)) / long
+            high = math.sqrt(max(0., math.dist(a, c) ** 2 - along ** 2))
+            sized.append((a, b, c, long, high))
+    step = math.sqrt(sum(each[3] * each[4] for each in sized)
+                     / (2 * FACE_POINTS))
+    if not step > 0:
+        return []
+    points = {}
+    for a, b, c, long, high in sized:
+        rows = math.ceil(high / step)
+        for row in range(rows):
+            up = row / rows
+            parts = math.ceil(long * (1 - up) / step)
+            for part in range(parts + 1):
+                if not row and part in (0, parts):
+                    continue                    # a corner: a node already
+                place = tuple((1 - up) * (p + (q - p) * part / parts) + up * r
+                              for p, q, r in zip(a, b, c))
+                # The two triangles of an edge both have its points.
+                points.setdefault(tuple(int(x // (.5 * step)) for x in place),
+                                  place)
+    return list(points.values())
+
+
+def _held_apart(gmsh, places) -> dict:
+    """The points *places* as the only nodes of a model of their own, which
+    is the current one then: the plug-in reads a view's nodes, not places."""
+    gmsh.model.add(SIZES_AT)
+    entity = gmsh.model.addDiscreteEntity(0)
+    nodes = list(range(1, len(places) + 1))
+    gmsh.model.mesh.addNodes(0, entity, nodes,
+                             [value for place in places for value in place])
+    gmsh.model.mesh.addElementsByType(entity, 15, [], nodes)
+    return dict(zip(nodes, places))
+
+
+def on_mesh(gmsh, tag, *, dim: int = 2, limit: int = 20000,
+            seed: int = 1) -> dict:
+    """DP-8341. The sizes of a field at the nodes of the mesh there is.
+
+    :func:`preview` meshes the model itself, so with a mesh it was refused and
+    the person was told to clear theirs. Here the field is read where the mesh
+    has its nodes and the mesh is left alone. ``None`` for a field with
+    directions, which has no single size.
+    """
+    empty = {'points': [], 'sizes': [], 'asked': 0, 'error': ''}
+    if tag is None or int(tag) <= 0:
+        return empty
+    at: dict = {}
+    for each in range(max(1, min(int(dim), 2)) + 1):
+        tags, places, _own = gmsh.model.mesh.getNodes(each, -1, False)
+        at.update((int(node), tuple(places[3 * i:3 * i + 3]))
+                  for i, node in enumerate(tags))
+    between = _over_faces(gmsh, at) if int(dim) >= 2 else []
+    if between:
+        at = dict(enumerate([*at.values(), *between], 1))
+    asked = len(at)
+    if asked > limit:
+        at = dict(random.Random(seed).sample(list(at.items()), limit))
+    before = set(gmsh.view.getTags())
+    current = gmsh.model.getCurrent()
+    sizes: dict = {}
+    try:
+        if between:
+            at = _held_apart(gmsh, list(at.values()))
+        gmsh.plugin.setNumber('NewView', 'ViewTag', -1)
+        gmsh.plugin.run('NewView')
+        view = max(set(gmsh.view.getTags()) - before)
+        gmsh.model.setCurrent(current)      # whose field it is
+        gmsh.plugin.setNumber('MeshSizeFieldView', 'MeshSizeField', int(tag))
+        gmsh.plugin.setNumber('MeshSizeFieldView', 'View',
+                              gmsh.view.getIndex(view))
+        gmsh.plugin.run('MeshSizeFieldView')
+        for view in sorted(set(gmsh.view.getTags()) - before):
+            _kind, tags, values, _time, width = \
+                gmsh.view.getHomogeneousModelData(view, 0)
+            if width != 1:
+                return None
+            sizes = {int(node): float(value)
+                     for node, value in zip(tags, values) if int(node) in at}
+    finally:
+        for view in set(gmsh.view.getTags()) - before:
+            gmsh.view.remove(view)
+        if between and SIZES_AT in gmsh.model.list():
+            gmsh.model.setCurrent(SIZES_AT)
+            gmsh.model.remove()
+        gmsh.model.setCurrent(current)
+    given = [node for node, size in sizes.items() if 0 < size < NO_VALUE]
+    return {**empty, 'points': [list(map(float, at[n])) for n in given],
+            'sizes': [sizes[n] for n in given], 'asked': asked}
+
+
 def mesh_exists(gmsh) -> bool:
-    nodes, _coords, _par = gmsh.model.mesh.getNodes()
-    return len(nodes) > 0
+    from session_mesh_v1 import node_count
+    return node_count(gmsh) > 0
 
 
 def _reason(error) -> str:

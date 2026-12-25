@@ -34,6 +34,8 @@
     "menu.shortcut.hover": "#0b3a9e",
     "status.success": "#197b35",
     "status.warning": "#916100",
+    "status.fair": "#6f6200",
+    "status.poor": "#a84300",
     "status.error": "#cf222e",
     "status.info": "#075aff",
     "disabled.background": "#f3f4f6",

@@ -11,10 +11,13 @@ the rows, not after a run.  Adoptable by a task page
 """
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 
+from foammesh.core import display_unit
 from foammesh.view.main_window.flow_layout import FlowLayout
+from foammesh.view.widgets.answer_label import AnswerLabel
 from PySide6.QtCore import QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -25,14 +28,22 @@ from PySide6.QtWidgets import (
 
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, CompactSpinBox
 from foammesh.view.workflow_controls.length_box import (
-    LengthListEdit, ModelLengthBox, length_cell,
+    LengthExpressionEdit, LengthListEdit, ModelLengthBox, length_cell,
+    length_expression_cell,
 )
+from foammesh.view.workflow_controls.list_edits import (
+    StoredListEdit, typed_entries, typed_in)
+from foammesh.core.facade.errors import FacadeError
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import structure as catalogue
 from foammesh.core.gmsh import structured_grid as grids
+from foammesh.core.gmsh.session_entities import typed_as_stored
 from foammesh.core.naming import humanise_option
 from foammesh.core.quantities import count_text
 from foammesh.view.widgets.empty_state import attach_empty_state
+from foammesh.view.widgets.row_buttons import offer_with_row
+from foammesh.view.widgets.table_filling import filling
+from .shared_pick import mark_picked
 
 COLUMN_NAME, COLUMN_WHAT, COLUMN_ON = range(3)
 DIM_WORDS = (('Surface', 2), ('Volume', 3))
@@ -45,6 +56,34 @@ class _Bridge(QObject):
     #: from its own thread (queued to the GUI thread).
     shown = Signal(str, object)
     said = Signal(str)
+
+
+def _coordinates(text: str, change: str) -> str:
+    """*text* with each x, y and z of the expression written as ``(x/0.001)``."""
+    return re.sub(r'\b([xyz])\b', rf'(\g<1>{change})', text)
+
+
+class _SizeExpressionEdit(LengthExpressionEdit):
+    """A size, or an expression in x, y and z, in the project's unit: the size
+    it gives and the coordinates it reads (DP-7962). The grid takes metres."""
+
+    def modelText(self) -> str:
+        per = display_unit.metres_per_unit()
+        if self._untouched() or per == 1.0 or not self.text().strip():
+            return super().modelText()
+        try:
+            return self._read(per)
+        except ValueError:
+            return self.text()      # refused by the grid, quoted as typed
+
+    def _read(self, per: float) -> str:
+        text = super()._read(per)
+        return text if per == 1.0 else _coordinates(text, f'/{per!r}')
+
+    def _word(self, text: str) -> None:
+        per = display_unit.metres_per_unit()
+        super()._word(text if per == 1.0 else _coordinates(text, f'*{per!r}'))
+        self._given = (self.text(), text)
 
 
 class BlockPreview(QWidget):
@@ -67,33 +106,32 @@ class BlockPreview(QWidget):
         return len(self._lines)
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), self.palette().base())
-        points = [p for line in self._lines for p in line]
-        if not points:
-            painter.end()
-            return
-        x0, x1 = min(p[0] for p in points), max(p[0] for p in points)
-        y0, y1 = min(p[1] for p in points), max(p[1] for p in points)
-        scale = min((self.width() - 16) / ((x1 - x0) or 1.0),
-                    (self.height() - 16) / ((y1 - y0) or 1.0))
-        painter.setPen(QPen(QColor('#1b6ca8'), 1))
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for line in self._lines:
-            mapped = [QPointF(8 + (x - x0) * scale,
-                              self.height() - 8 - (y - y0) * scale)
-                      for x, y in line]
-            for a, b in zip(mapped, mapped[1:]):
-                painter.drawLine(a, b)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), self.palette().base())
+            points = [p for line in self._lines for p in line]
+            if not points:
+                return
+            x0, x1 = min(p[0] for p in points), max(p[0] for p in points)
+            y0, y1 = min(p[1] for p in points), max(p[1] for p in points)
+            scale = min((self.width() - 16) / ((x1 - x0) or 1.0),
+                        (self.height() - 16) / ((y1 - y0) or 1.0))
+            painter.setPen(QPen(QColor('#1b6ca8'), 1))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for line in self._lines:
+                mapped = [QPointF(8 + (x - x0) * scale,
+                                  self.height() - 8 - (y - y0) * scale)
+                          for x, y in line]
+                for a, b in zip(mapped, mapped[1:]):
+                    painter.drawLine(a, b)
 
 
-class StructurePanel(QWidget):
+class StructurePanel(StoredListEdit, QWidget):
     """Edits ``gmsh.structure.rows``."""
 
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (catalogue.FIELD_ID,)
+
     dirtyChanged = Signal(bool)
-    #: DP-7103: the page reloads this panel when it refreshes.
-    reloadOnRefresh = True
     #: Plan 48 GM6. ``{tag: [r, g, b]}`` of the last "Make structured"
     #: answer (green: can be structured, red: cannot); the viewport paints it.
     qualificationChanged = Signal(object)
@@ -110,7 +148,9 @@ class StructurePanel(QWidget):
         self._keepAutomatic = None
         self._rows: list = []
         self._stored: list = []
-        self._extra_patch: dict = {}
+        #: The Structured size field to store with the rows, as
+        #: ``(grid file, text format)``.
+        self._grid_field = None
         self._dirty = False
         self._filling = False
         self._bridge = _Bridge(self)
@@ -121,6 +161,9 @@ class StructurePanel(QWidget):
         self.setObjectName('gmshStructurePanel')
         if entity_panel is not None:
             entity_panel.pickAccepted.connect(self._onPicked)
+            refused = getattr(entity_panel, 'pickRefused', None)
+            if refused is not None:
+                refused.connect(self._onPickRefused)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -153,6 +196,9 @@ class StructurePanel(QWidget):
         add = QHBoxLayout()
         self._kind = QComboBox(self)
         self._kind.setObjectName('gmshStructureKind')
+        self._kind.setToolTip(self.tr(
+            'What Add puts in the table: a surface or a volume meshed in '
+            'rows, an extrusion or a recombination'))
         self._kind.setAccessibleName(self.tr('Kind of structure to add'))
         for kind in catalogue.KINDS.values():
             self._kind.addItem(kind.title, kind.id)
@@ -234,6 +280,9 @@ class StructurePanel(QWidget):
         hexes = FlowLayout(spacing=6)
         self._hexLevel = QComboBox(self)
         self._hexLevel.setObjectName('gmshStructureHexLevel')
+        self._hexLevel.setToolTip(self.tr(
+            'Which cells the 3D recombination may make: hexahedra only '
+            '(0), prisms too (1), pyramids too (2)'))
         self._hexLevel.setAccessibleName(self.tr('3D recombination level'))
         for value, text in ((0, self.tr('Level 0 (simple)')),
                             (1, self.tr('Level 1')), (2, self.tr('Level 2'))):
@@ -241,6 +290,9 @@ class StructurePanel(QWidget):
         self._hexLevel.setCurrentIndex(1)
         self._hexConformity = QComboBox(self)
         self._hexConformity.setObjectName('gmshStructureHexConformity')
+        self._hexConformity.setToolTip(self.tr(
+            'How the faces between hexahedra and tetrahedra are closed. '
+            'Non-conforming leaves them open.'))
         self._hexConformity.setAccessibleName(
             self.tr('3D recombination conformity'))
         for value, text in ((0, self.tr('Non-conforming')),
@@ -268,9 +320,8 @@ class StructurePanel(QWidget):
         self._preview = BlockPreview(self)
         self._preview.setVisible(False)
         layout.addWidget(self._preview)
-        self._status = QLabel(self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshStructureStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
         # the grid file of the Structured size field (M-15) ----------------- #
@@ -285,23 +336,35 @@ class StructurePanel(QWidget):
         # grid file (and Gmsh) in model units.
         self._bounds = LengthListEdit(self)
         self._bounds.setObjectName('gmshStructureGridBounds')
+        self._bounds.setToolTip(self.tr(
+            'The two opposite corners of the box the size grid covers'))
         self._bounds.setAccessibleName(self.tr('Grid bounds'))
         self._bounds.setPlaceholderText(self.tr(
             'xmin ymin zmin xmax ymax zmax'))
         self._step = ModelLengthBox(self, minimum=1e-9, maximum=1e9)
         self._step.setObjectName('gmshStructureGridStep')
+        self._step.setToolTip(self.tr(
+            'The distance between two points of the size grid'))
         self._step.setAccessibleName(self.tr('Grid step'))
         self._step.setModelValue(0.1)
-        self._expression = QLineEdit(self)
+        # DP-7962. The size, x, y and z are in the project's unit.
+        self._expression = _SizeExpressionEdit(self)
         self._expression.setObjectName('gmshStructureGridExpression')
+        self._expression.setToolTip(self.tr(
+            'The cell size at every point of the grid: a number, or a '
+            'formula in x, y and z'))
         self._expression.setAccessibleName(self.tr('Size expression'))
         self._expression.setPlaceholderText(self.tr(
             'a size, or an expression in x, y, z'))
         self._text = QCheckBox(self.tr('ASCII text file'), self)
+        self._text.setToolTip(self.tr(
+            'Write the grid as text you can read. Off, it is written in '
+            'binary, which is smaller.'))
         self._text.setChecked(True)
         grid.addRow(self.tr('Bounds'), length_cell(self._bounds, self))
         grid.addRow(self.tr('Grid step'), length_cell(self._step, self))
-        grid.addRow(self.tr('Size'), self._expression)
+        grid.addRow(self.tr('Size'),
+                    length_expression_cell(self._expression, self))
         grid.addRow('', self._text)
         layout.addLayout(grid)
         self._writeGrid = QPushButton(self.tr('Write grid and add field'), self)
@@ -338,21 +401,30 @@ class StructurePanel(QWidget):
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._rows),
-                **self._extra_patch}
+        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._editedRows()),
+                **self._gridFieldPatch()}
 
     def reload(self, *, discard_pending: bool = True) -> None:
         if discard_pending:
             self._dirty = False
-            self._extra_patch = {}
+            self._grid_field = None
         self._stored = self._read_stored()
         if discard_pending:
             self._rows = [dict(r, params=dict(r.get('params') or {}),
                                tags=list(r.get('tags') or []),
                                corners=list(r.get('corners') or []))
                           for r in self._stored]
+            self._editsStart(self._stored)
         self._fill()
         self.dirtyChanged.emit(self._dirty)
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[catalogue.FIELD_ID] if sent else self._client.field_values(
+                (catalogue.FIELD_ID,)).get(catalogue.FIELD_ID)
+            return catalogue.rows_from_text(raw)
+        except Exception:                                # noqa: BLE001
+            return None
 
     def revert(self) -> None:
         self.reload(discard_pending=True)
@@ -412,6 +484,8 @@ class StructurePanel(QWidget):
         if 0 <= index < len(self._rows):
             self._rows[index]['corners' if corners else 'tags'] = [
                 int(t) for t in tags]
+            if not corners:         # DP-7581
+                mark_picked(self._rows[index], self._entityPanel)
             self._changed()
 
     def _fill(self) -> None:
@@ -421,18 +495,19 @@ class StructurePanel(QWidget):
     def _fill_table(self) -> None:
         self._filling = True
         current = self._table.currentRow()
-        self._table.setRowCount(len(self._rows))
-        for index, row in enumerate(self._rows):
-            name = QTableWidgetItem(row['name'])
-            what = QTableWidgetItem(catalogue.describe(row))
-            what.setFlags(what.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            on = QTableWidgetItem('')
-            on.setFlags((on.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        & ~Qt.ItemFlag.ItemIsEditable)
-            on.setCheckState(Qt.CheckState.Checked if row.get('enabled', True)
-                             else Qt.CheckState.Unchecked)
-            for column, item in enumerate((name, what, on)):
-                self._table.setItem(index, column, item)
+        with filling(self._table):
+            self._table.setRowCount(len(self._rows))
+            for index, row in enumerate(self._rows):
+                name = QTableWidgetItem(row['name'])
+                what = QTableWidgetItem(catalogue.describe(row))
+                what.setFlags(what.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                on = QTableWidgetItem('')
+                on.setFlags((on.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                            & ~Qt.ItemFlag.ItemIsEditable)
+                on.setCheckState(Qt.CheckState.Checked if row.get('enabled', True)
+                                 else Qt.CheckState.Unchecked)
+                for column, item in enumerate((name, what, on)):
+                    self._table.setItem(index, column, item)
         self._filling = False
         if self._rows:
             chosen = min(max(current, 0), len(self._rows) - 1)
@@ -440,6 +515,7 @@ class StructurePanel(QWidget):
             self._build_form(self._rows[chosen])
         else:
             self._build_form(None)
+        offer_with_row(self._remove, bool(self._rows))          # DP-8988
         off = sum(1 for r in self._rows if not r.get('enabled', True))
         self._summary.setText(
             count_text(len(self._rows), self.tr('structured row'))
@@ -461,6 +537,7 @@ class StructurePanel(QWidget):
             return
         self._build_form(self._rows[row] if 0 <= row < len(self._rows)
                          else None)
+        offer_with_row(self._remove, 0 <= row < len(self._rows))
 
     # -- the form, from the catalogue ---------------------------------------- #
 
@@ -475,8 +552,12 @@ class StructurePanel(QWidget):
         edit.setAccessibleName(accessible)
         edit.setPlaceholderText(self.tr('1, 2, 3'))
         edit.setText(', '.join(str(t) for t in row.get(key) or []))
+        # DP-8562: an edit from the first key on, as in every other box.
+        edit.textEdited.connect(
+            lambda text, r=row, k=key: self._set_tags_text(r, k, text, True))
         edit.editingFinished.connect(
-            lambda r=row, e=edit, k=key: self._set_tags_text(r, k, e.text()))
+            lambda r=row, e=edit, k=key: self._set_tags_text(
+                r, k, e.text(), typed_in(e)))
         pick = QPushButton(self.tr('Pick'), host)
         pick.setObjectName('gmshStructurePick_' + key)
         pick.setAccessibleName(self.tr('Pick %s in the viewport') % accessible)
@@ -580,14 +661,20 @@ class StructurePanel(QWidget):
             row['dim'] = int(dim)
             self._changed()
 
-    def _set_tags_text(self, row, key, text) -> None:
+    def _set_tags_text(self, row, key, text, typed: bool = False) -> None:
+        kind = catalogue.KINDS[row['kind']]
+        text = typed_as_stored(text, 0 if key == 'corners'   # DP-8813: S5 is 5
+                               else row.get('dim', kind.dims[-1]))
         try:
             tags = catalogue.parse_tags(text, unique=key != 'corners')
-        except catalogue.StructureRefusal as error:
-            self._show_problem(str(error))
-            return
-        if tags != list(row.get(key) or []):
+        except catalogue.StructureRefusal:
+            tags = typed_entries(text)      # kept as typed; check refuses it
+        # DP-7871: the same number typed again is picked again.
+        again = typed and key != 'corners' and 'picked_on' in row
+        if again or tags != list(row.get(key) or []):
             row[key] = tags
+            if key != 'corners':
+                mark_picked(row, self._entityPanel)     # DP-7581
             self._touch()
 
     # -- picking ------------------------------------------------------------ #
@@ -614,7 +701,12 @@ class StructurePanel(QWidget):
                               'light yet.'))
             return
         dim = {'Points': 0, 'Curves': 1, 'Surfaces': 2}.get(filter_name, 3)
-        picker.preview([(dim, int(t)) for t in row.get(key) or []])
+        try:
+            tags = catalogue.parse_tags(row.get(key))
+        except catalogue.StructureRefusal as error:
+            self._say(str(error))
+            return
+        picker.preview([(dim, tag) for tag in tags])
 
     def showRowTags(self, index: int, key: str) -> None:
         """The Show button beside a row's tags or corner points, for row
@@ -641,8 +733,15 @@ class StructurePanel(QWidget):
             return
         row, key = target
         row[key] = [int(e[1]) for e in chosen]
+        if key != 'corners':
+            mark_picked(row, self._entityPanel)     # DP-7871
         self._changed()
         self._say(self.tr('%d picked.') % len(chosen))
+
+    def _onPickRefused(self, reason: str) -> None:
+        if self._target is not None:
+            self._target = None
+            self._say(reason)
 
     # -- checking ----------------------------------------------------------- #
 
@@ -658,14 +757,23 @@ class StructurePanel(QWidget):
         self._show_problem(self.check())
 
     def _show_problem(self, text: str) -> None:
-        self._problem.setText(text)
+        self._problem.setText(display_unit.in_text(text))
         self._problem.setVisible(bool(text))
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status.setText(text)
 
     def status(self) -> str:
         return self._status.text()
+
+    def forgetCase(self) -> None:
+        """DP-7933. What was picked and said is of the case that closed."""
+        self._target = self._keepAutomatic = None
+        self._preview.setLines([])
+        self._preview.setVisible(False)
+        self._problem.setVisible(False)
+        self._say('')
 
     # -- the session work ----------------------------------------------------- #
 
@@ -679,7 +787,7 @@ class StructurePanel(QWidget):
             return None
         return catalogue.validate(self._rows).to_list()
 
-    def _run(self, what: str, work) -> None:
+    def _run(self, what: str, work, ops=None, of=None) -> None:
         if self.busy():
             return
         if self._provider is None:
@@ -694,9 +802,16 @@ class StructurePanel(QWidget):
 
         def run():
             try:
-                with controller._lock:                  # noqa: SLF001
-                    session = controller._build_session()   # noqa: SLF001
-                    result = work(session.call)
+                if of is not None:
+                    result = of(controller)       # DP-8983: not asked here
+                elif work is None:
+                    result = controller.apply_structure(ops)
+                else:
+                    with controller._lock:              # noqa: SLF001
+                        session = controller._build_session()  # noqa: SLF001
+                        result = work(session.call)
+                        if what == 'structured':
+                            controller.structured_directly = True
                 self._bridge.done.emit(what, result)
             except Exception as error:                  # noqa: BLE001
                 self._bridge.failed.emit(str(error))
@@ -708,8 +823,7 @@ class StructurePanel(QWidget):
     def apply(self) -> None:
         ops = self._ops()
         if ops is not None:
-            self._run('apply', lambda call: catalogue.apply_to_session(
-                call, ops))
+            self._run('apply', None, ops)
 
     def preview(self) -> None:
         ops = self._ops()
@@ -720,8 +834,8 @@ class StructurePanel(QWidget):
     def measure(self) -> None:
         ops = self._ops()
         if ops is not None:
-            self._run('measure', lambda call: catalogue.runtime_module()
-                      .measure(catalogue.RemoteGmsh(call), ops))
+            self._run('measure', lambda call: catalogue.measure_on_session(
+                call, ops))
 
     def check_row(self) -> None:
         """Pre-check the current row's entities and corners."""
@@ -748,7 +862,11 @@ class StructurePanel(QWidget):
             row = self._rows[index]
             if row.get('kind') == 'transfiniteAutomatic':
                 dim = int(row.get('dim', 3))
-                tags = catalogue.parse_tags(row.get('tags'))
+                try:
+                    tags = catalogue.parse_tags(row.get('tags'))
+                except catalogue.StructureRefusal as error:
+                    self._say(str(error))
+                    return
                 params = row.get('params') or {}
                 angle = float(params.get('corner_angle',
                                          catalogue.DEFAULT_CORNER_ANGLE))
@@ -787,10 +905,22 @@ class StructurePanel(QWidget):
         return row
 
     def hex_dominant(self) -> None:
+        ops = self._ops()
+        if ops is None:
+            return
         level = int(self._hexLevel.currentData())
         conformity = int(self._hexConformity.currentData())
-        self._run('hex', lambda call: catalogue.hex_dominant_on_session(
-            call, level, conformity))
+        self._run('hex', None, of=lambda controller: controller.hex_dominant(
+            ops, level, conformity))                            # DP-7937
+
+    def _rowsChangedNote(self) -> str:
+        """DP-7937. Whether the model's rows are not the table's any more."""
+        try:
+            ops = catalogue.validate(self._rows).to_list()
+            differs = self._provider().structure_differs(ops)
+        except Exception:                               # noqa: BLE001
+            return ''        # no session, or a row that is half typed
+        return self.tr(catalogue.ROWS_CHANGED) if differs is True else ''
 
     def _onFailed(self, message: str) -> None:
         self._worker = None
@@ -830,8 +960,10 @@ class StructurePanel(QWidget):
                                self.tr('surface')) + self.tr(' drawn.')
                     + (' ' + skipped if skipped else ''))
         if what == 'measure':
-            return ('\n'.join(f"{m['name']}: {m['note']}" for m in result)
+            text = ('\n'.join(f"{m['name']}: {m['note']}" for m in result)
                     or self.tr('Nothing to measure.'))
+            changed = self._rowsChangedNote()
+            return f'{text}\n{changed}' if changed else text
         if what == 'precheck':
             lines = []
             for item in result.get('entities', []):
@@ -883,7 +1015,7 @@ class StructurePanel(QWidget):
             return None
         return self.write_grid_values(
             bounds, float(self._step.modelValue()),
-            self._expression.text().strip(), self._text.isChecked())
+            self._expression.modelText().strip(), self._text.isChecked())
 
     def write_grid_values(self, bounds, step, expression, text):
         """:meth:`write_grid` with the values given (model units)."""
@@ -894,10 +1026,12 @@ class StructurePanel(QWidget):
                     translate = self._provider().profile().translate_host_path
                 except Exception:                        # noqa: BLE001
                     translate = None
+            pa3_routes.refuse_grid_of_a_mesh(
+                self._client.case_path, self._fieldRows(), bool(text))
             done = pa3_routes.write_grid_files(
                 self._client.case_path, translate, list(bounds), step,
                 expression, text)
-        except (grids.GridRefusal, ValueError) as error:
+        except (grids.GridRefusal, ValueError, FacadeError) as error:
             self._say(str(error))
             return None
         rows = self._add_structured_field(done['file_name'], done['text'])
@@ -908,21 +1042,33 @@ class StructurePanel(QWidget):
         return {**done, 'rows': rows}
 
     def _add_structured_field(self, file_name: str, text: bool) -> list:
+        self._grid_field = (file_name, text)
+        self._dirty = True
+        self.dirtyChanged.emit(True)
+        return self._gridFieldRows()
+
+    def _fieldRows(self) -> list:
+        """The size fields stored now."""
         from foammesh.core.gmsh import field_catalogue as fields
         try:
             raw = self._client.field_values((fields.FIELD_ID,)).get(
                 fields.FIELD_ID)
-            rows = fields.rows_from_text(getattr(raw, 'value', raw))
+            return fields.rows_from_text(getattr(raw, 'value', raw))
         except Exception:                                # noqa: BLE001
-            rows = []
-        pending = self._extra_patch.get(fields.FIELD_ID)
-        if pending:
-            rows = fields.rows_from_text(pending)
-        rows = pa3_routes.structured_field_rows(rows, file_name, text)
-        self._extra_patch[fields.FIELD_ID] = fields.rows_to_text(rows)
-        self._dirty = True
-        self.dirtyChanged.emit(True)
-        return rows
+            return []
+
+    def _gridFieldRows(self) -> list:
+        """The size fields stored now, with the one that reads the grid."""
+        return pa3_routes.structured_field_rows(self._fieldRows(),
+                                                *self._grid_field)
+
+    def _gridFieldPatch(self) -> dict:
+        # DP-7776. The size fields as they are when this is saved, not as
+        # they were when the grid was written.
+        from foammesh.core.gmsh import field_catalogue as fields
+        if self._grid_field is None:
+            return {}
+        return {fields.FIELD_ID: fields.rows_to_text(self._gridFieldRows())}
 
 
 class StructureApi:

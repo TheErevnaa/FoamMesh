@@ -15,6 +15,7 @@ from foammesh.support.simple_db.simple_schema import (
     BoolType, EnumType, FloatType, IntType, PrimitiveType, SchemaList, ValidationError)
 
 from .errors import ValidationFailedError
+from .field_help import row_help
 from .field_metadata import FIELD_OVERRIDES, GROUP_METADATA
 from .fields import (CollectionSchema, FieldDescriptor, FieldType, _number, _snake, _title)
 
@@ -93,7 +94,46 @@ def coerce_for_apply(descriptor: FieldDescriptor, value):
     if descriptor.value_type is FieldType.ENUM and value not in (descriptor.enum or ()):
         raise ValidationFailedError('value is not an allowed enum option', details={
             'field_id': descriptor.id, 'enum': list(descriptor.enum or ())})
+    _refuse_another_kind(descriptor, value)
     return value
+
+
+#: DP-7655. The meshers count in 32-bit numbers, and so does a number box.
+LARGEST_WHOLE_NUMBER = 2 ** 31 - 1
+
+
+def _refuse_another_kind(descriptor: FieldDescriptor, value) -> None:
+    """DP-7652. A value of a kind the field cannot hold is refused.
+
+    ``true`` for a number was answered as accepted with nothing stored
+    (it compares equal to any set number), and a list sent to a text field
+    was stored as the words Python prints for it.
+    """
+    kind = descriptor.value_type
+    said = None
+    if kind in (FieldType.NUMBER, FieldType.INTEGER):
+        if isinstance(value, bool):
+            said = f'must be a number, not {str(value).lower()}'
+        elif kind is FieldType.INTEGER and descriptor.unit != 'bytes':
+            try:
+                too_large = abs(float(value)) > LARGEST_WHOLE_NUMBER
+            except OverflowError:
+                too_large = True
+            except (TypeError, ValueError):
+                too_large = False           # the schema says what is wrong
+            if too_large:
+                # DP-7655. Stored, it stopped the page from being read again.
+                said = (f'must be at most {LARGEST_WHOLE_NUMBER}: the mesher '
+                        'counts in 32-bit numbers')
+    elif kind is FieldType.TEXT:
+        if isinstance(value, bool):
+            said = f'must be text, not {str(value).lower()}'
+        elif isinstance(value, (list, tuple, dict, set)):
+            said = 'must be text, not a list or an object'
+    if said:
+        raise ValidationFailedError(
+            f'{descriptor.title or descriptor.id} {said}.',
+            details={'field_id': descriptor.id, 'error': said})
 
 
 # --------------------------------------------------------------------------- #
@@ -187,7 +227,8 @@ def _build_descriptor_for_element(full_id: str, rel_path: str,
         # than hidden, with its reason in the documentation.
         read_only=bool(override.get('read_only', False)),
         ui_location=_collection_ui(collection_id),
-        documentation=override.get('documentation', ''))
+        documentation=(override.get('documentation')
+                       or row_help(collection_id, full_id.split('/')[-1])))
 
 
 def _collection_ui(collection_id: str) -> str:

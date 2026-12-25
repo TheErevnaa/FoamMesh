@@ -13,11 +13,23 @@ _HERE = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 
-from quantities import agreeing, count_text
+from quantities import agreeing, count_text, names_text
 import farfield_primitives
 
 from .common import (MeshFailure, _successors_of, _cavities)
 from . import face_history
+
+
+#: DP-8364. A run asked for an outer domain never ends as a mesh without one.
+NO_OUTER_DOMAIN = (
+    'the mesh is not the outer domain that was asked for: it has no far-field '
+    'boundary round the model. Open Outer domain... on the Geometry step, '
+    'check it and run again, or turn it off to mesh the inside of the model.')
+
+OTHER_KERNEL = (
+    'no outer domain was made: it is cut round the model by OpenCASCADE, and '
+    'Build solid made this model with the built-in kernel. Build it with '
+    'OpenCASCADE, or turn the outer domain off.')
 
 
 class FarfieldStage:
@@ -200,6 +212,8 @@ class FarfieldStage:
             'boundingBox': list(gmsh.model.getBoundingBox(-1, -1)),
             'bodies': len(bodies),
             'domainVolumes': len(domain),
+            'domainVolume': sum(float(gmsh.model.occ.getMass(3, int(tag)))
+                                for _dim, tag in volumes),
             'domainIdentifiedBy': (
                 'faces lying on a side of the generated box'
                 if shape == farfield_primitives.BOX
@@ -227,6 +241,127 @@ class FarfieldStage:
             f'built a farfield {shape} around '
             f'{count_text(len(bodies), "solid")}', detail)
         return True
+
+    # -- round a model made with Build geometry (DP-8364) ------------------ #
+
+    def _outer_domain_asked(self) -> bool:
+        return bool((self.intent.get('farfield') or {}).get('enabled')
+                    and not self.planar and not self.tessellated)
+
+    def domain_round_build(self) -> bool:
+        """DP-8364. Cut the outer domain round the model the build steps left.
+
+        The domain was cut out of what was imported, before the build was
+        played: of a model made only with Build solid that is the throw-away
+        solid it starts from, so the mesh was the inside of the built box, and
+        the run said six far-field patches it did not have. The job says when
+        there is a build (``domain_after_build``). The names, the scopes and
+        the groups the build gave go with the faces of the bodies.
+        """
+        if not (self.job.get('domain_after_build')
+                and self._outer_domain_asked()):
+            return False
+        gmsh = self.gmsh
+        bodies = {int(tag) for _dim, tag in gmsh.model.getEntities(3)}
+        if not bodies:
+            raise MeshFailure(
+                'no outer domain was made: it is the space round solid '
+                'bodies, and the model Build solid made has none. Build a '
+                'solid, or turn the outer domain off.')
+        if not bodies <= {int(tag) for _dim, tag
+                          in gmsh.model.occ.getEntities(3)}:
+            raise MeshFailure(OTHER_KERNEL)
+        before = self.build_snapshot()
+        imported = (self.build_imported_names if self.geometry_built
+                    else before['surfaces'])
+        self.geometry_built = True
+        self.take_build_groups()
+        held = {}
+        for (dim, tag), group in self.build_group_tags.items():
+            if dim == 2:
+                held.setdefault((group, self.build_group_names[(dim, tag)]),
+                                []).append(tag)
+        generated, self.generated_names = self.generated_names, {}
+        self.surface_origin = {}
+        if not self.build_farfield():
+            self.generated_names = generated
+            return False
+        parts = _successors_of(self.surface_origin)
+        # what the numbers of a built model mean is in the tables below
+        self.surface_origin = {}
+
+        def carry(table):
+            out = {}
+            for tag, name in table.items():
+                for now in parts.get(int(tag), ()):
+                    out.setdefault(int(now), name)
+            return out
+
+        cut_out = sorted(set(self.window_volume_names.values()))
+        self.build_imported_names = carry(imported)
+        self.build_surface_names = carry(before['surfaces'])
+        for name in ('window_surface_names', 'entity_surface_names',
+                     'merged_surface_names'):
+            setattr(self, name, carry(getattr(self, name)))
+        self.generated_names = {**carry(generated), **self.generated_names}
+        self.build_volume_names, self.window_volume_names = {}, {}
+        self.entity_volume_names = {}
+        groups = [(int(dim), int(group)) for dim, group
+                  in gmsh.model.getPhysicalGroups() if int(dim) in (2, 3)]
+        if groups:
+            gmsh.model.removePhysicalGroups(groups)
+        for (group, name), tags in held.items():
+            members = sorted({now for tag in tags
+                              for now in parts.get(tag, ())})
+            if members:
+                gmsh.model.addPhysicalGroup(2, members, tag=group, name=name)
+        self.take_build_groups()
+        self.build_dropped_scopes = sorted(
+            set(self.build_dropped_scopes)
+            | set(self._follow_scopes({2: parts, 3: {}})))
+        gone = sorted(set(before['surfaces'].values())
+                      - set(self.build_surface_names.values()))
+        if gone:
+            self.warnings.append(
+                'Not in this mesh: %s. The surfaces of that name lie between '
+                'two bodies, and the outer domain is the space round them.'
+                % names_text(gone))
+        if cut_out:
+            self.warnings.append(
+                'Not in this mesh: the volume groups %s. The mesh is the '
+                'outer domain round the bodies, and the bodies are cut out '
+                'of it.' % names_text(cut_out))
+        record = self.statistics.get('import')
+        if isinstance(record, dict):
+            box = list(gmsh.model.getBoundingBox(-1, -1))
+            record.update(
+                volumes=len(gmsh.model.getEntities(3)),
+                surfaces=len(gmsh.model.getEntities(2)),
+                boundingBox=box, diagonal=math.dist(box[0:3], box[3:6]))
+        return True
+
+    def require_far_field(self, boundary) -> None:
+        """DP-8364. A mesh asked for round the model has the far field for a
+        boundary, or it is another mesh: refused, whatever way it was lost."""
+        if self._outer_domain_asked() and not (
+                {int(tag) for tag in boundary}
+                & {int(tag) for tag in self.generated_names}):
+            raise MeshFailure(NO_OUTER_DOMAIN)
+
+    def require_outer_domain(self) -> None:
+        """DP-8364. The finished mesh fills the outer domain. One that has
+        the volume of the bodies is the mesh of the bodies: refused."""
+        if not self._outer_domain_asked():
+            return
+        record = self.statistics.get('farfield') or {}
+        whole = float(record.get('primitiveVolume') or 0.0)
+        domain = float(record.get('domainVolume') or 0.0)
+        got = float((self.statistics.get('mesh') or {}).get('volume') or 0.0)
+        # a coarse mesh of a round domain is smaller than the domain
+        if got <= 0.0 or domain <= 0.0 or (
+                abs(got - domain) > 0.25 * domain
+                and abs(got - (whole - domain)) < abs(got - domain)):
+            raise MeshFailure(NO_OUTER_DOMAIN)
 
     def add_farfield_primitive(self, primitive):
         """Add the resolved primitive to the OCC model; return its tag."""
@@ -257,7 +392,7 @@ class FarfieldStage:
         else:
             self.ledger.record('gmsh/farfield/enabled', True, True,
                                note=f'{solids} cut out of a {shape} of '
-                                    f'{primitive["volume"]:.6g} m^3, '
+                                    f'{primitive["volume"]:.6g} m³, '
                                     f'{primitive["clearance"]:.6g} m clear '
                                     'of the geometry')
             self.ledger.record('gmsh/farfield/radius', primitive['radius'],
@@ -392,7 +527,7 @@ class FarfieldStage:
                            note=f'{_cavities(len(sealed))} found')
         if not sealed:
             return self.gmsh.model.getEntities(3)
-        sizes = ', '.join(f'{mass:.3g} m^3' for mass, _tag in sealed)
+        sizes = ', '.join(f'{mass:.3g} m³' for mass, _tag in sealed)
         if policy == 'refuse':
             raise MeshFailure(
                 f'{_cavities(len(sealed))} inside the geometry '

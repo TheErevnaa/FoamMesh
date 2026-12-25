@@ -48,6 +48,8 @@ class HomeLink(QWidget):
         row.addWidget(self._value, 1)
         self._link = as_link(QPushButton(link, self))
         self._link.setObjectName(LINK_PREFIX + name)
+        # DP-8007. It opens a place and changes nothing: live on a locked step.
+        self._link.setProperty('foammeshLiveWhenLocked', True)
         self._link.setToolTip(tip)
         self._link.setAccessibleName(link.rstrip('…').rstrip('.'))
         self._link.setAccessibleDescription(tip)

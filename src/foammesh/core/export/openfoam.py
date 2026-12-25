@@ -70,8 +70,8 @@ def validate_case(case_dir) -> ExportReport:
         report.ok = False
         report.errors.append('no system/ dicts or constant/polyMesh in case')
     if has_system and not has_mesh:
-        report.warnings.append('case has dictionaries but no polyMesh yet '
-                               '(run blockMesh/snappyHexMesh first).')
+        report.warnings.append('the case has settings and no mesh yet '
+                               '(run the mesh steps first).')
     # DP-266 left this standing: the presence of the mesh directory stood in
     # for the presence of a mesh, so a run killed between `owner` and
     # `neighbour` passed the verdict and every caller of it.  A case with no

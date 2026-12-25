@@ -18,7 +18,10 @@ coupling silently.
 
 from __future__ import annotations
 
+import logging
 from typing import Iterable, Mapping
+
+logger = logging.getLogger(__name__)
 
 CONFORMAL = 'conformal'
 NON_CONFORMAL = 'non_conformal'
@@ -33,6 +36,48 @@ ROUTE_SEPARATE_VOLUMES = 'separate_volumes'
 
 #: What a non-conformal pair is called when nothing couples it.
 UNMATCHED = 'unmatched surfaces'
+
+
+def joined_bodies(db) -> list[set]:
+    """The rows of the bodies that are one space of the mesh: a zone and what
+    it opens to. DP-8998. None where each solid is meshed by itself."""
+    from foammesh.core.engine.registry import (
+        ENGINE_REGISTRY, configured_engine_id)
+    from foammesh.core.geometry.zone_bodies import has_zone_volume
+
+    try:
+        if not has_zone_volume(db.data()):
+            return []
+        engine = ENGINE_REGISTRY.get(configured_engine_id(db))
+        return list(getattr(engine, 'joined_bodies', lambda _db: ())(db))
+    except Exception as error:  # noqa: BLE001 - told from the mesh then
+        logger.info('the bodies of one space were not read: %s', error)
+        return []
+
+
+def meshes_the_solids(engine_id) -> bool:
+    """Whether the engine meshes each solid of the geometry as a volume of
+    its own, both sides of a pair with it (``regions_are_solids``)."""
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+
+    try:
+        engine = ENGINE_REGISTRY.get(str(engine_id))
+    except Exception:                                    # noqa: BLE001
+        return False
+    return bool(getattr(engine, 'regions_are_solids', False))
+
+
+def cuts_one_side(engine_id) -> bool:
+    """DP-7561. Whether one side of a non-conformal pair is made the interface
+    and the other left out of the mesh."""
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+
+    try:
+        engine = ENGINE_REGISTRY.get(str(engine_id))
+    except Exception:                                    # noqa: BLE001
+        return False
+    return getattr(engine, 'non_conformal_route',
+                   ROUTE_NONE) == ROUTE_STAGED_NCC
 
 
 def _text(row, *names) -> str:

@@ -74,6 +74,8 @@ class SessionReadersMixin:
     def read_file(self, path, mode='open', **_):
         """File > Open (replace the model) or Merge, for the readers
         ``session.open`` does not list, and for ``.gz`` files."""
+        import import_v1 as importer
+
         gmsh = self.gmsh
         if mode not in ('open', 'merge'):
             raise ValueError('mode must be open or merge')
@@ -106,13 +108,20 @@ class SessionReadersMixin:
                 gmsh.clear()
                 gmsh.model.add(os.path.splitext(inner)[0] or 'foammesh')
                 self.model_unit = None
-                self._forget_fields()
-            before = self.state()
+            before, views = self.state(), importer._views(gmsh)
             gmsh.merge(source)
         finally:
             if scratch:
                 shutil.rmtree(scratch, ignore_errors=True)
         after = self.state()
+        if extension != '.vis':
+            try:
+                importer.refuse_unread(gmsh, path, mode, *(
+                    (state['entities'], state['nodes'], state['elements'],
+                     seen) for state, seen in (
+                         (before, views), (after, importer._views(gmsh)))))
+            except importer.ImportError_ as error:
+                raise ValueError(str(error)) from error
         added = {d: after['entities'][d] - before['entities'][d]
                  for d in after['entities']}
         result = {'kind': 'visibility' if extension == '.vis' else 'mesh',
@@ -136,21 +145,12 @@ class SessionReadersMixin:
                     hidden.append([dim, tag])
         return hidden
 
-    def _forget_fields(self):
-        """Fields belong to the model that was cleared."""
-        self._native_tags = []
-        self._user_background = []
-        self._user_aniso = False
-        self._combiner_tag = None
-        self._auto = None
-
     def clear_model(self, **_):
         """File > Clear: an empty model, as a fresh session has."""
         gmsh = self.gmsh
         gmsh.clear()
         gmsh.model.add('foammesh')
         self.model_unit = None
-        self._forget_fields()
         return self.state()
 
     def save_mesh_statistics(self, path, elementary=False, element=False,

@@ -27,15 +27,16 @@ import math
 from enum import Enum, auto
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSizePolicy, QSlider, QTabWidget,
     QVBoxLayout, QWidget)
 
+from foammesh.view.case_change import AsBuilt
 from foammesh.view.combo_items import item_enabled, set_item_enabled
 from foammesh.core.section.plane_equation import from_equation, to_equation
 from foammesh.core.section.modes import MODE_LABELS, MODE_TOOLTIPS, SectionMode
+from foammesh.core import display_unit as project_unit
 from foammesh.core.section import section_colour, stage_compare
 from foammesh.core.section.pieces import (
     COMBINE_LABELS, COMBINE_TOOLTIPS, RULE_LABELS, RULE_TOOLTIPS,
@@ -46,6 +47,8 @@ from foammesh.core.section.plane_state import (
 from foammesh.rendering.plane_widget import AXIS_NORMAL
 from foammesh.core.quantities import aligned
 from foammesh.view.theming.metrics import GAP, GAP_TIGHT, UnitLabel
+from foammesh.view.widgets.enable_in_place import enable_in_place
+from widgets.typed_number import NumberEdit
 
 
 #: How many planes a section starts with. Three is the number that makes a
@@ -64,6 +67,11 @@ SLIDER_STEPS = 1000
 #: Where the −/+ step comes from.
 STEP_CELL = 'cell'
 STEP_TYPED = 'typed'
+
+
+def _middle(bounds) -> tuple:
+    """The middle of the model a plane starts at, without noise (DP-8478)."""
+    return project_unit.proposed_centre(bounds.toTuple())
 
 
 class CutType(Enum):
@@ -239,8 +247,7 @@ _NO_TURN = format(0, 'd')
 
 
 def _field(width=72):
-    edit = QLineEdit()
-    edit.setValidator(QDoubleValidator(edit))   # DP-6407: goes with the box
+    edit = NumberEdit()
     edit.setMaximumWidth(width)
     edit.setAlignment(Qt.AlignmentFlag.AlignRight)
     return edit
@@ -291,6 +298,9 @@ class SectionPanel(QWidget):
 
     #: The section changed and should be re-applied to the scene.
     sectionChanged = Signal()
+    #: DP-8739. The Position slider is being pulled, and was let go.
+    positionPulled = Signal()
+    positionReleased = Signal()
     #: The set of planes that want a visible gizmo changed.
     gizmosChanged = Signal()
     #: DP-7078. *Clear* was pressed (or the local API's section off, which
@@ -407,6 +417,8 @@ class SectionPanel(QWidget):
 
         self._connectSignalsSlots()
         self._syncFromState()
+        project_unit.subscribe(self._syncFromState)             # DP-7891
+        self._asBuilt = AsBuilt(self, but=(self._advancedButton,))
 
     #: Plan 45 L. The tab keys `showTab` takes.
     TAB_CUT = 'cut'
@@ -813,7 +825,7 @@ class SectionPanel(QWidget):
         return self._planeNote.text()
 
     def _note(self, text):
-        self._planeNote.setText(text)
+        self._planeNote.setText(project_unit.in_text(text))
         self._planeNote.setVisible(bool(text))
 
     def _freeName(self):
@@ -841,7 +853,7 @@ class SectionPanel(QWidget):
             return False, refusal
         plane = SectionPlaneState(name=text)
         if self._bounds is not None:
-            plane.placeAt(self._bounds.center())
+            plane.placeAt(_middle(self._bounds))
         self._planes.append(plane)
         self._note('')
         self._selectPlane(len(self._planes) - 1)
@@ -1465,12 +1477,13 @@ class SectionPanel(QWidget):
     def setCompareResults(self, lines, legend='', busy=False, shown=False):
         """*lines*: one per stage (its label, or why it is unavailable)."""
         text = '\n'.join(lines)
-        self._compareResults.setText(text)
+        self._compareResults.setText(project_unit.in_text(text))
         self._compareResults.setVisible(bool(text))
         self._compareLegend.setText(legend)
         self._compareLegend.setVisible(bool(legend))
-        self._compareButton.setEnabled(not busy)
-        self._compareClearButton.setEnabled(bool(shown or text) and not busy)
+        enable_in_place(self._compareButton, not busy)
+        enable_in_place(self._compareClearButton,
+                        bool(shown or text) and not busy)
 
     def setCompareStale(self, stale: bool):
         """Say the comparison on screen was cut at planes that have moved
@@ -1773,7 +1786,7 @@ class SectionPanel(QWidget):
         self._bounds = bounds
         self._gestureStep = None
         if bounds is not None:
-            centre = bounds.center()
+            centre = _middle(bounds)
             for plane in self._planes:
                 if not plane.isPlaced():
                     plane.placeAt(centre)
@@ -1820,7 +1833,7 @@ class SectionPanel(QWidget):
 
     def setDegradedNote(self, text: str):
         """Say on the control when live update has stepped down to on-release."""
-        self._liveNote.setText(text)
+        self._liveNote.setText(project_unit.in_text(text))
         self._liveNote.setVisible(bool(text))
 
     def degradedNote(self) -> str:
@@ -1919,7 +1932,7 @@ class SectionPanel(QWidget):
         """Offer "Load full volume" (*offered*), refusable with a *reason*."""
         self._loadVolumeButton.setVisible(bool(offered))
         self._loadVolumeButton.setEnabled(bool(offered and allowed))
-        self._loadVolumeButton.setToolTip(reason)
+        self._loadVolumeButton.setToolTip(project_unit.in_text(reason))
 
     def setLoadCells(self, offered: bool, allowed: bool, reason: str = ''):
         """Plan 37 UF10. Offer "Load cells for the cut", refusable with a
@@ -1954,6 +1967,29 @@ class SectionPanel(QWidget):
         finally:
             self._updating = wasUpdating
         self._syncFromState()
+
+    def forgetCase(self) -> None:
+        """DP-8168. The planes stood where the last model was, with its mode,
+        its colours and its stages, in the section of the next one."""
+        colour, scale = self.colourKey(), self.scalePolicy()
+        self._updating = True
+        told = self.blockSignals(True)      # one word to the tool, at the end
+        try:
+            self._planes = [SectionPlaneState() for _ in range(DEFAULT_PLANES)]
+            self._active, self._solo, self._gestureStep = 0, None, None
+            self._asBuilt.putBack()
+            for stage, _label, ticked in stage_compare.stage_list(
+                    self._compareGmsh):
+                self._compareBoxes[stage].setChecked(ticked)
+        finally:
+            self.blockSignals(told)
+            self._updating = False
+        self._syncFromState()
+        if self.colourKey() != colour:
+            self.colourChanged.emit(self.colourKey())
+        if self.scalePolicy() != scale:
+            self.colourScaleChanged.emit(self.scalePolicy().value)
+        self.gizmosChanged.emit()
 
     def adoptFrom(self, other: 'SectionPanel'):
         """Take another panel's state without echoing a change back at it.
@@ -2049,6 +2085,7 @@ class SectionPanel(QWidget):
         self._snapCentre.clicked.connect(self._snapToCentre)
         self._snapOrigin.clicked.connect(self._snapToOrigin)
         self._positionSlider.valueChanged.connect(self._positionChanged)
+        self._positionSlider.sliderReleased.connect(self.positionReleased)
         self._offsetEdit.editingFinished.connect(self._offsetEdited)
         self._stepDown.clicked.connect(lambda: self.nudge(-1))
         self._stepUp.clicked.connect(lambda: self.nudge(+1))
@@ -2231,7 +2268,7 @@ class SectionPanel(QWidget):
     def _snapToCentre(self):
         if self._bounds is None:
             return
-        self._activePlane().origin = list(self._bounds.center())
+        self._activePlane().origin = list(_middle(self._bounds))
         self._changed()
 
     def _snapToOrigin(self):
@@ -2263,7 +2300,7 @@ class SectionPanel(QWidget):
         if self._updating:
             return
         plane = self._activePlane()
-        if self._normalFields[axis].text() == '{:.6g}'.format(
+        if self._normalFields[axis].text() == self._normalText(
                 plane.normal[axis]):
             return
         try:
@@ -2289,15 +2326,23 @@ class SectionPanel(QWidget):
         if self._updating:
             return
         scale, _suffix = self._unit()
+        plane = self._activePlane()
+        same = to_equation(plane.origin, plane.normalised())
+        # DP-7250: a number left as shown stands for the plane's own value,
+        # not for the six figures of it; with all four left, nothing moves.
+        shown = self._equationTexts(same)
+        typed = [edit.text() for edit in self._equationFields]
+        if typed == shown:
+            return
         try:
-            a, b, c = (float(edit.text()) for edit in self._equationFields[:3])
-            d = from_display(self._equationFields[3].text(), scale)
-            point, normal = from_equation(a, b, c, d)
+            numbers = [exact if text == was else float(text)
+                       for text, was, exact in zip(typed[:3], shown, same)]
+            numbers.append(same[3] if typed[3] == shown[3]
+                           else from_display(typed[3], scale))
+            point, normal = from_equation(*numbers)
         except ValueError:
             self._syncFromState()
             return
-        plane = self._activePlane()
-        same = to_equation(plane.origin, plane.normalised())
         wanted = to_equation(point, normal)
         if all(abs(x - y) < 1e-12 for x, y in zip(same, wanted)):
             self._syncFromState()
@@ -2333,7 +2378,11 @@ class SectionPanel(QWidget):
         centre = self._centreOffset(plane)
         plane.setDistance(centre + (value / SLIDER_STEPS - 0.5) * span)
         self._gestureStep = None
-        self._changed()
+        if self._positionSlider.isSliderDown():
+            self._syncFromState()
+            self.positionPulled.emit()
+        else:
+            self._changed()
 
     # -- stepping ----------------------------------------------------------- #
 
@@ -2400,6 +2449,16 @@ class SectionPanel(QWidget):
 
     # -- presentation ------------------------------------------------------ #
 
+    @staticmethod
+    def _normalText(value):
+        return '{:.6g}'.format(clean(value, NORMAL_NOISE))
+
+    def _equationTexts(self, equation):
+        """The four numbers of the plane equation as the panel shows them."""
+        a, b, c, d = equation
+        return [self._normalText(value) for value in (a, b, c)] + [
+            to_display(d, self._unit()[0], self._noise())]
+
     def _unit(self):
         """``(scale, suffix)`` every length on the panel is shown in."""
         if self._bounds is None:
@@ -2425,7 +2484,7 @@ class SectionPanel(QWidget):
         """The offset that puts *plane* through the middle of the model."""
         if self._bounds is None:
             return 0.0
-        centre = self._bounds.center()
+        centre = _middle(self._bounds)
         n = plane.state.normal
         reference = plane.reference
         return sum(n[axis] * (centre[axis] - reference[axis])
@@ -2476,11 +2535,10 @@ class SectionPanel(QWidget):
                 self._originFields[axis].setText(
                     to_display(plane.origin[axis], scale, noise))
                 self._normalFields[axis].setText(
-                    '{:.6g}'.format(clean(plane.normal[axis], NORMAL_NOISE)))
-            a, b, c, d = to_equation(plane.origin, plane.normalised())
-            for edit, value in zip(self._equationFields, (a, b, c)):
-                edit.setText('{:.6g}'.format(clean(value, NORMAL_NOISE)))
-            self._equationFields[3].setText(to_display(d, scale, noise))
+                    self._normalText(plane.normal[axis]))
+            for edit, text in zip(self._equationFields, self._equationTexts(
+                    to_equation(plane.origin, plane.normalised()))):
+                edit.setText(text)
             self._pointUnit.setText(suffix)
             self._deltaUnit.setText(suffix)
             reference = ', '.join(to_display(value, scale, noise)

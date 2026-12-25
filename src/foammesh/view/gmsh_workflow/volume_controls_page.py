@@ -8,6 +8,7 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QHeaderView, QLabel, QWidget
 
 from foammesh.core import display_unit
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import GAP, UnitLabel
 from foammesh.view.widgets.limited_inputs import LimitedNumber
 from foammesh.view.workflow_controls.child_controls import ChildControlPanel
@@ -219,7 +220,7 @@ class VolumeControlPanel(ChildControlPanel):
         """The rule under the form while the size cannot be sent, or ''."""
         if self._badStoredSize is not None:
             try:
-                shown = display_unit.format_length(float(self._badStoredSize))
+                shown = display_unit.typed_length(float(self._badStoredSize))
             except (TypeError, ValueError):
                 shown = str(self._badStoredSize)
             return self.tr(
@@ -326,7 +327,7 @@ class VolumeControlPanel(ChildControlPanel):
         editor = self._editors.get(self.SIZE_KEY)
         widget = getattr(editor, '_editor', None)
         if widget is not None:
-            QTimer.singleShot(0, widget.setFocus)
+            QTimer.singleShot(0, widget, weak_slot(widget.setFocus))
         return True
 
 
@@ -340,10 +341,12 @@ def _geometryKey(case_path):
     """What the staged geometry is: re-measured when any artifact changes."""
     try:
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.gmsh.geometry_build import built_volumes
 
-        return tuple((str(entry.get('geometry_id')), str(entry.get('artifact')),
-                      str(entry.get('cad_artifact') or ''))
-                     for entry in GeometryArtifactStore(case_path).entries())
+        return (repr(built_volumes(case_path)),
+                *((str(entry.get('geometry_id')), str(entry.get('artifact')),
+                   str(entry.get('cad_artifact') or ''))
+                  for entry in GeometryArtifactStore(case_path).entries()))
     except Exception:                            # noqa: BLE001 - no geometry
         return None
 
@@ -479,6 +482,23 @@ class GmshVolumeControlsPage(SessionTiers, GmshTaskPage):
         # volumes with picked corners, the automatic request, the block grid
         # on the model: they are structure, so they are on this row.
         self.mountStructureTier(layout)
+
+    def proceedRefusal(self) -> str:
+        """DP-8488. Why the run would refuse a row of this step, or ''; as
+        on the sizing step, and the fold with the row opens."""
+        for panel, fold, title in (
+                ('entity_panel', '_foldEntityControls',
+                 self.tr('Entity controls')),
+                ('structurePanel', '_structureHeader',
+                 self.tr('Transfinite and blocks'))):
+            panel = getattr(self, panel, None)
+            reason = '' if panel is None else panel.check()
+            if reason:
+                fold = getattr(self, fold, None)
+                if fold is not None:
+                    fold.setChecked(True)
+                return f'{title}: {reason.rstrip(".")}.'
+        return ''
 
     def refresh(self) -> None:
         super().refresh()

@@ -9,7 +9,8 @@ from dataclasses import dataclass, replace
 
 from PySide6.QtGui import QColor
 from PySide6.QtCore import QObject, Signal
-from vtkmodules.vtkCommonDataModel import vtkDataObject, vtkPlane, vtkPolyData
+from vtkmodules.vtkCommonDataModel import (
+    vtkDataObject, vtkMergePoints, vtkPlane, vtkPolyData)
 from vtkmodules.vtkFiltersCore import (
     vtkAppendPolyData, vtkClipPolyData, vtkThreshold, vtkPassThrough, vtkCutter,
     vtkFeatureEdges)
@@ -20,12 +21,16 @@ from vtkmodules.vtkRenderingCore import vtkPolyDataMapper, vtkDataSetMapper, vtk
 from vtkmodules.vtkRenderingLOD import vtkQuadricLODActor
 
 from foammesh.support import disposal
+from foammesh.support.being_drawn import drawing
 from foammesh.support.vtk_threads import (
     vtk_run_in_background, vtk_run_in_thread)
 from foammesh.support.mesh import Bounds
+from foammesh.core.mesh.bent_faces import turn
 from foammesh.support import colour_standard
 from foammesh.rendering import quality_scale
+from foammesh.rendering import render_style
 from foammesh.rendering import filter_process
+from foammesh.rendering.section_colour_map import drawAnew
 from foammesh.app import app
 from foammesh.view.theming.tokens import PALETTE_FAMILIES, PATCH_TOKENS
 from foammesh.view.theming.patch_palette import palette_colours, slot_colour
@@ -556,6 +561,21 @@ class ActorType(Enum):
     MESH = auto()
 
 
+def _fitLocator(stage, data):
+    """DP-8632. *stage* with a point locator as large as *data* needs.
+
+    A VTK filter's own has 50 x 50 x 50 buckets, 1 MB written for each run:
+    more work than cutting one small face, 1,800 times for 906 faces. Good
+    for one run: the filter gives its locator that size again after it.
+    """
+    points = data.GetNumberOfPoints() if data is not None else 0
+    side = min(50, max(2, round((points / 3) ** (1 / 3))))
+    locator = vtkMergePoints()
+    locator.SetDivisions(side, side, side)
+    stage.SetLocator(locator)
+    return stage
+
+
 class ActorInfo(QObject):
     sourceChanged = Signal(str)
     nameChanged = Signal(str)
@@ -620,6 +640,7 @@ class ActorInfo(QObject):
         self._silhouette = vtkActor()
         self._silhouette.SetMapper(self._silhouetteMapper)
         self._silhouette.SetObjectName(f'{self._id}:silhouette')
+        self._noteUncut()
         self._silhouette.GetProperty().SetLighting(False)
         self._silhouette.GetProperty().SetLineWidth(SILHOUETTE_WIDTH)
         self._silhouette.GetProperty().SetRenderLinesAsTubes(True)
@@ -722,6 +743,31 @@ class ActorInfo(QObject):
     def actor(self):
         return self._actor
 
+    def _noteUncut(self):
+        """DP-8193. The axes box measures the body, not what a cut left of
+        it; the props say where the whole of it is. They hold no reference to
+        this actor, which would be a cycle."""
+        mine = weakref.ref(self)
+
+        def uncut():
+            owner = mine()
+            return owner._uncutBounds() if owner is not None else None
+
+        for prop in (self._actor, self._silhouette):
+            prop.__dict__['uncut'] = uncut
+
+        def whole():
+            owner = mine()
+            return owner._dataSet if owner is not None else None
+
+        self._actor.__dict__['whole'] = whole           # DP-8632
+
+    def _uncutBounds(self):
+        data = self._dataSet
+        if data is None or data.GetNumberOfPoints() == 0:
+            return None
+        return data.GetBounds()
+
     def renderProps(self):
         """Every prop this actor owns, in the order a renderer should add them.
 
@@ -762,6 +808,26 @@ class ActorInfo(QObject):
         outline.ManifoldEdgesOff()
         outline.NonManifoldEdgesOff()
         outline.ColoringOff()
+        return outline
+
+    @staticmethod
+    def _outlineOfCut(surface):
+        """DP-8833. The outline of what a cut leaves of a volume.
+
+        The faces that a cut makes turn either way, which is a fold of 180
+        degrees to the outline filter: strong pieces of line among the
+        cells' own. The faces are turned one way first.
+        """
+        from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
+
+        outline = ActorInfo._newSilhouetteFilter()
+        turned = vtkPolyDataNormals()
+        turned.SetInputConnection(surface.GetOutputPort())
+        turned.ConsistencyOn()
+        turned.SplittingOff()
+        turned.ComputePointNormalsOff()
+        turned.ComputeCellNormalsOn()       # with neither it does nothing
+        outline.SetInputConnection(turned.GetOutputPort())
         return outline
 
     def usePrecomputed(self, surface=None, edges=None):
@@ -960,6 +1026,10 @@ class ActorInfo(QObject):
         self._mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
             units, units)
 
+    def depthBias(self) -> float:
+        """How far this actor steps back from others with the same faces."""
+        return self._depthBias
+
     def setDepthBias(self, units: float):
         """Break a tie with another surface drawn in the same place (DP-141).
 
@@ -991,7 +1061,8 @@ class ActorInfo(QObject):
 
     def setFaceScalars(self, name: str, face_ids, values, *,
                        start_face: int | None = None, value_range=None,
-                       lookup_table=None, magnitude: bool = False) -> bool:
+                       lookup_table=None, magnitude: bool = False,
+                       floor: float = 0.0) -> bool:
         """Colour this actor by a per-face field.
 
         ``face_ids`` are the mesh's own face labels. A patch's cells are its
@@ -1014,7 +1085,8 @@ class ActorInfo(QObject):
         Plan 43 LY12. With ``magnitude`` the signed values stay in the array
         named ``name`` (the labels and the hover read them) and the colours
         follow ``|value|`` through a second array, so a surface pushed out and
-        one pulled in by the same amount get the same colour.
+        one pulled in by the same amount get the same colour; what is under
+        ``floor`` is coloured as zero (DP-7634).
         """
         import numpy as np
         from vtkmodules.util.numpy_support import numpy_to_vtk
@@ -1051,7 +1123,9 @@ class ActorInfo(QObject):
         colour_name = name
         if magnitude:
             colour_name = name + MAGNITUDE_SUFFIX
-            shown = numpy_to_vtk(np.abs(scalars), deep=True)
+            sizes = np.abs(scalars)
+            sizes[sizes < floor] = 0.0
+            shown = numpy_to_vtk(sizes, deep=True)
             shown.SetName(colour_name)
             data.GetCellData().AddArray(shown)
             data.GetCellData().SetActiveScalars(colour_name)
@@ -1066,6 +1140,7 @@ class ActorInfo(QObject):
             else:
                 lookup_table.SetTableRange(low, high)
             self._mapper.SetLookupTable(lookup_table)
+        drawAnew(self._mapper)
         self._mapper.SetScalarModeToUseCellFieldData()
         self._mapper.SelectColorArray(colour_name)
         self._mapper.SetScalarRange(low, high)
@@ -1107,8 +1182,24 @@ class ActorInfo(QObject):
     def faceScalarName(self):
         return getattr(self, '_faceScalarName', None)
 
+    #: DP-7854. The colour a person gave this part, or None. ``setColor`` alone
+    #: is no choice: a verdict colouring uses it too.
+    _pickedColor = None
+
+    def pickColor(self, color: QColor):
+        """Wear the colour a person chose for this part."""
+        self._pickedColor = QColor(color)
+        self.setColor(color)
+
+    def pickedColor(self):
+        return self._pickedColor
+
     def resetColor(self):
-        """Return to the themed palette colour, discarding a chosen one."""
+        """Take a colouring off again: back to the colour chosen for this part
+        by hand, else to the themed palette colour."""
+        if self._pickedColor is not None:
+            self.setColor(self._pickedColor)
+            return
         self._colorIsDefault = True
         self._applySurfaceColor()
 
@@ -1244,8 +1335,21 @@ class ActorInfo(QObject):
             return HIGHLIGHT_SILHOUETTE_COLOR
         return self._highlightColor
 
+    #: DP-7641. The colour of the surface this patch was made from, or ''.
+    _followedColor = ''
+
+    def followColor(self, color: str) -> None:
+        """Wear *color* as the default ('' for the palette slot again); a
+        colour chosen for this actor stays."""
+        if color == self._followedColor:
+            return
+        self._followedColor = color
+        self._applySurfaceColor()
+
     def _paletteColor(self) -> str:
         """The themed colour this actor should wear when it has not been set."""
+        if self._followedColor:
+            return self._followedColor
         families = getattr(self, '_paletteColors', None) or {}
         colors = families.get(getattr(self, '_paletteFamily', 'patch'), ())
         # DP-819. The split preview reads the same slot the same way.
@@ -1276,13 +1380,71 @@ class ActorInfo(QObject):
             self.colorChanged.emit()
 
     def clip(self, planes):
-        if self._staysUncut(planes):
+        side = self._sideOf(planes)
+        if self._staysUncut([] if side > 0 else planes):
             self.appearanceChanged.emit()
+            return
+        if side:
+            self._cutWhole(side > 0)
             return
         self._dropCutFilters()
         built, inputFilter = self._clipStage(planes, self._cutFilters[0])
         self._cutFilters.extend(built)
         self._connectMapper(inputFilter)
+        self._mapper.Update()
+        self.appearanceChanged.emit()
+
+    #: DP-8725. Whether a cut that misses this part is told by its box.
+    CUT_BY_ITS_BOX = False
+
+    def _sideOf(self, planes, slicing=False) -> int:
+        """1 if the cut leaves this part whole, -1 if nothing of it stays,
+        0 if it has to be cut.
+
+        DP-8725. A section meets few of the parts of a model, and each part
+        was cut on its own, outline and all: MEASURED on 906 faces, 0.28 s a
+        press and 0.35 s for the picture after it.
+        """
+        from foammesh.core.section.pieces import Combine
+        from foammesh.rendering import combine_clip
+        if (not self.CUT_BY_ITS_BOX or not planes
+                or not self._properties.cutEnabled
+                or self._dataSet is None
+                or not self._dataSet.GetNumberOfPoints()):
+            return 0
+        if not slicing and (
+                self._cutMode is CutMode.CUT_CELLS or
+                combine_clip.options().combine is not Combine.COMMON):
+            return 0
+        box = self._dataSet.GetBounds()
+        middle = [(low + high) / 2 for low, high in zip(box[::2], box[1::2])]
+        half = [(high - low) / 2 for low, high in zip(box[::2], box[1::2])]
+        sides = []
+        for plane in planes:
+            normal, origin = plane.GetNormal(), plane.GetOrigin()
+            away = sum(n * (m - o)
+                       for n, m, o in zip(normal, middle, origin))
+            reach = sum(abs(n) * h for n, h in zip(normal, half))
+            # One that touches the plane is cut as before.
+            slack = 1e-6 * (reach + abs(away)) + sum(
+                1e-9 * abs(n * o) for n, o in zip(normal, origin))
+            sides.append(0 if abs(away) <= reach + slack
+                         else 1 if away > 0 else -1)
+        if slicing:
+            return -1 if all(sides) else 0
+        return -1 if -1 in sides else min(sides)
+
+    def _cutWhole(self, kept) -> None:
+        """Draw this part uncut, or nothing of it."""
+        if not kept and self._cutFilters[-1] is self.__dict__.get('_nothing'):
+            self.appearanceChanged.emit()
+            return
+        self._dropCutFilters()
+        if not kept:
+            self._nothing = vtkPassThrough()
+            self._nothing.SetInputData(vtkPolyData())
+            self._cutFilters.append(self._nothing)
+        self._connectMapper(self._cutFilters[-1])
         self._mapper.Update()
         self.appearanceChanged.emit()
 
@@ -1340,6 +1502,10 @@ class ActorInfo(QObject):
         if self._staysUncut(planes if planes is not None else []):
             self.appearanceChanged.emit()
             return
+        if self._sideOf([planes] if isinstance(planes, vtkPlane) else planes,
+                        slicing=True):
+            self._cutWhole(False)
+            return
         self._dropCutFilters()
         built, inputFilter = self._sliceStage(planes, self._cutFilters[0])
         self._cutFilters.extend(built)
@@ -1359,7 +1525,7 @@ class ActorInfo(QObject):
             # line, which is not what "slice at X and at Y" means.
             cutters = []
             for plane in planes:
-                f = vtkCutter()
+                f = _fitLocator(vtkCutter(), self._dataSet)
                 f.SetCutFunction(plane)
                 f.GenerateTrianglesOff()
                 f.SetInputConnection(inputFilter.GetOutputPort())
@@ -1374,6 +1540,7 @@ class ActorInfo(QObject):
         return [], inputFilter
 
     def _connectMapper(self, input_filter):
+        _fitLocator(self._silhouetteFilter, self._dataSet)
         self._mapper.SetInputConnection(input_filter.GetOutputPort())
         self._silhouetteFilter.SetInputConnection(input_filter.GetOutputPort())
         self._wirePrecomputed()
@@ -1649,6 +1816,62 @@ def _holding(data):
     return holder
 
 
+def _outlineOfClip(exterior, surface, planes):
+    """DP-8668. The outline of the *surface* that a clip leaves of a volume,
+    from the *exterior* the volume has uncut.
+
+    Where cells of two sizes meet, the clip leaves the walls between cells
+    that both stay (110,000 of 148,000 faces of a snappy mesh), and their
+    borders were drawn as outline. The outer faces have the model's edges,
+    and end where they are cut; where two planes meet, an edge lies in both.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import (
+        numpy_to_vtkIdTypeArray, vtk_to_numpy)
+    from vtkmodules.vtkCommonDataModel import vtkCellArray
+    from vtkmodules.vtkFiltersCore import vtkClipPolyData
+
+    outline = ActorInfo._newSilhouetteFilter()
+    data = exterior
+    for plane in planes:
+        cut = vtkClipPolyData()
+        cut.SetInputData(data)
+        cut.SetClipFunction(plane)
+        cut.GenerateClipScalarsOff()
+        cut.Update()
+        data = cut.GetOutput()
+    outline.SetInputData(data)
+    outline.Update()
+    if len(planes) < 2 or not surface.GetNumberOfPolys():
+        return outline.GetOutput()
+    points = vtk_to_numpy(surface.GetPoints().GetData()).astype(float)
+    polys = surface.GetPolys()
+    ends = vtk_to_numpy(polys.GetConnectivityArray())
+    offsets = vtk_to_numpy(polys.GetOffsetsArray())
+    following = np.arange(1, len(ends) + 1)
+    following[offsets[1:] - 1] = offsets[:-1]
+    near = 1e-6 * exterior.GetLength()
+    on = sum((np.abs((points - plane.GetOrigin()) @ plane.GetNormal())
+              < near * np.linalg.norm(plane.GetNormal())).astype(int)
+             for plane in planes)[ends] >= 2
+    edges = np.stack([ends, ends[following]], axis=1)[on & on[following]]
+    union = vtkAppendPolyData()
+    union.AddInputData(outline.GetOutput())
+    if len(edges):
+        edges = np.unique(np.sort(edges, axis=1), axis=0).astype(np.int64)
+        lines = vtkCellArray()
+        lines.SetData(
+            numpy_to_vtkIdTypeArray(
+                np.arange(0, 2 * len(edges) + 1, 2, dtype=np.int64), deep=True),
+            numpy_to_vtkIdTypeArray(edges.reshape(-1), deep=True))
+        crease = vtkPolyData()
+        crease.SetPoints(surface.GetPoints())
+        crease.SetLines(lines)
+        union.AddInputData(crease)
+    union.Update()
+    return union.GetOutput()
+
+
 class _ShadowCut:
     """Plan 39 VI2. The volume's pipeline as a cut or a quality band would
     leave it, built apart from the one on screen and run on the VTK thread.
@@ -1674,6 +1897,19 @@ class _ShadowCut:
         self.count = None
         self.chain = ()
         self.ticket = None
+        #: DP-8668. The uncut exterior and the planes of a clip whose outline
+        #: is taken from it.
+        self.clipped = None
+
+    def takeOutline(self):
+        """DP-8668. The outline of a clip, once its surface is there."""
+        if self.clipped is None:
+            return
+        exterior, planes = self.clipped
+        made = _outlineOfClip(exterior, self.surface.GetOutput(), planes)
+        if not self.chain:
+            self.chain = (self.surface, self.outline)
+        self.outline = _holding(made)
 
     def _all(self):
         return [self.cell, *self.cuts, self.surface, self.outline,
@@ -1683,7 +1919,14 @@ class _ShadowCut:
         if self.precomputed:
             return
         self.surface.Update()
-        self.outline.Update()
+        # DP-8665. The filter begins each face at its lowest point, whatever
+        # that sees of the face. Not from its EndEvent: worked out inside
+        # VTK's own Update() on this thread, it brought the program down.
+        turn(self.surface.GetOutput())
+        if self.clipped is not None:
+            self.takeOutline()
+        else:
+            self.outline.Update()
 
     def adopt(self, surface, outline, count):
         """Take the filter process's results in place of running here.
@@ -1786,6 +2029,15 @@ class MeshActor(ActorInfo):
     def _isUncut(self) -> bool:
         return self._precomputedActive()
 
+    def makeSkin(self) -> None:
+        """DP-8666. The exterior of a small volume that has none from a worker,
+        with its bent-in faces turned: the filter in here does not do that."""
+        geometry = vtkGeometryFilter()
+        geometry.SetInputData(self._dataSet)
+        geometry.Update()
+        turn(geometry.GetOutput())
+        self.usePrecomputed(surface=geometry.GetOutput())
+
     def exteriorKept(self) -> bool:
         """Whether this revision's exterior is held (worker's or worked out)."""
         return self._precomputedSurface is not None
@@ -1819,6 +2071,7 @@ class MeshActor(ActorInfo):
         geometry.Update()
         surface = vtkPolyData()
         surface.ShallowCopy(geometry.GetOutput())
+        turn(surface)                                           # DP-8665
         self._paintedSurface = surface
         return surface
 
@@ -1861,6 +2114,7 @@ class MeshActor(ActorInfo):
 
     _skinOn = False
     _skinLut = None
+    _skinDrawn = None
     _skinCount = None
 
     def canCarrySkin(self, count: int) -> bool:
@@ -1918,6 +2172,11 @@ class MeshActor(ActorInfo):
         table.Modified()
         mapper = self._mapper
         mapper.SetInputData(surface)
+        if self._skinDrawn != (surface, list(colours)):
+            # The same colours again are what the card holds: the surface,
+            # and the reduced copy made of it, stay as they are.
+            drawAnew(mapper)
+        self._skinDrawn = (surface, list(colours))
         mapper.SetLookupTable(table)
         mapper.SetScalarModeToUseCellFieldData()
         mapper.SelectColorArray('patchId')
@@ -1935,6 +2194,7 @@ class MeshActor(ActorInfo):
             return
         table.SetTableValue(index, colour[0], colour[1], colour[2], 1.0)
         table.Modified()
+        self._skinDrawn = None
         self._actor.Modified()
 
     def dropSkin(self) -> None:
@@ -1970,6 +2230,10 @@ class MeshActor(ActorInfo):
     def slice(self, planes):
         self._cutSpec = ('slice', planes)
         self._submitCut()
+
+    def _uncutBounds(self):
+        # A band of a measure shows the cells it keeps, and where they are.
+        return None if self._cellSpec is not None else super()._uncutBounds()
 
     def recut(self):
         """Work the cut or band in force out again from the volume as it is.
@@ -2058,8 +2322,11 @@ class MeshActor(ActorInfo):
             cuts.extend(built)
         surface = vtkGeometryFilter()
         surface.SetInputConnection(last.GetOutputPort())
-        outline = self._newSilhouetteFilter()
-        outline.SetInputConnection(surface.GetOutputPort())
+        if self._cutSpec is not None:
+            outline = self._outlineOfCut(surface)
+        else:
+            outline = self._newSilhouetteFilter()
+            outline.SetInputConnection(surface.GetOutputPort())
         # Plan 39 VI16 (I9). Handed over ready only once an exterior is kept;
         # until then the uncut pipeline is run here (off the GUI thread) and
         # its exterior is kept at install, so the next clear runs nothing.
@@ -2067,8 +2334,23 @@ class MeshActor(ActorInfo):
         precomputed = uncut and self._precomputedSurface is not None
         shadow = _ShadowCut(cell, cuts, surface, outline, precomputed)
         shadow.uncut = uncut
+        if self._outlineFromOutside():
+            shadow.clipped = (self._precomputedSurface, list(self._cutSpec[1]))
         _watchGeometry(self, surface, outline)
         return shadow
+
+    def _outlineFromOutside(self) -> bool:
+        """Whether the clip asked for cuts cells at its planes, one after the
+        other, of a volume whose exterior is at hand (DP-8668)."""
+        from foammesh.rendering import combine_clip
+
+        return bool(
+            self._cutSpec is not None and self._cutSpec[0] == 'clip'
+            and self._cutSpec[1] and self._cellSpec is None
+            and self._properties.cutEnabled
+            and self._cutMode is CutMode.SMOOTH
+            and self._precomputedSurface is not None
+            and combine_clip.options().isDefault)
 
     def _submitCut(self):
         try:
@@ -2090,7 +2372,13 @@ class MeshActor(ActorInfo):
             self._cutRunning.abort()
             return
         if self._cutTask is None or self._cutTask.done():
-            self._cutTask = loop.create_task(self._runCuts())
+            self._cutTask = drawing(loop.create_task(self._runCuts()))
+
+    async def cutSettled(self) -> None:
+        """Wait for the cut being worked out, if any, to be on screen."""
+        task = self._cutTask
+        if task is not None and not task.done():
+            await asyncio.wait([task])
 
     async def _runCuts(self):
         self.cutBusy.emit(True)
@@ -2154,6 +2442,8 @@ class MeshActor(ActorInfo):
         if result is None:
             return False
         shadow.adopt(*result)
+        if shadow.clipped is not None:
+            await vtk_run_in_thread(shadow.takeOutline)
         return True
 
     def _installShadow(self, shadow: _ShadowCut, specs=None):
@@ -2246,6 +2536,22 @@ class MeshActor(ActorInfo):
         else:
             self._mapper.SetInputConnection(surfaceFilter.GetOutputPort())
 
+        if self._outlineOfDrag:
+            whole = self._precomputedEdges if self._cellSpec is None else None
+            self._silhouetteMapper.SetInputData(
+                vtkPolyData() if whole is None else whole)
+
+    _outlineOfDrag = False
+
+    def outlineOfDrag(self, on: bool) -> None:
+        """DP-8746. While a dragged plane clips this volume in the renderer,
+        its outline is that of the whole volume (or none, when that is not
+        held): the outline of its cut has the rim of the former place in it,
+        and that rim lies across the patches, which are drawn whole then."""
+        if on != self._outlineOfDrag:
+            self._outlineOfDrag = on
+            self._wirePrecomputed()
+
     def _invalidateLevelOfDetail(self):
         """Make the decimated copy follow what the volume now shows.
 
@@ -2267,6 +2573,7 @@ class MeshActor(ActorInfo):
         # DP-814. A reloaded mesh is new data under the same actor.
         self._invalidateLevelOfDetail()
         self._paintedSurface = None
+        self._skinDrawn = None
         self._skinOn = False
         if self._paintColouring is not None:
             self._paintColouring.restore(self._mapper)
@@ -2506,6 +2813,7 @@ class BoundaryActor(ActorInfo):
     _boundaryEdges = None
     #: DP-7077. The rail's Surface opacity reaches the boundary patches.
     MESH_SURFACE_OPACITY = True
+    CUT_BY_ITS_BOX = True
 
     def __init__(self, dataSet, id_, name):
         super().__init__(dataSet, id_, name, ActorType.BOUNDARY)
@@ -2571,8 +2879,8 @@ class BoundaryActor(ActorInfo):
         if self._abortBoundaryRunning():
             return
         if self._boundaryTask is None or self._boundaryTask.done():
-            self._boundaryTask = asyncio.get_running_loop().create_task(
-                self._runBoundaryCuts())
+            self._boundaryTask = drawing(asyncio.get_running_loop().create_task(
+                self._runBoundaryCuts()))
 
     async def _runBoundaryCuts(self):
         while self._boundarySpec is not None and not self._disposed:
@@ -2721,6 +3029,12 @@ class BoundaryActor(ActorInfo):
         # A skinned patch is not what a click lands on: the exterior is, and
         # the picker hands the click back to the patch (`MeshManager`).
         self._actor.SetPickable(not skinned)
+        # DP-8642. The lines lie on the faces, over each other where cells
+        # meet: depth peeling took one layer of them or all, as the camera
+        # and the tile of a picture fell. Drawn with the opaque parts, after
+        # them (`render_style.meshLinesLast`), they look the same in every frame.
+        self._actor.SetForceOpaque(skinned)
+        render_style.meshLinesChanged()
         if not skinned:
             prop.SetLighting(True)
             prop.SetOpacity(self.effectiveOpacity())
@@ -2784,7 +3098,7 @@ class BoundaryActor(ActorInfo):
         # A patch clipped whole-face leaves a ragged edge against the volume
         # mesh's flat section face. Both sides have to be cut the same way or
         # the section stops looking like one plane.
-        f = vtkClipPolyData()
+        f = _fitLocator(vtkClipPolyData(), self._dataSet)
         f.SetClipFunction(cutter)
         f.InsideOutOff()
         return f
@@ -2919,6 +3233,9 @@ def _surfaceCountChanged(wasMany: bool) -> None:
 class GeometryActor(ActorInfo):
     #: Plan 48 OP. The model's own surfaces take the route's Surface opacity.
     ROUTE_OPACITY = True
+    CUT_BY_ITS_BOX = True
+    #: DP-8735. The volume of the geometry list whose face this is.
+    body = ''
 
     def __init__(self, dataSet, id_, name):
         super().__init__(dataSet, id_, name, ActorType.GEOMETRY)
@@ -2965,7 +3282,8 @@ class GeometryActor(ActorInfo):
             return
         self._precomputedEdges = vtkPolyData()
         self._wirePrecomputed()
-        self._silhouetteTask = loop.create_task(self._computeSilhouette(data))
+        self._silhouetteTask = drawing(
+            loop.create_task(self._computeSilhouette(data)))
 
     async def _computeSilhouette(self, data):
         from foammesh.core.mesh.mesh_preview import feature_edges
@@ -2999,7 +3317,7 @@ class GeometryActor(ActorInfo):
         return vtkPolyDataMapper()
 
     def _clipFilter(self, cutter: vtkPlane):
-        f = vtkClipPolyData()
+        f = _fitLocator(vtkClipPolyData(), self._dataSet)
         f.SetClipFunction(cutter)
         f.InsideOutOff()
         return f

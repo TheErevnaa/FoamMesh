@@ -105,6 +105,9 @@ class CadModel:
     #: surprise can be traced to the source instead of guessed at.
     declared_unit: str = ''
     bodies: list[CadBody] = field(default_factory=list)
+    #: DP-7734. How many points, curves, surfaces and volumes Gmsh reads from
+    #: the file (``cad_importer.entity_counts``); ``None`` where nobody asked.
+    entity_counts: tuple[int, ...] | None = None
     # Plan 26 WP7.3 removed `healing_report`: it was read into the artifact
     # record on import and never written by anything, so every entry carried
     # an empty dict that read as "healing produced no findings". The healed
@@ -130,6 +133,8 @@ class CadModel:
             'schema': CAD_IMPORT_SCHEMA,
             'source_format': self.source_format, 'unit': self.unit,
             'declared_unit': self.declared_unit,
+            **({'entity_counts': list(self.entity_counts)}
+               if self.entity_counts else {}),
             'bodies': [{
                 'id': body.id, 'name': body.name, 'color': body.color,
                 'solid': body.solid,
@@ -188,4 +193,6 @@ class CadModel:
         return cls(source_format=str(document.get('source_format') or ''),
                    unit=str(document.get('unit') or 'mm'),
                    declared_unit=str(document.get('declared_unit') or ''),
-                   bodies=bodies)
+                   bodies=bodies,
+                   entity_counts=(tuple(map(int, document['entity_counts']))
+                                  if document.get('entity_counts') else None))

@@ -35,6 +35,9 @@ from __future__ import annotations
 import re
 from typing import Iterable, Mapping, Sequence
 
+from foammesh.core.quantities import (
+    agreeing, count_text, names_text, names_tip)
+
 from .patches.ops import BOUNDARY_CATEGORIES
 
 #: The roles that grow boundary layers when nothing was chosen by hand. A
@@ -61,6 +64,10 @@ UNKNOWN_ROLE = 'unclassified'
 #: (``core/gmsh/execution.role_surface_categories``).
 NOT_A_WALL_ROLES = ('internalFace', 'blockingBaffle', 'jumpSurface',
                     'regionInterfaceConformal', 'regionInterfaceNonConformal')
+
+#: DP-7873. Those that are a surface inside the model: a sheet in a volume,
+#: or the face two bodies share.
+INSIDE_ROLES = ('internalFace', 'blockingBaffle', 'jumpSurface')
 
 #: The authored mesh patch types that are a category of their own, whatever
 #: the stored purpose says.
@@ -139,6 +146,24 @@ def boundaries_from_manifest(manifest) -> tuple[tuple[str, str], ...]:
     return tuple(result)
 
 
+def inside_surfaces(manifest) -> dict[str, str]:
+    """Name -> what it is, for each surface inside the model (DP-7873).
+
+    What it is: the role, or for a jump surface its kind (fan or porous).
+    """
+    groups = (manifest or {}).get('groups') if isinstance(manifest, Mapping) \
+        else None
+    found = {}
+    for group in groups or ():
+        intent = group.get('intent') if isinstance(group, Mapping) else None
+        if (isinstance(intent, Mapping)
+                and str(intent.get('state') or 'valid') == 'valid'
+                and intent.get('role') in INSIDE_ROLES):
+            found.setdefault(_pair(group)[0], str(
+                intent.get('jump_kind') or intent['role']))
+    return found
+
+
 def default_layer_targets(boundaries: Iterable) -> tuple[str, ...]:
     """The boundaries layers grow on when nothing was chosen by hand.
 
@@ -188,13 +213,18 @@ def defaulted_targets_sentence(targets: Sequence[str],
 
     Plan 32 W4 asks for the defaulted targets to be highlighted. A colour is
     not a statement, so the mark is this sentence, naming every boundary the
-    role rule picked and every boundary it left flat.
+    role rule picked and every boundary it left flat: the first of them and
+    how many there are, where they are many (DP-8543).
     """
     if not targets:
         return ''
+    named = names_text(targets)
+    if names_tip(targets):
+        named = count_text(len(targets), 'wall') + ', ' + named
     text = ('Nothing was chosen, so the wall boundaries are the default and '
-            'have been saved for this case: %s.' % ', '.join(targets))
+            'have been saved for this case: %s.' % named)
     if flat:
-        text += (' %s grow no layers, because their role is not wall.'
-                 % ', '.join(flat))
+        text += ' %s %s no layers, because %s role is not wall.' % (
+            names_text(flat), agreeing(len(flat), 'grows', 'grow'),
+            agreeing(len(flat), 'its', 'their'))
     return text

@@ -26,12 +26,18 @@ that way, every eligible surface is refined, as before.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Mapping
+
+from foammesh.core.geometry.boundary_roles import UNKNOWN_ROLE as UNKNOWN
 
 GROUP_NAME = 'walls'
 REFINEMENTS = 'castellation/refinementSurfaces'
 DEFAULTED = 'castellation/defaulted'
+#: DP-8118. What FoamMesh notes of the group it made, so that a wall that
+#: comes later joins it (``core/facade/default_walls``).
+NOTE = 'defaultWallsGroup'
 
 #: The categories the default group refines (``boundary_roles.role_category``
 #: makes every surface inside the domain an ``interface``).
@@ -101,8 +107,10 @@ def _rows(configuration) -> dict:
             if isinstance(value, dict)}
 
 
-def eligible_surface_rows(configuration) -> list:
+def eligible_surface_rows(configuration, bound: bool = False) -> list:
     """Surface rows a new surface group may refine, in row order.
+
+    With *bound* the ones that are in a group already, too.
 
     The rules of the Castellation page's picker
     (``RefinementMembership._eligible`` for a group not made yet): surface
@@ -121,7 +129,7 @@ def eligible_surface_rows(configuration) -> list:
         if (hex6 is not None and shape in _PLATE_SHAPES
                 and _key(row.get('volume')) == hex6):
             continue
-        if _key(row.get('castellationGroup')) is not None:
+        if not bound and _key(row.get('castellationGroup')) is not None:
             continue
         if shape not in _SURFACE_GROUP_SHAPES:
             continue
@@ -170,6 +178,63 @@ def wall_rows(configuration, manifest=None) -> list:
     return chosen or eligible
 
 
+def walls_among(categories: Mapping) -> list:
+    """The walls of ``{surface: category}``; every surface nobody has said
+    anything of when no wall is known."""
+    return ([gId for gId, category in categories.items()
+             if category in REFINED_CATEGORIES]
+            or [gId for gId, category in categories.items()
+                if category == UNKNOWN])
+
+
+def walls_without_group(configuration, manifest=None) -> list:
+    """The names of the walls no refinement group holds (DP-8118).
+
+    Empty in a case without a group: the default one is still to be made, or
+    a person wants none.
+    """
+    if not existing_groups(configuration):
+        return []
+    fallback = manifest_categories(manifest)
+    walls = set(walls_among({
+        gId: row_category(configuration, gId, fallback)
+        for gId in eligible_surface_rows(configuration, bound=True)}))
+    rows = _rows(configuration)
+    return sorted({_text(rows[gId].get('name')) or str(gId)
+                   for gId in eligible_surface_rows(configuration)
+                   if gId in walls})
+
+
+def without_group_sentence(names) -> str:
+    """What a page and a run say of :func:`walls_without_group`."""
+    names = list(names)
+    if not names:
+        return ''
+    shown = ', '.join(names[:6])
+    if len(names) > 6:
+        shown += f' and {len(names) - 6} more'
+    if len(names) == 1:
+        return (f'The wall {shown} is in no refinement group, so it keeps '
+                'the cells of the background mesh. Add it to a group to '
+                'refine it.')
+    return (f'These walls are in no refinement group, so they keep the '
+            f'cells of the background mesh: {shown}. Add them to a group to '
+            'refine them.')
+
+
+def is_as_made(configuration, row: Mapping) -> bool:
+    """Whether *row* is a group just as this default (or a page) makes it."""
+    levels = row.get('surfaceRefinement') or {}
+    try:
+        now = [int(float(_text(value))) for value in (
+            levels.get('minimumLevel'), levels.get('maximumLevel'),
+            row.get('featureEdgeRefinementLevel'))]
+    except ValueError:
+        return False
+    return (_text(row.get('groupName')) == GROUP_NAME
+            and now == list(derived_levels(configuration)))
+
+
 def derived_levels(configuration) -> tuple:
     """``(min, max, feature)`` level for the case's Mesh size choice."""
     from foammesh.core.sizing.derive import WALL_LEVELS, derive_sizes
@@ -204,6 +269,19 @@ def plan_walls_group(configuration, manifest=None) -> WallsPlan | None:
             angles.project_angle(configuration))))
 
 
+def mark_with_group(data, key) -> None:
+    """DP-8429. Write that the case has had its say, with the new group
+    *key* a person made.
+
+    Not with one just as this default makes it: `default_walls` takes that
+    for the default group until the mark comes.
+    """
+    content = data.data()
+    if not was_defaulted(content) and not is_as_made(
+            content, existing_groups(content)[str(key)]):
+        data.setValue(DEFAULTED, True)
+
+
 def apply_walls_group(data, plan: WallsPlan) -> str | None:
     """Write *plan* into a project checkout; the new group's key, if any."""
     key = None
@@ -219,5 +297,6 @@ def apply_walls_group(data, plan: WallsPlan) -> str | None:
         element.setValue('includedAngle', str(float(plan.included_angle)))
         for gId in plan.rows:
             data.setValue(f'geometry/{gId}/castellationGroup', str(key))
+        data.setValue(NOTE, json.dumps({'group': str(key)}))
     data.setValue(DEFAULTED, True)
     return None if key is None else str(key)

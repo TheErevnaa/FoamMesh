@@ -160,6 +160,10 @@ def _result(command, payload, changed=()) -> OperationResult:
 
 
 async def tell_host(application, *, search: bool) -> None:
+    tell_the_host(application, search=search)
+
+
+def tell_the_host(application, *, search: bool) -> None:
     """Let what runs FoamMesh forget its probes and follow the new values.
 
     The window registers its own (``App``); a process without one gets the

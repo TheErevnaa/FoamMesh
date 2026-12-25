@@ -38,11 +38,10 @@ No Qt, no facade.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
-import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+
+from foammesh.support import resource_module
 
 #: Where the specification lives in the configuration document.
 STORE = 'gmsh/farfield'
@@ -73,19 +72,8 @@ _ENGINES: dict[str, str] = {
 
 def primitives():
     """The shared geometry rule, loaded once per process from the resources."""
-    module = sys.modules.get('foammesh._farfield_primitives')
-    if module is not None:
-        return module
-    from resources import resource
-
-    location = Path(resource.file('gmsh/farfield_primitives.py')).resolve()
-    spec = importlib.util.spec_from_file_location(
-        'foammesh._farfield_primitives', location)
-    module = importlib.util.module_from_spec(spec)
-    # Registered before execution, as the layer-target loader explains.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resource_module.load('foammesh._farfield_primitives',
+                                'gmsh/farfield_primitives.py')
 
 
 def _truthy(value) -> bool:

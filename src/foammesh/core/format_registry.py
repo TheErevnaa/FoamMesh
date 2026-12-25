@@ -226,7 +226,7 @@ _SPECS = (
                FormatKind.MESH, 'OpenFOAM', 'utility:foamMeshToFluent',
                FormatMaturity.STABLE, False, 'FluentMeshExportService',
                FormatDirection.EXPORT,
-               'Writes fluentInterface/<case>.msh; documented Fluent limitations apply.'),
+               'Documented Fluent limitations apply.'),
 )
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.id: spec for spec in _SPECS}

@@ -23,6 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
+from foammesh.support.utils import own_file
+
 SAME = 1e-9
 _VERTEX = re.compile(rb'vertex\s+(\S+)\s+(\S+)\s+(\S+)')
 
@@ -526,6 +528,7 @@ def solid_moved(source, matrix, destination, *, unit_factor: float = 1.0,
                     'the CAD worker wrote a solid that changed before it was '
                     'read', reason='digest_mismatch')
             Path(destination).parent.mkdir(parents=True, exist_ok=True)
+            own_file(destination)                               # DP-8156
             shutil.copy2(brep['path'], destination)
         return {key: answer[key] for key in ('faces', 'joined')
                 if key in answer}
@@ -740,7 +743,11 @@ def places(document) -> dict[str, list[float]]:
             row.get('point'))
     for key, row in (castellation.get('refinementSurfaces') or {}).items():
         point = _vector(row.get('zoneInsidePoint'))
-        if row.get('zoneInsidePointSet') or any(point):
+        # DP-8088. Three zeros nobody typed carry the mark in some cases;
+        # moved, they would become a point somewhere in the model.
+        mode = row.get('zoneMode')
+        if any(point) or (row.get('zoneInsidePointSet') and str(
+                getattr(mode, 'value', mode)) == 'insidePoint'):
             out[f'castellation/refinementSurfaces/{key}/zoneInsidePoint'] = point
     return out
 

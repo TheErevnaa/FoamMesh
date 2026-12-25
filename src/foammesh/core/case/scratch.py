@@ -25,15 +25,20 @@ import tempfile
 import time
 from pathlib import Path
 
+from foammesh.support import shares
+from foammesh.support.utils import replace_retrying
+
 #: Sits under the system temp directory, in one named place rather than
 #: scattered ``tmpXXXX`` siblings, so a user who goes looking can tell what
 #: these are and delete them.
 SCRATCH_DIRNAME = 'foammesh-scratch'
 
-#: How long an abandoned scratch case survives. Long enough that a crash does
-#: not lose yesterday's work before the user notices it is gone, short enough
-#: that temp does not accumulate meshes forever.
+#: How long a folder with nothing in it, or a case the person discarded, stays.
 STALE_AFTER_SECONDS = 7 * 24 * 60 * 60
+
+#: In a case the person discarded. DP-7471: only such a case is swept; any
+#: other waits in the Get started box until the person decides.
+DISCARDED_FILE = 'discarded'
 
 
 def scratch_root() -> Path:
@@ -56,8 +61,9 @@ def is_scratch_case(path: str | Path | None) -> bool:
     if path is None:
         return False
     try:
-        candidate = Path(path).expanduser().resolve()
-        root = scratch_root().resolve()
+        # DP-7477. By its text on a share, which may not answer for a while.
+        candidate = Path(shares.full_path(path))
+        root = Path(shares.full_path(scratch_root()))
     except (OSError, TypeError, ValueError):
         # This is asked on every window-title refresh and of anything a caller
         # happens to be holding. Something that is not a path is not a scratch
@@ -94,13 +100,79 @@ def discard_scratch_case(path: str | Path) -> bool:
     if target == scratch_root().resolve():
         return False
     shutil.rmtree(target, ignore_errors=True)
+    if target.exists():     # another program has a file of it open
+        mark_discarded(target)
     return not target.exists()
+
+
+def mark_discarded(path: str | Path) -> None:
+    """The person let the untitled case at *path* go: it is not listed any
+    more and is deleted by a later start. Opening it again takes that back."""
+    if is_scratch_case(path):
+        try:
+            (Path(path) / DISCARDED_FILE).touch()
+        except OSError:
+            pass
+
+
+def take_up(path: str | Path) -> None:
+    """The untitled case at *path* is open again, so it is not discarded."""
+    try:
+        (Path(path) / DISCARDED_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _files(folder: Path):
+    """The files under *folder* but its lock files, as directory entries."""
+    pending = [str(folder)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif not entry.name.startswith('case.lock'):
+                        yield entry
+        except OSError:
+            continue
+
+
+def untitled_cases() -> list[dict]:
+    """The untitled cases a program that ended left behind, as the Get
+    started box lists cases: ``{path, name, when}``, the one worked on last
+    first. *when* is the time of its newest file: work deep in a case does
+    not change the time of its folder. A case that a FoamMesh has open, or
+    that was discarded, is left out. Reads the disk: ask on a worker."""
+    from foammesh.db.configurations import FILE_NAME
+    try:
+        folders = [entry for entry in scratch_root().iterdir()
+                   if entry.is_dir()]
+    except OSError:
+        return []
+    rows = []
+    for folder in folders:
+        if (not (folder / 'foammesh' / FILE_NAME).is_file()
+                or (folder / DISCARDED_FILE).exists() or _is_locked(folder)):
+            continue
+        when = 0.0
+        for entry in _files(folder):
+            try:
+                when = max(when, entry.stat().st_mtime)
+            except OSError:
+                continue
+        rows.append({'path': str(folder), 'name': suggested_name(folder),
+                     'when': when})
+    return sorted(rows, key=lambda row: row['when'], reverse=True)
 
 
 def prune_stale(*, older_than: float = STALE_AFTER_SECONDS,
                 keep: str | Path | None = None) -> list[Path]:
-    """Delete abandoned scratch cases, returning what was removed.
+    """Delete the folders with nothing in them and the cases the person
+    discarded, returning what was removed.
 
+    DP-7471. A case with work in it is never deleted here, however old: it
+    was left by a program that ended, and nobody asked the person yet.
     A locked case is left alone: a lock means another FoamMesh has it open, and
     deleting a case out from under a running process is a far worse failure
     than leaving a directory in temp.
@@ -123,7 +195,12 @@ def prune_stale(*, older_than: float = STALE_AFTER_SECONDS,
         try:
             if protected is not None and entry.resolve() == protected:
                 continue
-            if entry.stat().st_mtime > cutoff:
+            discarded = entry / DISCARDED_FILE
+            if discarded.exists():
+                if discarded.stat().st_mtime > cutoff:
+                    continue
+            elif (entry.stat().st_mtime > cutoff
+                    or next(_files(entry), None) is not None):
                 continue
             if _is_locked(entry):
                 continue
@@ -145,7 +222,7 @@ def _is_locked(case_path: Path) -> bool:
         # succeeds and is undone immediately. Either way nothing is destroyed.
         probe = lock.with_name('case.lock.prune-probe')
         os.replace(lock, probe)
-        os.replace(probe, lock)
+        replace_retrying(probe, lock)
     except OSError:
         return True
     return False

@@ -82,10 +82,11 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
          cancelled=None, reached=None):
     from vtkmodules.all import (
         vtkFlyingEdges3D, vtkImageDilateErode3D, vtkImageThresholdConnectivity,
-        vtkPoints, vtkPolyDataConnectivityFilter, vtkQuadricDecimation,
+        vtkPoints, vtkQuadricDecimation,
         vtkTriangleFilter, vtkWindowedSincPolyDataFilter)
 
     from .occupancy import sampled_distance, wall_occupancy
+    from .wrap_leak import sentence, went_inside, with_finding
 
     def checkpoint(stage):
         # DP-7065. *reached* hears each stage as it is passed: the wrap
@@ -218,6 +219,11 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     classify.ReplaceOutOn()
     classify.Update()
     checkpoint('seeded_classification')
+    left_open = (_left_open(polydata, classify.GetOutput(), gap)
+                 if mode == 'external' else None)
+    leak = (went_inside(polydata, sampled, classify.GetOutput(), gap)
+            if mode == 'external' else None)
+    checkpoint('leak_check')
     breach_locations = _classification_breaches(
         classify.GetOutput()) if mode == 'internal' else []
     if breach_locations:
@@ -246,12 +252,8 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         raise WrapError('leak_detected', 'wrapper produced no closed skin',
                         details={'breach_locations': []})
     extracted_cells = int(output.GetNumberOfCells())
-    connectivity = vtkPolyDataConnectivityFilter()
-    connectivity.SetInputData(output)
-    connectivity.SetExtractionModeToLargestRegion()
-    connectivity.Update()
+    output, specks = _bodies(output, int(minimum_component_size or 0))
     checkpoint('surface_extraction')
-    output = connectivity.GetOutput()
     if minimum_component_size and output.GetNumberOfCells() < int(minimum_component_size):
         raise WrapError('leak_detected',
                         'retained wrapped component is below minimum size',
@@ -260,7 +262,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
     stages.extend([
         {'stage': 'seeded_classification', 'status': 'done',
          'metrics': {'regions_requested': list(regions_to_retain or ()),
-                     'retention': 'largest_enclosing_region', 'mode': mode,
+                     'retention': 'every_body', 'mode': mode,
                      'seed_count': seeds.GetNumberOfPoints()}},
         {'stage': 'despeckle', 'status': 'done',
          'metrics': {'cells_dropped': extracted_cells - int(output.GetNumberOfCells())}},
@@ -326,7 +328,7 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
                                  'permitted': float(max_deviation)})
     stages.append({'stage': 'deviation_measurement', 'status': 'done',
                    'metrics': deviation})
-    diagnostics = assess(output).to_dict()
+    diagnostics = with_finding(assess(output), leak, output).to_dict()
     stages.append({'stage': 'rediagnosis', 'status': 'done',
                    'metrics': {'readiness': diagnostics['readiness']}})
     report = {
@@ -340,12 +342,86 @@ def wrap(polydata, *, resolution: int = 64, smallest_feature: float | None = Non
         'new_skin_fraction': new_skin_fraction,
         'diagnostics_after': diagnostics, 'stages': stages,
         'patch_transfer': repaint,
+        'open_opening': left_open, 'leak': leak,
+        'warnings': [
+            *([_open_sentence(left_open)] if left_open
+              else [sentence(leak)] if leak else []),
+            *([_specks_sentence(specks, int(minimum_component_size))]
+              if specks else [])],
         'limitations': [
             'Uniform resolution; memory grows with resolution cubed.',
             'No sharp-feature preservation; edges round at voxel resolution.',
         ],
     }
     return output, report
+
+
+def _regions(output):
+    """The connected region of each triangle of *output*, counted from 0."""
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+
+    connectivity = vtkPolyDataConnectivityFilter()
+    connectivity.SetInputData(output)
+    connectivity.SetExtractionModeToAllRegions()
+    connectivity.ColorRegionsOn()
+    connectivity.Update()
+    # The filter numbers the points anew and leaves the triangles in order.
+    coloured = connectivity.GetOutput()
+    of_point = vtk_to_numpy(coloured.GetPointData().GetArray('RegionId'))
+    corners = vtk_to_numpy(coloured.GetPolys().GetConnectivityArray())
+    return of_point[corners.reshape(-1, 3)[:, 0]].astype(int)
+
+
+def _bodies(output, smallest: int):
+    """``(the skin without its specks, how many specks went)``.
+
+    DP-8861. Only the largest connected region was kept. That lost the second
+    body of a file, and the obstacle inside an internal flow. Each region
+    lies round something of the source, so only those of fewer than
+    *smallest* triangles go; the largest one always stays.
+
+    DP-8862. The points of what goes, go with it: the bounds of the skin
+    counted them.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import (
+        numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy)
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+
+    region = _regions(output)
+    sizes = np.bincount(region)
+    stays = sizes >= smallest
+    stays[sizes.argmax()] = True
+    specks = int(np.count_nonzero((sizes > 0) & ~stays))
+    if not specks:
+        return output, 0
+    corners = vtk_to_numpy(
+        output.GetPolys().GetConnectivityArray()).reshape(-1, 3)[stays[region]]
+    used, corners = np.unique(corners, return_inverse=True)
+    points = vtkPoints()
+    points.SetData(numpy_to_vtk(
+        vtk_to_numpy(output.GetPoints().GetData())[used], deep=True))
+    triangles = vtkCellArray()
+    corners = np.asarray(corners).reshape(-1).astype(np.int64)
+    triangles.SetData(
+        numpy_to_vtkIdTypeArray(
+            np.arange(0, corners.size + 1, 3, dtype=np.int64), deep=True),
+        numpy_to_vtkIdTypeArray(corners, deep=True))
+    kept = vtkPolyData()
+    kept.SetPoints(points)
+    kept.SetPolys(triangles)
+    return kept, specks
+
+
+def _specks_sentence(specks: int, smallest: int) -> str:
+    return (f'{specks} separate '
+            f'{"piece" if specks == 1 else "pieces"} of the wrapped surface '
+            f'with fewer than {smallest} triangles '
+            f'{"was" if specks == 1 else "were"} left out. Lower '
+            'Minimum component cells, or wrap on a finer grid, to keep '
+            f'{"it" if specks == 1 else "them"}.')
 
 
 def _wound_outward(output):
@@ -357,10 +433,14 @@ def _wound_outward(output):
     readiness check said so: MEASURED on a wrapped cube and on slit_box.stl,
     "the whole closed surface is wound inside-out". The winding is read off
     the enclosed volume rather than off the mode, so either mode is right.
+
+    DP-8861. Each body by itself: the skin of an obstacle inside an internal
+    flow is wound the other way round than the skin about that flow.
     """
     import numpy as np
-    from vtkmodules.util.numpy_support import vtk_to_numpy
-    from vtkmodules.vtkFiltersCore import vtkReverseSense
+    from vtkmodules.util.numpy_support import (
+        numpy_to_vtkIdTypeArray, vtk_to_numpy)
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 
     polys = output.GetPolys()
     if output.GetNumberOfCells() == 0 or polys is None:
@@ -370,18 +450,26 @@ def _wound_outward(output):
     if corners.size != 3 * (offsets.size - 1):
         return output
     points = vtk_to_numpy(output.GetPoints().GetData()).astype(float)
-    triangles = points[corners.reshape(-1, 3)]
+    corners = corners.reshape(-1, 3)
+    triangles = points[corners]
     triangles = triangles - triangles.reshape(-1, 3).mean(axis=0)
-    volume = np.einsum('ij,ij->i', triangles[:, 0],
-                       np.cross(triangles[:, 1], triangles[:, 2])).sum()
-    if volume >= 0:
+    region = _regions(output)
+    inward = np.bincount(region, weights=np.einsum(
+        'ij,ij->i', triangles[:, 0],
+        np.cross(triangles[:, 1], triangles[:, 2]))) < 0
+    if not inward.any():
         return output
-    reverse = vtkReverseSense()
-    reverse.SetInputData(output)
-    reverse.ReverseCellsOn()
-    reverse.ReverseNormalsOn()
-    reverse.Update()
-    return reverse.GetOutput()
+    turned = inward[region]
+    corners = corners.copy()
+    corners[turned] = corners[turned][:, ::-1]
+    cells = vtkCellArray()
+    cells.SetData(numpy_to_vtkIdTypeArray(offsets.astype(np.int64), deep=True),
+                  numpy_to_vtkIdTypeArray(
+                      corners.reshape(-1).astype(np.int64), deep=True))
+    wound = vtkPolyData()
+    wound.SetPoints(output.GetPoints())
+    wound.SetPolys(cells)
+    return wound
 
 
 def _classification_breaches(image, limit: int = 50):
@@ -457,8 +545,51 @@ def _boundary_openings(polydata) -> list[dict]:
         nonzero = sorted(value for value in extents if value > 1e-12)
         span = (nonzero[-2] if len(nonzero) >= 2
                 else nonzero[-1] if nonzero else 0.0)
-        openings.append({'span': span, 'locations': locations})
+        place = {point_id: at for at, point_id in enumerate(sorted(component))}
+        openings.append({
+            'span': span, 'locations': locations,
+            'edges': [(place[one], place[other]) for one in place
+                      for other in adjacency[one] if one < other]})
     return openings
+
+
+def _left_open(polydata, fluid, gap: float) -> dict | None:
+    """The widest opening the outside came in through, or ``None``.
+
+    DP-7697. The outside reaches the back of the surface through an opening
+    wider than *gap*, and the wrap closes round the sheet: a box without its
+    top came back as a skin round five walls. An open edge alone is no such
+    opening, as the rim of a flat plate or a hole that another part covers.
+    The space across it has to be part of *fluid*, what the flood filled.
+    """
+    import numpy as np
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    openings = [item for item in _boundary_openings(polydata)
+                if item['span'] > gap]
+    if not openings:
+        return None
+    dims = np.array(fluid.GetDimensions())
+    values = vtk_to_numpy(fluid.GetPointData().GetScalars()).reshape(dims[::-1])
+    origin, spacing = np.array(fluid.GetOrigin()), np.array(fluid.GetSpacing())
+    for item in sorted(openings, key=lambda each: -each['span']):
+        rim = np.array(item['locations'])
+        middle = rim.mean(axis=0)
+        across = np.vstack([middle, (rim + middle) / 2])
+        x, y, z = np.clip(np.rint((across - origin) / spacing).astype(int),
+                          0, dims - 1).T
+        if (values[z, y, x] > .5).any():
+            return {'opening_span': item['span'], 'max_gap': gap,
+                    'locations': item['locations'][:50]}
+    return None
+
+
+def _open_sentence(left_open: dict) -> str:
+    return (f'An opening {left_open["opening_span"]:.4g} m wide was left '
+            f'open, as it is wider than the maximum gap '
+            f'({left_open["max_gap"]:.4g} m). The wrap is a skin round both '
+            'sides of the surface, not a closed body. Close the opening '
+            'first, or raise the maximum gap.')
 
 
 def _repaint_patches(source, wrapped, radius: float):
@@ -478,6 +609,7 @@ def _repaint_patches(source, wrapped, radius: float):
     transferred = vtkIntArray()
     transferred.SetName('cadFaceId')
     counts, areas, unassigned, unassigned_area, total_area = {}, {}, 0, 0.0, 0.0
+    new_skin = 0
     source_areas = {}
     for source_id in range(source.GetNumberOfCells()):
         patch_id = str(int(array.GetTuple1(source_id)))
@@ -501,7 +633,14 @@ def _repaint_patches(source, wrapped, radius: float):
                          abs(sum(a * b for a, b in zip(output_normal, source_normal))) >= .5)
         value = (int(array.GetTuple1(int(cell_id)))
                  if float(distance2) <= radius * radius and normal_agrees else -1)
-        transferred.InsertNextValue(value)
+        # DP-7413. A triangle on a rounded edge follows neither side and is
+        # reported as such, but it is still part of the surface it lies on.
+        # Only skin with no surface near it (a closed opening) is new.
+        if value < 0 and float(distance2) <= radius * radius:
+            transferred.InsertNextValue(int(array.GetTuple1(int(cell_id))))
+        else:
+            new_skin += value < 0
+            transferred.InsertNextValue(value)
         area = _cell_area(target)
         total_area += area
         if value < 0:
@@ -517,6 +656,7 @@ def _repaint_patches(source, wrapped, radius: float):
         for patch_id, source_area in source_areas.items()}
     return {'method': 'nearest_projection', 'assigned': total - unassigned,
             'unassigned': unassigned, 'unassigned_fraction': unassigned / total,
+            'new_skin': int(new_skin),
             'unassigned_area_fraction': unassigned_area / max(total_area, 1e-30),
             'per_patch_cells': counts, 'per_patch_area': areas,
             'source_patch_area': source_areas,

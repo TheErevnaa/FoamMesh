@@ -17,15 +17,27 @@ the boundaries it chose.
 """
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtWidgets import QLabel
 
 from foammesh.core.geometry.boundary_roles import (
     boundaries_from_manifest, default_layer_pattern, default_layer_targets,
     defaulted_targets_sentence, flat_boundaries)
 from foammesh.core import display_unit
-from foammesh.view.facade_client import query, submit
+from foammesh.core.layer_patterns import (
+    BLOCK_FACE_NAMES, CORRECT_THE_PATTERN, renamed_pattern)
+from foammesh.core.facade.default_layers import (
+    drawn_boundaries, names_written, surface_groups)
+from foammesh.core.quantities import names_text, names_tip
+from foammesh.core.meshing.layers import (
+    in_the_other_kind, thickness_is_share)
+from foammesh.view.facade_client import (
+    keeps_still, one_press, query, submit)
 from foammesh.view.widgets.folded_note import FoldedNote, FoldedNotes
-from foammesh.view.workflow_controls.child_controls import ChildControlPanel
+from foammesh.view.workflow_controls.child_controls import (
+    ChildControlPanel, _document)
+from foammesh.view.workflow_controls.task_page import FilledInItsOwnTurn
 from foammesh.view.workflow_controls.y_plus_helper import (
     YPlusButton, fill_editor, prompts as y_plus_prompts)
 
@@ -33,11 +45,15 @@ from .base import SnappyTaskPage
 from .mesher_limits import MesherLimitsGroup, fold_limits
 from .layer_membership import (
     BY_PATTERN, LayerMembership, begin_group_write, bound_layer_groups,
-    end_group_write, hold_binding, release_binding, unbind_layer_group,
+    bound_layer_names,
+    end_group_write, hold_binding, release_binding, split_entry,
+    unbind_layer_group,
 )
 from .layer_pattern_preview import (
     LayerPatternPreview, candidate_patch_names,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # Plan 50 IP8 (DP-6233). The DP-2402 staged-mesh advisory is gone. It told a
@@ -68,17 +84,25 @@ def result_notes(coverage, state: str, locked: bool = False) -> str:
     if state not in _RAN_STATES and not locked:
         return ''
     from foammesh.core.quality import layer_shortfall_line
-    from foammesh.core.quality.layer_report import NOT_GROWN_REMEDY
+    from foammesh.core.quality.layer_report import (
+        MERGED_REMEDY, merged_line, not_grown_advices)
 
     partial = ''
-    warnings = [str(item) for item in coverage.get('warnings') or ()
+    warnings = [display_unit.in_text(item)
+                for item in coverage.get('warnings') or ()
                 if str(item).strip()]
     line = layer_shortfall_line(coverage)
     if warnings or line:
         body = warnings or [line[0].upper() + line[1:] + '.']
         partial = PARTIAL_LAYERS_HEADING + '\n- ' + '\n- '.join(body)
-        if 'not grown' in line:
-            partial += '\n' + NOT_GROWN_REMEDY
+        # DP-8246. Once: the line of a surface mostly says it already.
+        advice = [item for item in not_grown_advices(coverage)
+                  if item not in partial]
+        if advice:
+            partial += '\n' + ' '.join(advice)
+    if merged := merged_line(coverage):                         # DP-8160
+        partial = (f'{partial}\n- {merged[0].upper()}{merged[1:]}. '
+                   f'{MERGED_REMEDY}').lstrip()
     return partial
 
 
@@ -154,6 +178,43 @@ def remember_defaulted(client, then=None) -> None:
            then=lambda _result: then() if then is not None else None)
 
 
+def model_bounds():
+    """The extent of the model on screen as six numbers, or ``None``."""
+    try:
+        from foammesh.app import app
+        extent = app.window.geometryManager.getSurfaceBounds()
+        return None if extent is None else tuple(extent.toTuple())
+    except Exception:                            # noqa: BLE001 - no window
+        return None
+
+
+def prepared_manifest(client) -> dict:
+    """The surface groups of the prepared geometry; empty with none."""
+    try:
+        payload = query(client, 'geometry.prepared.current', {}).payload or {}
+    except Exception:                            # noqa: BLE001 - advisory only
+        return {}
+    prepared = payload.get('prepared')
+    if not isinstance(prepared, dict):
+        return {}
+    manifest = prepared.get('group_manifest')
+    if not isinstance(manifest, dict) or not manifest:
+        manifest = prepared if 'groups' in prepared else {}
+    return manifest
+
+
+def patch_groups(client):
+    """The groups that name the patches of the case, as the writer has them:
+    those prepared, else those the next preparation makes (DP-8304)."""
+    groups = prepared_manifest(client).get('groups')
+    if groups:
+        return groups
+    try:
+        return surface_groups(client.session().case_path, client.view())
+    except Exception:                            # noqa: BLE001 - no open case
+        return ()
+
+
 class LayerGroupPanel(ChildControlPanel):
     """The layer group table, whose row editor also says what it covers.
 
@@ -165,6 +226,7 @@ class LayerGroupPanel(ChildControlPanel):
     """
 
     def __init__(self, facade_client, collection_id, title, **kwargs):
+        self._turned, self._unturned = {}, {}
         # DP-6533. The page's live Layer sizing value (None: read the case).
         self._heightModeSource = kwargs.pop('height_mode_source', None)
         self.membership = LayerMembership(
@@ -191,6 +253,140 @@ class LayerGroupPanel(ChildControlPanel):
         'final_layer_thickness', 'thickness', 'expansion_ratio',
         'min_thickness'})
 
+    # -- DP-8100: lengths, or shares of the cell at the wall ----------------- #
+
+    #: The boxes that hold a length while Relative sizes is off, and what says
+    #: which of the two they hold.
+    THICKNESSES = frozenset({
+        'first_layer_thickness', 'final_layer_thickness', 'thickness',
+        'min_thickness'})
+    THICKNESS_KINDS = frozenset({'relative_sizes', 'thickness_model'})
+
+    def followNewNames(self, names: dict) -> None:
+        """DP-8522. Surfaces were renamed, old name to new: a group in the
+        open form, or waiting for it, names them as the stored groups do."""
+        def renamed(values):
+            if not (values or {}).get('patch_pattern'):
+                return values
+            return {**values, 'patch_pattern': renamed_pattern(
+                values['patch_pattern'], names)}
+
+        def row(opened):
+            return opened and (opened[0], renamed(opened[1]),
+                               renamed(opened[2]))
+
+        for form in {id(form): form for form in (
+                *(write.get('form') for write in
+                  self.__dict__.get('_pending_writes') or ()),
+                *(form for form, _reason in self._waitingForms()))
+                if form}.values():
+            form.update(values=renamed(form['values']),
+                        before=renamed(form['before']), row=row(form['row']))
+        editor = self._editors.get('patch_pattern')
+        if editor is None or (self.editTarget() is None
+                              and self._formOpenNow() is None):
+            return
+        self._openedRow = row(self._openedRow)
+        self._openValues = renamed(self._openValues)
+        typed = editor.value()
+        if renamed_pattern(typed, names) != str(typed or ''):
+            editor.set_value(renamed_pattern(typed, names))
+            self.refreshRowNotes()
+
+    def _build_field_editor(self, key, descriptor):
+        if key in self.THICKNESSES:
+            descriptor = descriptor.as_length()
+        editor = super()._build_field_editor(key, descriptor)
+        if key in self.THICKNESS_KINDS:
+            editor.valueChanged.connect(self._turnThicknessKinds)
+        return editor
+
+    def _isShare(self, key: str) -> bool:
+        """Whether *key* holds a share of the cell in the open group."""
+        return thickness_is_share(
+            key, self.editor('thickness_model').value(),
+            bool(self.editor('relative_sizes').value()))
+
+    def _sayThicknessKinds(self, *_args) -> None:
+        for key in self.THICKNESSES:
+            self.editor(key).setReadsShare(self._isShare(key))
+
+    #: DP-8186. ``{box: (its number before the switch, the one after)}``, so
+    #: switching back gives the first again, and the boxes that could not be
+    #: turned, with the number they hold: those are left to the case.
+    _turned: dict
+    _unturned: dict
+
+    def _readWallLevels(self) -> None:
+        """DP-8223. Of a large geometry, begun here, so that the switch finds
+        the cell; what comes before that is left to the case."""
+        from foammesh.core.engine.snappy import read_wall_levels
+        try:
+            read_wall_levels(self._client.view(), model_bounds())
+        except Exception:                        # noqa: BLE001 - not needed
+            logger.debug('the wall levels were not read', exc_info=True)
+
+    def _wallCell(self):
+        """The smallest cell at the walls of the open group, or ``None``."""
+        from foammesh.core.engine.snappy import layer_wall_cell
+        try:
+            if self.membership.byGeometry():
+                walls, pattern = [split_entry(entry)[0] for entry in
+                                  self.membership.checked()], ''
+                groups = ()
+            else:
+                walls, pattern = (), str(
+                    self.editor('patch_pattern').value() or '')
+                groups = patch_groups(self._client)
+            return layer_wall_cell(
+                self._client.view(), model_bounds(), walls, pattern, groups)
+        except Exception:                        # noqa: BLE001 - not known
+            return None
+
+    def _turnThicknessKinds(self, *_args) -> None:
+        """The person changed what the boxes hold: each keeps its thickness.
+
+        DP-8186. Relative sizes switched off left 0.5 of the wall cell as
+        half a metre.
+        """
+        turned = [key for key in self.THICKNESSES
+                  if self.editor(key).readsShare() != self._isShare(key)]
+        cell = self._wallCell() if turned else None
+        self._sayThicknessKinds()
+        for key in turned:
+            editor = self.editor(key)
+            held = editor.value()
+            before, after = self._turned.pop(key, (None, None))
+            if key in self._unturned:
+                self._unturned.pop(key)              # back as it was
+                continue
+            if after is None or held != after:
+                if cell is None:
+                    self._unturned[key] = held
+                    continue
+                before = in_the_other_kind(held, self._isShare(key), cell)
+            editor.set_value(before)
+            self._turned[key] = (held, editor.value())
+
+    def child_values(self) -> dict:
+        values = super().child_values()
+        for key, held in self._unturned.items():
+            if values.get(key) == held:
+                values.pop(key)
+        return values
+
+    def refreshRowNotes(self) -> None:
+        self._sayThicknessKinds()          # another row was put in the boxes
+        self._turned = {}
+        self._readWallLevels()
+        super().refreshRowNotes()
+
+    def _valueWords(self, name: str, value) -> str:
+        if (name in self.THICKNESSES and value is not None
+                and not self.editor(name).readsShare()):
+            return display_unit.typed_length(float(value))
+        return super()._valueWords(name, value)
+
     def unread_rows(self) -> frozenset:
         out = set(ChildControlPanel.unread_rows(self))
         if first_layer_height_mode(
@@ -212,8 +408,7 @@ class LayerGroupPanel(ChildControlPanel):
         rather than a length, and an absolute height in it would be read as a
         multiple of the cell, so a relative group is told so instead.
         """
-        relative = self.editor('relative_sizes')
-        if relative is None or not relative.value():
+        if not self._isShare('first_layer_thickness'):
             return ''
         return self.tr(
             'First-layer height: {0}\n'
@@ -266,25 +461,55 @@ class LayerGroupPanel(ChildControlPanel):
             self.yplus_button.last_height = metres
         return result
 
+    #: DP-8544. ``{group: the walls bound to it}`` of the rows being drawn.
+    _boundNames: dict = {}
+
+    def _read_rows(self) -> list[dict]:
+        rows = super()._read_rows()
+        self._boundNames = bound_layer_names(_document(self._client))
+        return rows
+
+    def _row_cell_text(self, key: str, row: dict) -> tuple[str, str]:
+        """The walls the group is on, by whichever of the two it goes by.
+
+        DP-8544. A group changed from Pattern to Geometry keeps its pattern,
+        so that changing back finds it; the row went on showing that, and
+        nothing of the walls ticked. DP-8543: the first of many names.
+        """
+        if key != 'patch_pattern':
+            return super()._row_cell_text(key, row)
+        if str(row.get('patch_selector') or 'geometry') != BY_PATTERN:
+            names = self._boundNames.get(str(row.get('__key__')), [])
+            return names_text(names), names_tip(names)
+        pattern = str(row.get(key) or '')
+        names = pattern.split('|')
+        if '(' in pattern or '[' in pattern or not names_tip(names):
+            return super()._row_cell_text(key, row)
+        return names_text(names, '|'), names_tip(names)
+
     def _selectorValue(self):
         editor = self.editor('patch_selector')
         return editor.value() if editor is not None else None
 
     def open_add_dialog(self) -> None:
         self.membership.load(None)
+        self._unturned = {}
         super().open_add_dialog()
 
     def fresh_value(self, key: str, descriptor):
-        """DP-595: a new group starts on the setting every group shares.
-
-        Foundation 13 reads ``relativeSizes`` once for the whole layer
-        addition, so the facade copies it across the groups; a new group
-        opening on the schema default would flip all the others.
-        """
+        """DP-595: a new group starts on the setting the first group has,
+        as one made without the form does."""
         if key == 'relative_sizes':
             for row in self.rows():
                 if row.get(key) is not None:
                     return row.get(key)
+        if key in self.THICKNESSES and not self.fresh_value(
+                'relative_sizes', self.editor('relative_sizes').descriptor):
+            # DP-8186. The default is a share, and the group holds lengths.
+            cell = self._wallCell()
+            if cell is not None:
+                return in_the_other_kind(descriptor.default, False, cell)
+            self._unturned[key] = descriptor.default
         if key == 'surface_layers':
             # DP-601 (field audit 0924 snappy-back D8). The schema's 0 made
             # Add open on a "grow" group that grew nothing; a new group starts
@@ -296,6 +521,7 @@ class LayerGroupPanel(ChildControlPanel):
         if self.selected_key() is None:
             return
         self.membership.load(self.selected_key())
+        self._unturned = {}
         super().open_edit_dialog(*args)
 
     def _run(self, operation: str, parameters: dict) -> None:
@@ -304,6 +530,11 @@ class LayerGroupPanel(ChildControlPanel):
         # Plan 37 UF3 DP-1035. Tracked from the press to the binding that
         # follows it, so Proceed waits for both and the task hears of them.
         write = self._open_write()
+        # DP-7994. Read at the press: by the answer the table has been drawn
+        # again and the editors hold another row.
+        choice = self.membership.choice(
+            (parameters.get('fields') or {}).get('patch_selector'))
+        ticked = self.membership.checked()
 
         # Plan 37 UF20. From the send, not the answer: the legacy page prunes
         # on the case's announcement of the create, which comes first.
@@ -331,6 +562,7 @@ class LayerGroupPanel(ChildControlPanel):
                 self.refresh()
                 self.childrenChanged.emit()
                 if refusals:
+                    self._groupStored(write, group, ticked)
                     self._close_write(write, False, refusals[0])
                 else:
                     self._close_write(write, True)
@@ -349,13 +581,15 @@ class LayerGroupPanel(ChildControlPanel):
                 hold_binding(group)
                 end_group_write()
                 self.membership.commit(group, then=finished,
-                                       refused=refusals.append)
+                                       refused=refusals.append,
+                                       choice=choice)
 
-        self._track_write(write, submit(self._client, operation, parameters,
-                                        then=ran))
+        with one_press(self._client, operation):
+            self._track_write(write, submit(
+                self._client, operation, parameters, then=ran))
 
 
-class SnappyLayersPage(SnappyTaskPage):
+class SnappyLayersPage(FilledInItsOwnTurn, SnappyTaskPage):
     """Prism layers on the patches that asked for them."""
 
     task_id_default = 'snappy.layers'
@@ -421,6 +655,10 @@ class SnappyLayersPage(SnappyTaskPage):
     #: configuration contradicts a skip, so configuring the step on the user's
     #: behalf would un-skip the step the user had just declined.
     NOT_ENABLED_STATES = ('skipped',)
+
+    def followNewNames(self, names: dict) -> None:
+        """DP-8522. Called with the new names after a surface was renamed."""
+        self.panel.followNewNames(names)
 
     def _liveFirstLayerMode(self):
         """DP-6533. The Layer sizing box as it stands, applied or not; None
@@ -558,11 +796,21 @@ class SnappyLayersPage(SnappyTaskPage):
         if label is None:
             return
         names = self.unbound_groups()
-        label.setText(self.tr(
+        said = [self.tr(
             'Covers no patch yet, so it is not written to the mesher: %s. '
             'Edit the row and choose its boundaries, or give it a patch name '
-            'pattern.') % ', '.join(names))
-        label.setVisible(bool(names))
+            'pattern.') % names_text(names)] if names else []
+        # DP-8525. A name no boundary has was said in a tooltip of a label
+        # that is hidden here.
+        said += [text for text in self.warningTexts()
+                 if text.endswith(CORRECT_THE_PATTERN)]
+        label.setText('\n'.join(said))
+        label.setVisible(bool(said))
+
+    def _set_warnings(self, warnings) -> None:
+        super()._set_warnings(warnings)
+        if hasattr(self, 'panel'):
+            self.sync_unbound_groups()
 
     def sync_preview(self) -> None:
         """Re-read the case's patch names and re-run the current pattern."""
@@ -581,25 +829,29 @@ class SnappyLayersPage(SnappyTaskPage):
         The same payload the Gmsh layers page reads, through the same facade
         query: the boundary roles are the geometry's, not an engine's, so an
         engine-specific second reading of them is a second answer waiting to
-        disagree.
+        disagree. The drawn shapes that are boundaries stand after them
+        (DP-8393): the prepared files do not hold those.
         """
+        found = boundaries_from_manifest(prepared_manifest(self._client))
+        if not found:
+            return found
         try:
-            payload = query(self._client,
-                            'geometry.prepared.current', {}).payload or {}
-        except Exception:                        # noqa: BLE001 - advisory only
-            return ()
-        prepared = payload.get('prepared')
-        if not isinstance(prepared, dict):
-            return ()
-        manifest = prepared.get('group_manifest')
-        if not isinstance(manifest, dict) or not manifest:
-            manifest = prepared if 'groups' in prepared else {}
-        return boundaries_from_manifest(manifest)
+            return found + drawn_boundaries(self._client.view())
+        except Exception:                        # noqa: BLE001 - no open case
+            return found
 
     def patchNames(self) -> tuple:
-        """The patches the layer stage will be handed, named as the writer
-        names them: the prepared groups first, the geometry rows when nothing
-        was prepared (DP-491)."""
+        """The patches the layer stage will be handed, as the writer of the
+        dictionary finds them (DP-491, DP-8304); without an open case the
+        prepared groups, else the geometry rows."""
+        from foammesh.core.engine.snappy import patch_names
+        try:
+            names = patch_names(self._client.view(),
+                                patch_groups(self._client))
+            if names[0] not in BLOCK_FACE_NAMES:         # it has a geometry
+                return names
+        except Exception:                        # noqa: BLE001 - advisory only
+            logger.debug('the patch names were not read', exc_info=True)
         prepared = [name for name, _role in self.preparedBoundaries()]
         try:
             configuration = self._client.configuration() or {}
@@ -652,6 +904,8 @@ class SnappyLayersPage(SnappyTaskPage):
             return
         if self.panel.rows() or not self.layersEnabled():
             return
+        if keeps_still(self._client):                          # DP-8254
+            return
         # DP-6493. The case, not only the rows the panel last drew: a group
         # made over the local API is in the case before the panel reads it.
         if self.panel._read_rows():
@@ -701,6 +955,14 @@ class SnappyLayersPage(SnappyTaskPage):
                 != self._caseKey():
             targets = (self.defaultTargets()
                        if case_was_defaulted(self._client) else ())
+        # DP-7411. The group follows the walls, so the case says which ones
+        # it is on; a group whose names a person changed is not described.
+        try:
+            written = names_written(self._client.configuration())
+        except Exception:                        # noqa: BLE001 - advisory only
+            written = None
+        if written is not None:
+            targets = written
         # DP-1028. The sentence is about a group on screen; once the user has
         # deleted every group it describes nothing.
         panel = getattr(self, 'panel', None)
@@ -708,11 +970,16 @@ class SnappyLayersPage(SnappyTaskPage):
             targets = ()
         if not targets:
             self._defaultNote.clear()
+            self._defaultNote.setToolTip('')
             self._defaultNote.setVisible(False)
             return
         boundaries = self.preparedBoundaries()
-        self._defaultNote.setText(defaulted_targets_sentence(
-            targets, flat_boundaries(boundaries)))
+        flat = (flat_boundaries(boundaries) if written is None else tuple(
+            name for name, _role in boundaries if name not in targets))
+        self._defaultNote.setText(defaulted_targets_sentence(targets, flat))
+        # DP-8543. All of them, where the sentence names only the first.
+        self._defaultNote.setToolTip('\n\n'.join(
+            filter(None, (names_tip(targets), names_tip(flat)))))
         self._defaultNote.setVisible(True)
 
     def setResultLocked(self, locked: bool) -> None:
@@ -749,13 +1016,6 @@ class SnappyLayersPage(SnappyTaskPage):
         note = getattr(self, 'thin_note', None)
         if note is not None:
             note.refresh()
-        limits = getattr(self, '_limits', None)
-        if limits is not None:
-            # DP-339. A refresh keeps an uncommitted edit.
-            limits.reload(discard_pending=False)
-            # DP-156. The panel's reload aligns its own unit column alone;
-            # the page puts it back in the page's one column after it.
-            self._align_field_columns()
         if hasattr(self, 'panel'):
             self.defaultTargetGroup()
         self.updateDefaultNote()

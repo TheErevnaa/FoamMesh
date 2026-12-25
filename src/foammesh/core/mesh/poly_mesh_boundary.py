@@ -38,6 +38,7 @@ import re
 import numpy as np
 
 from foammesh.core.mesh import poly_mesh_ascii as _ascii
+from foammesh.support.foam_word import WORD_BYTES
 
 
 class PolyMeshReadError(ValueError):
@@ -68,7 +69,7 @@ _COMMENT_LINE = re.compile(rb'//[^\n]*')
 _FOAMFILE = re.compile(rb'FoamFile\s*\{(.*?)\}', re.DOTALL)
 _ENTRY = re.compile(rb'(\w+)\s+([^;]+);')
 #: ``name { ... }`` for one boundary patch or zone.
-_NAMED_DICT = re.compile(rb'([A-Za-z_][\w.\-]*)\s*\{(.*?)\}', re.DOTALL)
+_NAMED_DICT = re.compile(rb'(' + WORD_BYTES + rb')\s*\{(.*?)\}', re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -378,6 +379,19 @@ def _read_points(mesh: Path) -> np.ndarray:
             'malformed_list',
             f'points declares {count} entries but holds {filled / 3:g}')
     return values.reshape(count, 3)
+
+
+def read_points(mesh: str | Path, *, count: int | None = None
+                ) -> np.ndarray | None:
+    """The points of the polyMesh folder *mesh*, in full precision.
+
+    DP-7485. With *count*, ``None`` when the file declares another number of
+    them: a case can hold several meshes, and only one is the one meant.
+    """
+    mesh = Path(mesh)
+    if count is not None and _head_count(mesh, 'points')[2] != count:
+        return None
+    return _read_points(mesh)
 
 
 def _read_points_tokens(mesh: Path) -> np.ndarray:
@@ -776,10 +790,10 @@ def _read_boundary(mesh: Path, *,
         except (KeyError, ValueError) as error:
             raise PolyMeshReadError(
                 'malformed_boundary',
-                f'boundary patch {name.decode()} has no usable '
+                f'boundary patch {name.decode("utf-8", "replace")} has no usable '
                 'startFace/nFaces') from error
         patches.append(BoundaryPatch(
-            name=name.decode('ascii'),
+            name=name.decode('utf-8', 'replace'),
             patch_type=entries.get('type', 'patch'),
             start_face=start_face, n_faces=n_faces,
             neighbour_patch=entries.get('neighbourPatch'),
@@ -857,10 +871,10 @@ def _read_zones(mesh: Path, name: str) -> tuple[Zone, ...]:
     zones = []
     for zone_name, body in _NAMED_DICT.findall(payload[open_at:]):
         labels, head = _zone_labels(
-            body, key, f'{name} zone {zone_name.decode("ascii", "replace")}')
+            body, key, f'{name} zone {zone_name.decode("utf-8", "replace")}')
         entries = dict(_ENTRY.findall(head))
         zones.append(Zone(
-            name=zone_name.decode('ascii'),
+            name=zone_name.decode('utf-8', 'replace'),
             zone_type=entries.get(b'type', default_type).strip().decode(
                 'ascii', 'replace'),
             labels=labels))
@@ -1508,8 +1522,7 @@ def triangulate_faces(mesh: PolyMesh, face_ids) -> tuple[np.ndarray, np.ndarray,
 
     triangles: list[np.ndarray] = []
     sources: list[np.ndarray] = []
-    apexes: list[np.ndarray] = []
-    next_apex = len(points)
+    apexes = np.empty((0, 3), dtype=np.float64)
 
     simple = np.flatnonzero(sizes == 3)
     if simple.size:
@@ -1525,25 +1538,31 @@ def triangulate_faces(mesh: PolyMesh, face_ids) -> tuple[np.ndarray, np.ndarray,
             'degenerate_face',
             f'face {int(face_ids[bad[0]])} has {int(sizes[bad[0]])} vertices')
 
-    for index in np.flatnonzero(sizes > 3):
-        face_id = int(face_ids[index])
-        at = int(local[index])
-        loop = flat[offsets[at]:offsets[at + 1]]
-        apexes.append(points[loop].mean(axis=0))
-        apex_id = next_apex
-        next_apex += 1
-        rolled = np.roll(loop, -1)
-        rows = np.stack([
-            np.full(loop.size, apex_id, dtype=np.int64), loop, rolled], axis=1)
-        triangles.append(rows)
-        sources.append(np.full(loop.size, face_id, dtype=np.int64))
+    # DP-8754. All the polygons at once: a wall of a million cells has some
+    # hundred thousand of them.
+    polygons = np.flatnonzero(sizes > 3)
+    if polygons.size:
+        starts, counts = offsets[local[polygons]], sizes[polygons]
+        at = _gather_ranges(starts, counts)
+        following = at + 1
+        following[np.cumsum(counts) - 1] = starts
+        apexes = np.empty((polygons.size, 3), dtype=np.float64)
+        for size in np.unique(counts):
+            mine = np.flatnonzero(counts == size)
+            total = points[flat[starts[mine]]]
+            for corner in range(1, int(size)):
+                total = total + points[flat[starts[mine] + corner]]
+            apexes[mine] = total / size
+        triangles.append(np.stack([
+            np.repeat(len(points) + np.arange(polygons.size), counts),
+            flat[at], flat[following]], axis=1))
+        sources.append(np.repeat(face_ids[polygons], counts))
 
     if not triangles:
         return (points.copy(), np.empty((0, 3), dtype=np.int64),
                 np.empty(0, dtype=np.int64))
 
-    vertices = (np.vstack([points, np.asarray(apexes, dtype=np.float64)])
-                if apexes else points.copy())
+    vertices = np.vstack([points, apexes]) if len(apexes) else points.copy()
     return (vertices, np.vstack(triangles).astype(np.int64, copy=False),
             np.concatenate(sources))
 
@@ -1558,10 +1577,16 @@ def face_area_vectors(mesh: PolyMesh, face_ids) -> np.ndarray:
     vectors = np.zeros((face_ids.size, 3), dtype=np.float64)
     offsets, flat, points = mesh.face_offsets, mesh.face_vertices, mesh.points
     base = int(getattr(mesh, 'face_base', 0))
-    for position, face_id in enumerate(face_ids - base):
-        loop = points[flat[offsets[face_id]:offsets[face_id + 1]]]
-        vectors[position] = 0.5 * np.cross(
-            loop, np.roll(loop, -1, axis=0)).sum(axis=0)
+    local = face_ids - base
+    starts, sizes = offsets[local], offsets[local + 1] - offsets[local]
+    for size in np.unique(sizes[sizes > 0]):                    # DP-8754
+        mine = np.flatnonzero(sizes == size)
+        total = np.zeros((mine.size, 3), dtype=np.float64)
+        for corner in range(int(size)):
+            total += np.cross(
+                points[flat[starts[mine] + corner]],
+                points[flat[starts[mine] + (corner + 1) % int(size)]])
+        vectors[mine] = 0.5 * total
     return vectors
 
 

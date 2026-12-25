@@ -95,7 +95,7 @@ def values(spec: GridSpec) -> list:
     out = []
     if constant is not None:
         if not constant > 0:
-            raise GridRefusal(f'the size {expression!r} must be positive')
+            raise GridRefusal(f'the size must be positive, not {constant:g} m')
         return [constant] * spec.nodes()
     ox, oy, oz = spec.origin
     dx, dy, dz = spec.step
@@ -114,8 +114,8 @@ def values(spec: GridSpec) -> list:
                     ) from None
                 if not value > 0:
                     raise GridRefusal(
-                        f'the size expression gives {value:g} at '
-                        f'({x:g}, {y:g}, {z:g}); a size must be positive')
+                        f'the size expression gives {value:g} m at '
+                        f'({x:g}, {y:g}, {z:g}) m; a size must be positive')
                 out.append(value)
     return out
 
@@ -123,8 +123,15 @@ def values(spec: GridSpec) -> list:
 def write(path, spec: GridSpec) -> dict:
     """Write the grid file; returns what was written."""
     data = values(spec)
+    from foammesh.support.whole_files import whole
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    with whole(path) as part:                                # DP-7971
+        _write_values(part.path, spec, data)
+    return {'path': str(path), 'nodes': len(data), 'text': spec.text,
+            'minimum': min(data), 'maximum': max(data)}
+
+
+def _write_values(path, spec: GridSpec, data) -> None:
     if spec.text:
         with open(path, 'w', encoding='ascii', newline='\n') as handle:
             handle.write('%.17g %.17g %.17g\n' % tuple(spec.origin))
@@ -136,8 +143,6 @@ def write(path, spec: GridSpec) -> dict:
             handle.write(struct.pack('<3d3d3i', *spec.origin, *spec.step,
                                      *spec.counts))
             handle.write(struct.pack('<%dd' % len(data), *data))
-    return {'path': str(path), 'nodes': len(data), 'text': spec.text,
-            'minimum': min(data), 'maximum': max(data)}
 
 
 def read(path) -> tuple:

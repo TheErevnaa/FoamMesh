@@ -11,6 +11,37 @@ from foammesh.view.facade_client import submit
 from foammesh.view.main_window.main_window_ui import Ui_MainWindow
 
 
+def open_session(client):
+    """What tells the open case from the one before it, or from none."""
+    try:
+        return id(client.session())
+    except Exception:                                        # noqa: BLE001
+        return id(client)
+
+
+#: The clears a refresh asked for that are not done yet.
+_clears: dict = {}
+
+
+def clear_stage_once(client, output_time):
+    """Clear a stage for a refresh, unless a refresh before it still waits.
+
+    DP-8265. Every refresh asked for the clears of all later pages again: a
+    burst of changes left hundreds of them in the queue.
+    """
+    key = (open_session(client), output_time)
+    waiting = _clears.get(key)
+    if waiting is not None and not waiting.done():
+        return waiting
+    task = submit(client, 'artifact.stage.clear', {'output_time': output_time})
+    if task is not None:
+        _clears[key] = task
+        task.add_done_callback(
+            lambda done: _clears.pop(key, None) if _clears.get(key) is done
+            else None)
+    return task
+
+
 class StepPage(QObject):
     OUTPUT_TIME = -1
 
@@ -107,6 +138,14 @@ class StepPage(QObject):
     async def save(self):
         return True
 
+    def hasUnsavedEdits(self) -> bool:
+        """DP-7251. Whether `save` has something to write."""
+        return False
+
+    def saveRefusal(self) -> str:
+        """DP-7251. Why the last `save` answered False ('' when unsaid)."""
+        return ''
+
     def unload(self):
         self._loaded = False
         self._locked = False
@@ -114,6 +153,11 @@ class StepPage(QObject):
 
     def load(self):
         pass
+
+    def reload(self):
+        """Read the open case again (``unload`` alone is for closing it)."""
+        self.unload()
+        self.load()
     
     def retranslate(self):
         return
@@ -138,7 +182,7 @@ class StepPage(QObject):
         The default is the same reset. A page whose `clearResult` also
         throws away what the reader recorded overrides this to repaint only.
         """
-        return self.clearResult()
+        return clear_stage_once(app.facadeClient, self.OUTPUT_TIME)
 
     def updateWorkingStatus(self):
         self.updateMesh()

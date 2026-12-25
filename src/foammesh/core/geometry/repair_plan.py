@@ -8,8 +8,21 @@ from uuid import uuid4
 
 ACTION_ORDER = (
     'tess.weld', 'tess.dedupe', 'tess.orient', 'tess.drop_fragments',
-    'tess.fill_holes', 'tess.fix_nonmanifold', 'tess.collapse_slivers',
+    # DP-8887. The fins first: the rim of one is no hole to fill.
+    'tess.fix_nonmanifold', 'tess.fill_holes', 'tess.collapse_slivers',
     'tess.detect_intersections')
+
+
+def working_tolerance(census: dict | None, bounds) -> float:
+    """The tolerance a CAD repair works at when nobody typed one, in metres.
+
+    DP-530. Both terms are in metres: the bounding box is the metre surface's,
+    and the census is converted out of the shape's units where it is taken.
+    """
+    bounds = bounds or ()
+    diagonal = (sum((bounds[i * 2 + 1] - bounds[i * 2]) ** 2
+                    for i in range(3)) ** .5 if len(bounds) == 6 else 1.0)
+    return max(float((census or {}).get('avg', 0) or 0), diagonal * 1e-6)
 
 
 def suggest(readiness_report: dict, route: str = 'tessellated') -> dict:
@@ -38,13 +51,11 @@ def suggest(readiness_report: dict, route: str = 'tessellated') -> dict:
                             if item.get('kind') == 'cad_validity'), {})
         census = cad_finding.get('details', {}).get('census', {}).get(
             'tolerance_census', {})
-        # DP-530. Both terms are in metres: the bounding box is the metre
-        # surface's, and the census is converted out of the shape's units
-        # where it is taken. It used to be the census in the shape's units --
-        # millimetres for STEP -- against a floor in metres, and the larger
-        # of the two was then handed to OCCT as millimetres. The tolerance
-        # the plan carries is in metres; the healing backend converts it.
-        working = max(float(census.get('avg', 0) or 0), diagonal * 1e-6)
+        # DP-530. The census used to be in the shape's units -- millimetres
+        # for STEP -- against a floor in metres, and the larger of the two
+        # was then handed to OCCT as millimetres. The tolerance the plan
+        # carries is in metres; the healing backend converts it.
+        working = working_tolerance(census, bounds)
         size_finding = next((item for item in diagnostics
                              if item.get('kind') == 'small_features_vs_target'), {})
         target_size = size_finding.get('details', {}).get('target_cell_size')
@@ -63,7 +74,10 @@ def suggest(readiness_report: dict, route: str = 'tessellated') -> dict:
         actions = [
             {'action': action, 'params': (
                 {'tolerance': working} if action in {
-                    'cad.fix_shape', 'cad.sew', 'cad.fix_wireframe'} else
+                    'cad.fix_shape', 'cad.sew', 'cad.fix_wireframe',
+                    # DP-8060. With no tolerance it took faces under a
+                    # millionth of a millimetre, which is none.
+                    'cad.remove_small_faces'} else
                 {'linear_deflection': linear, 'angular_deflection_deg': angular}
                 if action == 'cad.retessellate' else {}),
              'enabled': action not in {'cad.remove_small_faces', 'cad.unify_same_domain'}}

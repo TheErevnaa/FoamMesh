@@ -18,13 +18,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, CompactSpinBox
 from foammesh.core.gmsh import entity_controls as catalogue
+from foammesh.core.gmsh.session_entities import typed_as_stored
 from foammesh.core.naming import humanise_option
 from foammesh.core.quantities import count_text
+from foammesh.view.widgets.row_buttons import offer_with_row
+from foammesh.view.widgets.table_filling import filling
+from foammesh.view.workflow_controls.list_edits import (
+    StoredListEdit, typed_entries, typed_in)
 from widgets.fit_to_text import FlowLayout
 
-from .shared_pick import SharedPick
+from .shared_pick import SharedPick, mark_picked
 
 COLUMN_NAME, COLUMN_WHAT, COLUMN_ON = range(3)
 DIM_WORDS = (('Point', 0), ('Curve', 1), ('Surface', 2), ('Volume', 3))
@@ -32,12 +38,13 @@ DIM_WORDS = (('Point', 0), ('Curve', 1), ('Surface', 2), ('Volume', 3))
 DIM_FILTERS = {0: 'Points', 1: 'Curves', 2: 'Surfaces', 3: 'Volumes'}
 
 
-class EntityControlsPanel(QWidget):
+class EntityControlsPanel(StoredListEdit, QWidget):
     """Edits ``gmsh.entity_controls.rows``."""
 
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (catalogue.FIELD_ID,)
+
     dirtyChanged = Signal(bool)
-    #: DP-7103: the page reloads this panel when it refreshes.
-    reloadOnRefresh = True
 
     def __init__(self, client, parent=None):
         super().__init__(parent)
@@ -82,6 +89,8 @@ class EntityControlsPanel(QWidget):
         add = FlowLayout()
         self._kind = QComboBox(self)
         self._kind.setObjectName('gmshEntityControlKind')
+        self._kind.setToolTip(self.tr(
+            'The Gmsh control to add to the table'))
         self._kind.setAccessibleName(self.tr('Kind of control to add'))
         for kind in catalogue.KINDS.values():
             self._kind.addItem(kind.title, kind.id)
@@ -135,7 +144,7 @@ class EntityControlsPanel(QWidget):
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._rows)}
+        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._editedRows())}
 
     def reload(self, *, discard_pending: bool = True) -> None:
         if discard_pending:
@@ -145,8 +154,17 @@ class EntityControlsPanel(QWidget):
             self._rows = [dict(r, params=dict(r.get('params') or {}),
                                tags=list(r.get('tags') or []))
                           for r in self._stored]
+            self._editsStart(self._stored)
         self._fill()
         self.dirtyChanged.emit(self._dirty)
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[catalogue.FIELD_ID] if sent else self._client.field_values(
+                (catalogue.FIELD_ID,)).get(catalogue.FIELD_ID)
+            return catalogue.rows_from_text(raw)
+        except Exception:                                # noqa: BLE001
+            return None
 
     def revert(self) -> None:
         self.reload(discard_pending=True)
@@ -169,6 +187,19 @@ class EntityControlsPanel(QWidget):
         self._dirty = True
         self.dirtyChanged.emit(True)
         self._fill_table()
+        self._check()
+
+    def _touch(self) -> None:
+        """DP-8562. Typed tags: the form stays as it is, with the cursor in
+        the box; the table text and the check follow."""
+        self._dirty = True
+        self.dirtyChanged.emit(True)
+        self._filling = True
+        for index, row in enumerate(self._rows):
+            item = self._table.item(index, COLUMN_WHAT)
+            if item is not None:
+                item.setText(catalogue.describe(row))
+        self._filling = False
         self._check()
 
     def add_row(self, kind: str | None = None, tags=None) -> dict:
@@ -195,12 +226,17 @@ class EntityControlsPanel(QWidget):
         ``pickAccepted`` and ``status()``); by default the application's one
         Pick tool."""
         if self._picker is not None:
-            try:
-                self._picker.pickAccepted.disconnect(self._on_picked)
-            except (RuntimeError, TypeError):
-                pass
+            for name, slot in (('pickAccepted', self._on_picked),
+                               ('pickRefused', self._on_pick_refused)):
+                try:
+                    getattr(self._picker, name).disconnect(slot)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
         self._picker = picker
         picker.pickAccepted.connect(self._on_picked)
+        refused = getattr(picker, 'pickRefused', None)
+        if refused is not None:
+            refused.connect(self._on_pick_refused)
 
     def _pick_tool(self):
         if self._picker is None:
@@ -227,6 +263,15 @@ class EntityControlsPanel(QWidget):
         self._show_problem('')
         return True
 
+    def forgetCase(self) -> None:
+        self._pick_row = None           # DP-7933: of the closed case
+        self._show_problem('')
+
+    def _on_pick_refused(self, reason: str) -> None:
+        if self._pick_row is not None:
+            self._pick_row = None
+            self._show_problem(reason)
+
     def _on_picked(self, chosen) -> None:
         target, self._pick_row = self._pick_row, None
         if target is None:
@@ -241,6 +286,7 @@ class EntityControlsPanel(QWidget):
         index = self._table.currentRow() if row_index is None else row_index
         if 0 <= index < len(self._rows):
             self._rows[index]['tags'] = [int(t) for t in tags]
+            mark_picked(self._rows[index], self._picker)     # DP-7581
             self._changed()
 
     def _fill(self) -> None:
@@ -250,18 +296,19 @@ class EntityControlsPanel(QWidget):
     def _fill_table(self) -> None:
         self._filling = True
         current = self._table.currentRow()
-        self._table.setRowCount(len(self._rows))
-        for index, row in enumerate(self._rows):
-            name = QTableWidgetItem(row['name'])
-            what = QTableWidgetItem(catalogue.describe(row))
-            what.setFlags(what.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            on = QTableWidgetItem('')
-            on.setFlags((on.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                        & ~Qt.ItemFlag.ItemIsEditable)
-            on.setCheckState(Qt.CheckState.Checked if row.get('enabled', True)
-                             else Qt.CheckState.Unchecked)
-            for column, item in enumerate((name, what, on)):
-                self._table.setItem(index, column, item)
+        with filling(self._table):
+            self._table.setRowCount(len(self._rows))
+            for index, row in enumerate(self._rows):
+                name = QTableWidgetItem(row['name'])
+                what = QTableWidgetItem(catalogue.describe(row))
+                what.setFlags(what.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                on = QTableWidgetItem('')
+                on.setFlags((on.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                            & ~Qt.ItemFlag.ItemIsEditable)
+                on.setCheckState(Qt.CheckState.Checked if row.get('enabled', True)
+                                 else Qt.CheckState.Unchecked)
+                for column, item in enumerate((name, what, on)):
+                    self._table.setItem(index, column, item)
         self._filling = False
         if self._rows:
             chosen = min(max(current, 0), len(self._rows) - 1)
@@ -269,6 +316,7 @@ class EntityControlsPanel(QWidget):
             self._build_form(self._rows[chosen])
         else:
             self._build_form(None)
+        offer_with_row(self._remove, bool(self._rows))          # DP-8988
         off = sum(1 for r in self._rows if not r.get('enabled', True))
         self._summary.setText(
             count_text(len(self._rows), self.tr('entity control'))
@@ -290,6 +338,7 @@ class EntityControlsPanel(QWidget):
             return
         self._build_form(self._rows[row] if 0 <= row < len(self._rows)
                          else None)
+        offer_with_row(self._remove, 0 <= row < len(self._rows))
 
     # -- the form, from the catalogue ---------------------------------------- #
 
@@ -316,8 +365,12 @@ class EntityControlsPanel(QWidget):
         tags.setAccessibleName(self.tr('Entity tags'))
         tags.setPlaceholderText(self.tr('1, 2, 3'))
         tags.setText(', '.join(str(t) for t in row.get('tags') or []))
+        # DP-8562: an edit from the first key on, as in every other box.
+        tags.textEdited.connect(
+            lambda text, r=row: self._set_tags_text(r, text, True))
         tags.editingFinished.connect(
-            lambda r=row, e=tags: self._set_tags_text(r, e.text()))
+            lambda r=row, e=tags: self._set_tags_text(
+                r, e.text(), typed_in(e)))
         host = QWidget(self)
         box = QHBoxLayout(host)
         box.setContentsMargins(0, 0, 0, 0)
@@ -381,15 +434,20 @@ class EntityControlsPanel(QWidget):
             row['dim'] = int(dim)
             self._changed()
 
-    def _set_tags_text(self, row, text) -> None:
+    def _set_tags_text(self, row, text, typed: bool = False) -> None:
+        kind = catalogue.KINDS[row['kind']]
+        text = typed_as_stored(                     # DP-8813: S5 is 5 here
+            text, row.get('dim', kind.dims[-1]))
         try:
             tags = catalogue.parse_tags(text)
-        except catalogue.EntityRefusal as error:
-            self._show_problem(str(error))
-            return
-        if tags != list(row.get('tags') or []):
+        except catalogue.EntityRefusal:
+            tags = typed_entries(text)      # kept as typed; check refuses it
+        # DP-7871: the same number typed again is picked again.
+        if (typed and 'picked_on' in row) or tags != list(
+                row.get('tags') or []):
             row['tags'] = tags
-            self._changed()
+            mark_picked(row, self._picker)      # DP-7581
+            self._touch()
 
     # -- checking ----------------------------------------------------------- #
 
@@ -405,7 +463,7 @@ class EntityControlsPanel(QWidget):
         self._show_problem(self.check())
 
     def _show_problem(self, text: str) -> None:
-        self._problem.setText(text)
+        self._problem.setText(display_unit.in_text(text))
         self._problem.setVisible(bool(text))
 
     # -- the local API (Plan 48 PA2) ------------------------------------------ #

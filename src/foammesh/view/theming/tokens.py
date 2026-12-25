@@ -88,6 +88,12 @@ V2_ADDED_TOKENS = frozenset({
 V2_ADDED_TOKENS = V2_ADDED_TOKENS | {'foreground.link'}
 # -- end SG2 ---------------------------------------------------------------
 
+#: DP-7375. The two middle levels of a mesh (``core.quality.level``): yellow
+#: for Fair, orange for Poor. They were one amber, so a mesh that is fine to
+#: use looked like one that needs work.
+LEVEL_TOKENS = ('status.fair', 'status.poor')
+V2_ADDED_TOKENS = V2_ADDED_TOKENS | set(LEVEL_TOKENS)
+
 #: Names that may be written ``#rrggbbaa`` (and are rendered as ``rgba()``).
 #: Every other token is an opaque ``#rrggbb``.
 ALPHA_TOKENS = frozenset({
@@ -128,7 +134,8 @@ _PAGE_GROUNDS = ('background.canvas', 'background.surface', 'background.raised')
 _V2_GROUNDS = _PAGE_GROUNDS + (
     'background.chrome', 'background.field', 'background.status',
     'background.control', 'background.neutral')
-_STATUS_TEXT = ('status.success', 'status.warning', 'status.error', 'status.info')
+_STATUS_TEXT = ('status.success', 'status.warning', 'status.error',
+                'status.info') + LEVEL_TOKENS
 #: Every colour the theme paints words in on an ordinary page.
 _PAGE_TEXT = ('foreground.primary', 'foreground.secondary') + _STATUS_TEXT
 
@@ -347,6 +354,9 @@ def ground_for(ink: str, colour: str, minimum: float = 4.5) -> str:
 #: it from ``status.error`` with ``ground_for`` (DP-2554), so it stays red.
 _V1_ROLE_SOURCE['foreground.link'] = 'foreground.primary'
 # -- end SG2 ---------------------------------------------------------------
+# DP-7375. A theme written before the levels has one amber for both; the mark
+# and the word still tell them apart.
+_V1_ROLE_SOURCE.update({name: 'status.warning' for name in LEVEL_TOKENS})
 
 def migrate_v1(tokens: dict[str, str]) -> dict[str, str]:
     """Fill the names schema 2 added from the roles they play in a v1 theme.
@@ -395,6 +405,10 @@ def load_theme_tokens(path: str | Path) -> ThemeTokens:
     tokens = document['tokens']
     if not isinstance(tokens, dict):
         raise TokenValidationError('tokens must be an object')
+    if version == 2 and 'status.warning' in tokens:
+        # DP-7375. A custom theme saved before the levels keeps loading.
+        tokens = {**{name: tokens['status.warning'] for name in LEVEL_TOKENS},
+                  **tokens}
     # A v2 file may still spell an alias; it is allowed, never required.
     required = _V1_REQUIRED_TOKENS if version == 1 else REQUIRED_TOKENS
     allowed = required | (set(V1_ALIASES) if version == 2 else set())

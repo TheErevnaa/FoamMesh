@@ -12,11 +12,14 @@ from PySide6.QtWidgets import (
     QGroupBox, QLabel, QListView, QListWidget, QListWidgetItem, QVBoxLayout,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.quality.policy import TIER_REPORT
 from foammesh.view.quality_tier_note import TierNote
 from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.view.workflow_controls.field_group_page import FieldGroupPage
+from foammesh.support.being_drawn import drawing
 from foammesh.support.tasks import spawn
+from foammesh.support.weak_slot import weak_slot
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +91,8 @@ class _CheckMeshGroup(FieldGroupPage):
 
 class _ListFitter(QObject):
     """DP-6606. Keeps a wrapping list as tall as its rows (up to *most*
-    pixels, then it scrolls), and refits when its width changes."""
+    pixels, then it scrolls), and refits when its width changes. Only the
+    rows that fill *most* are measured (DP-8116)."""
 
     def __init__(self, view, parent=None, *, most: int = 320):
         super().__init__(parent)
@@ -109,12 +113,20 @@ class _ListFitter(QObject):
         for row in range(view.count()):
             rect = view.visualItemRect(view.item(row))
             height += max(rect.height(), view.sizeHintForRow(row))
+            if height >= self._most:
+                break
         frame = 2 * view.frameWidth()
         wanted = max(height + frame + 2, view.fontMetrics().height() + frame)
         wanted = min(wanted, self._most)
         if view.height() != wanted or view.minimumHeight() != wanted:
             view.setFixedHeight(wanted)
         return wanted
+
+
+#: DP-8116. A longer list has one line to a row, and the reason of a row that
+#: does not fit is its tooltip. checkMesh writes a set for each loose piece of
+#: a mesh, and the measuring of 19,448 wrapped rows held the window for 5 s.
+ROWS_THAT_WRAP = 200
 
 
 class CheckHighlightsPanel(QGroupBox):
@@ -141,6 +153,7 @@ class CheckHighlightsPanel(QGroupBox):
         self._layer = None
         self._revision = ''
         self._rows: dict[str, dict] = {}
+        self._unlisted = True
         self._filling = False
         # DP-1104: shown only where checkMesh is the check (not the SU2
         # route) and only once a check has written its outputs.
@@ -189,19 +202,48 @@ class CheckHighlightsPanel(QGroupBox):
         manifest = self.manifest()
         revision = str(manifest.get('revision') or '')
         rows = highlight_rows(manifest)
+        known = (self._revision, self._rows)
         if revision != self._revision or manifest.get('stale'):
             # Another check, or the mesh moved under this one: nothing drawn
             # from the old one may stay on screen.
             self._clearLayer()
         self._revision = revision
-        shown = set(self._layer.shown()) if self._layer is not None else set()
         self._rows = {row['name']: row for row in rows}
+        self._note.setText(self._summary(manifest, rows))
+        # DP-1104. Before any check the box held one standing sentence on
+        # the default screen; it waits for something to show instead.
+        self._hasCheck = bool(manifest)
+        # DP-8116. The list is made when it is looked at: the page is read
+        # again after every command, mostly behind another page.
+        self._unlisted |= known != (self._revision, self._rows)
+        self.setVisible(self._routeAllowed and self._hasCheck)
+        if self.isVisible():
+            self._listRows()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._listRows()
+
+    def _listRows(self) -> None:
+        """Put the rows of the last :meth:`refresh` in the list."""
+        if not self._unlisted:
+            return
+        self._unlisted = False
+        rows = list(self._rows.values())
+        shown = set(self._layer.shown()) if self._layer is not None else set()
+        wraps = len(rows) <= ROWS_THAT_WRAP
+        self._list.setWordWrap(wraps)
+        self._list.setUniformItemSizes(not wraps)
+        self._list.setTextElideMode(
+            Qt.TextElideMode.ElideNone if wraps
+            else Qt.TextElideMode.ElideRight)
+        between = '\n' if wraps else ': '
         self._filling = True
         try:
             self._list.clear()
             for row in rows:
                 item = QListWidgetItem(row['label'] if row['enabled'] else
-                                       f"{row['label']}\n{row['reason']}")
+                                       row['label'] + between + row['reason'])
                 item.setData(Qt.ItemDataRole.UserRole, row['name'])
                 item.setToolTip(row['reason'] or row['note'] or row['label'])
                 if row['enabled']:
@@ -217,11 +259,6 @@ class CheckHighlightsPanel(QGroupBox):
             self._filling = False
         self._list.setVisible(bool(rows))
         self._fitter.fit()
-        self._note.setText(self._summary(manifest, rows))
-        # DP-1104. Before any check the box held one standing sentence on
-        # the default screen; it waits for something to show instead.
-        self._hasCheck = bool(manifest)
-        self.setVisible(self._routeAllowed and self._hasCheck)
 
     def setRouteAllowed(self, allowed: bool) -> None:
         """Whether the target's route checks with checkMesh at all."""
@@ -243,6 +280,7 @@ class CheckHighlightsPanel(QGroupBox):
         return dict(self._rows)
 
     def item(self, name: str):
+        self._listRows()
         for index in range(self._list.count()):
             item = self._list.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == name:
@@ -272,10 +310,26 @@ class CheckHighlightsPanel(QGroupBox):
             from foammesh.rendering.check_highlights import (
                 CheckHighlightLayer,
             )
+            view = getattr(target, 'view', None)
             self._layer = CheckHighlightLayer(
                 add=target.addOverlay, remove=target.removeOverlay,
-                revision=self._revision)
+                revision=self._revision,
+                renderer=view().renderer() if callable(view) else None,
+                keep_out=getattr(view(), 'keepOutBoxes', None)
+                if callable(view) else None)
+            tool = getattr(target, 'cutTool', None)
+            if callable(tool):                                  # DP-8724
+                tool().followSection(self._layer)
+            told = getattr(target, 'meshChanged', None)
+            if told is not None:
+                told.connect(weak_slot(self._meshChanged))
         return self._layer
+
+    def _meshChanged(self, shown: bool) -> None:
+        """DP-8778. The mesh went, and what the check flagged in it stayed
+        over the geometry."""
+        if not shown and self._layer is not None and self._layer.shown():
+            self.clear()
 
     def _clearLayer(self) -> None:
         if self._layer is not None:
@@ -288,7 +342,7 @@ class CheckHighlightsPanel(QGroupBox):
         wanted = item.checkState() == Qt.CheckState.Checked
         coroutine = self.setShown(name, wanted)
         try:
-            spawn(coroutine, what='Showing the quality cells')
+            drawing(spawn(coroutine, what='Showing the quality cells'))
         except RuntimeError:
             coroutine.close()
             self._refuse(name, self.tr('no event loop is running'))
@@ -338,7 +392,7 @@ class CheckHighlightsPanel(QGroupBox):
             finally:
                 self._filling = False
         self._note.setText(self.tr('{0} was not drawn: {1}').format(
-            name, message))
+            name, display_unit.in_text(message)))
         return [{'name': name, 'message': message}]
 
     def clear(self) -> None:

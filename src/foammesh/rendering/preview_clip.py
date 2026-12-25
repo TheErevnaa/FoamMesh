@@ -38,7 +38,11 @@ def setPreviewClipping(props, planes) -> None:
     the next frame only updates the clip uniforms. Replacing the planes on
     every move modified the mapper, which rebuilt its vertex buffers each
     frame (live, 5 M cells: 34-52 ms a moving frame against 10-16 ms idle).
+
+    DP-8739. All get the same planes, so that many small parts can go on
+    being drawn as one (`joined_parts`).
     """
+    copies = []
     for prop, mapper in _mappers(props):
         current = mapper.GetClippingPlanes()
         if (current is not None and planes
@@ -47,10 +51,12 @@ def setPreviewClipping(props, planes) -> None:
                 _movePlane(current.GetItem(position), plane)
             continue
         mapper.RemoveAllClippingPlanes()
-        for plane in planes:
-            copy = vtkPlane()
-            copy.SetOrigin(plane.GetOrigin())
-            copy.SetNormal(plane.GetNormal())
+        if not copies:
+            for plane in planes:
+                copy = vtkPlane()
+                _movePlane(copy, plane)
+                copies.append(copy)
+        for copy in copies:
             mapper.AddClippingPlane(copy)
         # vtkQuadricLODActor draws its own decimated copy on an interactive
         # frame (DP-814); a modified actor hands it the mapper's planes.

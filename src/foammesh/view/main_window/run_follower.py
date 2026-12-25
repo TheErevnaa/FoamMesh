@@ -30,7 +30,12 @@ from pathlib import PurePath
 
 from PySide6.QtCore import QObject, Qt, Signal
 
-from .run_narration import cell_limit_warnings, describe_result, newest_log
+from foammesh.core.mesh.mesh_stage import step_name
+
+from .notification_centre import say_outcome
+from .run_narration import (
+    describe_result, layer_warning_lines, missing_lines, newest_log,
+    warning_lines)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +78,7 @@ def run_title(operation: str, parameters) -> str:
     parameters = parameters if isinstance(parameters, dict) else {}
     if operation == 'workflow.run_stage':
         stage = str(parameters.get('stage') or '').strip()
-        return f'Running {stage}' if stage else 'Running a meshing stage'
+        return f'Running {step_name(stage)}' if stage else 'Running a meshing stage'
     if operation == 'mesh.gmsh.run':
         return 'Running Gmsh'
     return 'Running the mesher'
@@ -101,6 +106,25 @@ def refused_before_start(payload: dict) -> bool:
     return any(isinstance(job, dict)
                and str((job.get('exit') or {}).get('kind') or '')
                == 'recovery_pending' for job in jobs)
+
+
+def had_started(payload: dict) -> bool:
+    """DP-8977. Whether a program of the run was started, however it ended.
+
+    A job refused before its launch, or whose program could not be found
+    (126, 127), did not start one.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    jobs = [item.get('job') for item in payload.get('executions') or ()
+            if isinstance(item, dict)] or [payload.get('job')]
+    return any(isinstance(job, dict)
+               and job.get('transport') != 'not-started'
+               and job.get('error_category') != 'launch'
+               and job.get('returncode') not in (126, 127)
+               and (job.get('returncode') is not None
+                    or bool(job.get('transport'))
+                    or job.get('status') == 'timed_out')
+               for job in jobs)
 
 
 def end_sentence(result=None, error=None) -> tuple[str, bool, str]:
@@ -264,13 +288,18 @@ class RunFollower(QObject):
             return
         # DP-6483. A run stopped at Max global cells said so only in its
         # answer and on a tooltip; the sentence goes to the Console, whole.
-        if error is None and not failed:
+        # DP-8077. So do the ones about the region points, and after a run
+        # that failed too: a point in the wrong place may be why it did.
+        if error is None:
+            from foammesh.core import display_unit
             from .session_activity import _console_append
-            for warning in cell_limit_warnings(
-                    getattr(result, 'payload', None)):
-                _console_append(window, f'Refinement: {warning}')
+            payload = getattr(result, 'payload', None)
+            for line in (warning_lines(payload)
+                         + layer_warning_lines(payload)
+                         + missing_lines(payload)):
+                _console_append(window, display_unit.in_text(line))
         window.showRunStatus(sentence, failed=failed, log=log)
-        window.statusBar().showMessage(sentence, END_MESSAGE_MS)
+        say_outcome(window.statusBar(), sentence, END_MESSAGE_MS)
 
 
 class RunningStage(QObject):

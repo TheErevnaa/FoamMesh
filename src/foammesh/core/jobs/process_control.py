@@ -35,10 +35,10 @@ def kill_process_tree(pid: int, timeout: float = 5.0) -> int:
     """Kill *pid* and all descendants. Returns the number of processes killed."""
     try:
         parent = psutil.Process(pid)
+        procs = parent.children(recursive=True)
     except psutil.NoSuchProcess:
-        return 0
+        return 0        # DP-7756: also when it ends while its tree is read
 
-    procs = parent.children(recursive=True)
     procs.append(parent)
 
     for p in procs:

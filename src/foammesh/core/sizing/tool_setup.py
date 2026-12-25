@@ -17,9 +17,11 @@ build) is looked at second, so a machine that already has it keeps working.
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 
 from foammesh.core import solver_environment
+from foammesh.core.jobs.wsl_wrapper import HWLOC_WITHOUT_PCI
 from foammesh.core.openfoam_runtime.detect import _run, _text
 
 #: The tool as the app ships it, relative to ``src/resources``.
@@ -50,13 +52,21 @@ MISSING_TOOL = (
 #: spinning at 100 % CPU and wedging the distribution. An *isolated* singleton
 #: starts none (``ess_singleton_isolated``), and the shared-memory/network
 #: transports are not needed for one rank (``btl=self``).
+#:
+#: DP-8417. ``MPI_Init`` has hwloc look at the machine, and that opens the X
+#: displays (DP-7562). MEASURED with a display that does not answer: all runs
+#: stood in ``connect`` at 0 s of processor time, with a session folder of
+#: their own too; without the graphics components each took 0.3 s.
 SINGLETON_ENV = (
     'export OMPI_MCA_ess_singleton_isolated=1 OMPI_MCA_btl=self '
-    'OMPI_MCA_plm=isolated OMPI_MCA_rmaps_base_oversubscribe=1; ')
-#: Seconds a run may take before the watchdog ends it, and the grace before
-#: SIGKILL. ``timeout`` makes the tool a process-group leader and signals the
-#: whole group, so a helper the tool started cannot outlive it.
-RUN_TIMEOUT_SECONDS = 3600
+    'OMPI_MCA_plm=isolated OMPI_MCA_rmaps_base_oversubscribe=1; '
+    + HWLOC_WITHOUT_PCI + '; ')
+#: DP-8900. A run has the Stage time limit, which the app keeps; the watchdog
+#: ends a tool the app could not, this many seconds later. 0 is no limit.
+RUN_TIMEOUT_SECONDS = 0
+AFTER_THE_LIMIT_SECONDS = 30
+#: The grace before SIGKILL. ``timeout`` makes the tool a process-group leader
+#: and signals the whole group, so a helper it started cannot outlive it.
 VERSION_TIMEOUT_SECONDS = 30
 KILL_GRACE_SECONDS = 5
 WATCHDOG = f'timeout -k {KILL_GRACE_SECONDS} '
@@ -68,6 +78,16 @@ RUN_SCRIPT = (
     + f'for p in "{USER_PATH}" "{LEGACY_PATH}"; do '
     f'[ -x "$p" ] && exec {WATCHDOG}"${{FOAMMESH_SIZEFIELD_TIMEOUT:-{RUN_TIMEOUT_SECONDS}}}" "$p" "$@"; done; '
     f'echo "{TOOL_NAME}: not found" >&2; exit 127')
+
+
+def run_script(limit: float | None = None) -> str:
+    """:data:`RUN_SCRIPT` for a run of at most *limit* seconds; ``None`` or
+    0 is no limit. In the script: Windows' environment stays in Windows."""
+    if not limit or limit <= 0:
+        return RUN_SCRIPT
+    return ('FOAMMESH_SIZEFIELD_TIMEOUT='
+            f'{math.ceil(limit) + AFTER_THE_LIMIT_SECONDS}; {RUN_SCRIPT}')
+
 
 #: ``--version`` under the same environment and a short watchdog.
 VERSION_COMMAND = f'{WATCHDOG}{VERSION_TIMEOUT_SECONDS} "$p" --version 2>/dev/null'

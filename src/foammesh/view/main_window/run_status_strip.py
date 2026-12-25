@@ -16,6 +16,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import GAP, apply_bar_metrics
 
 from .run_narration import log_label
@@ -214,6 +215,20 @@ class RunStatusStrip(QFrame):
             self.setVisible(bool(message))
         self._forward('showOffer', message, action, failed=failed, log=log)
 
+    def addNote(self, note: str) -> None:
+        """DP-8077. Add a sentence to the line that is there; its state, its
+        offer and its log stay."""
+        text = self.text()
+        note = display_unit.in_text(note)
+        if not note or note in text:
+            return
+        between = '' if not text else ' ' if text.endswith('.') else ' · '
+        self._render(f'{text}{between}{note}',
+                     self._text.property('foammeshStatus') or '')
+        if not self._docked:
+            self.show()
+        self._forward('addNote', note)
+
     def markCancelling(self) -> None:
         self._state = 'cancelling'
         self._cancel.setEnabled(False)
@@ -246,6 +261,7 @@ class RunStatusStrip(QFrame):
         self._log.setVisible(bool(self._logPath))
 
     def _render(self, message: str, role: str) -> None:
+        message = display_unit.in_text(message)
         self._text.setText(message)
         self._text.setAccessibleName(message)
         # Colour is reinforcement only: the sentence carries the meaning, and

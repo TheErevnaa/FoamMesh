@@ -34,6 +34,7 @@ callable, and draws nothing itself.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from PySide6.QtCore import QEvent, QRect, Qt, Signal
@@ -44,12 +45,15 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
+from foammesh.core import display_unit
 from foammesh.core.mesh.presentation import count_text
+from foammesh.core.quantities import names_text
 from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT, CompactSpinBox
 from foammesh.view.theming.patch_palette import zone_colour
 from foammesh.view.theming.status_colors import set_status
 from foammesh.view.widgets.info_hint import InfoHint
+from foammesh.view.widgets.name_column import fit_name_column
 
 #: The operations this panel drives.
 DETECT = 'geometry.fluid_regions.detect'
@@ -87,20 +91,12 @@ STAGE_SPANS = {
 
 def format_volume(volume) -> str:
     """``0.0100 m³``: four decimals, the precision the plan's sentence uses."""
-    value = float(volume or 0.0)
-    if value and abs(value) < 1e-4:
-        return f'{value:.2e} m³'
-    return f'{value:.4f} m³'
+    return display_unit.format_volume(float(volume or 0.0))
 
 
 def format_depth(depth) -> str:
-    """``3.2 cm``: a distance in the unit a person would say it in."""
-    value = float(depth or 0.0)
-    if value >= 1.0:
-        return f'{value:.2f} m'
-    if value >= 0.01:
-        return f'{value * 100:.1f} cm'
-    return f'{value * 1000:.1f} mm'
+    """``32 mm``: in the project's length unit (DP-7602, DP-8009)."""
+    return display_unit.format_length(float(depth or 0.0))
 
 
 def _spaces(count) -> str:
@@ -152,10 +148,16 @@ def mismatch_text(payload) -> str:
         if others:
             small = all(float(row['volume']) < NOISE_FRACTION * largest
                         for row in others)
-            if small:
+            if small and len(others) == 1:
+                text += (' The other one is smaller than 1% of the largest '
+                         '(listed below); it may be a gap between parts.')
+            elif small:
                 text += (f' The other {len(others)} are smaller than 1% of '
                          'the largest (listed below); they may be gaps '
                          'between parts.')
+            elif len(others) == 1:
+                text += (' The other one is listed below; tick it to use it '
+                         'instead.')
             else:
                 text += (f' The other {len(others)} are listed below; tick '
                          'one to use it instead.')
@@ -386,6 +388,7 @@ class RegionDetectionPanel(QFrame):
         for column in (2, 3):
             header.setSectionResizeMode(
                 column, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.viewport().installEventFilter(self)
         self._table.itemChanged.connect(self._itemChanged)
         self._table.setAccessibleName(self.tr('Spaces found'))
         self._table.setAccessibleDescription(self.tr(
@@ -671,12 +674,18 @@ class RegionDetectionPanel(QFrame):
             widest = max(widest,
                          kind.sizeHint().width() + self._typeColumnInset())
         self._table.setColumnWidth(1, widest)
+        fit_name_column(self._table)            # DP-8950
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if (event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange)
                 and getattr(self, '_table', None) is not None):
             self._fitTypeColumn()
+
+    def eventFilter(self, watched, event) -> bool:   # noqa: N802
+        if event.type() == QEvent.Type.Resize:
+            fit_name_column(self._table)
+        return super().eventFilter(watched, event)
 
     def _appendRow(self, row, ticked) -> None:
         index = self._table.rowCount()
@@ -693,7 +702,9 @@ class RegionDetectionPanel(QFrame):
         kind = QComboBox(self._table)
         for value, label in REGION_TYPES:
             kind.addItem(self.tr(label), value)
-        kind.currentIndexChanged.connect(lambda _index: self._publishCandidates())
+        # DP-7712. With an outer domain the inside of a body comes as Solid.
+        kind.setCurrentIndex(max(0, kind.findData(row.get('type'))))
+        kind.currentIndexChanged.connect(lambda _index: self._renumber())
         self._table.setCellWidget(index, 1, kind)
 
         volume = QTableWidgetItem(format_volume(row.get('volume')))
@@ -739,6 +750,24 @@ class RegionDetectionPanel(QFrame):
             yield (index, space, item,
                    item.checkState() == Qt.CheckState.Checked)
 
+    def _kindOf(self, index) -> str:
+        kind = self._table.cellWidget(index, 1)
+        return str(kind.currentData()) if kind is not None else 'fluid'
+
+    def _bodyWarning(self) -> str:
+        """DP-7712: the rows kept as Fluid that the run will refuse."""
+        names = [item.text().strip()
+                 for index, space, item, ticked in self._rows()
+                 if ticked and space and space.get('in_body')
+                 and self._kindOf(index) == 'fluid']
+        if not names:
+            return ''
+        return self.tr(
+            '%s is the inside of a body. With the outer domain on, the fluid '
+            'is the space around the bodies, so the run refuses it. Tick '
+            'Outside, make this row Solid, or turn the outer domain off.'
+        ) % names_text(names)
+
     def _renumber(self) -> None:
         """Give ticked rows the names `apply` would, and each its colour.
 
@@ -753,18 +782,21 @@ class RegionDetectionPanel(QFrame):
         slot = self._existingSlot()
         self._filling = True
         try:
-            for _index, space, item, ticked in self._rows():
+            for index, space, item, ticked in self._rows():
                 label = self._spaceLabel(space)
                 if ticked:
                     if id(item) not in self._edited or not item.text().strip():
                         self._edited.discard(id(item))
+                        # DP-868: named after its type, as `apply` does.
+                        prefix = ('solid' if self._kindOf(index) == 'solid'
+                                  else 'fluid')
                         number = 1
-                        while f'fluid_{number}' in taken:
+                        while f'{prefix}_{number}' in taken:
                             number += 1
-                        item.setText(f'fluid_{number}')
+                        item.setText(f'{prefix}_{number}')
                         taken.add(item.text())
                     item.setIcon(chip_icon(zone_colour(slot)))
-                    item.setToolTip(label)
+                    item.setToolTip(f'{item.text()}, {label}')
                     # Plan 36 RP10: not colour alone -- the row says which
                     # space it is, as its viewport label does.
                     item.setData(Qt.ItemDataRole.AccessibleDescriptionRole,
@@ -781,8 +813,12 @@ class RegionDetectionPanel(QFrame):
                                  self.tr('Not kept, %s') % label)
         finally:
             self._filling = False
+        fit_name_column(self._table)
         ticked = any(True for *_rest, on in self._rows() if on)
         self._accept.setEnabled(ticked)
+        if any(space and space.get('in_body')
+               for _index, space, *_rest in self._rows()):
+            self._showMessage()             # its warning follows the ticks
         self._publishCandidates()
 
     def _spaceLabel(self, space) -> str:
@@ -811,7 +847,9 @@ class RegionDetectionPanel(QFrame):
             # far-field box is the fluid, or it is off in external flow).
             text = str(payload['note'])
         if not text:
-            count = len(payload.get('proposed') or ())
+            # DP-7602. The rows listed, ticked or not: "Found 1 space" stood
+            # over a table of two.
+            count = self._table.rowCount()
             text = (self.tr('Found %s. Tick the ones to keep, rename them if '
                             'you like, then Accept all.')
                     % (_spaces(count)))
@@ -820,10 +858,13 @@ class RegionDetectionPanel(QFrame):
         placement = [str(one.get('message'))
                      for one in payload.get('placement_warnings') or ()
                      if isinstance(one, dict) and one.get('message')]
+        body = self._bodyWarning()
+        if body:
+            placement.append(body)
         if placement:
             text = '\n\n'.join([text] + [self.tr('Warning: %s') % line
                                          for line in placement])
-        self._message.setText(text)
+        self._message.setText(display_unit.in_text(text))
         set_status(self._message, 'warning' if (mismatch and
                    reason != 'more_spaces') or placement else None)
         for button in (self._use, self._useExternal, self._treatExternal,
@@ -905,7 +946,8 @@ class RegionDetectionPanel(QFrame):
         return '' if self._reviewError.isHidden() else self._reviewError.text()
 
     def _say(self, text: str, status=None) -> None:
-        self._reviewError.setText(text)
+        text = display_unit.in_text(text)
+        self._reviewError.setText(display_unit.in_text(text))
         set_status(self._reviewError, status)
         self._reviewError.setVisible(bool(text))
 
@@ -1033,6 +1075,10 @@ class RegionDetectionPanel(QFrame):
         if not regions:
             return
         self._accept.setEnabled(False)
+        try:
+            self._writing = asyncio.get_running_loop().create_future()
+        except RuntimeError:
+            self._writing = None            # no loop: the write runs in place
         parameters = {'regions': regions}
         # Plan 43 LY13 (D4, D-088). There is no "keep the existing regions"
         # switch: Accept all replaces (one Undo brings the old ones back) and
@@ -1045,7 +1091,47 @@ class RegionDetectionPanel(QFrame):
             parameters['detection_id'] = detection
         submit(self._client, APPLY, parameters, then=self._applied)
 
+    #: The answer the write in flight will give: '' or why it was refused.
+    _writing = None
+
+    async def writeTicked(self) -> str:
+        """DP-7713. Accept all, awaited; '' when written, else the reason.
+
+        Proceed, and a run started with the review open, ask this. The ticked
+        rows were thrown away, and the run put a region of its own instead.
+        Nothing ticked: there is nothing to write, and the review stays.
+        """
+        if self.step() != self.REVIEW:
+            return ''
+        if self._writing is None or self._writing.done():
+            if not self.ticked():
+                return ''
+            self.acceptAll()
+        if self._writing is None:
+            return self.note() if self.step() == self.REVIEW else ''
+        return await asyncio.shield(self._writing)
+
     def _applied(self, result) -> None:
+        failed = getattr(result, 'status', None) == 'failed'
+        try:
+            self._showApplied(result)
+        finally:
+            if self._writing is not None and not self._writing.done():
+                self._writing.set_result(
+                    (str(result.message or '') or self.tr('Not saved'))
+                    if failed else '')
+
+    def showCandidates(self, shown: bool) -> None:
+        """The candidates in the view, put away while the page is hidden."""
+        if shown:
+            self._publishCandidates()
+        elif self._highlighter is not None:
+            try:
+                self._highlighter([])
+            except Exception:  # noqa: BLE001 - a drawing hook never blocks
+                pass
+
+    def _showApplied(self, result) -> None:
         self._accept.setEnabled(True)
         if getattr(result, 'status', None) == 'failed':
             self._reviewError.setText(

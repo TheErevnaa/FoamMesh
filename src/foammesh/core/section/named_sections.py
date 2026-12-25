@@ -31,6 +31,8 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from foammesh.support.error_words import error_words
+from foammesh.support.utils import replace_retrying
 from .modes import SectionMode
 from .pieces import CellRule, Combine, ScalePolicy
 from .plane_state import PlaneState
@@ -385,7 +387,7 @@ def load_sections(case_root) -> SectionsDocument:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         return SectionsDocument(
             reason=f'{SECTIONS_FILENAME.as_posix()} could not be read '
-                   f'({error.__class__.__name__}); it is set aside when a '
+                   f'({error_words(error)}); it is set aside when a '
                    'section is next saved', unreadable=True)
     if not isinstance(document, dict) or document.get('schema') != SCHEMA:
         return SectionsDocument(
@@ -429,13 +431,13 @@ def save_sections(case_root, sections) -> SectionsDocument:
     path.parent.mkdir(parents=True, exist_ok=True)
     if current.unreadable and path.exists():
         aside = path.with_name(path.name + '.unreadable')
-        path.replace(aside)
+        aside.write_bytes(path.read_bytes())     # DP-8011: never without one
     text = json.dumps({'schema': SCHEMA, 'version': VERSION,
                        'sections': entries},
                       indent=2, sort_keys=True, allow_nan=False)
     temporary = path.with_name(path.name + '.tmp')
     temporary.write_text(text + '\n', encoding='utf-8', newline='\n')
-    temporary.replace(path)
+    replace_retrying(temporary, path)
     return load_sections(case_root)
 
 

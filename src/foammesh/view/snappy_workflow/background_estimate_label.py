@@ -45,10 +45,12 @@ def overlay(db, pending) -> None:
             path = FIELD_REGISTRY.get(field_id).storage_path
         except Exception:                                   # noqa: BLE001
             continue
-        if not path or value in (None, ''):
+        if not path:
             continue
         try:
-            db.setValue(path, _storable(value))
+            # DP-8354. One emptied counts too: back to Auto, no Hex6. A field
+            # that has to hold a value refuses it and keeps the one it has.
+            db.setValue(path, None if value == '' else _storable(value))
         except Exception:                                   # noqa: BLE001
             continue
 

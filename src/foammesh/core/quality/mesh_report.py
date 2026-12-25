@@ -31,27 +31,28 @@ from __future__ import annotations
 
 import html
 import json
-import os
 from pathlib import Path
 
+from foammesh.core import display_unit
 from foammesh.core.quality.layer_report import coverage_rows
+from foammesh.core.quality.level import (
+    FAIR, GOOD, LEVEL_MARKS, LEVEL_WORDS, POOR, UNCHECKED, UNUSABLE,
+    level_word)
+from foammesh.support.utils import replace_retrying
 
 REPORT_SCHEMA_VERSION = 1
 #: Where the document lands by default, beside the machine-readable reports.
 DEFAULT_REPORT_PATH = 'foammesh/quality/mesh-report.html'
 
-#: Verdict -> (label, css class). Every one carries a word; colour is
+#: Level -> css class. Every one carries a mark and a word; colour is
 #: reinforcement, never the sole carrier -- the same rule as the verdict strip.
-_VERDICT = {
-    'pass': ('PASS', 'pass'),
-    'blemish': ('PASS WITH BLEMISH', 'warn'),
-    'warning': ('WARNING', 'warn'),
-    'fail': ('FAIL', 'fail'),
-    'invalid': ('INVALID', 'fail'),
-    'waived': ('WAIVED — accepted by a recorded decision', 'warn'),
-    'unrated': ('NOT RATED', 'muted'),
-    'incomplete': ('INCOMPLETE', 'muted'),
-}
+_LEVEL_STYLE = {GOOD: 'pass', FAIR: 'fair', POOR: 'warn', UNUSABLE: 'fail',
+                UNCHECKED: 'muted'}
+
+#: The level of a document or row that carries only its verdict. A mesh that
+#: failed must never look like one that did not, so a bare ``fail`` is red.
+_VERDICT_LEVEL = {'pass': GOOD, 'blemish': FAIR, 'warning': FAIR,
+                  'waived': POOR, 'fail': UNUSABLE, 'invalid': UNUSABLE}
 
 _STYLE = """
 :root { color-scheme: light dark; }
@@ -66,7 +67,8 @@ h2 { font-size: 1.15rem; margin: 2.2rem 0 .6rem;
            margin: 0 0 1.6rem; font-size: 1.05rem; }
 .verdict .word { font-weight: 700; letter-spacing: .04em; }
 .verdict.pass  { border-color: #2e7d32; background: #f0f8f1; }
-.verdict.warn  { border-color: #b26a00; background: #fdf6ec; }
+.verdict.fair  { border-color: #8a7a00; background: #fdfbe6; }
+.verdict.warn  { border-color: #c2540a; background: #fdf1e8; }
 .verdict.fail  { border-color: #c62828; background: #fdf0f0; }
 .verdict.muted { border-color: #8a8a8a; background: #f5f5f5; }
 table { border-collapse: collapse; width: 100%; margin: .4rem 0 1rem;
@@ -78,7 +80,8 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .tag { display: inline-block; padding: .05rem .45rem; border-radius: .2rem;
        font-size: .82rem; font-weight: 600; }
 .tag.pass { background: #e3f2e4; color: #1b5e20; }
-.tag.warn { background: #fbeeda; color: #8a4b00; }
+.tag.fair { background: #f7f3c4; color: #5a5000; }
+.tag.warn { background: #fbe3d0; color: #8a3700; }
 .tag.fail { background: #fbe0e0; color: #a01818; }
 .tag.muted{ background: #ececec; color: #4a4a4a; }
 .missing { color: #6a6a6a; font-style: italic; }
@@ -92,11 +95,13 @@ footer { margin-top: 3rem; color: #6a6a6a; font-size: .85rem;
   th { background: #232323; } th, td { border-color: #303030; }
   .sub, .missing, footer { color: #a0a0a0; }
   .verdict.pass  { background: #14230f; }
-  .verdict.warn  { background: #241c0d; }
+  .verdict.fair  { border-color: #e6cf1f; background: #232008; }
+  .verdict.warn  { border-color: #f59042; background: #2b1a0c; }
   .verdict.fail  { background: #2a1414; }
   .verdict.muted { background: #1f1f1f; }
   .tag.pass { background: #1b3a1d; color: #b7e2ba; }
-  .tag.warn { background: #3a2c10; color: #f0cd8c; }
+  .tag.fair { background: #38330a; color: #efe06a; }
+  .tag.warn { background: #43260e; color: #f8b98a; }
   .tag.fail { background: #3a1717; color: #f3b2b2; }
   .tag.muted{ background: #2a2a2a; color: #c0c0c0; }
 }
@@ -106,6 +111,15 @@ footer { margin-top: 3rem; color: #6a6a6a; font-size: .85rem;
 
 def _e(value) -> str:
     return html.escape('' if value is None else str(value))
+
+
+def _in_the_projects_unit(check: dict) -> dict:
+    """A check of a volume, 'cell volume (m3)', as the window says it."""
+    name, value = str(check.get('name') or ''), check.get('value')
+    if not name.endswith(' (m3)') or not isinstance(value, (int, float)):
+        return check
+    factor, unit = display_unit.power_unit(3)
+    return {**check, 'name': f'{name[:-5]} ({unit})', 'value': value * factor}
 
 
 def _number(value, digits: int = 4) -> str:
@@ -141,17 +155,28 @@ def _missing(reason: str = 'Not measured for this mesh.') -> str:
     return f'<p class="missing">{_e(reason)}</p>'
 
 
-def _verdict_block(verdict: str, detail: str) -> str:
-    label, style = _VERDICT.get(str(verdict or '').lower(),
-                                (str(verdict).upper() or 'UNKNOWN', 'muted'))
-    return (f'<div class="verdict {style}"><span class="word">{_e(label)}'
-            f'</span>{f" &mdash; {_e(detail)}" if detail else ""}</div>')
+def _level(document: dict) -> str:
+    """The level a document or a row carries, or the one its verdict earns."""
+    known = str(document.get('level') or '')
+    if known in LEVEL_WORDS:
+        return known
+    return _VERDICT_LEVEL.get(
+        str(document.get('verdict') or '').lower(), UNCHECKED)
 
 
-def _tag(verdict: str) -> str:
-    label, style = _VERDICT.get(str(verdict or '').lower(),
-                                (str(verdict).upper() or '-', 'muted'))
-    return f'<span class="tag {style}">{_e(label)}</span>'
+def _verdict_block(level: str, sentence: str) -> str:
+    """The level and its sentence, first in the document (DP-7375)."""
+    word = level_word(level)
+    rest = str(sentence or '').removeprefix(f'{word}.').strip()
+    return (f'<div class="verdict {_LEVEL_STYLE[level]}"><span class="word">'
+            f'{_e(LEVEL_MARKS[level])} {_e(word)}.</span>'
+            f'{f" {_e(rest)}" if rest else ""}</div>')
+
+
+def _tag(item: dict) -> str:
+    level = _level(item)
+    return (f'<span class="tag {_LEVEL_STYLE[level]}">'
+            f'{_e(LEVEL_MARKS[level])} {_e(level_word(level))}</span>')
 
 
 class MeshReport:
@@ -181,7 +206,9 @@ class MeshReport:
             ('Sources', ', '.join(geometry.get('sources') or ()) or None),
             ('Unit as declared', geometry.get('declared_unit')),
             ('Unit as interpreted', geometry.get('interpreted_unit')),
-            ('Bounding box', ' , '.join(_number(v) for v in bbox) or None),
+            # DP-7718. In the project's unit, which is named.
+            (f'Bounding box ({display_unit.current()})', ' , '.join(
+                _number(display_unit.to_display(v)) for v in bbox) or None),
             ('Prepared revision', geometry.get('prepared_revision')),
         ))
         patches = geometry.get('patches') or ()
@@ -222,7 +249,7 @@ class MeshReport:
     def result(self) -> str:
         result = self.document.get('result') or {}
         if not result:
-            return _missing('No mesh has been produced.')
+            return _missing('There is no mesh in this case.')
         counts = _rows((
             ('Cells', _number(result.get('cells'))),
             ('Faces', _number(result.get('faces'))),
@@ -244,14 +271,16 @@ class MeshReport:
         checks = quality.get('checks') or ()
         if not checks:
             return _missing('checkMesh has not been run on this mesh.')
+        checks = [_in_the_projects_unit(item) for item in checks]
         rows = ''.join(
             f'<tr><td>{_e(item.get("name"))}</td>'
             f'<td class="num">{_number(item.get("value"))}</td>'
-            f'<td>{_tag(item.get("verdict"))}</td>'
+            f'<td>{_tag(item)}</td>'
             f'<td>{_e(item.get("detail") or "")}</td></tr>' for item in checks)
         table = ('<table><thead><tr><th>Check</th><th>Value</th>'
-                 '<th>Verdict</th><th>Detail</th></tr></thead>'
+                 '<th>Level</th><th>Detail</th></tr></thead>'
                  f'<tbody>{rows}</tbody></table>')
+        table += self.quality_notes(quality)
         sets = quality.get('sets') or ()
         if sets:
             written = ''.join(
@@ -262,10 +291,21 @@ class MeshReport:
                       f'</tr></thead><tbody>{written}</tbody></table>')
         return table
 
+    def quality_notes(self, quality: dict) -> str:
+        """What else is worth reading, then the check's own words (DP-542)."""
+        lines = [str(item) for item in self.document.get('notes') or ()]
+        said = [str(item) for item in (
+            quality.get('log'), *(quality.get('findings') or ())) if item]
+        if said:
+            lines.append('In the log of the check: ' + '; '.join(said))
+        items = ''.join(f'<li>{_e(line)}</li>' for line in lines)
+        return f'<ul class="notes">{items}</ul>' if items else ''
+
     #: Row verdict -> the tag colour that reinforces it. The word is the
     #: carrier; the colour never is.
     _LAYER_TAG = {'complete': 'pass', 'partial': 'warn',
-                  'not grown': 'fail', 'frozen': 'muted'}
+                  'not grown': 'fail', 'frozen': 'muted',
+                  'not possible': 'muted', 'not in the mesh': 'muted'}
 
     def layers(self) -> str:
         """Requested against achieved, per patch, with both units named.
@@ -289,7 +329,8 @@ class MeshReport:
                 f'<tr><td>{_e(row["patch"])}</td>'
                 f'<td class="num">{_e(row["requested_text"])}</td>'
                 f'<td class="num">{_e(row["achieved_text"])}</td>'
-                f'<td class="num">{_e(row["thickness_text"])}</td>'
+                f'<td class="num">'
+                f'{_e(display_unit.in_text(row["thickness_text"]))}</td>'
                 f'<td class="num">{_e(row["coverage_text"])}</td>'
                 f'<td><span class="tag '
                 f'{self._LAYER_TAG.get(verdict, "muted")}">'
@@ -335,7 +376,6 @@ class MeshReport:
 
     def to_html(self) -> str:
         header = self.document.get('header') or {}
-        verdict = str(self.document.get('verdict') or 'unrated')
         title = f'Mesh report — {header.get("case") or "case"}'
         sections = (
             ('Header', self.header()),
@@ -359,7 +399,8 @@ class MeshReport:
             f'<p class="sub">{_e(header.get("generated") or "")}</p>\n'
             # The verdict comes first, before any count that could make a bad
             # mesh look impressive.
-            + _verdict_block(verdict, str(self.document.get('reason') or ''))
+            + _verdict_block(_level(self.document),
+                             str(self.document.get('reason') or ''))
             + body + self.views()
             + '<footer>Generated by FoamMesh. Every figure in this report was '
               'measured by the stage that produced it and is quoted here, not '
@@ -371,13 +412,13 @@ class MeshReport:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + '.tmp')
         temporary.write_text(self.to_html(), encoding='utf-8', newline='\n')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
         return path
 
 
 def compose(*, header=None, geometry=None, repair_history=(), settings=None,
             result=None, quality=None, layers=None, warnings=(), views=(),
-            verdict='unrated', reason='') -> MeshReport:
+            verdict='unrated', reason='', level='', notes=()) -> MeshReport:
     """Assemble the report document. Composition only -- nothing is measured here."""
     return MeshReport({
         'schema_version': REPORT_SCHEMA_VERSION,
@@ -391,7 +432,9 @@ def compose(*, header=None, geometry=None, repair_history=(), settings=None,
         'warnings': list(warnings or ()),
         'views': list(views or ()),
         'verdict': verdict,
+        'level': level,
         'reason': reason,
+        'notes': list(notes or ()),
     })
 
 

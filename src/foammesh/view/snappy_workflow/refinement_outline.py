@@ -176,7 +176,7 @@ class RefinementOutline(QGroupBox):
                 distance = float(distance)
             except ValueError:
                 pass
-        text = (display_unit.format_length(distance)
+        text = (display_unit.typed_length(distance)
                 if isinstance(distance, (int, float))
                 and not isinstance(distance, bool) else _text(distance))
         return self.tr('Within %s: level %s') % (

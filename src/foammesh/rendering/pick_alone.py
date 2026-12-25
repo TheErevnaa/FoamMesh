@@ -36,6 +36,37 @@ def drawing_only(renderer):
             other.SetDraw(1)
 
 
+#: What the surfaces of the Gmsh model are called in the scene.
+MODEL_SURFACES = 'gmshGeoSurfaces'
+
+
+@contextmanager
+def model_in_reach(renderer):
+    """Let a pick for a point meet the Gmsh model (DP-8671); the model shown.
+
+    The model takes no picks, so that the mouse over it stays the entity
+    picker's, and a click that asks for a point went past it.
+    """
+    getProps = getattr(renderer, 'GetViewProps', None)
+    props = getProps() if callable(getProps) else None
+    model = []
+    if props is not None:
+        props.InitTraversal()
+        for _ in range(props.GetNumberOfItems()):
+            prop = props.GetNextProp()
+            if (prop is not None and prop.GetVisibility()
+                    and prop.GetObjectName() == MODEL_SURFACES):
+                model.append(prop)
+    before = [prop.GetPickable() for prop in model]
+    for prop in model:
+        prop.PickableOn()
+    try:
+        yield model
+    finally:
+        for prop, pickable in zip(model, before):
+            prop.SetPickable(pickable)
+
+
 def pick_prop(picker, x, y, renderer, props=None):
     """``picker.PickProp`` with only *renderer* drawn in the selection pass."""
     with drawing_only(renderer):

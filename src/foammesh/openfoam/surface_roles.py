@@ -31,15 +31,21 @@ class SurfaceRoleRefusal(ValueError):
     Plan 49 D7: execution is blocked with the surface (or relation), the
     route, the reason and the remedy. Raised as a ``ValueError`` so every
     caller that already reports a dictionary refusal reports this one.
+
+    DP-8157. *on_refinement*: the remedy is a setting of the Refinement page,
+    which opens once the base grid is made. Such a refusal holds from
+    castellation on; the base grid and the feature edges are made without it.
     """
 
     def __init__(self, surface: str, reason: str, remedy: str, *,
-                 route: str = ROUTE, subject: str = 'Surface'):
+                 route: str = ROUTE, subject: str = 'Surface',
+                 on_refinement: bool = False):
         self.surface = str(surface)
         self.reason = str(reason).rstrip('.')
         self.remedy = str(remedy).strip()
         self.route = route
         self.subject = subject
+        self.on_refinement = on_refinement
         super().__init__(
             f'{subject} {self.surface}: {self.reason} ({route} route). '
             f'{self.remedy}'.strip())

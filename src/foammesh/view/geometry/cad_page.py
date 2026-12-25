@@ -27,7 +27,10 @@ from PySide6.QtWidgets import (
 from foammesh.core.geometry.cad import TessellationParams
 from foammesh.core.geometry.store import stored_tessellation
 from foammesh.core.mesh.presentation import count_text
+from foammesh.view.case_change import AsBuilt
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
+from foammesh.view.workflow_controls.length_box import (
+    ModelLengthBox, length_cell)
 
 
 class CadPanel(QWidget):
@@ -36,6 +39,10 @@ class CadPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
+        # DP-9003. The page has its own margin; with a second one the form
+        # was wider than the settings column.
+        margins = layout.contentsMargins()
+        layout.setContentsMargins(0, margins.top(), 0, margins.bottom())
 
         self._summary = QLabel('No CAD imported.')
         self._summary.setObjectName('cadSummary')
@@ -53,13 +60,11 @@ class CadPanel(QWidget):
 
         box = QGroupBox(self.tr('Tessellation'))
         form = QFormLayout(box)
-        self._linear = CompactDoubleSpinBox()
+        self._linear = ModelLengthBox(minimum=1e-6, maximum=10.0, step=1e-4)
         self._linear.setObjectName('cadLinearDeflection')
-        # DP-520. In metres, as its unit cell says and as the import and the
-        # repair route now both apply it. Four decimals of a metre could not
-        # show the 0.1 mm a CAD part is faceted at by default.
-        self._linear.setDecimals(6); self._linear.setRange(1e-6, 10.0)
-        self._linear.setValue(TessellationParams().linear_deflection)
+        # DP-520, DP-7926. Metres to the import and the repair route; shown
+        # and typed in the project's unit, which stands beside the box.
+        self._linear.setModelValue(TessellationParams().linear_deflection)
         # Plan 54 T1. Until a person types a linear deflection, an import
         # facets each CAD file at one derived from its own size; the box
         # then shows what the last import used. A typed value wins.
@@ -78,7 +83,7 @@ class CadPanel(QWidget):
         self._parallel.setObjectName('cadParallelTessellation')
         # DP-164. `(deg)` was one of seven spellings of one unit. The unit
         # goes where the registry rows put it: its own column after the box.
-        form.addRow(self.tr('Linear deflection'), unit_cell(self._linear, 'm'))
+        form.addRow(self.tr('Linear deflection'), length_cell(self._linear))
         form.addRow(self.tr('Angular deflection'),
                     unit_cell(self._angular, 'deg'))
         form.addRow(self.tr('Relative'), self._relative)
@@ -90,6 +95,13 @@ class CadPanel(QWidget):
         self._retess.setObjectName('cadRetessellate')
         self._retess.clicked.connect(self._emitRetessellate)
         layout.addWidget(self._retess)
+        self._asBuilt = AsBuilt(box)
+
+    def forgetCase(self) -> None:
+        """DP-8168. A deflection typed in one project faceted the CAD files
+        of the next, in place of the one derived from their own size."""
+        self._asBuilt.putBack()
+        self._linearTyped = False
 
     def _linearEdited(self, _value) -> None:
         if not self._settingLinear:
@@ -103,7 +115,7 @@ class CadPanel(QWidget):
         """The deflection the boxes show, as numbers: what Re-tessellate
         re-facets at."""
         return TessellationParams(
-            linear_deflection=self._linear.value(),
+            linear_deflection=self._linear.modelValue(),
             angular_deflection_deg=self._angular.value(),
             relative=self._relative.isChecked(),
             parallel=self._parallel.isChecked(),
@@ -133,7 +145,7 @@ class CadPanel(QWidget):
         if values.get('linear_deflection') is not None:
             self._settingLinear = True
             try:
-                self._linear.setValue(float(values['linear_deflection']))
+                self._linear.setModelValue(float(values['linear_deflection']))
             finally:
                 # Shown, not typed: an untouched box leaves the next import
                 # sized by its own file; a typed value stays typed.
@@ -191,6 +203,10 @@ class CadPanel(QWidget):
     def geometryIds(self) -> list:
         """The CAD geometries the panel is showing, newest last."""
         return [str(entry.get('geometry_id')) for entry in getattr(self, '_entries', ())]
+
+    def setWorking(self, working: bool) -> None:
+        """DP-8360. Off while bodies get new triangles."""
+        self._retess.setEnabled(not working)
 
     def _emitRetessellate(self):
         self.retessellateRequested.emit(self.params())

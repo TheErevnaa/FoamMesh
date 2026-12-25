@@ -19,6 +19,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from foammesh.core.mesh.bent_faces import turn
+from foammesh.rendering.render_style import paintInFront
+
 FONT_SIZE = 12
 POINT_SIZE = 9.0
 SURFACE_OPACITY = 0.85
@@ -100,7 +103,7 @@ def highlight_actors(highlight: dict, values: dict) -> list:
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
     from vtkmodules.vtkRenderingCore import (
-        vtkActor, vtkPolyDataMapper, vtkTextActor,
+        vtkActor, vtkCoordinate, vtkPolyDataMapper, vtkTextActor,
     )
 
     points = np.ascontiguousarray(
@@ -122,6 +125,7 @@ def highlight_actors(highlight: dict, values: dict) -> list:
                        numpy_to_vtkIdTypeArray(
                            np.ascontiguousarray(polygons), deep=True))
         data.SetPolys(cells)
+        turn(data)                                              # DP-8665
     else:
         count = len(points)
         legacy = np.empty(2 * count, dtype=np.int64)
@@ -134,7 +138,7 @@ def highlight_actors(highlight: dict, values: dict) -> list:
     mapper.SetInputData(data)
     mapper.ScalarVisibilityOff()
     # Drawn on the mesh's own faces: pull it forward so it is not z-fought.
-    mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    paintInFront(mapper)
     actor = vtkActor()
     actor.SetMapper(mapper)
     prop = actor.GetProperty()
@@ -153,10 +157,15 @@ def highlight_actors(highlight: dict, values: dict) -> list:
 
     label = vtkTextActor()
     label.SetInput(label_text(highlight))
-    anchor = label.GetPositionCoordinate()
-    anchor.SetCoordinateSystemToWorld()
-    anchor.SetValue(*(points.mean(axis=0) if len(points)
+    middle = vtkCoordinate()
+    middle.SetCoordinateSystemToWorld()
+    middle.SetValue(*(points.mean(axis=0) if len(points)
                       else (0.0, 0.0, 0.0)))
+    # So many pixels from the middle of the set: `keep_apart` moves it.
+    anchor = label.GetPositionCoordinate()
+    anchor.SetCoordinateSystemToViewport()
+    anchor.SetReferenceCoordinate(middle)
+    anchor.SetValue(0.0, 0.0)
     label.SetObjectName('checkHighlightLabel')
     text = _rgb('tooltip.foreground', _FALLBACK_TEXT)
     style = label.GetTextProperty()
@@ -173,7 +182,38 @@ def highlight_actors(highlight: dict, values: dict) -> list:
     return [actor, label]
 
 
-@dataclass
+#: Pixels of a label's plate beyond its text, and between two plates.
+_PLATE, _APART = 4.0, 4.0
+
+
+def keep_apart(labels, renderer, taken=()) -> list:
+    """Move *labels*, each as little as it can, so that none lies on another
+    (DP-8714) or on one of the boxes *taken*, what stands over the view
+    (DP-8832); their boxes in pixels, y up.
+
+    The middles of two sets are often the same place of the model, or close
+    to it when all of it is in view.
+    """
+    from foammesh.rendering.label_style import step_aside
+    from foammesh.rendering.worst_labels import _measure
+
+    placed, size = [], renderer.GetSize()
+    for label in labels:
+        anchor = label.GetPositionCoordinate()
+        x, y = anchor.GetReferenceCoordinate().GetComputedDoubleViewportValue(
+            renderer)[:2]
+        wide, high = _measure(label, renderer)
+        x0, x1 = x - wide / 2 - _PLATE, x + wide / 2 + _PLATE
+        low, high = y - _PLATE, y + high + _PLATE
+        dx, dy = step_aside((x0, low, x1, high), [*taken, *placed], size,
+                            _APART)
+        if tuple(anchor.GetValue()[:2]) != (dx, dy):
+            anchor.SetValue(dx, dy)
+        placed.append((x0 + dx, low + dy, x1 + dx, high + dy))
+    return placed
+
+
+@dataclass(eq=False)
 class CheckHighlightLayer:
     """The check highlights one viewport shows, for one check revision.
 
@@ -185,10 +225,66 @@ class CheckHighlightLayer:
     add: object
     remove: object
     revision: str = ''
+    #: What draws them: with it no label lies on another (DP-8714).
+    renderer: object = None
+    #: ``keep_out()`` -> the boxes that stand over the view (DP-8832).
+    keep_out: object = None
+    _observer: object = None
     _shown: dict = field(default_factory=dict)
+    #: DP-8724. Each highlight without a section and where its label stands
+    #: then; and the section in force (`model_cut.ModelCut`,
+    #: `highlight_cut.WholeCellCut`) or None.
+    _whole: dict = field(default_factory=dict)
+    _cut: object = None
+    #: The sets of which the section leaves nothing.
+    _gone: set = field(default_factory=set)
 
     def shown(self) -> tuple[str, ...]:
         return tuple(self._shown)
+
+    def cutBy(self, cut) -> None:
+        """DP-8724. Leave of the highlights, now and from now on, what the
+        section leaves of the mesh; None shows them whole again."""
+        self._cut = cut
+        for name in self._shown:
+            self._cutOne(name)
+
+    def _cutOne(self, name) -> None:
+        """The label stands at the middle of what is left of its set, and
+        goes with the last of it."""
+        from foammesh.rendering.highlight_cut import middle
+
+        (drawn, label), (data, at) = self._shown[name], self._whole[name]
+        if self._cut is not None:
+            data = self._cut.apply(data)
+            at = middle(data)
+        drawn.GetMapper().SetInputData(data)
+        self._keepLabel(name, label, at is not None)
+        if at is not None:
+            label.GetPositionCoordinate().GetReferenceCoordinate().SetValue(
+                *at)
+
+    def _keepLabel(self, name, label, kept) -> None:
+        (self._gone.discard if kept else self._gone.add)(name)
+        label.SetVisibility(kept)
+
+    def previewCut(self, planes) -> None:
+        """A dragged plane clips what `cutProps` gives in the renderer: the
+        label of a set that is all in the half taken away goes too."""
+        for name, (_drawn, label) in self._shown.items():
+            x0, x1, y0, y1, z0, z1 = self._whole[name][0].GetBounds()
+            corners = [(x, y, z) for x in (x0, x1) for y in (y0, y1)
+                       for z in (z0, z1)]
+            self._keepLabel(name, label, all(
+                any(plane.EvaluateFunction(at) >= 0.0 for at in corners)
+                for plane in planes))
+
+    def cutProps(self) -> list:
+        return [drawn for drawn, _label in self._shown.values()]
+
+    def faces(self) -> int:
+        return sum(data.GetNumberOfCells()
+                   for data, _at in self._whole.values())
 
     def show(self, result: dict) -> list[dict]:
         """Draw the worker's highlights; return what could not be drawn.
@@ -215,14 +311,47 @@ class CheckHighlightLayer:
                                 'message': str(error)})
                 continue
             self.hide(name)
+            self._shown[name] = actors
+            self._whole[name] = (
+                actors[0].GetMapper().GetInput(),
+                actors[1].GetPositionCoordinate().GetReferenceCoordinate()
+                .GetValue()[:3])
+            if self._cut is not None:
+                self._cutOne(name)
+            self._follow()
             for actor in actors:
                 self.add(actor)
-            self._shown[name] = actors
         return refused
 
     def hide(self, name: str) -> None:
+        self._whole.pop(str(name), None)
+        self._gone.discard(str(name))
         for actor in self._shown.pop(str(name), ()):
             self.remove(actor)
+        self._follow()
+
+    def _follow(self) -> None:
+        """Lay the labels out before each picture while there are any."""
+        if self.renderer is None or bool(self._shown) == (
+                self._observer is not None):
+            return
+        if self._shown:
+            self._observer = self.renderer.AddObserver(
+                'StartEvent', lambda _o, _e: self.relayout())
+        else:
+            self.renderer.RemoveObserver(self._observer)
+            self._observer = None
+
+    def relayout(self) -> list:
+        """Keep the labels apart for the camera as it is now."""
+        from foammesh.rendering import label_pass
+
+        if label_pass.capturing():
+            return []       # the tiles of a picture move the camera
+        return keep_apart([label for name, (_set, label)
+                           in self._shown.items() if name not in self._gone],
+                          self.renderer,
+                          self.keep_out() if callable(self.keep_out) else ())
 
     def clear(self) -> None:
         for name in list(self._shown):

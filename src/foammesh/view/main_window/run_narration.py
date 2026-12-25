@@ -112,6 +112,88 @@ def cell_limit_warnings(payload) -> list[str]:
     return found
 
 
+def region_warnings(payload) -> list[str]:
+    """What the launch and the run said about the region points.
+
+    DP-8077. A point that was moved, one inside a body, a mesh of a few
+    cells: a stage run and a whole run carry them under the same key.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    found: list[str] = []
+    for item in payload.get('region_warnings') or ():
+        text = str(item or '').strip()
+        if text and text not in found:
+            found.append(text)
+    from foammesh.core.engine.surface_capabilities import interfaces_said_once
+    return interfaces_said_once(found)
+
+
+def refinement_notes(payload) -> list[str]:
+    """DP-8118. The Console lines of what a run found unrefined. No warning:
+    a wall may be left at the background cells on purpose. DP-8134: and of
+    layer shares written as lengths."""
+    payload = payload if isinstance(payload, dict) else {}
+    return ([f'Refinement: {text}' for text in
+             payload.get('refinement_notes') or () if str(text).strip()]
+            + [f'Layers: {text}' for text in
+               payload.get('layer_notes') or () if str(text).strip()])
+
+
+def layer_warning_lines(payload) -> list[str]:
+    """DP-8200. The Console lines of what a run says of the layers it grew.
+    The box and the line of the run leave them to the mesh check, which judges
+    the layers with the mesh."""
+    payload = payload if isinstance(payload, dict) else {}
+    return [f'Layers: {str(text).strip()}' for text in
+            payload.get('layer_warnings') or () if str(text).strip()]
+
+
+def missing_lines(payload) -> list[str]:
+    """DP-8181, DP-8374. What was asked for and is not in the mesh of this
+    run, first what makes it another mesh than the one asked for."""
+    from foammesh.core.quality.asked_for import said_of_run
+
+    return said_of_run(payload)
+
+
+def show_run_verdict(window, payload) -> None:
+    """DP-8374. The verdict on the mesh of a run that ended, on the strip and
+    the Mesh quality tab.
+
+    A Gmsh run answers with the verdict on its elements. Where the mesh was
+    checked at its end, the verdict of the case is shown instead, as the
+    Quality step shows it: a mesh without its inlet read Good here and Poor
+    there.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    verdict = payload.get('quality_verdict')
+    show = getattr(window, 'showMeshVerdict', None)
+    if not verdict or not callable(show):
+        return
+    check = payload.get('check_mesh')
+    check = check if isinstance(check, dict) else {}
+    refresh = getattr(window, 'refreshMeshVerdictSoon', None)
+    if check.get('ran') and callable(refresh):
+        refresh()
+        if not getattr(window, '_outputTabSelectedByUser', True):
+            window.showQualityReport()
+        return
+    # Plan 31 CP-05 item 4. It carries the run it is about, so accepting it
+    # does not have to mesh again to find one.
+    verdict = dict(verdict, run_id=str(payload.get('run_id') or ''))
+    if check.get('asked_for'):
+        from foammesh.core.gmsh.quality import gate_verdict_dict
+        verdict = gate_verdict_dict(
+            dict(verdict, asked_for=check['asked_for']))
+    show(verdict)
+
+
+def warning_lines(payload) -> list[str]:
+    """The Console lines of a run's warnings, one for each, whole."""
+    return ([f'Regions: {text}' for text in region_warnings(payload)]
+            + [f'Refinement: {text}' for text in cell_limit_warnings(payload)])
+
+
 def describe_result(payload, *, failed: bool = False) -> str:
     """One sentence for a run that has stopped, whichever way it stopped."""
     payload = payload if isinstance(payload, dict) else {}
@@ -127,9 +209,10 @@ def describe_result(payload, *, failed: bool = False) -> str:
         tail = f', {clause}' if clause else ''
         return f'{named} failed{at}{tail}.'
     tail = f' {clause}' if clause else ''
-    if cell_limit_warnings(payload):
+    if warning_lines(payload):
         # DP-6483. The warning sentence is long; the status line says there
         # is one and the caller writes it, whole, to the Console.
+        # DP-8077. So are the ones about the region points.
         return (f'{named} finished with a warning, having meshed{tail}. '
                 'See the Console.')
     return f'{named} finished, having meshed{tail}.'
@@ -152,8 +235,9 @@ def describe_cancellation(payload, allocation=None) -> str:
     except (TypeError, ValueError):
         stopped = 0
     clause = describe_workers(allocation)
-    if stopped <= 0 and payload.get('pipeline_committing'):
+    if payload.get('pipeline_committing'):
         # DP-5743: the new mesh is already replacing the case mesh.
+        # DP-8457. Also when a copy of it, kept beside it, was stopped.
         return ('Too late to cancel: the new mesh is already replacing the '
                 'case mesh, so the run finishes.')
     if stopped <= 0:

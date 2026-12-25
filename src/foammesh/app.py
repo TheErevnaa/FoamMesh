@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import asyncio
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
@@ -11,6 +12,7 @@ from foammesh.db.project import Project
 from foammesh.settings.app_settings import appSettings
 from foammesh.settings.project_manager import ProjectManager
 from foammesh.openfoam.file_system import FileSystem
+from foammesh.core.case import mesh_guard
 from foammesh.core.case import (
     ArtifactState,
     adopt_unrecorded_workflow_mesh,
@@ -24,6 +26,7 @@ from foammesh.core.case import (
     resolve_workflow,
 )
 from foammesh.core import display_unit
+from foammesh.core.geometry import surface_work
 from foammesh.core.jobs import JobManager
 from foammesh.core.project import Event, EventBus
 from foammesh.core.facade import CaseSession, FoamMeshFacade
@@ -78,6 +81,7 @@ async def _on_own_thread(function, *args):
 
 class App(QObject):
     renderingToggled = Signal(bool)
+    _eventFromAnyThread = Signal(str, object)
 
     def __init__(self):
         super().__init__()
@@ -90,6 +94,7 @@ class App(QObject):
 
         self._window = None
         self._events = EventBus()
+        self._eventFromAnyThread.connect(self._publishEvent)
         self._projectManager = ProjectManager(self._events)
 
         self._qApplication: Optional[QApplication] = None
@@ -148,7 +153,7 @@ class App(QObject):
     @property
     def state(self):
         """Project-state engine: the single write path for all edits.
-        Views/API/CLI/agent commit through ``app.state.commit(...)`` so every
+        Views, API and CLI commit through ``app.state.commit(...)`` so every
         change is a recorded, undoable transaction.
         """
         return self._project.state() if self._project else None
@@ -235,6 +240,14 @@ class App(QObject):
     @property
     def events(self):
         return self._events
+
+    def publishFromAnyThread(self, event: str, **payload) -> None:
+        """Publish *event* on the thread of the window, whose subscribers draw
+        it: at once when this is that thread, in its turn otherwise."""
+        self._eventFromAnyThread.emit(event, payload)
+
+    def _publishEvent(self, event: str, payload: dict) -> None:
+        self._events.publish(event, **payload)
 
     def setupApplication(self, properties):
         appSettings.load(properties.name)
@@ -465,17 +478,28 @@ class App(QObject):
     def _adoptInPlaceCase(self, project, fileSystem, journal=None):
         """The GUI half: make the built case the open one."""
         self._project = project
-        # A scratch case is deleted when it goes stale, so recording it
-        # would leave the user a Recents entry that opens nothing.
+        # An untitled case has no home yet: the Get started box lists it
+        # while it is there, and Recent would keep it when it is gone.
         from foammesh.core.case import is_scratch_case
         if not is_scratch_case(self._project.path):
-            self._settings.updateRecents(self._project.path, True)
+            self._listRecent(new=True)
         self._fileSystem = fileSystem
         self._refreshWorkflowResolution()
         self._project.acceptExternalChanges()
         self._attachFacadeSession(journal=journal)
+        # DP-8515. As every opened case: without it no project was known to
+        # be open, and the Section panel chose a unit by the model's size.
+        display_unit.adopt_from_case(self._project.path)
         self._events.publish(Event.PROJECT_OPENED, case_id=str(self._project.path), path=str(self._project.path))
         return self._project
+
+    def _listRecent(self, new=False):
+        """DP-8547. The open case in Open recent: a working folder cannot be
+        opened from there, so its project file is listed instead."""
+        from foammesh.core.case import project_files
+        path = project_files.recent_path(self._project.path)
+        if path is not None:
+            self._settings.updateRecents(path, new)
 
     def createScratchCase(self, name='untitled', route=None):
         """A real case in a temporary directory, for work that has no home yet.
@@ -524,6 +548,7 @@ class App(QObject):
             self._settings.updateRecents(self._project.path)
             self._fileSystem = FileSystem(self._project.path)
             self._attachFacadeSession()
+            display_unit.adopt_from_case(self._project.path)
             self._events.publish(Event.PROJECT_OPENED, case_id=str(resolved), path=str(resolved))
             return self._project
         except Exception as error:
@@ -555,6 +580,10 @@ class App(QObject):
         # event loop the synchronous open held.
         release = self._facade.hold_while_opening()
         try:
+            # DP-7382. The first read of the mesh files (the virus scanner
+            # looks at each as it is opened) and their hash held the window
+            # for a second and more; the open below finds both done.
+            await _on_own_thread(self._readMeshForOpen, Path(path))
             path, classification = self._classifyForOpen(path)
             if classification.kind not in self._OPENABLE:
                 return self._adoptOpenedCase(path, classification)
@@ -585,6 +614,20 @@ class App(QObject):
         CaseKind.EMPTY, CaseKind.OPENFOAM_CASE,
         CaseKind.RAW_POLY_MESH_CASE, CaseKind.FOAMMESH_CASE})
 
+    def _readMeshForOpen(self, path):
+        """Read what the open asks of the case's mesh files and surfaces, so
+        that asking again costs nothing: the fingerprint is kept until a file
+        changes."""
+        from foammesh.core.geometry.store import name_surfaces
+        name_surfaces(path)                                 # DP-8217
+        try:
+            found = self._projectManager.classifyCase(path.resolve())
+            if found.poly_mesh_path is not None:
+                mesh_guard.read_aside(path, lambda: fingerprint_poly_mesh(
+                    found.poly_mesh_path))
+        except Exception:  # noqa: BLE001 - the open itself says what is wrong
+            pass
+
     def _classifyForOpen(self, path):
         assert self._project is None
         path = Path(path).resolve()
@@ -600,7 +643,11 @@ class App(QObject):
             try:
                 self._project = (project if project is not None
                                  else self._projectManager.openInPlaceCase(path))
-                self._settings.updateRecents(self._project.path)
+                from foammesh.core.case import is_scratch_case, take_up
+                if is_scratch_case(self._project.path):     # DP-7471
+                    take_up(self._project.path)
+                else:
+                    self._listRecent()
                 self._fileSystem = FileSystem(self._project.path, case_root=self._project.path)
                 self._fileSystem.ensureFoamFile()
                 self._refreshWorkflowResolution()
@@ -637,6 +684,8 @@ class App(QObject):
         self._caseSession = CaseSession.from_state(
             self._project.path, self._project.state(), storage_path=self._project.storagePath,
             jobs=self._jobManager, **prepared)
+        # DP-7517. The project tells FoamMesh's writes from everyone else's.
+        self._caseSession.case_files = self._project
         self._attachPresentation(self._caseSession)
         self._facade.attach(self._caseSession)
         self._sweepRunRecords(self._project.path)
@@ -651,6 +700,7 @@ class App(QObject):
         import logging
         from foammesh.core.jobs.run_records import run_directory, sweep_case
         logger = logging.getLogger(__name__)
+        session = self._caseSession
         if not run_directory(case_path).is_dir():
             return
         active = tuple(getattr(self._jobManager, 'active_job_ids', ()) or ())
@@ -671,6 +721,11 @@ class App(QObject):
                 report(await asyncio.to_thread(sweep_case, case_path, active_run_ids=active))
             except Exception:  # noqa: BLE001 - the executor's gate still guards runs
                 logger.exception('run-record sweep failed for %s', case_path)
+                return
+            # DP-7807. What a Run to end had finished is kept, and Resume run
+            # carries on from it.
+            if session is self._caseSession and session is not None:
+                self._facade.domain.settle_ended_pipeline(session)
         try:
             spawn(sweep(), what='Sweeping old run records')
         except RuntimeError:
@@ -685,20 +740,24 @@ class App(QObject):
                     logger.exception('run-record sweep failed for %s', case_path)
             threading.Thread(target=run, name='foammesh-run-sweep', daemon=True).start()
 
-    def closeProject(self, *, closeFile: bool = True):
+    def closeProject(self, *, closeFile: bool = True,
+                     declined: bool = False):
         """Close the open case. Its project file (Plan 54 AA4) is closed
         last, after the autosave journal, so its working folder can go; the
         window passes ``closeFile=False`` and closes the file itself once
-        its case log is shut too (DP-6981)."""
+        its case log is shut too (DP-6981). *declined*: the person chose not
+        to save (DP-8156)."""
         closing = self._project.path if self._project else None
         if closing is not None:
+            mesh_guard.stop_reading(closing, 5)      # DP-7381
+            surface_work.stop(closing, 5)            # DP-7973
             self._events.publish(Event.PROJECT_CLOSING, case_id=str(closing), path=str(closing))
         if self._caseSession is not None:
             self._facade.detach(self._caseSession.case_id, save=False,
                                 close_file=False)
             self._caseSession = None
         if self._project:
-            self._project.close()
+            self._project.close(**({'declined': True} if declined else {}))
         self._project = None
         self._fileSystem = None
         display_unit.reset()
@@ -708,7 +767,13 @@ class App(QObject):
             self._events.publish(Event.PROJECT_CLOSED, case_id=str(closing), path=str(closing))
         if closing is not None and closeFile:
             from foammesh.core.case import project_files
-            project_files.close_file(closing, save=False, remove=True)
+            try:
+                project_files.close_file(closing, save=False, remove=True)
+            except project_files.pf.ProjectFileError as error:
+                # DP-7253: the mesh could not be packed. The working folder
+                # is kept and offered for recovery.
+                import logging
+                logging.getLogger(__name__).warning('%s', error.message)
 
     def _refreshWorkflowResolution(self):
         if self._project is None or self._fileSystem is None:
@@ -733,6 +798,28 @@ class App(QObject):
 
     def refreshWorkflowResolution(self):
         self._refreshWorkflowResolution()
+
+    async def followWorkflowResolution(self):
+        """The same after the mesh was replaced by a command that is not the
+        window's own: the new mesh is hashed off the loop first (DP-7830)."""
+        project = self._project
+        if project is None:
+            return
+
+        def read():
+            mesh = classify_case(project.path).poly_mesh_path
+            if mesh is not None:
+                fingerprint_poly_mesh(mesh)     # kept for the read below
+
+        while self._project is project:
+            try:
+                await asyncio.to_thread(
+                    mesh_guard.read_aside, project.path, read)
+            except mesh_guard.MeshReplaced:                 # DP-8162
+                await mesh_guard.replaced(project.path)
+                continue
+            self._refreshWorkflowResolution()
+            return
 
 
 app = App()

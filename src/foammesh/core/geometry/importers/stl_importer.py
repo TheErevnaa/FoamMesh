@@ -18,34 +18,135 @@ records refer to. Any other names are numbered in file order.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import io
+import os
 from pathlib import Path
 import re
+import tempfile
 
 from vtkmodules.vtkIOGeometry import vtkSTLReader
 
-from .base import ImportedSurface, ImportResult
+from .base import ImportedSurface, ImportResult, refuse_unreadable
 
 #: The array vtkSTLReader fills with the 0-based solid index of each facet.
 _SOLID_TAG_ARRAY = 'STLSolidLabeling'
-_SOLID_LINE = re.compile(r'^\s*solid\b\s*(.*?)\s*$', re.IGNORECASE)
+#: Matched on text decoded byte for byte (``latin-1``), so ``\s`` and ``\b``
+#: may only mean the ASCII ones: the bytes of a letter are not a blank.
+_SOLID_LINE = re.compile(r'^\s*solid\b\s*(.*?)\s*$', re.IGNORECASE | re.ASCII)
+_SOLID_END = re.compile(rb'\bend[ \t]*solid\b[^\r\n]*', re.IGNORECASE)
+_SOLID_PART = re.compile(rb'\b(solid|facet|endfacet)\b', re.IGNORECASE)
 _OWN_NAME = re.compile(r'^face(\d+)$')
+_BOM = b'\xef\xbb\xbf'
+
+
+#: DP-7433. What a file that stops too early is told as.
+NO_END = ('The file ends without closing its last surface, so it may be cut '
+          'off and triangles may be missing. Check it against the original.')
+CUT_OFF = ('the file is cut off: it ends in the middle of a triangle or a '
+           'surface. Get a complete copy of it.')
 
 
 def _is_ascii_stl(path: Path) -> bool:
     """A binary STL may start with the word ``solid`` too; the facet keyword
-    inside the first kilobyte is what tells them apart."""
+    inside the first kilobyte is what tells them apart.
+
+    DP-7431. Letters outside English do not make a file binary: they are
+    what a solid is called. A NUL byte does, and so does a size that is
+    exactly what the facet count of a binary file asks for.
+    """
     try:
         with path.open('rb') as stream:
             head = stream.read(1024)
+        size = path.stat().st_size
     except OSError:
         return False
-    if not head.lstrip().lower().startswith(b'solid'):
+    text = head.removeprefix(_BOM).lstrip().lower()
+    if not text.startswith(b'solid') or b'\0' in head:
         return False
-    try:
-        text = head.decode('ascii')
-    except UnicodeDecodeError:
+    if len(head) >= 84 and size == 84 + 50 * int.from_bytes(
+            head[80:84], 'little'):
         return False
-    return 'facet' in text.lower() or 'endsolid' in text.lower()
+    return b'facet' in text or b'endsolid' in text
+
+
+def _name(raw: str) -> str:
+    """The name in *raw*, which holds one character per byte of the file.
+
+    An STL does not say how its letters are written: UTF-8 if they can be
+    read so, else the Western European Windows set.
+    """
+    data = raw.encode('latin-1')
+    for encoding in ('utf-8', 'cp1252'):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw
+
+
+def written_names(path) -> list[str]:
+    """The ``solid`` names of an ASCII STL as the file writes them, ``''``
+    for a solid with no name. Empty for a binary file."""
+    path = Path(path)
+    if not _is_ascii_stl(path):
+        return []
+    names: list[str] = []
+    with path.open('rb') as stream:
+        # DP-8091. Line by line only where the word is: a million triangles
+        # are seven million lines, and took 6 s at every reading.
+        while part := stream.read(1 << 20):
+            part += stream.readline()
+            if b'solid' not in part.lower():
+                continue
+            for line in io.StringIO(part.decode('latin-1'), newline=None):
+                if not names and not line.isascii():
+                    line = line.removeprefix(_BOM.decode('latin-1'))
+                match = _SOLID_LINE.match(line)
+                if match is not None:
+                    names.append(_name(match.group(1)))
+    return names
+
+
+def _ending(path: Path) -> str:
+    """How an ASCII STL stops: ``'whole'``, ``'unclosed'`` after a complete
+    triangle with no ``endsolid``, or ``'broken'`` anywhere else."""
+    with path.open('rb') as stream:
+        stream.seek(max(0, path.stat().st_size - 8192))
+        tail = stream.read()
+    rest = _SOLID_END.split(tail)[-1]
+    if not _SOLID_PART.search(rest):
+        return 'whole'
+    return ('unclosed' if rest.rstrip().lower().endswith(b'endfacet')
+            else 'broken')
+
+
+def _missing_note(path: Path) -> str:
+    """What a binary STL shorter than its own triangle count says."""
+    declared = facet_count(path)
+    if declared is None:
+        return ''
+    held = (path.stat().st_size - 84) // 50
+    if held >= declared:
+        return ''
+    return (f'The file says it holds {declared:,} triangles and has room for '
+            f'{held:,}, so it may be cut off. Check it against the original.')
+
+
+def unique_names(written, nameless: str = 'solid') -> list[str]:
+    """*written* with a nameless piece called ``<nameless>_<index>`` and a
+    repeated name suffixed, so the list can serve as region keys."""
+    names: list[str] = []
+    taken: set[str] = set()
+    for position, name in enumerate(written, 1):
+        name = name or f'{nameless}_{position}'
+        candidate, suffix = name, 2
+        while candidate in taken:
+            candidate = f'{name}_{suffix}'
+            suffix += 1
+        taken.add(candidate)
+        names.append(candidate)
+    return names
 
 
 def solid_names(path) -> list[str]:
@@ -54,23 +155,50 @@ def solid_names(path) -> list[str]:
     Empty for a binary file. A nameless block is called ``solid_<index>``
     and a repeated name is suffixed, so the list can serve as region keys.
     """
+    return unique_names(written_names(path))
+
+
+@contextmanager
+def readable_stl(path):
+    """*path*, or a plain copy of it where VTK would misread the file.
+
+    DP-7431. vtkSTLReader takes an ASCII file for a binary one when its
+    first bytes hold a letter outside English or a byte order mark. The
+    names are read from the file itself (:func:`written_names`).
+
+    DP-7433. It also reads an ASCII file that is cut off as a binary one,
+    which gives nothing or triangles that are not in the file. One that
+    stops after a complete triangle is closed in the copy; any other is
+    refused.
+    """
     path = Path(path)
     if not _is_ascii_stl(path):
-        return []
-    names: list[str] = []
-    seen: dict[str, int] = {}
-    with path.open('r', encoding='ascii', errors='replace') as stream:
-        for line in stream:
-            match = _SOLID_LINE.match(line)
-            if match is None:
-                continue
-            name = match.group(1).strip() or f'solid_{len(names) + 1}'
-            if name in seen:
-                seen[name] += 1
-                name = f'{name}_{seen[name]}'
-            seen.setdefault(name, 1)
-            names.append(name)
-    return names
+        yield path
+        return
+    ending = _ending(path)
+    if ending == 'broken':
+        raise ValueError(f'{path.name} cannot be read, because {CUT_OFF}')
+    with path.open('rb') as stream:
+        head = stream.read(1024)
+    if head.isascii() and head.startswith(b'solid') and ending == 'whole':
+        yield path
+        return
+    plain = bytes(range(128)) + b'_' * 128
+    handle, name = tempfile.mkstemp(suffix='.stl', prefix='foammesh-')
+    try:
+        with os.fdopen(handle, 'wb') as out, path.open('rb') as stream:
+            head = stream.read(1024).removeprefix(_BOM).lstrip()
+            out.write(b'solid' + head[5:].translate(plain))
+            while block := stream.read(1 << 20):
+                out.write(block.translate(plain))
+            if ending == 'unclosed':
+                out.write(b'\nendsolid\n')
+        yield Path(name)
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
 
 
 def facet_count(path) -> int | None:
@@ -170,11 +298,14 @@ def component_groups(polydata, stem: str):
 def read_stl(path) -> ImportResult:
     path = Path(path)
     reader = vtkSTLReader()
-    reader.SetFileName(str(path))
     reader.ScalarTagsOn()
-    reader.Update()
+    with readable_stl(path) as readable:
+        reader.SetFileName(str(readable))
+        reader.Update()
     polydata = reader.GetOutput()
-    names = solid_names(path)
+    refuse_unreadable(polydata, path.name)
+    written = written_names(path)
+    names = unique_names(written)
     derived = False
     cell_data = polydata.GetCellData()
     tags = cell_data.GetArray(_SOLID_TAG_ARRAY)
@@ -199,15 +330,21 @@ def read_stl(path) -> ImportResult:
         grouped = component_groups(polydata, path.stem)
         if grouped is not None:
             polydata, names = grouped
+            written = list(names)
             cell_data = polydata.GetCellData()
             derived = True
     else:
-        names = names[:1]
+        names, written = names[:1], written[:1]
     # The reader's own tag array is a detail of this function; nothing
     # downstream reads it, and leaving it as the active scalars would make
     # every later writer and filter carry it along.
     cell_data.RemoveArray(_SOLID_TAG_ARRAY)
+    if not _is_ascii_stl(path):
+        note = _missing_note(path)
+    else:
+        note = NO_END if _ending(path) == 'unclosed' else ''
     surface = ImportedSurface(name=path.stem, polydata=polydata,
                               source_file=str(path), solid_names=names,
-                              derived_names=derived)
+                              derived_names=derived, written_names=written,
+                              notes=[note] if note else [])
     return ImportResult(surfaces=[surface], source_format='stl')

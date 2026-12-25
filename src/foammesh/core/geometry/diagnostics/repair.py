@@ -333,64 +333,114 @@ def drop_fragments(polydata, min_area_frac: float = 1e-6, min_cells: int = 10):
         else:
             kept.extend(ids)
             retained.append(record)
+    if dropped and not retained:
+        # DP-8389. The largest piece is the surface, however small it is.
+        main = max(dropped, key=lambda record: (record['area'],
+                                                record['cells']))
+        dropped.remove(main)
+        retained.append(main)
+        kept.extend(components[main['region']])
     return _subset(polydata, sorted(kept)), {
         'regions_dropped': dropped, 'regions_kept': retained}
 
 
-def fix_nonmanifold(polydata, fin_area_max: float | None = None):
-    """Remove bounded fins, then split residual non-manifold sheets in place."""
-    edge_faces = defaultdict(list)
-    areas = [_area(polydata, i) for i in range(polydata.GetNumberOfCells())]
+def loose_fins(polydata, fin_area_max: float | None = None) -> set:
+    """The triangles of the small loose fins on *polydata* (DP-8887).
+
+    A fin is a flat sheet that hangs on edges two other triangles already
+    share, with a free rim longer than the line it hangs on. A triangle that
+    closes a body, an inner wall or the wall two regions share is none: it
+    has no free rim, and what a hole leaves of a wall hangs on more than it
+    has free. A sheet above *fin_area_max* (4 times the median triangle) may
+    be a plate somebody drew, and stays.
+    """
+    edges = defaultdict(list)
+    triangles = []
     for cell_id in range(polydata.GetNumberOfCells()):
         cell = polydata.GetCell(cell_id)
         ids = [cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())]
-        for a, b in zip(ids, ids[1:] + ids[:1]):
-            edge_faces[tuple(sorted((a, b)))].append(cell_id)
-    bad = {edge: faces for edge, faces in edge_faces.items() if len(faces) > 2}
+        own = [tuple(sorted(edge)) for edge in zip(ids, ids[1:] + ids[:1])]
+        triangles.append((ids, own))
+        for edge in own:
+            edges[edge].append(cell_id)
+    shared = {edge for edge, cells in edges.items() if len(cells) > 2}
+    if not shared or not any(len(cells) == 1 for cells in edges.values()):
+        return set()
+    areas = [_area(polydata, i) for i in range(polydata.GetNumberOfCells())]
     positive = sorted(area for area in areas if area > 0)
     median = positive[len(positive) // 2] if positive else 0.0
     limit = float(fin_area_max if fin_area_max is not None else 4 * median)
-    remove = set()
-    for faces in bad.values():
-        candidates = sorted(faces, key=lambda item: areas[item])
-        for cell_id in candidates[:max(0, len(faces) - 2)]:
-            if areas[cell_id] <= limit:
-                remove.add(cell_id)
-    keep = [i for i in range(polydata.GetNumberOfCells()) if i not in remove]
-    out = _subset(polydata, keep)
 
-    # Duplicate the two edge vertices for every sheet beyond the first two.
-    # Geometry is unchanged; the sheets become manifold-but-separate.
-    edge_faces_after = defaultdict(list)
-    triangles = []
-    for cell_id in range(out.GetNumberOfCells()):
-        cell = out.GetCell(cell_id)
-        triangle = [cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())]
-        triangles.append(triangle)
-        for a, b in zip(triangle, triangle[1:] + triangle[:1]):
-            edge_faces_after[tuple(sorted((a, b)))].append(cell_id)
-    points = [out.GetPoint(index) for index in range(out.GetNumberOfPoints())]
-    point_sources = list(range(out.GetNumberOfPoints()))
-    edges_split = 0
-    for edge, faces in sorted(edge_faces_after.items()):
-        if len(faces) <= 2:
-            continue
-        for cell_id in faces[2:]:
-            replacements = {}
-            for point_id in edge:
-                replacements[point_id] = len(points)
-                points.append(points[point_id])
-                point_sources.append(point_id)
-            triangles[cell_id] = [replacements.get(value, value)
-                                  for value in triangles[cell_id]]
-            edges_split += 1
-    if edges_split:
-        out = _polydata_from_triangles(
-            out, points, triangles, list(range(out.GetNumberOfCells())), point_sources)
+    def long(edge):
+        return math.dist(polydata.GetPoint(edge[0]), polydata.GetPoint(edge[1]))
+
+    def sheet_of(first):
+        """The sheet up to the shared edges, or none when it is too big."""
+        found, queue, area = {first}, [first], 0.0
+        while queue:
+            cell_id = queue.pop()
+            area += areas[cell_id]
+            if area > limit:
+                return None, set()
+            for edge in triangles[cell_id][1]:
+                if edge in shared:
+                    continue
+                for other in edges[edge]:
+                    if other not in found:
+                        found.add(other)
+                        queue.append(other)
+        return area, found
+
+    sheets, seen = [], set()
+    for edge in shared:
+        for cell_id in edges[edge]:
+            if cell_id in seen:
+                continue
+            area, sheet = sheet_of(cell_id)
+            seen |= sheet or {cell_id}
+            if not sheet:
+                continue
+            rim = [item for cell in sheet for item in triangles[cell][1]]
+            hangs = {item for item in rim if item in shared}
+            free = sum(long(item) for item in rim if len(edges[item]) == 1)
+            normals = [normal for normal in (_triangle_normal(
+                {i: polydata.GetPoint(i) for i in triangles[cell][0]},
+                triangles[cell][0][:3])
+                for cell in sheet) if normal is not None]
+            flat = all(abs(sum(a * b for a, b in zip(normals[0], normal)))
+                       > math.cos(math.radians(30)) for normal in normals[1:])
+            if flat and free > sum(map(long, hangs)) * (1 + 1e-9):
+                sheets.append((area, min(sheet), sheet, hangs))
+    left = {edge: len(edges[edge]) for edge in shared}
+    remove = set()
+    for _area_of, _first, sheet, hangs in sorted(
+            sheets, key=lambda item: item[:2]):
+        uses = {edge: len(sheet.intersection(edges[edge])) for edge in hangs}
+        if all(left[edge] - count >= 2 for edge, count in uses.items()):
+            remove |= sheet
+            for edge, count in uses.items():
+                left[edge] -= count
+    return remove
+
+
+def fix_nonmanifold(polydata, fin_area_max: float | None = None):
+    """Remove the loose fins, and nothing that bounds a volume.
+
+    DP-8887. At every edge with more than two triangles the smallest ones
+    were removed, whatever they were: the walls of a duct with a baffle, or
+    of two regions with one wall between them, went with it and the closed
+    surface was open. What is left of such edges is where walls meet. They
+    are counted, not split: the points of a split edge are one again as soon
+    as the file is read.
+    """
+    before = _nonmanifold_edge_count(polydata)
+    remove = loose_fins(polydata, fin_area_max) if before else set()
+    keep = [i for i in range(polydata.GetNumberOfCells()) if i not in remove]
+    out = _subset(polydata, keep) if remove else _copy(polydata)
     remaining = _nonmanifold_edge_count(out)
-    return out, {'nm_edges_before': len(bad), 'nm_edges_after': remaining,
-                 'fins_removed': len(remove), 'edges_split': edges_split,
-                 'unresolved': remaining, 'cell_ids': sorted(remove)[:50_000]}
+    return out, {'nm_edges_before': before, 'nm_edges_after': remaining,
+                 'fins_removed': len(remove), 'unresolved': remaining,
+                 'cell_ids': sorted(remove)[:50_000]}
 
 
 def _nonmanifold_edge_count(polydata) -> int:

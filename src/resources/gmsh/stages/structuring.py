@@ -9,7 +9,7 @@ _HERE = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 
-from quantities import agreeing, count_text
+from quantities import agreeing, count_text, names_text
 
 
 class StructuringStage:
@@ -117,7 +117,7 @@ class StructuringStage:
                 f'automatic structuring took {len(structured):,} of '
                 f'{count_text(total, "volume")}; '
                 f'{agreeing(len(unstructured), "volume")} '
-                + ', '.join(str(tag) for tag in sorted(unstructured))
+                + names_text(str(tag) for tag in sorted(unstructured))
                 + ' came back as tetrahedra, so the mesh is partly structured '
                   'and is not reported as a structured mesh')
         self.ledger.record(

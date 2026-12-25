@@ -148,6 +148,43 @@ def _is_surface(row) -> bool:
     return isinstance(row, dict) and _text(row.get('gType')) == 'surface'
 
 
+#: The surfaces of the drawn shapes, and the faces of a Hex6.
+_DRAWN_SURFACES = ('hex', 'sphere', 'cylinder', 'plane', 'disk', 'plate')
+_HEX6_FACES = ('xMin', 'xMax', 'yMin', 'yMax', 'zMin', 'zMax')
+
+
+def drawn_as_is(row, bounding=None) -> bool:
+    """Whether *row* is the surface of a drawn shape that is no boundary.
+
+    DP-8249. Every surface starts as a boundary, that of a drawn shape too,
+    and no mesher makes a wall of that one (DP-668, DP-7805): only of one
+    somebody stated. A Hex6 gives the mesh its faces when it is the box of
+    the base grid, *bounding*, and never otherwise.
+    """
+    if not _is_surface(row) or _text(row.get('surfaceRole')) not in (
+            EXTERNAL, '') or _text(row.get('cfdType')) != 'boundary':
+        return False
+    if _text(row.get('shape')) in _HEX6_FACES:
+        return not _text(bounding) or _text(row.get('volume')) != _text(
+            bounding)
+    return (_text(row.get('shape')) in _DRAWN_SURFACES
+            and _text(row.get('intentOrigin')) not in STATED_ORIGINS)
+
+
+def drawn_wall(row, volume) -> bool:
+    """Whether *row* is the surface of a drawn box, sphere or cylinder that
+    snappyHexMesh makes a wall of: a boundary somebody stated, not round a
+    cell zone (DP-7805, DP-8321). *volume* is the row of the shape."""
+    shapes = ('hex', 'sphere', 'cylinder')
+    return (_is_surface(row) and _text(row.get('shape')) in shapes
+            and isinstance(volume, dict)
+            and _text(volume.get('shape')) in shapes
+            and _text(volume.get('cfdType')) != 'cellZone'
+            and _text(row.get('surfaceRole')) == EXTERNAL
+            and _text(row.get('intentState')) != UNRESOLVED
+            and _text(row.get('intentOrigin')) in STATED_ORIGINS)
+
+
 def region_ref(key) -> str:
     """The stable id of the region a geometry row's cell zone stands for."""
     return f'{_REGION_PREFIX}{key}'
@@ -201,6 +238,12 @@ def mesh_region_names(document) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+#: DP-8995. How a snappyHexMesh case gets a region on each side of an
+#: interface; the button of Regions and of its review are named as they read.
+REGION_EACH_SIDE = ('press Detect\u2026 under 3. Regions, then Accept all, so '
+                    'that each side of the interface has a region')
+
+
 def new_relation_id() -> str:
     return f'rel-{uuid.uuid4().hex}'
 
@@ -238,6 +281,18 @@ def legacy_patch_type(category: str) -> str:
     """
     return {'wall': 'wall', 'symmetry': 'symmetryPlane',
             'wedge': 'wedge'}.get(str(category or '').lower(), 'patch')
+
+
+def inferred_patch_type(category: str) -> str:
+    """The mesh type of a boundary whose purpose was read from its name.
+
+    DP-8069. It was :func:`legacy_patch_type`, and a face named symmetry came
+    in as ``symmetryPlane``, which snappyHexMesh cannot make: the first run of
+    a new case stopped on a type nobody had chosen. ``symmetry`` is the type
+    the purpose has everywhere else, and both meshers make it.
+    """
+    return ('symmetry' if str(category or '').lower() == 'symmetry'
+            else legacy_patch_type(category))
 
 
 def default_category(document) -> str:
@@ -551,7 +606,7 @@ def migrate_surface_intent(document, notes=None) -> list[dict]:
                             'relationId': relation['relationId']}))
                 continue
             category = category_for_name(name, default)
-            patch_type = legacy_patch_type(category)
+            patch_type = inferred_patch_type(category)
             assess(key, row, EXTERNAL, category=category,
                    patch_type=patch_type, origin=INFERRED)
             items.append(_item(
@@ -559,7 +614,7 @@ def migrate_surface_intent(document, notes=None) -> list[dict]:
                 f'An external boundary. Its purpose "{category}" was read '
                 f'from its name or the project default, as before, and is '
                 f'now stored so that a rename no longer changes it; its mesh '
-                f'type "{patch_type}" is the one the meshers published.',
+                f'type "{patch_type}" is the usual one of that purpose.',
                 legacy=legacy, remedy='Review the purpose.',
                 result={'surfaceRole': EXTERNAL, 'boundaryCategory': category,
                         'meshPatchType': patch_type}))
@@ -883,7 +938,9 @@ def _relation_problems(geometry, surfaces, relation, owner, neighbour,
         for region in (owner_region, neighbour_region):
             reference = region_key(region)
             if reference is not None and reference not in geometry:
-                problems.append(f'region {region} no longer exists')
+                # DP-8858. The number of its row says nothing to a reader.
+                problems.append('the region of a deleted body no longer '
+                                'exists')
             name = region_name(region)
             # DP-6073: a mesh region (a seeded or typed one) the case has
             # let go. Judged only where the case lists any, so a case that

@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import weakref
 from enum import IntEnum, auto
 
-from PySide6.QtCore import QCoreApplication, QRectF, Qt
+from PySide6.QtCore import QCoreApplication, QObject, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QTreeWidgetItem
 
@@ -40,6 +41,30 @@ class Column(IntEnum):
     COLOR_COLUMN = auto()
     # CUT_ICON_COLUMN = auto()
     # VISIBLE_ICON_COLUMN = auto()
+
+
+class _ItemListener(QObject):
+    """Hears an actor for its row, which is no QObject itself.
+
+    DP-7662. A signal connected to a method of a plain object goes into one
+    list PySide keeps for the whole program, and taking it out again walks
+    that list: MEASURED, closing a mesh of 1,000 patches held the window
+    0.8 s, most of it there. A QObject's own connections go with it.
+    """
+
+    def __init__(self, item):
+        super().__init__()
+        self._item = weakref.ref(item)
+
+    def renamed(self, name):
+        item = self._item()
+        if item is not None:
+            item._updateName(name)
+
+    def recoloured(self, *_args):
+        item = self._item()
+        if item is not None:
+            item._updateColorColumn()
 
 
 class DisplayItem(QTreeWidgetItem):
@@ -81,7 +106,7 @@ class DisplayItem(QTreeWidgetItem):
         return self._actorInfo.isVisible()
 
     def setActorColor(self, color):
-        self._actorInfo.setColor(color)
+        self._actorInfo.pickColor(color)
         self._updateColorColumn()
 
     def setCutEnabled(self, enabled):
@@ -122,7 +147,8 @@ class DisplayItem(QTreeWidgetItem):
     #         self.setIcon(Column.VISIBLE_ICON_COLUMN, self._bulbOffIcon)
 
     def _connectSignalsSlots(self):
-        self._actorInfo.nameChanged.connect(self._updateName)
+        self._listener = _ItemListener(self)
+        self._actorInfo.nameChanged.connect(self._listener.renamed)
         # The row is built before the palette is assigned, so a swatch painted
         # only at construction never shows the colour the actor ends up with.
-        self._actorInfo.colorChanged.connect(self._updateColorColumn)
+        self._actorInfo.colorChanged.connect(self._listener.recoloured)

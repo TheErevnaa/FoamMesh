@@ -28,13 +28,18 @@ the reason, rather than passed on to fail with a line number.
 """
 from __future__ import annotations
 
+import json
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.mesh.zone_names import region_word
 from foammesh.core.mesh.poly_mesh_boundary import (
     PolyMeshReadError, read_poly_mesh)
+from foammesh.core.quantities import names_text, place_text
+from foammesh.support.utils import replace_retrying
 
 
 class RegionZoneError(RuntimeError):
@@ -47,6 +52,14 @@ CELL_ZONES = 'cellZones'
 #: DP-5751. Where the mesher's own ``cellZones`` waits while the export's
 #: completed list is split by; ``restore_cell_zones`` puts it back.
 ORIGINAL_CELL_ZONES = CELL_ZONES + '.foammesh-original'
+
+#: DP-7806. Says that the mesh has the split's zones in it now, whether it had
+#: zones of its own, and which mesh that was: what puts it right again when
+#: the program ends before the split does.
+SPLIT_UNDER_WAY = 'foammesh-region-split.json'
+
+#: A file of this module that is still being written.
+_PARTIAL = '.foammesh-partial'
 
 
 def _connected_pieces(cell_count: int, owner, neighbour) -> np.ndarray:
@@ -100,13 +113,74 @@ def _cell_centres(mesh) -> np.ndarray:
     return totals / np.maximum(counts, 1.0)[:, None]
 
 
+#: DP-7740. How many of the nearest cells are asked whether they hold a point.
+_NEAR_CELLS = 64
+
+#: How a cell was found for a point (``_cell_at``), best first.
+HELD, NEAR, OUTSIDE = 0, 1, 2
+
+
+def _cell_at(mesh, centres, point) -> tuple[int, float, int]:
+    """``(cell, distance, how)``: the cell that holds *point*.
+
+    DP-7740. The nearest centre alone is not the cell a point lies in where
+    a coarse cell meets fine ones, so the cells around the point are asked
+    first: one holds it when it is behind every one of the cell's faces. A
+    point no near cell holds (a ragged surface, a cell with a dent) keeps
+    the nearest one. *how* is ``HELD``, ``NEAR``, or ``OUTSIDE`` when the
+    point is further from that cell's centre than twice the cell's own
+    reach, so that it lies outside the mesh however ragged its surface is.
+    """
+    point = np.asarray(point, dtype=float)
+    distance = np.sqrt(np.sum((centres - point) ** 2, axis=1))
+    near = (np.argpartition(distance, _NEAR_CELLS)[:_NEAR_CELLS]
+            if distance.size > _NEAR_CELLS else np.arange(distance.size))
+    near = near[np.argsort(distance[near], kind='stable')]
+    nearest = int(near[0])
+    slot = np.full(mesh.cell_count, -1, dtype=np.int64)
+    slot[near] = np.arange(near.size)
+    holds = np.ones(near.size, dtype=bool)
+    reach = 0.0
+    for cells, sign in ((np.asarray(mesh.owner), 1.0),
+                        (np.asarray(mesh.neighbour), -1.0)):
+        for face in np.flatnonzero(slot[cells] >= 0):
+            start, end = mesh.face_offsets[face], mesh.face_offsets[face + 1]
+            corners = mesh.points[mesh.face_vertices[start:end]]
+            middle = corners.mean(axis=0)
+            arms = corners - middle
+            normal = np.cross(arms, np.roll(arms, -1, axis=0)).sum(axis=0)
+            size = float(np.linalg.norm(normal))
+            index = int(slot[cells[face]])
+            if cells[face] == nearest:
+                reach = max(reach, float(np.sqrt(np.sum(
+                    (corners - centres[nearest]) ** 2, axis=1)).max()))
+            if size > 0.0 and sign * float(
+                    (point - middle) @ normal) / size > 1e-9 * (
+                        size ** 0.5 + float(np.abs(point).max())):
+                holds[index] = False
+    held = np.flatnonzero(holds)
+    if held.size:
+        cell = int(near[held[0]])
+        return cell, float(distance[cell]), HELD
+    return nearest, float(distance[nearest]), (
+        NEAR if distance[nearest] <= 2.0 * reach else OUTSIDE)
+
+
+def _outside_the_mesh(name, point) -> RegionZoneError:
+    """DP-7740. A region point that is nowhere near the mesh names no cells."""
+    return RegionZoneError(
+        f'the region point of {name} at {_point_text(point)} lies outside '
+        f'the mesh, so the export cannot tell which cells are {name}; '
+        f'nothing was exported. Put the point inside its region and mesh '
+        f'again')
+
+
 def _where(mesh, cell: int) -> str:
-    centre = _cell_centres(mesh)[int(cell)]
-    return '(' + ' '.join(f'{value:.6g}' for value in centre) + ')'
+    return _point_text(_cell_centres(mesh)[int(cell)])
 
 
 def _point_text(point) -> str:
-    return '(' + ' '.join(f'{float(value):.6g}' for value in point) + ')'
+    return place_text(point)
 
 
 def _point_outside_its_zone(name, point, *, cell_distance, zone_cells,
@@ -152,7 +226,7 @@ def _check_existing(mesh) -> None:
         np.add.at(hits, labels, 1)
     unzoned = np.flatnonzero(hits == 0)
     twice = np.flatnonzero(hits > 1)
-    names = ', '.join(zone.name for zone in mesh.cell_zones)
+    names = names_text(zone.name for zone in mesh.cell_zones)
     if unzoned.size:
         raise RegionZoneError(
             f'the mesh has cell zones ({names}) but {unzoned.size} of its '
@@ -181,7 +255,7 @@ def region_zones(mesh, seeds) -> dict[str, np.ndarray]:
              for name, point in seeds]
     pieces = _connected_pieces(mesh.cell_count, mesh.owner, mesh.neighbour)
     count = int(pieces.max()) + 1 if pieces.size else 0
-    names = ', '.join(name for name, _point in seeds)
+    names = names_text(name for name, _point in seeds)
     if count != len(seeds):
         raise RegionZoneError(
             f'the mesh carries no cell zones and falls into {count} '
@@ -194,8 +268,9 @@ def region_zones(mesh, seeds) -> dict[str, np.ndarray]:
     owners: dict[int, str] = {}
     zones: dict[str, np.ndarray] = {}
     for name, point in seeds:
-        nearest = int(np.argmin(
-            np.sum((centres - np.asarray(point)) ** 2, axis=1)))
+        nearest, _distance, how = _cell_at(mesh, centres, point)
+        if how == OUTSIDE:
+            raise _outside_the_mesh(name, point)
         piece = int(pieces[nearest])
         if piece in owners:
             raise RegionZoneError(
@@ -209,8 +284,23 @@ def region_zones(mesh, seeds) -> dict[str, np.ndarray]:
 
 def write_cell_zones(poly_mesh: Path, zones: dict[str, np.ndarray], *,
                      file_name: str = CELL_ZONES) -> Path:
-    """Write *zones* as the ``cellZoneList`` v13 reads; return the file."""
+    """Write *zones* as the ``cellZoneList`` v13 reads; return the file.
+
+    DP-7806. Written beside its place and put there when it is whole: a write
+    that stopped half way was left as the mesh's own zones.
+    """
     path = Path(poly_mesh) / file_name
+    partial = path.with_name(path.name + _PARTIAL)
+    try:
+        _write_zone_list(partial, zones, file_name)
+        replace_retrying(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _write_zone_list(path: Path, zones, file_name: str) -> None:
     with path.open('w', encoding='ascii', newline='\n') as stream:
         stream.write(
             'FoamFile\n{\n    format      ascii;\n    class       '
@@ -226,7 +316,85 @@ def write_cell_zones(poly_mesh: Path, zones: dict[str, np.ndarray], *,
             stream.write(''.join(f'        {int(label)}\n' for label in labels))
             stream.write('    );\n}\n')
         stream.write(')\n')
-    return path
+
+
+def _which_mesh(poly_mesh: Path) -> list:
+    """What tells the mesh in the folder from one written after it."""
+    try:
+        found = (Path(poly_mesh) / 'owner').stat()
+    except OSError:
+        return []
+    return [found.st_size, found.st_mtime_ns]
+
+
+def set_zones_aside(poly_mesh: Path) -> None:
+    """Keep a copy of the mesher's ``cellZones`` for the time of the split.
+
+    DP-7806. ``restore_cell_zones`` puts it back, or :func:`recover_cell_zones`
+    when the program ended first. The copy keeps the time the file was
+    written, by which the program knows the mesh again.
+    """
+    poly_mesh = Path(poly_mesh)
+    _recover(poly_mesh)
+    zones = poly_mesh / CELL_ZONES
+    kept = poly_mesh / ORIGINAL_CELL_ZONES
+    partial = poly_mesh / (ORIGINAL_CELL_ZONES + _PARTIAL)
+    try:
+        if zones.is_file():
+            shutil.copy2(zones, partial)
+            replace_retrying(partial, kept)
+        (poly_mesh / SPLIT_UNDER_WAY).write_text(json.dumps({
+            'had_zones': kept.is_file(), 'mesh': _which_mesh(poly_mesh)}),
+            encoding='utf-8')
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        kept.unlink(missing_ok=True)
+        (poly_mesh / SPLIT_UNDER_WAY).unlink(missing_ok=True)
+        raise
+
+
+def zones_for_the_split(poly_mesh: Path, zones) -> Path:
+    """Put *zones* in the place of the mesher's, which are kept aside."""
+    set_zones_aside(poly_mesh)
+    try:
+        return write_cell_zones(poly_mesh, zones)
+    except BaseException:
+        restore_cell_zones(Path(poly_mesh) / CELL_ZONES)
+        raise
+
+
+def _recover(poly_mesh: Path) -> bool:
+    """Put right the zones of one mesh whose split never ended."""
+    poly_mesh = Path(poly_mesh)
+    note = poly_mesh / SPLIT_UNDER_WAY
+    left = [poly_mesh / name for name in (
+        SPLIT_CELL_ZONES, CELL_ZONES + _PARTIAL, SPLIT_CELL_ZONES + _PARTIAL,
+        ORIGINAL_CELL_ZONES + _PARTIAL)]
+    if not note.is_file():
+        for path in left:
+            path.unlink(missing_ok=True)
+        return False
+    try:
+        said = json.loads(note.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        said = {}
+    # Another mesh has been made there since: it has its own zones.
+    same = said.get('mesh') == _which_mesh(poly_mesh)
+    if same and bool(said.get('had_zones')) \
+            == (poly_mesh / ORIGINAL_CELL_ZONES).is_file():
+        restore_cell_zones(poly_mesh / CELL_ZONES)
+    for path in (*left, poly_mesh / ORIGINAL_CELL_ZONES, note):
+        path.unlink(missing_ok=True)
+    return same
+
+
+def recover_cell_zones(case_root) -> list[Path]:
+    """Give each mesh of the case its own zones back after a split that the
+    end of the program cut short (DP-7806). Returns the meshes put right."""
+    from foammesh.core.import_export.split_leftovers import mesh_roots
+
+    meshes = (root / 'constant' / 'polyMesh' for root in mesh_roots(case_root))
+    return [mesh for mesh in meshes if mesh.is_dir() and _recover(mesh)]
 
 
 def prepare_region_zones(poly_mesh: Path, seeds) -> Path | None:
@@ -239,6 +407,7 @@ def prepare_region_zones(poly_mesh: Path, seeds) -> Path | None:
     OpenFOAM, whose refusal the export reports with its cause.
     """
     poly_mesh = Path(poly_mesh)
+    _recover(poly_mesh)
     try:
         mesh = read_poly_mesh(poly_mesh, layout_expectation='any')
     except PolyMeshReadError:
@@ -249,19 +418,22 @@ def prepare_region_zones(poly_mesh: Path, seeds) -> Path | None:
         completed = complete_region_zones(mesh, seeds)
         if completed is None:
             return None
-        # The mesher's file is kept aside and put back after the split.
-        (poly_mesh / CELL_ZONES).replace(poly_mesh / ORIGINAL_CELL_ZONES)
-        return write_cell_zones(poly_mesh, completed)
-    return write_cell_zones(poly_mesh, region_zones(mesh, seeds))
+    else:
+        completed = region_zones(mesh, seeds)
+    # The mesher's file is kept aside and put back after the split.
+    return zones_for_the_split(poly_mesh, completed)
 
 
 def restore_cell_zones(path: Path) -> None:
     """Remove a ``cellZones`` written for the split; put the mesher's back."""
     path = Path(path)
-    path.unlink(missing_ok=True)
     original = path.with_name(ORIGINAL_CELL_ZONES)
-    if original.is_file():
-        original.replace(path)
+    if path.name == CELL_ZONES and original.is_file():
+        replace_retrying(original, path)
+    else:
+        path.unlink(missing_ok=True)
+    if path.name == CELL_ZONES:
+        path.with_name(SPLIT_UNDER_WAY).unlink(missing_ok=True)
 
 
 def _zone_of_cell(mesh) -> np.ndarray:
@@ -297,9 +469,12 @@ def complete_region_zones(mesh, seeds) -> dict[str, np.ndarray] | None:
     claimed: dict[int, str] = {}
     loose: list[tuple[str, int]] = []
     for name, point in seeds:
-        nearest = int(np.argmin(
-            np.sum((centres - np.asarray(point)) ** 2, axis=1)))
+        nearest, _distance, how = _cell_at(mesh, centres, point)
         zone = int(zone_of[nearest])
+        # A zone the mesher named after the region is the region's, wherever
+        # its point is.
+        if how == OUTSIDE and (zone < 0 or names[zone] != name):
+            raise _outside_the_mesh(name, point)
         if zone < 0:
             loose.append((name, nearest))
         elif zone in claimed:
@@ -367,8 +542,14 @@ def _typed_name(zone: str, wanted) -> str:
     """The typed region a zone belongs to, or the zone's own name."""
     if zone in wanted:
         return zone
-    stem = _HASH_SUFFIX.sub("", zone)
-    return stem if stem in wanted else zone
+    # DP-7743. The mesher publishes a name that is no word as the word of it.
+    words = {region_word(name): name for name in wanted}
+    for held in (zone, _HASH_SUFFIX.sub("", zone)):
+        if held in wanted:
+            return held
+        if held in words:
+            return words[held]
+    return zone
 
 
 def require_solid_zones(poly_mesh: Path, names, *, inner=()) -> None:
@@ -404,12 +585,12 @@ def require_solid_zones(poly_mesh: Path, names, *, inner=()) -> None:
     if missing or extra:
         said = []
         if missing:
-            said.append('no cell zone for ' + ', '.join(missing))
+            said.append('no cell zone for ' + names_text(missing))
         if extra:
-            said.append('cell zones ' + ', '.join(extra)
+            said.append('cell zones ' + names_text(extra)
                         + ' that are no typed region')
         raise RegionZoneError(
-            f'the regions are the typed solids ({", ".join(wanted)}), but the '
+            f'the regions are the typed solids ({names_text(wanted)}), but the '
             f'mesh has {" and ".join(said)}. Each solid the mesh holds must '
             f'be typed fluid or solid, or excluded, before it is meshed; '
             f'type them on "How many regions?" and mesh again')
@@ -438,6 +619,7 @@ def name_solid_zones(poly_mesh: Path, names, *, inner=()) -> Path | None:
     the mesh cannot be read here (binary).
     """
     poly_mesh = Path(poly_mesh)
+    _recover(poly_mesh)
     try:
         mesh = read_poly_mesh(poly_mesh, layout_expectation='any')
     except PolyMeshReadError:
@@ -460,8 +642,7 @@ def name_solid_zones(poly_mesh: Path, names, *, inner=()) -> Path | None:
     zones = {renamed.get(zone.name, zone.name):
              np.asarray(zone.labels, dtype=np.int64)
              for zone in mesh.cell_zones}
-    (poly_mesh / CELL_ZONES).replace(poly_mesh / ORIGINAL_CELL_ZONES)
-    return write_cell_zones(poly_mesh, zones)
+    return zones_for_the_split(poly_mesh, zones)
 
 
 #: DP-5751. The cell set of every cell outside the mesher's zones, which
@@ -483,13 +664,15 @@ def decomposed_region_plan(poly_meshes, seeds):
     """
     seeds = [(str(name), tuple(float(value) for value in point))
              for name, point in seeds]
-    best: dict[str, tuple[float, str | None]] = {
-        name: (float('inf'), None) for name, _point in seeds}
+    best: dict[str, tuple[int, float, str | None]] = {
+        name: (OUTSIDE + 1, float('inf'), None) for name, _point in seeds}
     zone_names: list[str] = []
     # DP-6065: per region, the cells of the zone named after it and the
     # nearest of them, for the refusal when its point misses that zone.
     own_cells = {name: 0 for name, _point in seeds}
     own_nearest = {name: float('inf') for name, _point in seeds}
+    cells = unzoned = 0
+    first = ''
     for poly_mesh in poly_meshes:
         try:
             mesh = read_poly_mesh(Path(poly_mesh), layout_expectation='any')
@@ -502,12 +685,16 @@ def decomposed_region_plan(poly_meshes, seeds):
                 zone_names.append(zone.name)
         zone_of = _zone_of_cell(mesh)
         centres = _cell_centres(mesh)
+        free = np.flatnonzero(zone_of < 0)
+        if free.size and not unzoned:
+            first = _point_text(centres[free[0]])
+        cells, unzoned = cells + mesh.cell_count, unzoned + free.size
         for name, point in seeds:
             distance = np.sum((centres - np.asarray(point)) ** 2, axis=1)
-            nearest = int(np.argmin(distance))
-            if distance[nearest] < best[name][0]:
+            nearest, away, how = _cell_at(mesh, centres, point)
+            if (how, away) < best[name][:2]:
                 index = int(zone_of[nearest])
-                best[name] = (float(distance[nearest]),
+                best[name] = (how, away,
                               mesh.cell_zones[index].name if index >= 0 else '')
             for index, zone in enumerate(mesh.cell_zones):
                 if zone.name != name:
@@ -520,9 +707,11 @@ def decomposed_region_plan(poly_meshes, seeds):
     claimed: dict[str, str] = {}
     loose: list[tuple[str, tuple]] = []
     for name, point in seeds:
-        zone = best[name][1]
+        how, _away, zone = best[name]
         if zone is None:
             return None
+        if how == OUTSIDE and zone != name:
+            raise _outside_the_mesh(name, point)
         if not zone:
             loose.append((name, point))
         elif zone in claimed:
@@ -532,12 +721,20 @@ def decomposed_region_plan(poly_meshes, seeds):
                 f'belong to which region; nothing was exported')
         else:
             claimed[zone] = name
+    if unzoned and not loose:
+        # DP-8998. No region takes them, and the split stopped at the first.
+        raise RegionZoneError(
+            f'{unzoned} of the mesh\'s {cells} cells are in no cell zone and '
+            f'hold no region point, one of them at {first}. Splitting the '
+            f'mesh into regions needs the region of every cell, so nothing '
+            f'was exported; give that part of the domain a region point and '
+            f'mesh again')
     if not loose and all(zone == name for zone, name in claimed.items()):
         return None
     for name, point in loose:
         if name in zone_names:
             raise RegionZoneError(_point_outside_its_zone(
-                name, point, cell_distance=float(np.sqrt(best[name][0])),
+                name, point, cell_distance=best[name][1],
                 zone_cells=own_cells[name],
                 zone_distance=(float(np.sqrt(own_nearest[name]))
                                if own_cells[name] else 0.0)))
@@ -557,7 +754,8 @@ def region_zones_dict(zone_names, claimed, loose) -> str:
             f'    {{ name {UNZONED_SET}; type cellSet; action invert; }}\n')
     held = f' set {UNZONED_SET};' if zone_names else ''
     for name, point in loose:
-        where = ' '.join(f'{float(value):g}' for value in point)
+        # DP-7740. Every digit: a moved mesh can lie far from the origin.
+        where = ' '.join(f'{float(value):.17g}' for value in point)
         actions.append(
             f'    {{ name {name}; type cellSet; action new; '
             f'source regionToCell;{held} insidePoints (({where})); '
@@ -620,17 +818,21 @@ def nest_zones(poly_mesh: Path, nested: dict[str, str]) -> Path:
     decomposed mesh is one mesh here: the zones keep their order, and one
     that holds no cell in this piece is written empty.
     """
+    from foammesh.core.mesh.poly_mesh_boundary import _read_zones, _resolve
+
     poly_mesh = Path(poly_mesh)
     try:
-        mesh = read_poly_mesh(poly_mesh, layout_expectation='any')
+        # DP-8353. Only the zones: the points and faces are not used here.
+        mesh_zones = _read_zones(
+            _resolve(poly_mesh, layout_expectation='any'), CELL_ZONES)
     except PolyMeshReadError as error:
         raise RegionZoneError(
             'the mesh holds a cell zone inside a region ('
-            + ', '.join(sorted(nested)) + '), and its cell zones could not '
+            + names_text(sorted(nested)) + '), and its cell zones could not '
             f'be read to keep that zone in its region ({error}); nothing '
             'was exported') from error
-    names = [zone.name for zone in mesh.cell_zones]
-    held = ', '.join(names) or 'none'
+    names = [zone.name for zone in mesh_zones]
+    held = names_text(names) or 'none'
     inner: dict[str, str] = {}
     for zone, region in nested.items():
         found = _zone_named(str(zone), names)
@@ -648,8 +850,8 @@ def nest_zones(poly_mesh: Path, nested: dict[str, str]) -> Path:
     parents = {parent: str(region) for region in nested.values()
                if (parent := _zone_named(str(region), names)) is not None}
     parts = {zone.name: [np.asarray(zone.labels, dtype=np.int64)]
-             for zone in mesh.cell_zones if zone.name not in inner}
-    for zone in mesh.cell_zones:
+             for zone in mesh_zones if zone.name not in inner}
+    for zone in mesh_zones:
         if zone.name in inner:
             parts[inner[zone.name]].append(
                 np.asarray(zone.labels, dtype=np.int64))

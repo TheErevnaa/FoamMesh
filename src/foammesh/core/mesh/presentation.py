@@ -24,6 +24,7 @@ drawn, and the one sentence that names it.
 from __future__ import annotations
 
 import math
+import re
 
 # DP-199 moved ``count_text`` to :mod:`foammesh.core.quantities`, beside
 # the other rules for how a number is written, so that the core -- where
@@ -304,6 +305,13 @@ def base_grid_on_screen(live_identity, active_record=None,
     if not _on_live(BASE_GRID_TASK):
         return False
     return not any(_on_live(task_id) for task_id in LATER_MESH_TASKS)
+
+
+def patch_name_of(surface) -> str:
+    """The patch name of a surface called *surface*: the characters an
+    OpenFOAM word refuses are left out (as ``case_builder.foam_word``)."""
+    name = str(surface)
+    return re.sub(r"""[\s"'/;{}]""", '', name) or name
 
 
 def world_per_pixel(parallel, parallel_scale, distance, view_angle_deg,

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.app import app
 
 
@@ -179,6 +180,7 @@ class ScopePickRow(QWidget):
         return self._chipPlain
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._setChip(text)
 
     def _setChip(self, text: str) -> None:

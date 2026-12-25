@@ -25,15 +25,23 @@ GROUP_NAME = 'Walls'
 SURFACE_LAYERS = 3
 LAYERS = 'addLayers/layers'
 DEFAULTED = 'addLayers/defaulted'
+#: DP-7411. The names this group was last written with, by FoamMesh. While
+#: the group holds exactly these it follows the walls
+#: (``core/facade/default_layers``); any other text is a person's.
+WRITTEN = 'defaultLayerPattern'
+#: What the group selects while the case has no wall.
+NO_WALL = 'no_walls'
 
 
 def plan_layers_group(configuration: Mapping,
-                      manifest: Mapping | None) -> tuple | None:
+                      manifest: Mapping | None,
+                      drawn: tuple = ()) -> tuple | None:
     """The boundaries the default group selects.
 
     ``None``: nothing to write (the case had its default, or no boundary has
     a wall role). An empty tuple: a group already exists, so the case is only
-    marked as defaulted.
+    marked as defaulted. *drawn*: ``(name, category)`` of the boundaries that
+    are drawn shapes, which the manifest of the files does not hold (DP-8393).
     """
     add_layers = configuration.get('addLayers') if configuration else None
     if not isinstance(add_layers, Mapping):
@@ -45,8 +53,22 @@ def plan_layers_group(configuration: Mapping,
         return ()
     if not isinstance(manifest, Mapping) or not manifest:
         return None
-    targets = default_layer_targets(boundaries_from_manifest(manifest))
+    targets = default_layer_targets(
+        boundaries_from_manifest(manifest) + tuple(drawn))
     return tuple(targets) or None
+
+
+def is_no_wall(pattern) -> bool:
+    """Whether *pattern* is what the group selects with no wall to be on."""
+    return str(pattern or '').rstrip('_') == NO_WALL
+
+
+def is_as_made(row: Mapping) -> bool:
+    """Whether *row* is a group just as this default (or the page) makes it."""
+    return (str(row.get('groupName')) == GROUP_NAME
+            and str(row.get('layerPolicy')) == 'grow'
+            and str(row.get('nSurfaceLayers')) == str(SURFACE_LAYERS)
+            and str(row.get('patchSelector')) == 'pattern')
 
 
 def apply_layers_group(data, targets: tuple) -> str | None:
@@ -59,5 +81,6 @@ def apply_layers_group(data, targets: tuple) -> str | None:
         element.setValue('nSurfaceLayers', str(SURFACE_LAYERS))
         element.setValue('patchSelector', 'pattern')
         element.setValue('patchPattern', default_layer_pattern(targets))
+        data.setValue(WRITTEN, default_layer_pattern(targets))
     data.setValue(DEFAULTED, True)
     return None if key is None else str(key)

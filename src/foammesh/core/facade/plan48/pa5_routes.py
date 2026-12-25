@@ -18,6 +18,7 @@ from __future__ import annotations
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError,
 )
+from foammesh.core.facade.file_names import named_to_write
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
@@ -48,6 +49,9 @@ OPERATIONS = (
                 'action (a menu action by object name) or button (a Gmsh '
                 'tools link button, gmshTools_*, or a link from a value '
                 'shown read-only to the place it is set, homeLink_*). '
+                'A dialog a menu action opened comes forward when the same '
+                'action is asked for again, and closes, as Cancel does, on '
+                'the next call that goes anywhere else. '
                 'Returns where the window stands now.',
         parameters_schema=_schema(
             ('kind',), kind={'type': 'string', 'enum': [
@@ -145,12 +149,20 @@ OPERATIONS = (
                 'the project file is saved with the mesh the application '
                 'reads and the application is started with it. '
                 'program names the application when it is not found; it is '
-                'then remembered. Answers opened (app, app_name, program, '
-                'project_file, pid) with the read-outs.',
+                'then remembered. Answers opened (opened, sent, app, '
+                'app_name, program, project_file, pid, opened_by) with '
+                'the read-outs. save_foammesh '
+                'presses Save on the page: the case is saved as File → Save '
+                'does, with its mesh and the hand-off those applications '
+                'open; project names the folder of a case that has no '
+                'project file yet. Answers saved (saved, path, handed_over, '
+                'and reason when the hand-off was not written) with the '
+                'read-outs.',
         parameters_schema=_schema(
             action={'type': 'string',
-                    'enum': ['change_target', 'script', 'open_in_flow']},
-            shown=_BOOL, program=_STRING)),
+                    'enum': ['change_target', 'script', 'open_in_flow',
+                             'save_foammesh']},
+            shown=_BOOL, program=_STRING, project=_STRING)),
     OperationDescriptor(
         'window.save', 'File → Save', 'case', ImpactClass.READ,
         summary='Save the case as File → Save does (the current page '
@@ -287,11 +299,19 @@ def _api(session):
     return api
 
 
+def _refused(error) -> ValidationFailedError:
+    """The refusal with the code the window gave it, if it gave one
+    (DP-8565: a save asked for while a case comes in lost it)."""
+    code = getattr(error, 'code', None)
+    return ValidationFailedError(str(error), details=(
+        {'code': code} if isinstance(code, str) else None))
+
+
 def _guard(function):
     try:
         return function()
     except ValueError as error:
-        raise ValidationFailedError(str(error)) from error
+        raise _refused(error) from error
     except LookupError as error:
         raise PreconditionFailedError(str(error.args[0] if error.args
                                           else error)) from error
@@ -301,7 +321,7 @@ async def _aguard(coroutine):
     try:
         return await coroutine
     except ValueError as error:
-        raise ValidationFailedError(str(error)) from error
+        raise _refused(error) from error
     except LookupError as error:
         raise PreconditionFailedError(str(error.args[0] if error.args
                                           else error)) from error
@@ -372,6 +392,9 @@ def handlers():
         if p.get('action') == 'open_in_flow':
             return _done(session, command, await _aguard(
                 api.open_in_flow(p.get('program') or '')))
+        if p.get('action') == 'save_foammesh':
+            return _done(session, command, await _aguard(
+                api.save_foammesh(p.get('project') or '')))
         return _done(session, command, _guard(lambda: api.export(
             p.get('action'), shown=p.get('shown'))))
 
@@ -381,6 +404,7 @@ def handlers():
 
     async def save_as(session, command):
         p = _p(command)
+        named_to_write(p['path'])
         api = _api(session)
         return _done(session, command, await _aguard(api.save_as(
             p['path'], bool(p.get('open_copy')))))

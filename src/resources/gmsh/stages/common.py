@@ -13,6 +13,8 @@ if _HERE not in _sys.path:
 
 from quantities import count_text
 
+from .made_again import AGAIN
+
 
 #: Plan 31 CP-08 item 3. The ``Mesh.RecombinationAlgorithm`` values this
 #: product has qualified, and the reason the set is closed. MEASURED on
@@ -46,6 +48,22 @@ def _successors_of(origin: dict) -> dict:
     return successors
 
 
+#: Errors of Python that are a fault of the program: their class says more
+#: than their text does.
+FAULTS = (LookupError, TypeError, AttributeError, NameError, AssertionError,
+          ArithmeticError, ImportError, MemoryError, RecursionError,
+          NotImplementedError, SyntaxError)
+
+
+def error_words(error) -> str:
+    """*error* as a person reads it: a refusal is its own sentence, without
+    the name of a class before it (DP-8112)."""
+    text = str(error).strip()
+    if text and not isinstance(error, FAULTS):
+        return text
+    return f'{type(error).__name__}: {text}' if text else type(error).__name__
+
+
 class MeshFailure(RuntimeError):
     """Gmsh could not produce a usable mesh."""
 
@@ -77,8 +95,15 @@ class LayerFold(MeshFailure):
     """
 
     def __init__(self, message, carries=0.0, asked=0.0, folded=0,
-                 patch='', at=(), spots=()):
+                 patch='', at=(), spots=(), turned=0, rims=False,
+                 tip=None):
         super().__init__(message)
+        # DP-8514: the :class:`LayerTip` that holds where no thickness fits.
+        self.tip = tip
+        # DP-7621: no face folds, but the tops cross beside *patch*.
+        self.rims = bool(rims)
+        # DP-7618: the faces that did not fold but whose cell turns over.
+        self.turned = int(turned)
         self.carries = float(carries)
         self.asked = float(asked)
         self.folded = int(folded)
@@ -111,6 +136,17 @@ class LayerLanding(MeshFailure):
         self.thickness = float(thickness)
         self.asked = float(asked)
         self.at = tuple(at)
+
+
+class LayerTip(MeshFailure):
+    """DP-8514. Gmsh cannot mesh the pointed tip of the *walls* (surface
+    tags) with layers on it; *at*: where the tip is."""
+
+    def __init__(self, walls, at=()):
+        self.walls = [int(tag) for tag in walls]
+        self.at = [float(item) for item in at]
+        from .sharp_tips import words
+        super().__init__(words(self.at) + '. Turn the layers off there.')
 
 
 class LayerCollision(MeshFailure):
@@ -187,6 +223,15 @@ class InvalidSurfaceMesh(MeshFailure):
         self.remeshed = bool(remeshed)
 
 
+class PoorSurfaceMesh(InvalidSurfaceMesh):
+    """The surface pass left long thin triangles on imported patches.
+
+    DP-7964. ``surfaces`` maps a surface tag to how many. Not refused for
+    good: the run is made again with rounder patches, and accepts what is
+    left where those are no better.
+    """
+
+
 #: DP-6085. Gmsh's own words for a surface it could not mesh validly.
 INVALID_SURFACE_LOG = re.compile(
     r'(\d+) elements? remains? invalid in surface (\d+)')
@@ -200,6 +245,8 @@ def invalid_surface_counts(lines) -> dict:
     """
     found: dict = {}
     for line in lines or ():
+        if AGAIN in str(line):                              # DP-8586
+            found.clear()
         match = INVALID_SURFACE_LOG.search(str(line))
         if match:
             found[int(match.group(2))] = int(match.group(1))

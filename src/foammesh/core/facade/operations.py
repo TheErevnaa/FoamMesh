@@ -8,11 +8,13 @@ plan without hard-coding it per call site.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
 from foammesh.core.naming import humanise_option
 
+from .errors import ValidationFailedError
 from .policy import ConfirmationClass, ImpactClass, confirmation_for
 
 
@@ -126,22 +128,39 @@ class OperationRegistry:
         return [descriptor.to_dict() for descriptor in self.descriptors()]
 
     def openapi_paths(self) -> dict:
-        """Minimal OpenAPI path stubs generated from the operation surface."""
+        """Minimal OpenAPI path stubs generated from the operation surface.
+
+        DP-7291. One path for each operation, named in full. Listed by route,
+        each operation wrote over the last one's entry.
+        """
         paths = {}
         for descriptor in self.descriptors():
-            if descriptor.scope == 'application':
-                route = '/api/v1/application/operations/{operation}:execute'
-            else:
-                route = '/api/v1/cases/{case_id}/operations/{operation}:execute'
-            paths.setdefault(route, {})['post'] = {
+            paths[self._path_of(descriptor)] = {'post': {
                 'operationId': descriptor.operation,
                 'summary': descriptor.summary or descriptor.title,
                 'x-impact': descriptor.impact.value,
                 'x-confirmation': descriptor.confirmation.value,
                 'x-execution-mode': descriptor.mode.value,
                 'x-kind': descriptor.kind.value,
-            }
+            }}
         return paths
+
+    #: The operations that are routes of their own: no case is open yet, or
+    #: none is left after them.
+    LIFECYCLE_PATHS = {
+        'case.create': '/api/v1/cases:create',
+        'case.open': '/api/v1/cases:open',
+        'case.close': '/api/v1/cases/{case_id}:close',
+    }
+
+    def _path_of(self, descriptor: OperationDescriptor) -> str:
+        operation = descriptor.operation
+        if operation in self.LIFECYCLE_PATHS:
+            return self.LIFECYCLE_PATHS[operation]
+        owner = {'application': 'application',
+                 'presentation': 'cases/{case_id}/presentation',
+                 }.get(descriptor.scope, 'cases/{case_id}')
+        return f'/api/v1/{owner}/operations/{operation}:execute'
 
 
 # DP-6563. The parameters of the operations that write a file, written down.
@@ -160,7 +179,10 @@ def _destination_schema(description: str, *, required=True, **extra) -> dict:
 
 _OVERWRITE = {'type': 'boolean', 'default': False,
               'description': 'replace an existing export of the same kind '
-                             '(it is restored if the new export fails)'}
+                             '(it is restored if the new export fails); in '
+                             'an OpenFOAM case folder the mesh is replaced, '
+                             'and fields, time folders, dictionaries and '
+                             'other files are kept'}
 _NO_OVERWRITE = 'an existing destination is refused; nothing is overwritten'
 
 
@@ -198,11 +220,20 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
                                     'optional). Left out, the pair is OpenFOAM + '
                                     'snappyHexMesh; one given alone decides the other '
                                     '(SU2 gives Gmsh). SU2 with snappyHexMesh is '
-                                    'refused with the reason.',
+                                    'refused with the reason. '
+                                    'physics_preset fills its settings '
+                                    'into the new case, as Apply preset '
+                                    'does; the answer lists them.',
                             parameters_schema={
                                 'type': 'object',
                                 'properties': {
                                     'path': {'type': 'string'},
+                                    'physics_preset': {
+                                        'type': 'string',
+                                        'enum': ['none', 'internal_flow',
+                                                 'external_aero',
+                                                 'heat_exchanger',
+                                                 'rotating_zone']},
                                     'engine_id': {'type': 'string',
                                                   'enum': ['snappy', 'gmsh']},
                                     'target_solver': {'type': 'string',
@@ -244,6 +275,30 @@ def _lifecycle_operations() -> list[OperationDescriptor]:
     ]
 
 
+#: DP-8919. Parameters that are objects of operations whose schema is read
+#: off their handler, which does not say so.
+_OBJECT_PARAMETERS = {'geometry.prepared.create': ('preparation',)}
+
+
+def refuse_other_than_objects(descriptor, parameters) -> None:
+    """DP-8919. Refuse a list, a text or a number given for a parameter that
+    is an object. The handler asked it for a name, and the caller was told of
+    an internal error."""
+    if descriptor is None:
+        return
+    declared = (descriptor.parameters_schema or {}).get('properties') or {}
+    names = [name for name, one in declared.items()
+             if isinstance(one, dict) and one.get('type') == 'object']
+    names += _OBJECT_PARAMETERS.get(descriptor.operation, ())
+    for name in names:
+        value = (parameters or {}).get(name)
+        if value and not isinstance(value, Mapping):
+            raise ValidationFailedError(
+                f'{name} must be an object of names and values, not '
+                f'{type(value).__name__}', details={
+                    'operation': descriptor.operation, 'parameter': name})
+
+
 def _geometry_operations() -> list[OperationDescriptor]:
     return [
         OperationDescriptor('geometry.import', 'Import geometry', 'case', ImpactClass.MESH_MUTATION,
@@ -259,7 +314,13 @@ def _geometry_operations() -> list[OperationDescriptor]:
                                 'type': 'object',
                                 'properties': {
                                     'source': {'type': 'string'},
-                                    'unit': {'type': 'string'},
+                                    'unit': {
+                                        'type': 'string',
+                                        'description': 'length unit of a '
+                                        'file that does not state its own. '
+                                        'Without it an STL or OBJ is read '
+                                        'in m and a BREP in mm; STEP and '
+                                        'IGES state theirs'},
                                     'tessellation': {},
                                     'engine_id': {'type': 'string',
                                                   'enum': ['snappy', 'gmsh']},
@@ -522,7 +583,10 @@ def _workflow_operations() -> list[OperationDescriptor]:
                             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
                             summary='Change mesher…: choose the '
                                     'mesher of the case, engine_id snappy '
-                                    'or gmsh. dry_run answers the preview '
+                                    'or gmsh, and with target_solver '
+                                    '(openfoam or su2; left out, it stays) '
+                                    'the target, in the same step. '
+                                    'dry_run answers the preview '
                                     'and change {new_version, project, '
                                     'current_version, version, '
                                     'new_version_available, '
@@ -929,7 +993,8 @@ _AUTHORED_EXPORT_SCHEMA = {
         'boundaries': {
             'type': 'array',
             'description': 'with options, at least one '
-                           '[region, source patch, exposed patch]',
+                           '[region, source patch, exposed patch]; one for '
+                           'each region of a mesh of several regions',
             'items': {'type': 'array', 'minItems': 3, 'maxItems': 3,
                       'items': {'type': 'string'}}}}}
 
@@ -964,10 +1029,12 @@ _OPEN_IN_FLOW_SCHEMA = {
                 'description': 'left out, the target decides: SU2 opens in '
                                'SU2Flow, anything else in FoamFlow'},
         'program': {'type': 'string',
-                    'description': 'the application\'s program (.exe); left '
+                    'description': 'the application\'s program '
+                                   '(FoamFlow.exe, SU2Flow.cmd); left '
                                    'out, the one last used, the '
                                    'FOAMMESH_FOAMFLOW / FOAMMESH_SU2FLOW '
-                                   'variable, or an installed copy'},
+                                   'variable, the one Windows opens the '
+                                   'file with, or an installed copy'},
         'check_only': {'type': 'boolean', 'default': False,
                        'description': 'answer the application and program a '
                                       'press would use, and do nothing'},
@@ -979,7 +1046,12 @@ OPEN_IN_FLOW_SUMMARY = (
     'the Export page: the project file (.foammesh) is updated with the mesh '
     'the application reads, with the same gates and final check as '
     'case.export.foammesh, saved whole, and the application is started with '
-    'it. Answers app, app_name, program, project_file, pid and the hand-off. '
+    'it. Answers app, app_name, program, project_file, pid, opened_by '
+    '(program, or host inside Erevnaa.ai: the file is sent to it and it '
+    'opens the application itself; sent is then true, opened false, program '
+    'empty and pid null, and what it refuses is refused here with its '
+    'sentence and host_code) and the hand-off. A program '
+    'that closes at once is refused (flow_launch_failed, exit_code). '
     'With no program known it is refused (flow_program_not_found); give '
     'program, which is then remembered. check_only answers app, app_name and '
     'program and does nothing.')
@@ -1052,10 +1124,13 @@ def _import_export_operations() -> list[OperationDescriptor]:
         OperationDescriptor('case.export.unv', 'Export UNV', 'case', ImpactClass.FILE_PRODUCING,
                             artifact_contract=('export',),
                             parameters_schema=_dataset_export_schema('UNV', '.unv')),
-        # Writes fluentMesh inside the case; it reads no parameter.
         OperationDescriptor('case.export.fluent', 'Export Fluent', 'case', ImpactClass.FILE_PRODUCING,
                             capabilities=('foamMeshToFluent',), artifact_contract=('export',),
-                            parameters_schema={'type': 'object', 'properties': {}}),
+                            parameters_schema=_destination_schema(
+                                'the Fluent file to write (.msh); ' + _NO_OVERWRITE
+                                + '. Without it the file goes to the exports folder '
+                                'of the project file, or, for a case folder, to its '
+                                'fluentInterface folder', required=False)),
         OperationDescriptor('case.export.format_convert', 'Convert case format', 'case',
                             ImpactClass.FILE_PRODUCING,
                             capabilities=('foamFormatConvert',),
@@ -1125,7 +1200,7 @@ def build_operation_registry(field_json_schema: dict, collection_ids,
             'configuration.commit_working_copy', 'Commit a GUI working copy', 'case',
             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
             summary='In-process desktop GUI commits an edited working copy through '
-                    'the facade dispatcher (not reachable from REST/agent).'),
+                    'the facade dispatcher (not reachable over the local API).'),
         OperationDescriptor(
             'history.undo', 'Undo the latest change set', 'case',
             ImpactClass.REVERSIBLE_EDIT, reversible=True, recovery='undo',
@@ -1162,7 +1237,13 @@ def build_operation_registry(field_json_schema: dict, collection_ids,
         OperationDescriptor(
             'application.settings.patch', 'Patch application settings', 'application',
             ImpactClass.REVERSIBLE_EDIT, reversible=True,
-            summary='Edit per-user application preferences, independent of any case.'),
+            summary='Edit per-user application preferences, independent of any '
+                    'case: values is {setting: value}, null for the default. '
+                    'Every value is checked before any is stored, and the '
+                    'open window follows. The answer names in '
+                    'used_at_next_start the settings read only when FoamMesh '
+                    'starts, and in session_only the keys FoamMesh has no '
+                    'setting for; they are kept until it closes.'),
     ]
     for descriptor in core:
         registry.register(descriptor)

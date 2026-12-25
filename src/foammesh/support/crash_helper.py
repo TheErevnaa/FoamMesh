@@ -42,6 +42,7 @@ from pathlib import Path
 
 from foammesh.support import heartbeat
 from foammesh.support.heartbeat import set_last_op  # noqa: F401  (contract)
+from foammesh.support.utils import replace_retrying
 
 HANG_DUMP_SECONDS = 10.0
 HANG_PROMPT_SECONDS = 60.0
@@ -206,7 +207,7 @@ class Helper:
         try:
             temporary = path.with_suffix('.helper.tmp')
             temporary.write_text(json.dumps(record, indent=1), encoding='utf-8')
-            os.replace(temporary, path)
+            replace_retrying(temporary, path)
         except OSError:
             pass
 
@@ -397,7 +398,9 @@ class Helper:
             'exit_description': described,
             'ended': ended,
             'last_op': snapshot.get('last_op') or '',
-            'hang': bool(self.hangs) or self._closed_by_user,
+            # DP-8291. Whether it ended while it did not answer. A hang it
+            # came back from stays in ``hangs`` and is not how it ended.
+            'hang': self._hang_dumped or self._closed_by_user,
             'hangs': self.hangs,
             'dumps': self.dumps,
         })

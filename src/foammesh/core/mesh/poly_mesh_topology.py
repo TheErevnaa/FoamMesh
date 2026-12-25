@@ -231,9 +231,9 @@ def probe_layout(path: str | Path) -> LayoutState:
         return LayoutState(
             'decomposed_only', case_dir, mesh, ranks=len(ranks),
             reason='decomposed_layout',
-            message=(f'{case_dir} holds a decomposed case ({len(ranks)} '
-                     'ranks) and no reconstructed constant/polyMesh; run '
-                     'reconstructPar -constant first'))
+            message=(f'{case_dir} holds its mesh in {len(ranks)} parts, one '
+                     'for each core, and not as one mesh in '
+                     'constant/polyMesh; join the parts first'))
     own = _member(mesh, 'owner').stat().st_mtime_ns
     newer = [owner for owner in _diverged_rank_owners(case_dir)
              if owner.stat().st_mtime_ns > own]

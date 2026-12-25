@@ -290,12 +290,19 @@ class InterfacePairPanel(PairFormMixin, ChildControlPanel):
         title = (self.tr('Transform does not map')
                  if check.get('periodic') is not None
                  else self.tr('Faces do not touch'))
+        form = self._finishingForm
+        reason = (self.tr('Not saved. The transform does not map one side '
+                          'onto the other: %s.')
+                  if check.get('periodic') is not None else
+                  self.tr('Not saved. The two faces do not touch: %s.')) % (
+                      check['problem'])
         messages.askQuestion(
             self, title, check['question'],
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
             then=lambda answer: then(values)
-            if answer == QMessageBox.StandardButton.Yes else None)
+            if answer == QMessageBox.StandardButton.Yes
+            else self._openAgain(form, reason))
 
     def _face_names(self) -> dict:
         manifest = group_manifest_of(self.preparedGeometry())

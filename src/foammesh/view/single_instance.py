@@ -21,6 +21,13 @@ What is sent is one line of JSON, ``{"import": "<absolute path>"}`` or
 ``{"open": "<absolute path>"}``, and the answer is the line ``ok``. A window
 that does not take opens (an older build) does not answer one, and the start
 then opens its own window.
+
+DP-7442. A start with ``--api-attach`` or ``--project-folder`` hands nothing
+over either: the program that made it wants a window, and an API, of its own.
+
+DP-7395. In a tab of Erevnaa.AI a start gives its file to no other window and
+the window takes no file here: the host has chosen the window, and a start
+that ends closes its tab.
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 # The name is made, and its random value kept, outside the view layer.
+from foammesh.support import hosting
 from foammesh.support.instance_name import (  # noqa: F401
     NAME_FILE, PROTOCOL, server_name, settings_directory)
 
@@ -136,6 +144,8 @@ def forward(path, name: str | None = None, *, kind: str = IMPORT,
     time; the caller then starts as usual and loads the file itself. Needs no
     ``QApplication``: it is called before one is made.
     """
+    if hosting.in_a_tab_of_its_own():
+        return False
     name = name or server_name()
     socket = _connect(name, connect_timeout_ms)
     if socket is None:
@@ -194,6 +204,8 @@ class ImportServer(QObject):
         """
         if self._server.isListening():
             return True
+        if hosting.in_a_tab_of_its_own():
+            return False
         if answers(self._name):
             return False
         QLocalServer.removeServer(self._name)

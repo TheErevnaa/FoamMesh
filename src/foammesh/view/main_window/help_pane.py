@@ -20,10 +20,16 @@ import math
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox,
+    QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+    QRadioButton, QSizePolicy, QTableWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
+from shiboken6 import isValid
+
+from foammesh.core import display_unit
+from foammesh.core.facade.field_help import SettingHelp
 from foammesh.view.theming.metrics import BAR_INSET_H, BAR_INSET_V, GAP_TIGHT
 
 _EMPTY = 'Click a setting to see what it does.'
@@ -33,15 +39,40 @@ CHIP_CLOSED = '▸ Help'
 CHIP_OPEN = '▾ Help'
 
 
-def field_editor_of(widget):
-    """The registry-backed editor ``widget`` sits in, or ``None``."""
+#: The kinds of box a page makes itself for a setting.
+_BOXES = (QAbstractSpinBox, QComboBox, QLineEdit, QPlainTextEdit, QCheckBox,
+          QRadioButton, QAbstractItemView)
+
+
+def setting_of(widget):
+    """What there is to say about the setting ``widget`` belongs to, or
+    ``None``.
+
+    DP-8174. The box carries it (``help_descriptor``, the registry's record,
+    or a method that gives one): the pages put the box of a ``FieldEditor``
+    in a row of their own, so the editor is not among the parents of its box.
+    """
     node = widget
     while node is not None:
-        descriptor = getattr(node, 'descriptor', None)
-        if descriptor is not None and hasattr(descriptor, 'explanation'):
-            return node
+        descriptor = getattr(node, 'help_descriptor', None)
+        if callable(descriptor):
+            descriptor = descriptor()
+        if descriptor is not None:
+            return descriptor
         node = node.parentWidget() if hasattr(node, 'parentWidget') else None
     return None
+
+
+def own_words(widget):
+    """The name and the tooltip of a box a page made itself, or ``None``."""
+    if not isinstance(widget, _BOXES):
+        return None
+    words = widget.toolTip() or widget.accessibleDescription()
+    name = widget.accessibleName() or (
+        widget.text() if isinstance(widget, (QCheckBox, QRadioButton)) else '')
+    if not words or not name:
+        return None
+    return SettingHelp(widget.objectName(), name, words)
 
 
 class DiagramWidget(QWidget):
@@ -69,15 +100,14 @@ class DiagramWidget(QWidget):
     def paintEvent(self, _event) -> None:
         if not self._kind:
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        ink = self.palette().color(self.foregroundRole())
-        accent = self.palette().color(self.palette().ColorRole.Highlight)
-        soft = QColor(ink)
-        soft.setAlpha(110)
-        w, h = float(self.width()), float(self.height())
-        getattr(self, '_draw_' + self._kind)(painter, w, h, ink, accent, soft)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ink = self.palette().color(self.foregroundRole())
+            accent = self.palette().color(self.palette().ColorRole.Highlight)
+            soft = QColor(ink)
+            soft.setAlpha(110)
+            w, h = float(self.width()), float(self.height())
+            getattr(self, '_draw_' + self._kind)(painter, w, h, ink, accent, soft)
 
     # Each drawing is a few strokes; none carries a number.
     def _draw_layers(self, p, w, h, ink, accent, soft):
@@ -198,6 +228,8 @@ class HelpPane(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Preferred,
                            QSizePolicy.Policy.Maximum)
         self._descriptor = None
+        self._table = None              # the option table that has the focus
+        self._spoken_for = None         # the box the words are about
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -260,6 +292,7 @@ class HelpPane(QFrame):
             overlay.installEventFilter(self)
         self._body.setVisible(False)
         self._show_descriptor(None)
+        display_unit.subscribe(self._on_display_unit)
 
     # ---- what it shows ------------------------------------------------
     def descriptor(self):
@@ -301,9 +334,16 @@ class HelpPane(QFrame):
             for label in (self._name, self._keyword, self._link):
                 label.setVisible(False)
             return
-        name = descriptor.title or descriptor.id.rsplit('.', 1)[-1]
+        from foammesh.view.workflow_controls.child_controls import _field_label
+
+        # DP-8323. As its page names it: a scope was a "Scope token" here.
+        # The id of a control's field has slashes: `...controls/{id}/title`.
+        stored = str(descriptor.id).replace('/', '.').rsplit('.', 1)[-1]
+        name = _field_label(stored, descriptor)
         explanation = descriptor.explanation or self.tr(
             'No description has been written for this setting.')
+        # DP-8009. The unit the box takes, not the one that is stored.
+        explanation = display_unit.in_help(explanation)
         self._name.setText(name)
         self._explanation.setText(explanation)
         keyword = descriptor.keyword
@@ -318,6 +358,9 @@ class HelpPane(QFrame):
         self._diagram.setKind(descriptor.diagram)
         self._place()
 
+    def _on_display_unit(self) -> None:
+        self._show_descriptor(self._descriptor)
+
     def help_labels(self) -> tuple:
         """The labels that carry help text; all of them sit in the pane."""
         return (self._name, self._explanation, self._keyword, self._link)
@@ -329,7 +372,13 @@ class HelpPane(QFrame):
         self._place()
 
     def eventFilter(self, watched, event):
-        if watched is self._overlay and event.type() in (
+        if (event.type() in (QEvent.Type.Hide, QEvent.Type.DeferredDelete)
+                and not event.spontaneous()
+                and watched is self._box()):
+            # DP-8274. Its page or its dialog is no longer open.
+            self._show_field_of(None, None)
+        # A pane being destroyed has lost its attributes and hears events yet.
+        if watched is getattr(self, '_overlay', None) and event.type() in (
                 QEvent.Type.Resize, QEvent.Type.LayoutRequest):
             self._place()
         return super().eventFilter(watched, event)
@@ -362,11 +411,74 @@ class HelpPane(QFrame):
     def _focus_changed(self, _old, new) -> None:
         if new is None:
             return
-        editor = field_editor_of(new)
-        if editor is None:
-            return
-        if not self.isAncestorOf(editor):
-            self.show_field(editor.descriptor)
+        self._follow_rows(new)
+        if self._spoken_for is not None and self._box() is None:
+            self._show_field_of(None, None)
+        descriptor = setting_of(new)
+        if descriptor is None and self._on_the_page(new):
+            descriptor = own_words(new)
+        if descriptor is not None:
+            self._show_field_of(new, descriptor)
+
+    def explain(self, widget, position) -> None:
+        """DP-8989. Show the setting pressed at *position* of *widget*.
+
+        A box of a locked step never gets the focus the pane follows.
+        """
+        node, descriptor = widget, None
+        while node is not None:
+            descriptor = getattr(node, 'help_descriptor', None)
+            if callable(descriptor):
+                # A locked table's current row is not the one pressed.
+                descriptor = (descriptor(node.rowAt(position.y()))
+                              if isinstance(node, QTableWidget)
+                              else descriptor())
+            descriptor = descriptor or own_words(node)
+            if descriptor is not None:
+                self._show_field_of(node, descriptor)
+                return
+            node = (node.parentWidget() if node is not self._overlay
+                    else None)
+
+    def _box(self):
+        """The box the words are about, or ``None`` when it is gone."""
+        box = self._spoken_for
+        return box if box is not None and isValid(box) else None
+
+    def _show_field_of(self, box, descriptor) -> None:
+        """Show *descriptor* for as long as *box* is on the screen."""
+        held = self._box()
+        if held is not None and held is not box:
+            held.removeEventFilter(self)
+        self._spoken_for = box
+        if box is not None and box is not held:
+            box.installEventFilter(self)
+        self.show_field(descriptor)
+        self._place()
+
+    def _on_the_page(self, widget) -> bool:
+        """In the settings column or in a dialog, not a tool of the view."""
+        return (self._overlay is None or self._overlay.isAncestorOf(widget)
+                or isinstance(widget.window(), QDialog))
+
+    def _follow_rows(self, widget) -> None:
+        """A table of settings keeps the focus while its row changes."""
+        if self._table is not None:
+            try:
+                self._table.currentCellChanged.disconnect(self._row_changed)
+            except (RuntimeError, TypeError):
+                pass                                # the table is gone
+            self._table = None
+        if isinstance(widget, QTableWidget) and callable(
+                getattr(widget, 'help_descriptor', None)):
+            self._table = widget
+            widget.currentCellChanged.connect(self._row_changed)
+
+    def _row_changed(self, *_cells) -> None:
+        descriptor = (setting_of(self._table) if self._table is not None
+                      else None)
+        if descriptor is not None:
+            self.show_field(descriptor)
 
     def _open_link(self, url: str) -> None:
         if url:
@@ -391,4 +503,4 @@ def install_help_pane(ui, action_bar, overlay) -> HelpPane:
 
 
 __all__ = ['CHIP_CLOSED', 'CHIP_OPEN', 'HelpPane', 'DiagramWidget',
-           'field_editor_of', 'install_help_pane']
+           'install_help_pane', 'own_words', 'setting_of']

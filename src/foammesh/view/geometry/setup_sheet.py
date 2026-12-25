@@ -30,10 +30,9 @@ from foammesh.core.project.events import Event
 from foammesh.view import inline_error
 from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import unit_cell
-from foammesh.view.widgets.commit_guard import commit_guard
+from foammesh.view.widgets.commit_guard import busy_refusal, commit_guard
 from foammesh.view.widgets.limited_inputs import (DirectionPicker,
-                                                  LimitedNumber, VectorRow,
-                                                  tidy_number)
+                                                  LimitedNumber, VectorRow)
 
 #: The power of the display unit each kind of value is measured in, and the
 #: sign its unit is written with.
@@ -47,6 +46,11 @@ _ID = Qt.ItemDataRole.UserRole
 def _factor(kind: str) -> float:
     """Metres (to the kind's power) in one of what the field shows."""
     return display_unit.metres_per_unit() ** _LENGTHS.get(kind, (0, ''))[0]
+
+
+def has_length(kind) -> bool:
+    """True for a kind of value that is a length, an area or a volume."""
+    return kind in _LENGTHS
 
 
 def unit_of(row: dict) -> str:
@@ -74,7 +78,7 @@ def shown(row: dict) -> str:
         if isinstance(part, (list, tuple)):
             deep = any(isinstance(one, (list, tuple)) for one in part)
             return ('; ' if deep else ', ').join(words(one) for one in part)
-        return tidy_number(part / factor)
+        return display_unit.typed(part / factor, 6)
 
     return ' '.join(part for part in (words(value), unit_of(row)) if part)
 
@@ -88,9 +92,11 @@ class _Box(QWidget):
         super().__init__(parent)
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
-        self.low = VectorRow(self, unit=unit, decimals=_DECIMALS)
+        self.low = VectorRow(self, unit=unit, decimals=_DECIMALS,
+                             grows=True)
         self.low.setObjectName('boxMinimum')
-        self.high = VectorRow(self, unit=unit, decimals=_DECIMALS)
+        self.high = VectorRow(self, unit=unit, decimals=_DECIMALS,
+                              grows=True)
         self.high.setObjectName('boxMaximum')
         form.addRow(self.tr('Minimum'), self.low)
         form.addRow(self.tr('Maximum'), self.high)
@@ -169,7 +175,8 @@ class ValueEditor(QWidget):
             for choice in row.get('choices') or ():
                 control.addItem(self.tr(humanise_option(choice)), choice)
         elif kind == 'point':
-            control = VectorRow(self, unit=unit, decimals=_DECIMALS)
+            control = VectorRow(self, unit=unit, decimals=_DECIMALS,
+                                grows=True)
         elif kind in ('direction', 'normal'):
             control = DirectionPicker(self)
             control.combo.setAccessibleName(label)
@@ -669,7 +676,8 @@ class SetupSheet(QDialog):
         low, high = ((self._bounds[:3], self._bounds[3:])
                      if self._bounds and len(self._bounds) == 6
                      else ((0.0,) * 3, (0.0,) * 3))
-        start = {'point': [(a + b) / 2 for a, b in zip(low, high)],
+        start = {'point': list(display_unit.proposed(       # DP-8478
+                     [(a + b) / 2 for a, b in zip(low, high)], low, high)),
                  'direction': [0.0, 0.0, 1.0], 'normal': [0.0, 0.0, 1.0],
                  'text': self._freeName(entry['label'])}
         self._setCurrent(None)
@@ -743,6 +751,12 @@ class SetupSheet(QDialog):
     def _send(self, operation: str, parameters: dict, *, choose=None):
         """Write through *operation*, then show the item it wrote."""
         inline_error.clear(self)
+        busy = busy_refusal()
+        if busy:
+            if choose is not None:
+                self._setCurrent(self._treeItem(self.currentId()))
+            inline_error.show(self, busy)
+            return
         self._busy = True
         guard = commit_guard(self._apply, self._remove, self._resetAll)
         guard.__enter__()

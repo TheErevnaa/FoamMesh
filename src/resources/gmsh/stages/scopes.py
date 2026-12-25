@@ -6,7 +6,10 @@ in the resident session."""
 from __future__ import annotations
 
 
+from quantities import names_text
+
 from .common import (MeshFailure)
+from .roles import BAFFLE, INTERNAL
 
 
 class ScopeStage:
@@ -94,19 +97,19 @@ class ScopeStage:
                 f'{";" if parts else ":"} surface {self._tag_ranges(unnamed)} '
                 f'{"is" if len(unnamed) == 1 else "are"} not named by the '
                 'prepared geometry and will publish as '
-                + ', '.join(f'face_{self.surface_origin.get(tag, tag)}'
+                + names_text(f'face_{self.surface_origin.get(tag, tag)}'
                             for tag in unnamed))
         lost = sorted(self.declared_surface_names() - set(named))
         self.names_without_surface = set(lost)
         if lost:
             message += (
                 f'{";" if parts or unnamed else ":"} '
-                + ', '.join(lost)
+                + names_text(lost)
                 + (' is a prepared patch name' if len(lost) == 1
                    else ' are prepared patch names')
                 + ' that no surface in this model carries')
             self.warnings.append(
-                'the prepared geometry names ' + ', '.join(lost)
+                'the prepared geometry names ' + names_text(lost)
                 + ', which no imported surface carries, so any control '
                 'scoped to ' + ('it' if len(lost) == 1 else 'them')
                 + ' reaches nothing')
@@ -132,6 +135,9 @@ class ScopeStage:
             extras = self.merged_surface_names[tag]
             if not published:
                 continue
+            elsewhere = {name for surface, name
+                         in self.entity_surface_names.items()
+                         if int(surface) != int(tag)}
             if self._bounds_two_volumes(tag):
                 # DP-527. The two sides of an interface between two solids
                 # are the one pair the fusion exists for: each solid brings
@@ -154,9 +160,17 @@ class ScopeStage:
                          'fused into one conformal surface',
                     matched=True)
                 continue
+            if set(extras) <= elsewhere:
+                # DP-8190. Only a part of the other surface lies here; the
+                # rest of it is a patch under its own name.
+                note = (f'a part of {names_text(sorted(extras))} lies on '
+                        f'{published}; that part is in patch {published}')
+                if note not in self.warnings:
+                    self.warnings.append(note)
+                continue
             self.warnings.append(
                 'the import fused coincident faces, so '
-                + ', '.join(sorted(extras))
+                + names_text(sorted(extras))
                 + (' names' if len(extras) == 1 else ' name')
                 + f' the same surface as {published} and the patch publishes '
                   f'under {published}. Turn off "remove duplicate faces" if '
@@ -188,9 +202,9 @@ class ScopeStage:
         authored on the pipe reached the duct.
 
         C31-05. A scope that resolves to nothing is never simply skipped. A
-        token from the prepared maps that no control mentions is a warning --
-        those maps name every prepared group, and most groups are not scoped
-        by anything. A token an *enabled* control authored stops the run, in
+        token from the prepared maps that no control mentions is recorded and
+        not said (DP-8909) -- those maps name every prepared group, and most
+        groups are not scoped by anything. A token an *enabled* control authored stops the run, in
         :meth:`refuse_unresolved_scopes`.
         """
         surface_tags = [tag for _dim, tag in surfaces]
@@ -250,7 +264,9 @@ class ScopeStage:
         # questions about the same map.
         self._name_entities()
         if self.unresolved_scopes:
-            self.warnings.append(self._unresolved_scope_sentence())
+            said = self._unresolved_scope_sentence(unused=False)
+            if said:
+                self.warnings.append(said)
         self.refuse_unresolved_scopes()
 
     def _scopes_by_identity(self, mapping, kind):
@@ -281,11 +297,16 @@ class ScopeStage:
         classification and the farfield cut with it.
         """
         names = self.job.get('entityNames') or {}
+        inside = {str(surface.get('name')) for surface
+                  in self.role_surfaces(INTERNAL)}
+        conditioned = self._conditioned_names()
+        stood_on = getattr(self, 'flush_walls', None) or {}
         for kind, table in (('surface', names.get('surfaces') or {}),
                             ('volume', names.get('volumes') or {})):
             target = (self.entity_surface_names if kind == 'surface'
                       else self.entity_volume_names)
-            for identity, label in sorted(table.items()):
+            for identity, label in sorted(table.items(),
+                                          key=self._claim_order()):
                 record = self.entity_tags.get(str(identity))
                 if record is None or record['kind'] != kind or not label:
                     continue
@@ -294,19 +315,191 @@ class ScopeStage:
                     # fusion makes one face out of two, and both prepared
                     # names then belong to it. `target[tag] = label` alone
                     # let whichever came last win, which is a patch name
-                    # decided by dictionary order. The first in sorted order
-                    # publishes and the rest are kept as names of the same
-                    # faces.
+                    # decided by dictionary order. The first in the order
+                    # of _claim_order publishes and the rest are kept as
+                    # names of the same faces.
                     held = target.get(int(tag))
                     if held is None:
                         target[int(tag)] = str(label)
                     elif held != str(label) and kind == 'surface':
+                        beside = str(label)
+                        if (held in inside and beside not in inside
+                                and not self._bounds_two_volumes(tag)) or (
+                                    identity in stood_on.get(int(tag), ())
+                                    and held not in conditioned):
+                            # DP-8410. A side of a cell zone that lies on a
+                            # wall is that wall, and a wall a body stands on
+                            # is the outer body's, whichever came first.
+                            target[int(tag)], beside = str(label), held
                         merged = self.merged_surface_names.setdefault(
                             int(tag), [])
-                        if str(label) not in merged:
-                            merged.append(str(label))
+                        if beside not in merged:
+                            merged.append(beside)
         self._announce_merged_names()
         self._name_unclaimed_volumes()
+        self._say_shared_volumes()
+
+    def _conditioned_names(self) -> set[str]:
+        """The names of the surfaces that are set as a boundary other than a
+        wall: an inlet, an outlet, a symmetry, a far field and so on."""
+        plain = ('', 'wall', 'unclassified', 'unassigned', 'interface')
+        names = {str(name) for name, category
+                 in (self.job.get('surfaceCategories') or {}).items()
+                 if str(category or '') not in plain}
+        for surface in self.role_surfaces('externalBoundary'):
+            if str(surface.get('boundaryCategory') or '') not in plain or \
+                    str(surface.get('meshPatchType') or '') not in plain:
+                names.add(str(surface.get('name') or ''))
+        return names - {''}
+
+    def _claim_order(self):
+        """The key that says which of two surfaces on one face names it.
+
+        DP-8190. The one that is an inlet or another condition before a plain
+        wall, so that the condition is not lost; then the one of the geometry
+        imported first. The identities alone sort by a random id.
+        """
+        conditioned = self._conditioned_names()
+        sources = list(dict.fromkeys(
+            known.rpartition(':')[0] for known in self.entity_tags))
+        order = {name: index for index, name in enumerate(sources)}
+        return lambda item: (
+            str(item[1]) not in conditioned,
+            order.get(str(item[0]).rpartition(':')[0], len(order)),
+            [int(part) if part.isdigit() else -1
+             for part in str(item[0]).rpartition(':')[2:]], str(item[0]))
+
+    def _say_shared_volumes(self) -> None:
+        """Tell the person that two bodies fill the same space.
+
+        DP-8190. Its cells can be of one body only, and a surface inside it
+        is no boundary: no solver can have a condition there. Nothing said
+        so, and the run was accepted.
+        """
+        sources = set()
+        for (first, other), share in sorted(self.shared_volumes.items()):
+            sources.update(name.rpartition(':')[0].rpartition(':')[0]
+                           for name in (first, other))
+            first, other = self._body_label(first), self._body_label(other)
+            self.warnings.append(
+                f'{first} and {other} fill the same space, {share:.2g} % of '
+                f'{other}. Its cells belong to {first}. If that is not what '
+                'you want, cut one body out of the other')
+            self.ledger.record(
+                f'sharedVolume:{first}/{other}', other, first,
+                note='two bodies fill the same space; its cells belong to '
+                     'the first', matched=True)
+        names = (self.job.get('entityNames') or {}).get('surfaces') or {}
+        inside = sorted({
+            str(name) for identity, name in names.items()
+            if str(identity).rpartition(':')[0].rpartition(':')[0] in sources
+            and (record := self.entity_tags.get(str(identity)))
+            and record['tags']
+            and all(self._bounds_two_volumes(tag) for tag in record['tags'])})
+        if inside:
+            self.warnings.append(
+                f'inside these bodies, so no boundary of the mesh: '
+                f'{names_text(inside)}')
+
+    def _body_label(self, identity) -> str:
+        """What the person calls the body *identity*."""
+        source = str(identity).rpartition(':')[0].rpartition(':')[0]
+        name = next((str(row.get('display_name') or '') for row
+                     in self.job.get('sources') or ()
+                     if str(row.get('source_id') or '') == source), '')
+        bodies = [known for known, entry in self.entity_tags.items()
+                  if entry.get('kind') == 'volume'
+                  and known.startswith(f'{source}:volume:')]
+        if len(bodies) > 1 and str(identity) in bodies:
+            shown = (self.job.get('bodyLabels') or {}).get(str(identity))
+            if shown:
+                return str(shown)                        # DP-8535
+            return (f'{name or source} (solid '
+                    f'{bodies.index(str(identity)) + 1})')
+        return name or source or str(identity)
+
+    def boundaries_without_faces(self, published) -> list[str]:
+        """The surfaces set as an inlet or another condition that got no
+        patch among the *published* names (DP-8190).
+
+        A surface that a geometry build replaced is told by the build. The
+        run says these too, and the check and the export read them from its
+        record: snappyHexMesh's are found in the case.
+
+        DP-8871. So are the walls that are loose sheets: the flow goes
+        through where they should stand. DP-8968. And any other, a wall too,
+        that no surface of the model carries.
+        """
+        # A surface the build renamed is in the mesh under its new name.
+        renamed = getattr(self, 'build_imported_names', None) or {}
+        inner = {str(surface.get('name') or '') for surface
+                 in self.role_surfaces('internalFace', 'blockingBaffle')}
+        lost = sorted((self._conditioned_names()
+                       | set(self.names_without_surface) - inner)
+                      & self.declared_surface_names()
+                      - set(published)
+                      - set(getattr(self, 'build_replaced_names', None) or ())
+                      - {renamed.get(tag) for tag
+                         in getattr(self, 'boundary_surfaces', None) or ()})
+        sheets = self._sheets_left_out(published)
+        if sheets:
+            many = len(sheets) > 1
+            note = (
+                f'{"surfaces" if many else "surface"} {names_text(sheets)} '
+                f'{"belong" if many else "belongs"} to no body, so '
+                f'{"they have" if many else "it has"} no faces in the mesh. '
+                f'To mesh {"them" if many else "it"}, set the role to '
+                'Blocking baffle or Internal face')
+            if note not in self.warnings:
+                self.warnings.append(note)
+        lost = [name for name in lost if name not in sheets]
+        if lost:
+            many = len(lost) > 1
+            note = (
+                f'{"boundaries" if many else "boundary"} {names_text(lost)} '
+                f'{"have" if many else "has"} no faces in the mesh: '
+                f'{"each" if many else "it"} lies inside the meshed bodies '
+                'or on the same faces as another surface')
+            if note not in self.warnings:
+                self.warnings.append(note)
+        return sorted({*lost, *sheets})
+
+    def _sheets_left_out(self, published) -> list[str]:
+        """The external boundaries that are loose sheets and got no patch.
+
+        DP-8871. A physical group takes the surfaces of a volume, so a sheet
+        that bounds none was in no group and in no mesh, and only a warning
+        about a scope said a word. A wall two bodies share, and one that
+        another surface gave its name to, are no such sheets.
+        """
+        names = (self.job.get('entityNames') or {}).get('surfaces') or {}
+        loose = {f'{row.get("source_id")}:surface:{int(number)}'
+                 for row in self.job.get('sources') or ()
+                 for number in row.get('loose_surfaces') or ()}
+        solid = {str(known).partition(':volume:')[0]
+                 for known, record in self.entity_tags.items()
+                 if record.get('kind') == 'volume'}
+        # Without a volume that is known by its file there is no telling a
+        # sheet from the wall of a body closed by several files.
+        found = {str(name) for identity, name in names.items() if name and (
+            str(identity) in loose or solid and self._stands_alone(
+                str(identity), solid))}
+        merged = {str(name) for held in self.merged_surface_names.values()
+                  for name in held}
+        other = {str(surface.get('name') or '') for surface
+                 in self.role_surfaces('internalFace', 'blockingBaffle')}
+        return sorted(found - set(published) - merged - other - set(
+            getattr(self, 'build_replaced_names', None) or ()))
+
+    def _stands_alone(self, identity, solid) -> bool:
+        """Whether the file of *identity* made no volume and none stands on
+        the surface. The interface two bodies share is between them."""
+        if identity.partition(':surface:')[0] in solid:
+            return False
+        tags = (self.entity_tags.get(identity) or {}).get('tags') or ()
+        bounding = {*(getattr(self, 'boundary_surfaces', None) or ()),
+                    *(getattr(self, 'shared_pieces', None) or ())}
+        return not bounding.intersection(int(tag) for tag in tags)
 
     def _name_unclaimed_volumes(self) -> None:
         """The volumes a source made beyond the one its region claimed.
@@ -379,9 +572,18 @@ class ScopeStage:
                   f'periodic pair {name!r} (master)', 'surface')
             claim(pair.get('slaveScope'),
                   f'periodic pair {name!r} (slave)', 'surface')
+        # DP-7582. An internal face or a baffle that is not in the model is
+        # no detail: the mesh is published without it.
+        for surface, words in (
+                *((row, 'internal face') for row in
+                  self.role_surfaces(INTERNAL)),
+                *((row, 'blocking baffle') for row in
+                  self.role_surfaces(BAFFLE))):
+            claim(surface.get('scope'), f'the {words} {surface.get("name")!r}',
+                  'surface')
         return authored
 
-    def _unresolved_scope_sentence(self) -> str:
+    def _unresolved_scope_sentence(self, unused: bool = True) -> str:
         """Why each scope reached nothing, where the geometry says why.
 
         DP-84. "matched no imported entity and were skipped" reads as a
@@ -396,6 +598,8 @@ class ScopeStage:
         Saying which is which matters because the two want opposite actions.
         A void wants the control moved to the fluid; a genuinely missing
         entity wants the geometry looked at.
+
+        Without *unused*, what no control is set on is left out.
         """
         roles = {}
         record = self.statistics.get('tessellatedImport')
@@ -413,12 +617,12 @@ class ScopeStage:
                 seen |= roles.get(key, set())
             if seen and seen <= {'void'}:
                 voided.append(token)
-            else:
+            elif unused or self._scope_controls(token):
                 plain.append(token)
         parts = []
         if plain:
             parts.append('these scopes matched no imported entity and were '
-                         'skipped: ' + ', '.join(self._scope_holder(token)
+                         'skipped: ' + names_text(self._scope_holder(token)
                                                  for token in plain))
         if voided:
             parts.append(
@@ -426,7 +630,7 @@ class ScopeStage:
                 'there is no volume for them to reach and nothing scoped to '
                 'them was applied — move the control to the fluid volume if '
                 'it was meant for the space around the body: '
-                + ', '.join(voided))
+                + names_text(voided))
         return '; '.join(parts)
 
     def _scope_holder(self, token) -> str:
@@ -440,6 +644,25 @@ class ScopeStage:
         word for it.
         """
         token = str(token)
+        holders = self._scope_controls(token)
+        scoped = self.job.get('scopeEntities') or {}
+        names = self.job.get('entityNames') or {}
+        labels = []
+        for kind in ('surfaces', 'volumes'):
+            for identity in (scoped.get(kind) or {}).get(token) or ():
+                label = (names.get(kind) or {}).get(identity)
+                if label and label not in labels:
+                    labels.append(str(label))
+        patch = names_text(labels)
+        if holders:
+            return f'{names_text(holders)} on {patch or token}'
+        if patch:
+            return f'{patch} (a prepared patch no enabled control uses)'
+        return token
+
+    def _scope_controls(self, token) -> list[str]:
+        """What the person set on the scope *token*."""
+        token = str(token)
         holders = [label for label, _kind
                    in self.authored_scopes().get(token, ())]
         # DP-548. A pair's scope is not a control the run can apply, so it
@@ -450,20 +673,7 @@ class ScopeStage:
                 if str(pair.get(f'{side}Scope') or '') == token:
                     holders.append(
                         f'interface pair {pair.get("name")!r} ({side})')
-        scoped = self.job.get('scopeEntities') or {}
-        names = self.job.get('entityNames') or {}
-        labels = []
-        for kind in ('surfaces', 'volumes'):
-            for identity in (scoped.get(kind) or {}).get(token) or ():
-                label = (names.get(kind) or {}).get(identity)
-                if label and label not in labels:
-                    labels.append(str(label))
-        patch = ', '.join(labels)
-        if holders:
-            return f'{", ".join(holders)} on {patch or token}'
-        if patch:
-            return f'{patch} (a prepared patch no enabled control uses)'
-        return token
+        return holders
 
     def refuse_unresolved_scopes(self) -> None:
         """Stop the run when an enabled control's scope reached no entity.
@@ -524,7 +734,7 @@ class ScopeStage:
             and not change['entities'][identity]['to']})
         if not labels:
             labels = [f'the prepared scope {token}']
-        detail = ', '.join(labels)
+        detail = names_text(labels)
         if consumed:
             return f'{detail}, which {" and ".join(consumed)} consumed'
         return f'{detail}, which no imported {kind} carries'

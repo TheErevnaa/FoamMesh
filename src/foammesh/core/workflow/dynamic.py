@@ -53,6 +53,7 @@ class EngineWorkflowGraph:
         self._state = {
             task.task_id: TaskState.LOCKED for task in descriptor.ordered_tasks()
         }
+        self._own_skips: set[str] = set()       # DP-7974
         self._refresh_ready()
         if state:
             self.load(state)
@@ -127,8 +128,8 @@ class EngineWorkflowGraph:
         other refusal.
         """
         blocking = self.blocking_prerequisites(task_id)
-        names = ', '.join(self.descriptor.task(parent).title
-                          for parent in blocking)
+        from .step_tabs import blocker_names
+        names = blocker_names(self.descriptor, task_id, blocking)
         return ValueError(
             f'task is locked by prerequisites: {task_id}'
             + (f' (waiting on {names})' if names else ''))
@@ -158,6 +159,21 @@ class EngineWorkflowGraph:
                 self._state[parent] = TaskState.SKIPPED
                 stack.extend(self.descriptor.task(parent).depends_on)
 
+    def skipped_by_person(self) -> frozenset:
+        """The steps a person left out, also once that went stale.
+
+        DP-7974. SKIPPED is also written on each step a check or a run was
+        reached past, and only a person's own skip may keep a step out of
+        the next run.
+        """
+        return frozenset(
+            task_id for task_id in self._own_skips
+            if self._state[task_id] in (TaskState.SKIPPED, TaskState.STALE))
+
+    def ask_for(self, task_ids) -> None:
+        """The person no longer leaves these steps out (DP-7974)."""
+        self._own_skips.difference_update(task_ids)
+
     def begin_edit(self, task_id: str) -> TaskTransition:
         if not self.is_runnable(task_id):
             raise self._locked(task_id)
@@ -172,6 +188,7 @@ class EngineWorkflowGraph:
             raise self._locked(task_id)
         before = self._state[task_id]
         self._skip_walked_past(task_id)
+        self._own_skips.discard(task_id)
         self._state[task_id] = TaskState.CONFIGURED
         invalidated = self._invalidate_descendants(task_id)
         self._refresh_ready()
@@ -185,6 +202,7 @@ class EngineWorkflowGraph:
                           TaskState.FAILED, TaskState.WARNING}:
             raise ValueError(f'task cannot start from {before.value}: {task_id}')
         self._skip_walked_past(task_id)
+        self._own_skips.discard(task_id)
         self._state[task_id] = TaskState.RUNNING
         return TaskTransition(task_id, before, TaskState.RUNNING)
 
@@ -294,7 +312,9 @@ class EngineWorkflowGraph:
         _ = run_id, reason
         return TaskTransition(task_id, before, TaskState.STALE, invalidated)
 
-    def skip(self, task_id: str) -> TaskTransition:
+    def skip(self, task_id: str, *, by_person: bool = True) -> TaskTransition:
+        """Leave a step out. *by_person* is off where a run only notes that
+        nothing was done there (DP-7974)."""
         task = self.descriptor.task(task_id)
         if task.cardinality is TaskCardinality.REQUIRED:
             raise ValueError(f'required task cannot be skipped: {task_id}')
@@ -302,6 +322,8 @@ class EngineWorkflowGraph:
             raise self._locked(task_id)
         before = self._state[task_id]
         self._state[task_id] = TaskState.SKIPPED
+        if by_person:
+            self._own_skips.add(task_id)
         invalidated = self._invalidate_descendants(task_id)
         self._refresh_ready()
         return TaskTransition(task_id, before, TaskState.SKIPPED, invalidated)
@@ -343,6 +365,7 @@ class EngineWorkflowGraph:
             'workflow_digest': self.descriptor.digest,
             'tasks': {task.task_id: self._state[task.task_id].value
                       for task in self.descriptor.ordered_tasks()},
+            'skipped_by_person': sorted(self.skipped_by_person()),
         }
 
     def load(self, document: dict) -> None:
@@ -357,6 +380,11 @@ class EngineWorkflowGraph:
             if task_id not in self._state:
                 continue
             self._state[task_id] = TaskState(value)
+        # A document from before DP-7974 does not say whose a skip was.
+        own = document.get('skipped_by_person')
+        self._own_skips = {
+            task_id for task_id, state in self._state.items()
+            if (state is TaskState.SKIPPED if own is None else task_id in own)}
         self._validate_loaded_dependencies()
         self._refresh_ready()
 

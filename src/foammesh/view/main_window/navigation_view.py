@@ -41,6 +41,8 @@ BASE_LABEL_ROLE = STATUS_ROLE + 1
 #: and the whole strip that goes on the row's tooltip.
 CELLS_ROLE = BASE_LABEL_ROLE + 1
 STRIP_TOOLTIP_ROLE = CELLS_ROLE + 1
+#: DP-8992. What the row says of itself where its mark says too little.
+MEANING_ROLE = STRIP_TOOLTIP_ROLE + 1
 
 
 class WorkflowRowState(str, Enum):
@@ -124,9 +126,10 @@ _STATUS_MEANING = {
     WorkflowRowState.SKIPPED: 'skipped',
     WorkflowRowState.WARNING: 'finished with warnings',
     WorkflowRowState.FAILED: 'failed',
-    WorkflowRowState.STALE: 'out of date because inputs changed since it ran',
+    WorkflowRowState.STALE: 'to be done again: it was unlocked, or its inputs changed',
     WorkflowRowState.RUNNING: 'running',
-    WorkflowRowState.EVIDENCED: 'measured, not yet approved',
+    # DP-8050. Only the check of the mesh gives this mark, when it accepts.
+    WorkflowRowState.EVIDENCED: 'checked and accepted',
     WorkflowRowState.WAIVED: 'waived by an engineer',
     WorkflowRowState.CONFIGURED: 'set up but not run yet',
 }
@@ -996,6 +999,7 @@ class NavigationView(QObject):
             if strip:
                 child.setData(strip.get('short_cells') or '', CELLS_ROLE)
                 child.setData(strip.get('tooltip') or '', STRIP_TOOLTIP_ROLE)
+                child.setData(strip.get('meaning') or '', MEANING_ROLE)
             child.setAccessibleText(f'{label}, {state.value}')
             item.appendRow(child)
             self._setItemState(child, state)
@@ -1135,6 +1139,22 @@ class NavigationView(QObject):
         """Programmatically follow the same route used by a tree activation."""
         self.branchRequested.emit(str(token))
 
+    #: What the check says of the mesh, for the tooltip of the Quality step.
+    _judgement = ''
+
+    def setMeshJudgement(self, text: str) -> None:
+        """DP-8050. *text* is what the check said of a mesh it accepted."""
+        self._judgement = str(text or '')
+        for parent in getattr(self, '_branchNodes', {}).values():
+            for row in range(parent.rowCount()):
+                item = parent.child(row)
+                if self._isQualityRow(item) and item.data(STATUS_ROLE):
+                    self._setItemState(item, item.data(STATUS_ROLE))
+
+    @staticmethod
+    def _isQualityRow(item) -> bool:
+        return str(item.data(TOKEN_ROLE) or '').endswith('.qa')
+
     def _setItemState(self, item, state: WorkflowRowState):
         """Render a row's own state, or select it without overwriting that.
 
@@ -1155,8 +1175,14 @@ class NavigationView(QObject):
         label = str(item.data(BASE_LABEL_ROLE) or item.text())
         prefix = _STATUS_PREFIX[state]
         item.setText(f'{prefix}{STATUS_SEPARATOR}{label}')
-        meaning = _STATUS_MEANING.get(state, state.value)
+        meaning = (state is WorkflowRowState.CONFIGURED
+                   and str(item.data(MEANING_ROLE) or '')
+                   or _STATUS_MEANING.get(state, state.value))
         strip = str(item.data(STRIP_TOOLTIP_ROLE) or '')
+        if (self._judgement and self._isQualityRow(item) and state in (
+                WorkflowRowState.COMPLETED, WorkflowRowState.EVIDENCED)):
+            meaning = _STATUS_MEANING[WorkflowRowState.EVIDENCED]
+            strip = '\n'.join(filter(None, (self._judgement, strip)))
         item.setToolTip(f'{label} — {meaning}'
                         + ('\n' + strip if strip else ''))
         item.setAccessibleText(f'{label}, {meaning}')
@@ -1332,6 +1358,11 @@ class NavigationView(QObject):
         item = self._items.get(step)
         if item is None:
             return False
+        button = self._steps.button(step)
+        if button is not None and not button.isEnabled():
+            # DP-7229. The click below does nothing for a shut step, and this
+            # answered True: window.navigate reported a locked step opened.
+            return False
         self._treeClicked(item.index())
         return True
 
@@ -1382,6 +1413,10 @@ class NavigationView(QObject):
             self._items[step].setEnabled(True)
             self._setItemState(self._items[step], self._openRowState(step))
         self._updateBatchStepsEnabled()
+
+    def isStepEnabled(self, step) -> bool:
+        item = self._items.get(step)
+        return item is not None and item.isEnabled()
 
     def _openRowState(self, step) -> WorkflowRowState:
         return (WorkflowRowState.COMPLETED

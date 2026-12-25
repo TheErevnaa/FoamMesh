@@ -1,7 +1,7 @@
 """DP-2817. The modules the window imports on first use, imported early off
 the GUI thread.
 
-MEASURED (CASEX walks, plans/evidence/plan46/agents/case): the two largest GUI-thread
+MEASURED (CASEX walks, plan 46): the two largest GUI-thread
 holds of the round-2 two-engine walk were imports, 11.15 s and 3.7 s, every
 sample inside importlib's ``get_data`` -- the .pyc read itself on a cold or
 busy disk (the 3.7 s one was ``foammesh.rendering.solid_volumes`` from
@@ -122,6 +122,7 @@ WARM_MODULES: tuple[str, ...] = (
     'foammesh.core.mesh.poly_mesh_lease',
     'foammesh.core.mesh.poly_mesh_topology',
     'foammesh.core.quality.retained_regions',
+    'foammesh.core.quality.asked_for',
     'foammesh.view.mesh_check_action',
     'foammesh.core.import_export.overwrite',
     'foammesh.core.quality.export_authorization',
@@ -205,6 +206,9 @@ def start(modules=WARM_MODULES) -> threading.Thread | None:
     global _started
     if _started is not None or os.environ.get(DISABLE_ENV) == '1':
         return _started
+    # DP-7908: no module loaded here may stop the 3D view's first paint.
+    from foammesh.support import compiled_modules
+    compiled_modules.install()
     _report.clear()
     _report.update(imported=0, failed=[], done=False, seconds=0.0)
     _started = threading.Thread(target=_warm, args=(tuple(modules),),

@@ -28,6 +28,9 @@ import json
 import re
 from pathlib import Path
 
+from foammesh.db.surface_intent import REGION_EACH_SIDE
+from foammesh.support.foam_word import named_dictionaries
+
 DICTIONARY = 'createNonConformalCouplesDict'
 
 
@@ -47,10 +50,20 @@ def recorded_couplings(case_path) -> list[dict]:
     """
     from foammesh.core.gmsh.role_publication import \
         recorded_couplings as gmsh_couplings
+    from foammesh.core.import_export.handoff import imported_mesh
+    from foammesh.core.mesh import moved_pairs, transform_record
     from foammesh.openfoam.case_builder import group_manifest_path
 
-    snappy = _manifest_couplings(group_manifest_path(case_path))
-    gmsh = gmsh_couplings(case_path)
+    if imported_mesh(case_path):
+        # DP-7508. The records are of the mesh that was there before.
+        return []
+    # DP-7741. The records are of the mesh as it was made; the distance, the
+    # axis and the centre of a pair go with it when it is moved.
+    frame = transform_record.load(case_path)
+    snappy, gmsh = ([moved_pairs.moved_pair(frame, item) for item in found]
+                    for found in (
+                        _manifest_couplings(group_manifest_path(case_path)),
+                        gmsh_couplings(case_path)))
     engine = _publishing_engine(case_path)
     if engine == 'gmsh':
         return gmsh
@@ -123,17 +136,7 @@ def boundary_names(path) -> list[str]:
     start = text.find('(', text.find('}', text.find('FoamFile'))
                       if 'FoamFile' in text else 0)
     body = text[start + 1:] if start >= 0 else text
-    names, depth, word = [], 0, ''
-    for token in re.findall(r'[{}]|[^\s{}();]+', body):
-        if token == '{':
-            if depth == 0 and word:
-                names.append(word)
-            depth += 1
-        elif token == '}':
-            depth -= 1
-        elif depth == 0:
-            word = token
-    return names
+    return [name for name, *_rest in named_dictionaries(body)]
 
 
 def rename_patch(path, old: str, new: str) -> None:
@@ -189,9 +192,14 @@ def plan(couplings, meshes: dict) -> tuple[list[tuple], list[str]]:
                 raise CouplingRefusal(
                     f'Interface {name}: a non-conformal region interface '
                     'joins two regions, and this export has one region, so '
-                    'its two sides would stay two uncoupled patches. Add the '
-                    'two regions it joins (a point inside each), or make the '
-                    'surface a blocking baffle or an internal face.')
+                    'its two sides would stay two uncoupled patches. '
+                    # DP-8256. A Gmsh region is a solid with a type.
+                    + ('Give both bodies the type Fluid or Solid under 4. '
+                       'Structure > Volume controls > Type, then mesh again.'
+                       if coupling.get('source') == 'gmsh' else
+                       f'Unlock and {REGION_EACH_SIDE}, and mesh again; or '
+                       'make the surface a blocking baffle or an internal '
+                       'face.'))
             owner_at = _where(found, owner)
             other = baffle if _where(found, baffle) else neighbour
             other_at = _where(found, other)
@@ -206,8 +214,12 @@ def plan(couplings, meshes: dict) -> tuple[list[tuple], list[str]]:
             if first == second:
                 raise CouplingRefusal(
                     f'Interface {name}: both of its sides ended in region '
-                    f'{first}, so it joins no two regions. Check the region '
-                    'points: one must lie on each side of the interface.')
+                    f'{first}, so it joins no two regions. '
+                    + ('Check the bodies on 4. Structure > Volume controls: '
+                       'each side needs a region of its own.'
+                       if coupling.get('source') == 'gmsh' else
+                       'Check the region points: one must lie on each side '
+                       'of the interface.'))
             owner_zone = coupling.get('owner_zone')
             neighbour_zone = coupling.get('neighbour_zone')
             swapped = ((owner_zone and first != owner_zone
@@ -552,7 +564,7 @@ def refusal_text(record, labels=None) -> str:
         f'{(record.get(side) or {}).get("patch")} '
         f'({(record.get(side) or {}).get("faces")} faces)'
         for side in ('source', 'target'))
-    return (f'{_label(record, labels)}: createNonConformalCouples joined '
+    return (f'{_label(record, labels)}: OpenFOAM joined '
             f'none of the faces of {sides}, so the two sides would stay '
             'uncoupled. The case is not exported. '
             + _what_to_check(record))
@@ -566,7 +578,7 @@ def coverage_note(record, labels=None) -> str:
     """
     label = _label(record, labels)
     if not record.get('reported'):
-        return (f'{label}: createNonConformalCouples did not say how much '
+        return (f'{label}: OpenFOAM did not say how much '
                 'of its two sides joined, so this export did not check it.')
     if not low_coverage(record):
         return ''
@@ -575,7 +587,7 @@ def coverage_note(record, labels=None) -> str:
              for side in ('source', 'target')
              if (record.get(side) or {}).get('average') is not None]
     return (f'{label}: only {" and ".join(parts)} joined (average coverage '
-            'reported by createNonConformalCouples). '
+            'reported by OpenFOAM). '
             + _what_to_check(record))
 
 

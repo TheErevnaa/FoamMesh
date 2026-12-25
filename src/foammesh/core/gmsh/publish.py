@@ -24,13 +24,14 @@ from pathlib import Path
 import numpy as np
 
 from foammesh.core.export.poly_mesh_writer import (
-    FoamPolyMeshWriter, PolyMeshWriteError, agglomerated_topology,
+    FoamPolyMeshWriter, PolyMeshWriteError, agglomerated_topology, one_word,
 )
 from foammesh.core.gmsh.layer_targets import (
     boundary_category, publishable_category,
 )
 from foammesh.core.mesh.census import MSH_HIGHER_ORDER_VOLUME_TYPES
-from foammesh.core.quantities import agreeing, aligned, count_text
+from foammesh.core.quantities import (
+    agreeing, aligned, count_text, names_text, place_text)
 from foammesh.core.mesh.connectivity import (
     _FACES, signed_cell_volumes, straddling_faces,
 )
@@ -287,7 +288,7 @@ def _unreadable_here(head: bytes) -> str:
 
 
 def read_msh(path: str | Path) -> MshDocument:
-    """Read an MSH file: ASCII 2.2, or 4.x in ASCII or binary (GN15).
+    """Read an MSH file: 2.2, or 4.x, in ASCII or binary (GN15, DP-7360).
 
     Plan 48 GM4: ASCII 3.0 and 4.0 are read too; Plan 48 FIX3 (DP-4112) adds
     binary 3.0 and MSH 1. A file this reader cannot take is read from the
@@ -332,6 +333,14 @@ def read_msh(path: str | Path) -> MshDocument:
             points=np.asarray(points, dtype=np.float64),
             node_ids=node_ids, chunks=msh4.chunks_from_rows(rows),
             physical_names=names)
+    if msh4.is_binary_msh2(head):
+        # DP-7360. Read as text, it stopped at "invalid literal for int()".
+        try:
+            points, node_ids, chunks, names = msh4.read_msh2_binary(path)
+        except msh4.Msh4Error as error:
+            raise PublishError(str(error)) from error
+        return MshDocument(points=points, node_ids=node_ids, chunks=chunks,
+                           physical_names=names)
     # Plan 50 IP14 (GM-1). The hidden publisher copy is ASCII 2.2, so this is
     # the reader every OpenFOAM publication goes through. The node and
     # element bodies are parsed as numbers in blocks, not a line at a time;
@@ -657,6 +666,9 @@ def _element_block(lines: _ArrayLines, first: int, stop: int) -> list:
         physical = np.where(tag_count >= 1,
                             numbers[np.minimum(offsets + 3, numbers.size - 1)],
                             0)
+        # DP-8029. The second tag is the entity the element lies on.
+        entity = (numbers[np.minimum(offsets + 4, numbers.size - 1)]
+                  if (tag_count >= 2).all() else None)
         node_start = offsets + 3 + tag_count
         node_count = np.maximum(offsets + widths - node_start, 0)
         node_start = np.minimum(node_start, offsets + widths)
@@ -670,7 +682,9 @@ def _element_block(lines: _ArrayLines, first: int, stop: int) -> list:
             chunks.append(ElementChunk(
                 int(element_type[low]), physical[low:high].astype(np.int64),
                 numbers[take] if width else np.empty((high - low, 0),
-                                                     dtype=np.int64)))
+                                                     dtype=np.int64),
+                numbers[offsets[low:high]],
+                None if entity is None else entity[low:high]))
     return chunks
 
 
@@ -691,10 +705,49 @@ def _element_block(lines: _ArrayLines, first: int, stop: int) -> list:
 #: so the side patches of the extruded mesh are read from these.
 LINE_TYPE = 1
 _AXIS_INDEX = {'x': 0, 'y': 1, 'z': 2}
-#: A section element with more nodes on the revolve axis than this revolves
-#: into nothing: every one of its faces is either on the axis or coincident
-#: with another, and the cell has no volume.
-_MAX_AXIS_NODES = {2: 2, 3: 0}
+
+
+def _axis_edge_first(row, on_axis) -> list | None:
+    """DP-8904. The quadrangle *row* begun at its edge on the axis, where it
+    touches the axis with that edge alone; else ``None``."""
+    if sum(bool(on_axis[node]) for node in row) != 2:
+        return None
+    for start in range(4):
+        turned = [int(node) for node in (*row[start:], *row[:start])]
+        if on_axis[turned[0]] and on_axis[turned[1]]:
+            return turned
+    return None
+
+
+def _axis_triangles(row, on_axis, flat) -> tuple:
+    """DP-8904. The triangles a section element touching the axis revolves as.
+
+    A quadrangle with one corner on the axis (or three of them) revolves into
+    a cell OpenFOAM's readers have no shape for, so it is cut along the
+    diagonal that leaves the better pair of triangles. *flat* is the section
+    in its own plane.
+    """
+    def area(one, two, three):
+        (x0, y0), (x1, y1), (x2, y2) = flat[one], flat[two], flat[three]
+        return ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) / 2.0
+
+    if len(row) == 3:
+        choices = [(tuple(row),)]
+    else:
+        a, b, c, d = row
+        choices = [((a, b, c), (a, c, d)), ((a, b, d), (b, c, d))]
+    way = 1.0 if sum(area(*cut) for cut in choices[0]) > 0 else -1.0
+    best = max(choices, key=lambda cuts: min(way * area(*c) for c in cuts))
+    if (min(way * area(*cut) for cut in best) <= 0
+            or any(all(on_axis[node] for node in cut) for cut in best)):
+        name = 'triangle' if len(row) == 3 else 'quadrangle'
+        count = sum(bool(on_axis[node]) for node in row)
+        raise PublishError(
+            f'a section {name} has {count} of its nodes on the revolve axis '
+            'and no area beside it; revolving it produces a cell with no '
+            'volume. Refine the section away from the axis, or move the '
+            'axis.')
+    return best
 
 
 @dataclass(frozen=True)
@@ -758,13 +811,13 @@ class SectionExtrusion:
 
 
 def _named_spreads(names: str, spreads) -> str:
-    """``x=0.42, y=0.18, z=0`` -- three extents, to one precision.
+    """``x=0.42 m, y=0.18 m, z=0.00 m`` -- three extents, to one precision.
 
     DP-165. The reader's whole job on this line is to see which of the three
     is the small one, and rendering them a number at a time gave each its own
     decimal count.
     """
-    return ', '.join(f'{names[index]}={text}'
+    return ', '.join(f'{names[index]}={text} m'
                      for index, text in enumerate(aligned(spreads)))
 
 
@@ -820,7 +873,7 @@ def _wedge_frame(plan: SectionExtrusion, points: np.ndarray,
     scale = max(float(np.abs(points).max()), 1.0)
     if abs(offset) > 1e-8 * scale:
         raise PublishError(
-            f'the section lies at {names[normal]}={offset:.6g}, so revolving '
+            f'the section lies at {names[normal]}={offset:.6g} m, so revolving '
             f'it about {names[axis]} would put the wedge centre plane off the '
             f'{names[axis]}{names[radial]} coordinate plane. OpenFOAM requires '
             'a wedge centre plane aligned with a coordinate plane; move the '
@@ -829,7 +882,7 @@ def _wedge_frame(plan: SectionExtrusion, points: np.ndarray,
     if float(radii.min()) < -1e-8 * scale and float(radii.max()) > 1e-8 * scale:
         raise PublishError(
             f'the section straddles the revolve axis: {names[radial]} runs '
-            f'from {float(radii.min()):.6g} to {float(radii.max()):.6g}. An '
+            f'from {float(radii.min()):.6g} to {float(radii.max()):.6g} m. An '
             'axisymmetric section has to lie on one side of its axis.')
     return axis, radial
 
@@ -887,6 +940,7 @@ def extrude_section(document: MshDocument,
     top = np.arange(count, dtype=np.int64) + count
     bottom_points = points.copy()
     top_points = points.copy()
+    flat = np.delete(points, normal, axis=1)
     if plan.mode == 'wedge':
         axis, radial = _wedge_frame(plan, points[used], normal, offset)
         half = math.radians(abs(plan.angle_degrees)) / 2.0
@@ -926,27 +980,46 @@ def extrude_section(document: MshDocument,
             document.physical_names.get((1, physical)) or f'edge_{physical}')
     front_id = len(patch_ids) + 1
     back_id = front_id + 1
+    for patch_id in patch_ids.values():
+        # DP-8872. An edge without a name has one the person never saw.
+        same = one_word((names[(2, patch_id)], plan.front)) or one_word(
+            (names[(2, patch_id)], plan.back))
+        if same:
+            raise PublishError(
+                f'the front or back patch {same[1]!r} and the edge patch '
+                f'{same[0]!r} would both be called {same[2]} in the mesh. '
+                'Give the front or back patch another name and mesh again')
     names[(2, front_id)] = plan.front
     names[(2, back_id)] = plan.back
 
     # -- cells, and the faces that follow from them ----------------------- #
     elements: list[tuple[int, int, list[int]]] = []
     collapsed_cells = 0
+    halved = 0
+    pieces = []
     for element_type, physical, row in cells:
+        if (not any(on_axis[node] for node in row)
+                or element_type != 2 and _axis_edge_first(row, on_axis)):
+            pieces.append((element_type, physical, row))
+            continue
+        cuts = _axis_triangles(row, on_axis, flat)
+        halved += len(cuts) > 1
+        pieces += [(2, physical, list(cut)) for cut in cuts]
+    for element_type, physical, row in pieces:
         axis_nodes = [node for node in row if on_axis[node]]
-        limit = _MAX_AXIS_NODES[element_type]
-        if len(axis_nodes) > limit:
-            raise PublishError(
-                f'a section {"triangle" if element_type == 2 else "quadrangle"} '
-                f'has {len(axis_nodes)} of its nodes on the revolve axis; '
-                f'revolving it produces a cell with no volume. Refine the '
-                'section away from the axis, or move the axis.')
         region = region_ids[physical]
         upper = [int(top[node]) for node in row]
         if not axis_nodes:
             kind = 6 if element_type == 2 else 5
             elements.append((kind, region, [int(n) for n in row] + upper))
-        elif element_type == 2 and len(axis_nodes) == 1:
+        elif element_type != 2:
+            # DP-8904. One edge on the axis: the cell is a prism along it,
+            # whose two triangles are what the edges leaving the axis swept.
+            collapsed_cells += 1
+            one, two, far, near = _axis_edge_first(row, on_axis)
+            elements.append((6, region, [
+                one, near, int(top[near]), two, far, int(top[far])]))
+        elif len(axis_nodes) == 1:
             # One node on the axis: the two faces that node's edges sweep
             # collapse to triangles and the cell is a pyramid standing on the
             # quadrilateral the opposite edge swept.
@@ -990,6 +1063,14 @@ def extrude_section(document: MshDocument,
             elements.append((3, patch, [start, end, lifted[1], lifted[0]]))
 
     warnings = []
+    if halved:
+        warnings.append(
+            f'{count_text(halved, "quadrangle")} of the section '
+            f'{agreeing(halved, "touches", "touch")} the {plan.axis} axis '
+            f'with a corner, not an edge, and {agreeing(halved, "was", "were")}'
+            ' cut into two triangles each: revolved whole, '
+            f'{agreeing(halved, "it makes", "they make")} no cell OpenFOAM '
+            'has.')
     for physical, count in sorted(on_axis_only.items()):
         if swept.get(physical):
             continue
@@ -1015,6 +1096,7 @@ def extrude_section(document: MshDocument,
 def build_canonical(document: MshDocument, *, patch_metadata=None,
                     region_metadata=None, source_fingerprint: str = '',
                     extrusion: 'SectionExtrusion | None' = None,
+                    layers: bool = True,
                     ) -> tuple[CanonicalMesh, PublishReport]:
     """Turn a parsed MSH into a validated canonical mesh.
 
@@ -1118,7 +1200,7 @@ def build_canonical(document: MshDocument, *, patch_metadata=None,
     # open, three stages downstream. Ask it here instead.
     straddle = straddling_faces(points, cell_blocks)
     if straddle:
-        raise PublishError(_straddle_message(straddle))
+        raise PublishError(_straddle_message(straddle, layers=layers))
 
     # Boundary from cell ownership. See the module docstring: Gmsh's own
     # adjacency is stale after a geo-kernel extrusion and cannot be trusted.
@@ -1371,7 +1453,7 @@ def _overlap_message(boundary_blocks, face_use, physical_names,
         'condition there.')
 
 
-def _straddle_message(straddle) -> str:
+def _straddle_message(straddle, *, layers: bool = True) -> str:
     """Why a mesh with cells inside other cells is refused rather than written.
 
     DP-400. `heated_duct` published, was accepted by the quality verdict --
@@ -1384,6 +1466,9 @@ def _straddle_message(straddle) -> str:
     into a tetrahedral fill shows up as the layer's own quadrilateral sides
     and the triangular caps of the cells it landed on, and saying so points
     at the extrusion rather than at the CAD.
+
+    DP-7676. Only where a layer was asked for (*layers*). A box with a hole,
+    structured in part and with no layer in it, folds the same way.
     """
     shapes = []
     if straddle.triangles:
@@ -1394,18 +1479,21 @@ def _straddle_message(straddle) -> str:
     where = ''
     if straddle.samples:
         point, owner, neighbour = straddle.samples[0]
-        where = (', first between cells {0} and {1} at ({2:g}, {3:g}, {4:g})'
-                 .format(owner, neighbour, *point))
+        where = (f', first between cells {owner} and {neighbour} at '
+                 f'{place_text(point)}')
     return (f'{count_text(straddle.count, "interior face")} '
             f'{agreeing(straddle.count, "does", "do")} not lie between the '
             f'two cells sharing {agreeing(straddle.count, "it", "them")}: '
             f'both cells are on the same side, so they occupy the same space '
             f'({" and ".join(shapes)}, '
-            f'{count_text(straddle.cells, "cell")} in all){where}. This is '
-            'usually a boundary layer grown into volume the mesh already '
-            'filled; reduce the layer thickness or the number of layers on '
-            'the surfaces it was grown from. Publishing would give a mesh '
-            'OpenFOAM reports as open.')
+            f'{count_text(straddle.cells, "cell")} in all){where}. '
+            + ('This is '
+               'usually a boundary layer grown into volume the mesh already '
+               'filled; reduce the layer thickness or the number of layers on '
+               'the surfaces it was grown from. ' if layers else
+               'Gmsh filled the volume this way; it happens where tetrahedra '
+               'meet a face with four corners. ')
+            + 'Publishing would give a mesh OpenFOAM reports as open.')
 
 
 def _patch_metadata(boundary_blocks, physical_names, supplied):
@@ -1669,7 +1757,7 @@ _PLANAR_TOLERANCE = 1e-6
 
 
 def _constrained_refusal(names, category: str, reason: str) -> PublishError:
-    listed = ', '.join(repr(name) for name in names)
+    listed = names_text(repr(name) for name in names)
     return PublishError(
         f'{listed} {"is" if len(names) == 1 else "are"} to be published as '
         f'{category}, and {category} describes a mesh one cell thick between '
@@ -1856,7 +1944,8 @@ def publish(msh_path: str | Path, destination: str | Path, *,
             identities=None, source_fingerprint: str = '',
             non_conformal_pairs=(),
             extrusion: 'SectionExtrusion | None' = None,
-            declared=None, surface_roles=None) -> PublishReport:
+            declared=None, surface_roles=None,
+            layers: bool = True) -> PublishReport:
     """Read a Gmsh mesh and write ``constant/polyMesh`` at ``destination``.
 
     Plan 48 GM4 (D1): when the run wrote a hidden publisher copy beside
@@ -1869,6 +1958,9 @@ def publish(msh_path: str | Path, destination: str | Path, *,
     publisher refuses the mesh, saying why, when they are not a planar pair
     one cell thick (:func:`check_mesh_constrained`). A name the geometry
     merely led with is still published as a wall.
+
+    *layers* is False when the run was asked for no boundary layer, so that a
+    refusal does not blame one (DP-7676).
     """
     from .role_publication import (
         RolePublicationError, apply_role_metadata, internal_face_keys,
@@ -1909,7 +2001,7 @@ def publish(msh_path: str | Path, destination: str | Path, *,
         patch_metadata=metadata,
         region_metadata=region_metadata,
         source_fingerprint=source_fingerprint or Path(msh_path).name,
-        extrusion=extrusion)
+        extrusion=extrusion, layers=layers)
     check_mesh_constrained(mesh)
     role_record: dict = {}
     try:
@@ -1937,6 +2029,7 @@ def publish(msh_path: str | Path, destination: str | Path, *,
             destination, mesh, topology=topology)
     except PolyMeshWriteError as error:
         raise PublishError(str(error)) from error
+    renamed = _names_written_otherwise(mesh)
     export = written.to_dict()
     if zones:
         poly_mesh = Path(export.get('destination') or destination)
@@ -1976,9 +2069,24 @@ def publish(msh_path: str | Path, destination: str | Path, *,
             f'section if the case is axisymmetric or two-dimensional — that '
             f'path sets these types on the two faces it makes — or rename '
             f'the surface so it does not lead with "{requested}".'
-            for name, requested in unmeshable),
+            for name, requested in unmeshable) + renamed,
         export=export, patch_records=report.patch_records,
         surface_roles=role_record)
+
+
+def _names_written_otherwise(mesh) -> tuple[str, ...]:
+    """DP-8874. What is said of the names with a letter that is not ASCII."""
+    from foammesh.core.export.poly_mesh_writer import _foam_name
+
+    items = list(mesh.patches.values())
+    if len(mesh.regions) > 1:                 # one region writes no cell zone
+        items += mesh.regions.values()
+    names = [str(item.get('solver_name') or item.get('name') or '')
+             for item in items]
+    changed = [f'{name!r} as {_foam_name(name)}' for name in names
+               if not name.isascii()]
+    return ((f'The mesh writes {names_text(changed)}: a name there holds '
+             'plain letters, digits and _ only',) if changed else ())
 
 
 def canonical_from_msh(msh_path: str | Path, **kwargs) -> CanonicalMesh:

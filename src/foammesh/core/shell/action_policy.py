@@ -123,6 +123,9 @@ class AppSnapshot:
     undo_available: bool = False
     redo_available: bool = False
     undo_label: str = ''
+    #: DP-8144. Why Undo or Redo is off although there are steps.
+    undo_reason: str = ''
+    redo_reason: str = ''
     redo_label: str = ''
     rendering_available: bool = False
     capabilities: frozenset[str] = field(default_factory=frozenset)
@@ -196,10 +199,12 @@ class ActionPolicy:
             reason=self._save_reason(snapshot, project_reason))
         result[ActionId.UNDO] = ActionPresentation(
             snapshot.undo_available and project_idle,
-            reason=('Nothing to undo' if not snapshot.undo_available else project_reason))
+            reason=(snapshot.undo_reason or 'Nothing to undo'
+                    if not snapshot.undo_available else project_reason))
         result[ActionId.REDO] = ActionPresentation(
             snapshot.redo_available and project_idle,
-            reason=('Nothing to redo' if not snapshot.redo_available else project_reason))
+            reason=(snapshot.redo_reason or 'Nothing to redo'
+                    if not snapshot.redo_available else project_reason))
 
         result[ActionId.TERMINAL_HERE] = self._capability_action(
             snapshot, ActionId.TERMINAL_HERE, project_idle, project_reason)

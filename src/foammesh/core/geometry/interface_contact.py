@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = ('FaceContact', 'contacting_face_pairs', 'face_contact',
-           'face_triangles', 'group_manifest_of', 'prepared_in_full')
+           'face_parts', 'face_triangles', 'group_manifest_of', 'prepared_in_full')
 
 
 @dataclass(frozen=True)
@@ -203,13 +203,26 @@ def _deflection(prepared: Mapping, geometry_id: str) -> float:
     return 0.0
 
 
-def _solid_name(group: Mapping) -> str:
+def _solid_names(group: Mapping) -> list[str]:
+    """The solids of the prepared surface file that *group* covers.
+
+    DP-7615. A merged patch, and a CAD face a repair cut up, names each of
+    its faces in ``source_refs``. Only the first was read, so a merged patch
+    was measured by one of its faces.
+    """
+    names = []
     for ref in group.get('source_refs') or ():
-        if isinstance(ref, Mapping):
-            for key in ('original_name', 'solid_name'):
-                if ref.get(key):
-                    return str(ref[key])
-    return str(group.get('display_name') or '')
+        if not isinstance(ref, Mapping):
+            continue
+        face = ref.get('face_index')
+        name = (ref.get('original_name') or ref.get('solid_name')
+                or (f'face{face}' if isinstance(face, int)
+                    and not isinstance(face, bool)
+                    and len(group.get('source_refs')) > 1 else ''))
+        if name:
+            names.append(str(name))
+    return list(dict.fromkeys(names)) or [
+        str(group.get('display_name') or '')]
 
 
 def _read_solids(path: Path, wanted: set | None) -> dict:
@@ -284,12 +297,20 @@ def _read_binary(path: Path):
 
 
 def face_triangles(prepared: Mapping, patch_uuid: str):
-    """``(triangles, reason)`` of one prepared face, read from its own file.
+    """``(triangles, reason)`` of one prepared patch: all of its faces."""
+    import numpy as np
+
+    parts, reason = face_parts(prepared, patch_uuid)
+    return (None, reason) if parts is None else (np.concatenate(parts), '')
+
+
+def face_parts(prepared: Mapping, patch_uuid: str):
+    """``(one array of triangles for each face, reason)`` of one patch.
 
     Plan 49 SR3 (DP-5785). Each face is read from the prepared surface of the
     geometry file it came from, so two faces of two files are measured like
-    two faces of one. ``triangles`` is an ``(n, 3, 3)`` array, or ``None``
-    with the reason nothing could be read. A face that is the only one its
+    two faces of one. Each array is ``(n, 3, 3)``; ``None`` comes with the
+    reason nothing could be read. A face that is the only one its
     file holds is the whole file, whatever its solid is called or however it
     is stored (ASCII or binary).
     """
@@ -306,22 +327,30 @@ def face_triangles(prepared: Mapping, patch_uuid: str):
     alone = sum(1 for item in groups.values()
                 if str(item.get('geometry_id') or '') == geometry_id) == 1
     if _is_ascii(path):
-        name = _solid_name(group)
-        triangles = _read_solids(path, {name}).get(name)
-        if not triangles and alone:
-            triangles = [tri for solid in _read_solids(path, None).values()
-                         for tri in solid]
-        if not triangles:
+        names = _solid_names(group)
+        solids = _read_solids(path, set(names))
+        found = [solids[name] for name in names if solids.get(name)]
+        missing = [name for name in names if name not in solids]
+        if alone and (missing or not found):
+            found = [solid for solid in _read_solids(path, None).values()
+                     if solid]
+            missing = []
+        if found and missing:
+            # DP-7615. Part of a patch says nothing about the patch.
+            return None, ('the prepared tessellation does not hold '
+                          + ', '.join(missing) + ', of which the patch '
+                          'is made')
+        if not found:
             return None, ('a face has no triangles of its own in the '
                           'prepared tessellation')
-        return np.asarray(triangles, dtype=float), ''
+        return [np.asarray(solid, dtype=float) for solid in found], ''
     if not alone:
         return None, ('a binary surface file holds several faces and does '
                       'not say which triangles are whose')
     triangles = _read_binary(path)
     if triangles is None or not len(triangles):
         return None, 'the prepared tessellation could not be read'
-    return triangles, ''
+    return [triangles], ''
 
 
 def _distances(points, triangles):
@@ -370,8 +399,11 @@ def _distances(points, triangles):
     return best
 
 
-def within(points, triangles, tolerance):
+def within(points, triangles, tolerance, accept=None):
     """Which *points* lie within *tolerance* of one of *triangles*.
+
+    *accept* ``(points, triangles, distance)``, row by row, may refuse a
+    triangle that is near enough (DP-8253).
 
     DP-6089. Exact, like :func:`_distances`, but only the triangles whose
     box, grown by *tolerance*, holds a point are compared with it. The
@@ -388,7 +420,17 @@ def within(points, triangles, tolerance):
     if len(points) == 0 or len(triangles) == 0:
         return inside
     if len(points) * len(triangles) <= _ALL_AGAINST_ALL:
-        return _all_against_all(points, triangles) <= tolerance
+        if accept is None:
+            return _all_against_all(points, triangles) <= tolerance
+        rows = np.repeat(np.arange(len(points)), len(triangles))
+        which = np.tile(np.arange(len(triangles)), len(points))
+        chosen = triangles[which]
+        distance = _point_triangle(points[rows], chosen[:, 0], chosen[:, 1],
+                                   chosen[:, 2])
+        near = np.flatnonzero(distance <= tolerance)
+        near = near[accept(rows[near], which[near], distance[near])]
+        inside[rows[near]] = True
+        return inside
     low = triangles.min(axis=1) - tolerance
     high = triangles.max(axis=1) + tolerance
     origin = low.min(axis=0)
@@ -446,8 +488,11 @@ def within(points, triangles, tolerance):
                        & (points[rows] <= high[which]), axis=1)
         rows, which = rows[boxed], which[boxed]
         chosen = triangles[which]
-        near = _point_triangle(points[rows], chosen[:, 0], chosen[:, 1],
-                               chosen[:, 2]) <= tolerance
+        distance = _point_triangle(points[rows], chosen[:, 0], chosen[:, 1],
+                                   chosen[:, 2])
+        near = np.flatnonzero(distance <= tolerance)
+        if accept is not None:
+            near = near[accept(rows[near], which[near], distance[near])]
         inside[rows[near]] = True
     return inside
 

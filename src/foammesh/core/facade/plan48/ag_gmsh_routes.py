@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 
 from foammesh.core.facade.errors import (
-    PreconditionFailedError, ValidationFailedError,
+    FacadeError, PreconditionFailedError, ValidationFailedError,
 )
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
@@ -287,12 +287,16 @@ async def tell_import_panel(session, method: str, *args) -> None:
 async def run_import_action(session, what: str, work):
     """Run an Import panel action for a route; the panel shows the outcome
     (or the refusal) exactly as after its button. Errors propagate."""
+    from .pa2_routes import follow_model            # DP-8589: with no panel
+
     try:
         answer = await asyncio.to_thread(work)
     except Exception as error:                           # noqa: BLE001
         await tell_import_panel(session, 'failed', str(error))
+        await follow_model(session)
         raise
     await tell_import_panel(session, 'finished', what, answer)
+    await follow_model(session)
     return answer
 
 
@@ -303,6 +307,8 @@ async def _run(session, what, work):
         return await run_import_action(session, what, work)
     except ga.ActionRefusal as error:
         raise _refused(error) from error
+    except FacadeError:
+        raise                                   # DP-8430: the lock's own
     except RuntimeError as error:
         raise PreconditionFailedError(str(error)) from error
 

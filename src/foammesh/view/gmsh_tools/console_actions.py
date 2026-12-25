@@ -9,6 +9,7 @@ functions.  Nothing here changes what the console logs.
 from __future__ import annotations
 
 from pathlib import Path
+from widgets.layout_widgets import cells
 
 SAVE_NAME = 'consoleSave'
 CLEAR_NAME = 'consoleClear'
@@ -101,8 +102,7 @@ def install(console, ask_path=None) -> bool:
     clearButton.clicked.connect(lambda _c=False: clear_log(console))
     # Before the stretch, after Find.
     at = layout.count()
-    last = layout.itemAt(at - 1) if at else None
-    if last is not None and last.spacerItem() is not None:
+    if at and cells(layout)[-1].isSpace():
         at -= 1
     layout.insertWidget(at, saveButton)
     layout.insertWidget(at + 1, clearButton)

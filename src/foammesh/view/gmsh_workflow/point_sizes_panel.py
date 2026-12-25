@@ -13,27 +13,35 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
+    QHBoxLayout, QHeaderView, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from foammesh.core import display_unit
 from foammesh.core.gmsh import point_sizes as points
 from foammesh.core.quantities import count_text
+from foammesh.view.widgets.row_buttons import offer_with_row
+from foammesh.view.widgets.table_filling import filling
 from foammesh.view.workflow_controls.length_box import (
     LengthItemDelegate, ModelLengthBox, UnitLabel, length_header,
     mark_length_item,
 )
+from foammesh.view.workflow_controls.list_edits import StoredListEdit
+from foammesh.view.widgets.answer_label import AnswerLabel
 
 COLUMN_NAME, COLUMN_POINT, COLUMN_SIZE, COLUMN_ON = range(4)
 
 
-class PointSizesPanel(QWidget):
+class PointSizesPanel(StoredListEdit, QWidget):
     """Edits ``gmsh.pointSizes.rows``; adoptable by a task page."""
 
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (points.FIELD_ID,)
+
+    LENGTH_SETTINGS = ('size',)
+    ROWS_HAVE_NAMES = False
+
     dirtyChanged = Signal(bool)
-    #: DP-7092: the page reloads this panel when it refreshes.
-    reloadOnRefresh = True
 
     def __init__(self, client, entity_panel=None, parent=None):
         super().__init__(parent)
@@ -87,19 +95,23 @@ class PointSizesPanel(QWidget):
                 column, QHeaderView.ResizeMode.ResizeToContents)
         self._table.setMinimumHeight(90)
         self._table.itemChanged.connect(self._onItemChanged)
+        self._table.currentCellChanged.connect(
+            lambda *_: self._offerRemove())
         layout.addWidget(self._table)
 
         self._remove = QPushButton(self.tr('Remove point size'), self)
         self._remove.setObjectName('gmshPointSizeRemove')
         self._remove.clicked.connect(self.removeSelected)
         layout.addWidget(self._remove)
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshPointSizeStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
         if entity_panel is not None:
             entity_panel.pickAccepted.connect(self._onPicked)
+            refused = getattr(entity_panel, 'pickRefused', None)
+            if refused is not None:
+                refused.connect(self._say)
         self.reload()
         # The local API reaches this panel through the case session.
         self._api = PointSizesApi(self)
@@ -147,12 +159,16 @@ class PointSizesPanel(QWidget):
         return self._status.text()
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status.setText(text)
+
+    def forgetCase(self) -> None:
+        self._say('')                   # DP-7933: said of the closed case
 
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        return {points.FIELD_ID: points.rows_to_text(self._rows)}
+        return {points.FIELD_ID: points.rows_to_text(self._editedRows())}
 
     def reload(self, *, discard_pending: bool = True) -> None:
         if discard_pending:
@@ -160,8 +176,20 @@ class PointSizesPanel(QWidget):
         self._stored = self._read_stored()
         if discard_pending:
             self._rows = [dict(r) for r in self._stored]
+            self._editsStart(self._stored)
         self._fill()
         self.dirtyChanged.emit(self._dirty)
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[points.FIELD_ID] if sent else self._client.field_values(
+                (points.FIELD_ID,)).get(points.FIELD_ID)
+            return points.rows_from_text(raw)
+        except Exception:                                # noqa: BLE001
+            return None
+
+    def rowKey(self, row) -> str:
+        return str(row.get('tag'))          # a point carries one size
 
     def revert(self) -> None:
         self.reload(discard_pending=True)
@@ -185,11 +213,18 @@ class PointSizesPanel(QWidget):
         self._fill()
         self._check()
 
-    def _check(self) -> None:
+    def problem(self) -> str:
+        """Why the run would refuse these rows, or '' (DP-7794)."""
         try:
             points.validate(self._rows)
         except points.PointSizeRefusal as error:
-            self._say(str(error))
+            return str(error)
+        return ''
+
+    def _check(self) -> None:
+        reason = self.problem()
+        if reason:
+            self._say(reason)
         else:
             n = len([r for r in self._rows if r.get('enabled', True)])
             self._say(count_text(n, self.tr('point size')) + self.tr(' on.'))
@@ -220,39 +255,46 @@ class PointSizesPanel(QWidget):
             del self._rows[row]
             self._changed()
 
+    def _offerRemove(self) -> None:
+        """DP-8988. With no row chosen the button did nothing, unsaid."""
+        offer_with_row(self._remove,
+                       0 <= self._table.currentRow() < len(self._rows))
+
     def _fill(self) -> None:
         self._filling = True
         try:
-            self._table.setRowCount(len(self._rows))
-            for index, row in enumerate(self._rows):
-                cells = (
-                    (COLUMN_NAME, str(row['name']), True),
-                    (COLUMN_POINT, str(row['tag']), False),
-                    (COLUMN_SIZE, f'{float(row["size"]):g}', True))
-                for column, text, editable in cells:
-                    item = QTableWidgetItem(text)
-                    flags = item.flags()
-                    if not editable:
-                        flags &= ~Qt.ItemFlag.ItemIsEditable
-                    item.setFlags(flags)
-                    if column == COLUMN_SIZE:
-                        mark_length_item(item)
-                    self._table.setItem(index, column, item)
-                if row.get('x') is not None:
-                    self._table.item(index, COLUMN_POINT).setToolTip(
-                        '(%s) %s' % (', '.join(
-                            display_unit.significant(
-                                display_unit.to_display(row[axis]))
-                            for axis in 'xyz'), display_unit.current()))
-                on = QTableWidgetItem()
-                on.setFlags(Qt.ItemFlag.ItemIsUserCheckable
-                            | Qt.ItemFlag.ItemIsEnabled)
-                on.setCheckState(Qt.CheckState.Checked
-                                 if row.get('enabled', True)
-                                 else Qt.CheckState.Unchecked)
-                self._table.setItem(index, COLUMN_ON, on)
+            with filling(self._table):
+                self._table.setRowCount(len(self._rows))
+                for index, row in enumerate(self._rows):
+                    cells = (
+                        (COLUMN_NAME, str(row['name']), True),
+                        (COLUMN_POINT, str(row['tag']), False),
+                        (COLUMN_SIZE, f'{float(row["size"]):.15g}', True))
+                    for column, text, editable in cells:
+                        item = QTableWidgetItem(text)
+                        flags = item.flags()
+                        if not editable:
+                            flags &= ~Qt.ItemFlag.ItemIsEditable
+                        item.setFlags(flags)
+                        if column == COLUMN_SIZE:
+                            mark_length_item(item)
+                        self._table.setItem(index, column, item)
+                    if row.get('x') is not None:
+                        self._table.item(index, COLUMN_POINT).setToolTip(
+                            '(%s) %s' % (', '.join(
+                                display_unit.significant(
+                                    display_unit.to_display(row[axis]))
+                                for axis in 'xyz'), display_unit.current()))
+                    on = QTableWidgetItem()
+                    on.setFlags(Qt.ItemFlag.ItemIsUserCheckable
+                                | Qt.ItemFlag.ItemIsEnabled)
+                    on.setCheckState(Qt.CheckState.Checked
+                                     if row.get('enabled', True)
+                                     else Qt.CheckState.Unchecked)
+                    self._table.setItem(index, COLUMN_ON, on)
         finally:
             self._filling = False
+        self._offerRemove()
 
     def _onItemChanged(self, item) -> None:
         if self._filling or not 0 <= item.row() < len(self._rows):

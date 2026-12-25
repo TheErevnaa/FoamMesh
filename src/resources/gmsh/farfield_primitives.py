@@ -44,6 +44,12 @@ DEFAULT_AXIS = (1.0, 0.0, 0.0)
 #: padding is already a standoff measured the same way.
 CLEARANCE_FRACTION = 0.01
 
+#: DP-7715. How much larger a cell may be per metre further from the bodies
+#: (the next cell is about a fifth larger), and how many of the largest cells
+#: stand across the smallest side of the outer domain.
+GROWTH_RATE = 0.2
+FAR_CELLS = 10
+
 #: The names the outer faces publish under. ``far_field`` is the category the
 #: publisher reads out of a patch name, so every one starts with it.
 FAR_FIELD = 'far_field'
@@ -318,6 +324,35 @@ def volume(primitive):
     if shape == SPHERE:
         return 4.0 / 3.0 * math.pi * primitive['radius'] ** 3
     return math.pi * primitive['radius'] ** 2 * primitive['length']
+
+
+def growth(primitive, bounds, near, gradation=None):
+    """DP-7715. How cells grow from *near* at the bodies to the outer domain.
+
+    ``None`` when *near* is already as large as a cell out there should be.
+    ``low`` and ``high`` are the box round the bodies; the size is ``near`` in
+    it and reaches ``far`` at the distance ``reach``. ``gradation`` is that of
+    the automatic size field (1.1: a tenth larger per cell); the field goes on
+    growing at that rate, and ``fieldReach`` is where it would have grown from
+    nothing to ``far``.
+    """
+    bounds = bounds_of(bounds)
+    near = float(near)
+    shape = primitive['shape']
+    if shape == BOX:
+        across = min(primitive['span'])
+    elif shape == SPHERE:
+        across = 2 * primitive['radius']
+    else:
+        across = min(2 * primitive['radius'], primitive['length'])
+    far = across / FAR_CELLS
+    if not near > 0 or far <= near:
+        return None
+    found = {'low': bounds[:3], 'high': bounds[3:], 'near': near, 'far': far,
+             'reach': (far - near) / GROWTH_RATE}
+    if gradation is not None and float(gradation) > 1.0:
+        found['fieldReach'] = far / (float(gradation) - 1.0)
+    return found
 
 
 def tolerance(primitive):

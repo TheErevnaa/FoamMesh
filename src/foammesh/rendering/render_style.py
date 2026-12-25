@@ -29,8 +29,18 @@ SAFE_PRESET = 'fast'
 
 #: Depth peeling for translucent parts. Peeling and multisampling cannot be
 #: combined on the OpenGL2 backend, so while it runs MSAA is off.
+#:
+#: DP-8438. These two hold only while the view moves. VTK stops peeling once a
+#: layer covers less than the occlusion share of the whole WINDOW, so in a
+#: small or zoomed-out model whole walls were missing (up to 99 of 255 off).
+#: A still or saved picture stops only when nothing is left: at most
+#: STILL_PEELS (two layers each), and just as many as the scene has.
+#: MEASURED (NVIDIA RTX 3050, 1600x900, one see-through part, moving against
+#: still): 3.4 M triangles 8.5 against 17 ms, 8 M 16 against 33 ms, a duct in
+#: its base mesh 3.1 against 5 ms.
 DEPTH_PEELS = 8
 DEPTH_PEEL_OCCLUSION = 0.05
+STILL_PEELS = 32
 
 #: Screen-space ambient occlusion, sized from the model rather than in world
 #: units so it reads the same on a 5 mm part and a 50 m domain.
@@ -154,6 +164,68 @@ def applyAntiAliasing(renderer, window, preset, peeling: bool) -> bool:
     return False
 
 
+def applyPeels(renderer, preset, moving: bool) -> None:
+    """DP-8438. Every see-through layer at rest, the preset's while moving."""
+    chosen = quality(preset)
+    if not chosen.peeling:
+        return
+    renderer.SetMaximumNumberOfPeels(chosen.peels if moving else STILL_PEELS)
+    renderer.SetOcclusionRatio(chosen.occlusion if moving else 0.0)
+
+
+def clearParts(renderer) -> list:
+    """DP-8462. The parts of *renderer* with an opacity of 0.
+
+    They must be out of a peeled frame. VTK takes a peel that wrote no colour
+    in the whole window for the last one, whatever lies before it (MEASURED,
+    9.6.2, with any number of peels). The base grid's volume is there with an
+    opacity of 0, so once the body filled the window, or a tile of a larger
+    picture, the walls behind it were lost.
+    """
+    props = renderer.GetViewProps()
+    parts = (props.GetItemAsObject(at) for at in range(props.GetNumberOfItems()))
+    return [part for part in parts
+            if part is not None and part.IsA('vtkActor')
+            and part.GetProperty().GetOpacity() <= 0.0]
+
+
+def paintInFront(mapper) -> None:
+    """DP-8643. For faces painted over a surface that is in the same place.
+
+    VTK puts all faces two steps back once it is told that there are ties, a
+    paint and the surface under it alike, and they showed through each other
+    in blotches. The paint takes the two steps back out; lines stay before it.
+    """
+    mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0)
+
+
+#: Counts up when a part becomes the lines of its faces, or itself again.
+linesTurn = 0
+
+
+def meshLinesChanged() -> None:
+    global linesTurn
+    linesTurn += 1
+
+
+def meshLinesLast(renderer) -> None:
+    """DP-8642. The mesh lines come after the faces they lie on.
+
+    See-through lines drawn with the opaque parts mix with what is there
+    already, so the faces have to be. The order of the props is the order of
+    drawing; nothing is taken out of the scene, no buffer is made again.
+    """
+    props = renderer.GetViewProps()
+    parts = [props.GetItemAsObject(at) for at in range(props.GetNumberOfItems())]
+    lines = [part.IsA('vtkActor') and part.GetForceOpaque() for part in parts]
+    if not any(lines) or lines == sorted(lines):
+        return
+    for part in [part for part, line in zip(parts, lines) if line]:
+        props.RemoveItem(part)
+        props.AddItem(part)
+
+
 def applyTransparency(renderer, window, preset, enabled: bool) -> bool:
     """Depth peeling on or off, and the anti-aliasing that goes with it.
 
@@ -164,9 +236,7 @@ def applyTransparency(renderer, window, preset, enabled: bool) -> bool:
     if enabled:
         window.SetAlphaBitPlanes(1)
         renderer.SetUseDepthPeeling(True)
-        chosen = quality(preset)
-        renderer.SetMaximumNumberOfPeels(chosen.peels)
-        renderer.SetOcclusionRatio(chosen.occlusion)
+        applyPeels(renderer, preset, moving=False)
     else:
         renderer.SetUseDepthPeeling(False)
     return applyAntiAliasing(renderer, window, preset, enabled)

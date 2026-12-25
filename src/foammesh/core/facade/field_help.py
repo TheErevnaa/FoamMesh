@@ -13,6 +13,7 @@ what to do with it.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
 #: id -> the explanation, for the fields whose override says nothing.
@@ -75,7 +76,8 @@ FIELD_HELP: dict[str, str] = {
         'is resolved. Off meshes straight to the wall.'),
     'gmsh.boundary_layers.first_height': (
         'The thickness of the layer of cells touching the wall, in metres. '
-        'Pick it from the wall distance your turbulence model wants.'),
+        'Pick it from the wall distance your turbulence model wants. Auto '
+        'follows the mesh size.'),
     'gmsh.boundary_layers.layer_count': (
         'How many layers of cells are grown from the wall. More layers '
         'reach further into the flow and cost more cells.'),
@@ -94,7 +96,8 @@ FIELD_HELP: dict[str, str] = {
     'gmsh.boundary_layers.patch_mode': (
         'Grow layers on the walls you pick in the table, or on every wall '
         'the mesher finds eligible. Eligible walls leave out inlets, '
-        'outlets and symmetry planes.'),
+        'outlets, symmetry planes, and the fans, porous faces, baffles and '
+        'internal faces inside the model.'),
     'gmsh.boundary_layers.patches': (
         'The boundary patches that get layers, kept as the list the '
         'patch table shows. Only used when layers are grown on selected '
@@ -107,7 +110,9 @@ FIELD_HELP: dict[str, str] = {
         'each layer by a fifth; values near 1 keep the layers even.'),
     'gmsh.boundary_layers.total_thickness': (
         'The thickness of the whole layer stack, in metres. Used when '
-        'layers are described by total thickness and count.'),
+        'layers are described by total thickness and count; otherwise it is '
+        'worked out from the other numbers and a value stored here is not '
+        'read.'),
     # ---- Gmsh compute -----------------------------------------------
     'gmsh.compute.allowed_count': (
         'How many cells may stay below the quality limit before the '
@@ -123,15 +128,20 @@ FIELD_HELP: dict[str, str] = {
         'A quality no cell may fall below, whatever the allowed count or '
         'share says. Zero turns the floor off.'),
     'gmsh.compute.high_order_optimize': (
-        'How hard Gmsh smooths curved higher-order elements: 0 not at '
-        'all, higher numbers run more passes. Only matters for second '
-        'order meshes.'),
+        'How Gmsh smooths curved higher-order elements: 0 not at all, 1 '
+        'optimization, 2 elastic and then optimization, 3 elastic, 4 fast '
+        'curving. The elastic ones never end on a volume mesh above order '
+        '2, so they are refused there.'),
     'gmsh.compute.min_quality': (
         'The worst cell quality the mesh may contain, from 0 to 1. Higher '
-        'is stricter; the quality measure below says how it is scored.'),
+        'is stricter; the quality measure below says how it is scored. A '
+        'value you set is a limit: a mesh that misses it is not published '
+        'until you accept it. The starting value of 0.1 only lowers the '
+        'level the mesh is given.'),
     'gmsh.compute.netgen_passes': (
-        'How many times the Netgen optimiser is run over the tetrahedra. '
-        'More passes improve poor cells and take longer.'),
+        'How many times the Netgen optimiser is run over the tetrahedra '
+        'after the mesh is made. One is enough for most meshes; each '
+        'further pass takes about as long and seldom improves the mesh.'),
     'gmsh.compute.optimize': (
         'Run Gmsh\'s own tetrahedron optimiser after meshing. It swaps '
         'and moves nodes to lift the worst cells.'),
@@ -267,16 +277,17 @@ FIELD_HELP: dict[str, str] = {
         'them greedily, blossom finds the best pairing, and the full-quad '
         'variants subdivide to get an all-quad surface.'),
     'gmsh.global_sizing.recombine': (
-        'Merge surface triangles into quadrilaterals. Needed for '
-        'hexahedral cells and for structured-looking surfaces.'),
+        'Merge surface triangles into quadrilaterals, which pyramids join '
+        'to the tetrahedra inside. Hexahedral cells are chosen with '
+        'Cell shape.'),
     'gmsh.global_sizing.size_factor': (
         'Multiplies every size in the model. 0.5 doubles the '
         'resolution in each direction and multiplies the cell count '
         'by about eight.'),
     'gmsh.global_sizing.split_quadrangles': (
-        'Split every quadrilateral into four smaller ones after '
-        'meshing, which makes the mesh finer without changing its '
-        'pattern.'),
+        'Cut every recombined quadrilateral into two triangles before '
+        'the volume is meshed, so the volume is filled with tetrahedra '
+        'alone.'),
     'gmsh.global_sizing.surface': (
         'The algorithm that meshes the surfaces. Frontal-Delaunay is a '
         'good default; MeshAdapt copes with strongly curved surfaces.'),
@@ -329,7 +340,8 @@ FIELD_HELP: dict[str, str] = {
         'FoamMesh choose from the machine.'),
     'mesh.execution.mode': (
         'Auto runs in parallel when the case is big enough to gain from '
-        'it. Serial and Parallel force one or the other.'),
+        'it. Serial and Parallel force one or the other. A run started '
+        'in the window takes the mode set beside the core count.'),
     # ---- snappy: castellation ---------------------------------------
     'meshing.castellation.allow_free_standing_zone_faces': (
         'Allow faces of a zone that do not border a cell zone to stay '
@@ -490,9 +502,9 @@ FIELD_HELP: dict[str, str] = {
         'cannot be split cleanly into triangles. 0.02 is the usual '
         'limit.'),
     'quality.thresholds.min_vol': (
-        'The smallest volume of the pyramid made from the cell centre '
-        'to each face. The very large negative default turns the check '
-        'off.'),
+        'The smallest pyramid from a cell centre to a face. OpenFOAM 13 '
+        'reads a share of the smallest side of the mesh cubed, not a volume; '
+        'the very large negative default turns the check off.'),
     'quality.thresholds.min_vol_collapse_ratio': (
         'A cell is flagged when it has collapsed to less than this '
         'ratio of its original volume. A negative value turns the '
@@ -532,8 +544,9 @@ FIELD_HELP: dict[str, str] = {
         'The smallest face twist used once the relaxed limits take '
         'over. Unset keeps the strict value.'),
     'quality.thresholds.relaxed.min_vol': (
-        'The smallest pyramid volume used once the relaxed limits take '
-        'over. Unset keeps the strict value.'),
+        'The smallest pyramid used once the relaxed limits take over: a '
+        'share of the smallest side of the mesh cubed, not a volume. Unset '
+        'keeps the strict value.'),
     'quality.thresholds.relaxed.min_vol_collapse_ratio': (
         'The volume collapse ratio used once the relaxed limits take '
         'over. Unset keeps the strict value.'),
@@ -592,6 +605,166 @@ _GMSH_KEYWORDS: dict[str, str] = {
     'gmsh.volume_controls.transfinite_tri': 'Mesh.TransfiniteTri',
 }
 
+#: DP-8174. ``collection -> {setting: words}``: the settings of a row (a size
+#: field, a refinement group, a layer group) whose override says nothing. The
+#: three numbers of a point or a direction share the words of the whole.
+ROW_HELP: dict[str, dict[str, str]] = {
+    'regions.items': {
+        'name': 'The name of the region, and of its part of the mesh.',
+        'type': 'Whether the region is filled with a fluid or is a solid.',
+        'point': 'A point inside the region. The mesher keeps the space '
+                 'this point is in, so it must not lie on a surface.',
+    },
+    'geometry.interface_pairs': {
+        'name': 'The name of the pair.',
+        'enabled': 'Off, the pair is kept in the list and not used.',
+        'master_scope_token': 'The first surface of the pair.',
+        'slave_scope_token': 'The second surface of the pair, where the '
+                             'first one lands after the transform.',
+        'coupling': 'How the two surfaces are joined in the case.',
+        'transform': 'How the first surface is brought onto the second: '
+                     'they touch already, a shift, or a turn.',
+        'match_tolerance': 'How far apart two points of the surfaces may be '
+                           'after the transform and still match.',
+        'translation': 'The shift that brings the first surface onto the '
+                       'second.',
+        'rotation_centre': 'A point on the axis of the turn.',
+        'rotation_axis': 'The direction of the axis of the turn. Only the '
+                         'direction is read, not the length.',
+        'rotation_angle_degrees': 'The angle of the turn from the first '
+                                  'surface to the second.',
+    },
+    'gmsh.size_fields.controls': {
+        'name': 'The name of the size field in the table.',
+        'enabled': 'Off, the size field is kept in the table and not used.',
+        'field_type': 'The shape of the zone and how the element size '
+                      'changes in it. The boxes below change with it.',
+        'scope_token': 'The surface or body the size is measured from.',
+        'centre': 'The centre of the ball or the cylinder. For a frustum, '
+                  'the centre of its first end.',
+        'box_min': 'The corner of the box with the lowest X, Y and Z.',
+        'box_max': 'The corner of the box with the highest X, Y and Z.',
+        'sampling': 'How many points of each curve or surface the distance '
+                    'is measured from. More points follow a long or curved '
+                    'one better and take longer.',
+        'curvature_delta': 'The step the curvature is worked out with. '
+                           'Smaller sees smaller bends.',
+        'curvature_min': 'Up to this curvature the inside size holds.',
+        'curvature_max': 'From this curvature on the outside size holds. It '
+                         'must be larger than the least curvature.',
+        'expression': 'The element size as a formula in x, y and z.',
+    },
+    'gmsh.surface_sizes.controls': {
+        'name': 'The name of the row.',
+        'enabled': 'Off, the row is kept in the table and not used.',
+        'surface_id': 'The boundary that gets this element size.',
+        'surface_ref': 'The boundary of the prepared geometry the row '
+                       'belongs to. It is kept when the numbers of the '
+                       'surfaces change.',
+    },
+    'gmsh.curve_controls.controls': {
+        'name': 'The name of the control in the table.',
+        'enabled': 'Off, the control is kept in the table and not used.',
+        'scope_token': 'The curves this control works on.',
+        'mode': 'Transfinite places a set number of elements on each curve. '
+                'Size sets the element size at the ends of each curve.',
+        'law': 'How the nodes are spread along a curve: growing from one '
+               'end, gathered at both ends or in the middle, or by the beta '
+               'law.',
+        'reverse_grading': 'Start the growth from the other end of the '
+                           'curve. A bump is the same from both ends.',
+        'transfinite_surface': 'Mesh the surface in regular rows between '
+                               'its curves. The surface must come from CAD.',
+        'surface_arrangement': 'Which way the triangles of a surface meshed '
+                               'in rows lean.',
+        'corner_points': 'The corners the rows run between, on a surface '
+                         'with more than four corners.',
+    },
+    'gmsh.volume_controls.controls': {
+        'name': 'The name of the control in the table.',
+        'enabled': 'Off, the control is kept in the table and not used.',
+        'scope_token': 'The body this control works on.',
+        'included': 'Off, this body is left out of the mesh.',
+        'transfinite': 'Mesh the body in regular rows. Its surfaces must be '
+                       'meshed in rows too.',
+    },
+    'gmsh.periodic_pairs.controls': {
+        'name': 'The name of the pair.',
+        'enabled': 'Off, the pair is kept in the table and not used.',
+        'master_scope_token': 'The source surface. The mesh of the target '
+                              'is made from it.',
+        'slave_scope_token': 'The target surface, where the source lands '
+                             'after the transform.',
+        'transform': 'How the source is brought onto the target: a shift, a '
+                     'turn, or a matrix.',
+        'translation': 'The shift from the source to the target.',
+        'rotation_centre': 'A point on the axis of the turn.',
+        'rotation_axis': 'The direction of the axis of the turn. Only the '
+                         'direction is read, not the length.',
+    },
+    'meshing.castellation.surface_refinements': {
+        'group_name': 'The name of the group of surfaces.',
+        'included_angle': 'An edge is kept where its two faces meet at less '
+                          'than this angle. A high angle keeps almost every '
+                          'edge, a low one only sharp creases.',
+        'surface_refinement.minimum_level':
+            'How many times the cells at these surfaces are halved. Each '
+            'level halves the cell size of the base grid.',
+        'surface_refinement.maximum_level':
+            'The level used where the surface bends more than the resolve '
+            'feature angle. At least the minimum level.',
+        'feature_edge_refinement_level':
+            'The level of the cells along the sharp edges of these '
+            'surfaces.',
+        'gap_level_increment': 'How many levels more the cells in a narrow '
+                               'gap may get. 0 adds none.',
+        'zone_inside_point_set': 'Whether the inside point of the zone was '
+                                 'typed.',
+    },
+    'meshing.castellation.volume_refinements': {
+        'group_name': 'The name of the group of volumes.',
+        'mode': 'Which cells are refined: inside the volume, outside it, '
+                'within a distance of its surface, or across the span of a '
+                'gap.',
+        'distance': 'How far from the surface of the volume the refinement '
+                    'reaches.',
+        'volume_refinement_level': 'How many times the cells of this zone '
+                                   'are halved. Each level halves the cell '
+                                   'size of the base grid.',
+        'cells_across_span': 'How many cells to place across a gap.',
+    },
+    'meshing.layers.groups': {
+        'group_name': 'The name of the group of patches.',
+        'layer_policy': 'What happens on these patches: layers grow, the '
+                        'patch is frozen with no layers, or it is left out '
+                        'and follows its neighbours.',
+        'surface_layers': 'How many layers grow on each patch of the group.',
+        'thickness_model': 'Which two numbers describe the layers. The '
+                           'other ones follow from them.',
+        'first_layer_thickness': 'The thickness of the layer at the wall. '
+                                 'With relative sizes on, a share of the '
+                                 'cell there.',
+        'final_layer_thickness': 'The thickness of the layer furthest from '
+                                 'the wall. With relative sizes on, a '
+                                 'share of the cell there.',
+        'thickness': 'The thickness of all the layers together. With '
+                     'relative sizes on, a share of the cell at the wall.',
+        'expansion_ratio': 'How many times thicker each layer is than the '
+                           'one below it.',
+        'min_thickness': 'Where the layers would come out thinner than this '
+                         'altogether, none are grown. With relative sizes '
+                         'on, a share of the cell at the wall.',
+    },
+}
+
+
+def row_help(collection: str, setting: str) -> str:
+    """The words of *setting* of a row of *collection*, or ``''``."""
+    words = ROW_HELP.get(collection, {})
+    return words.get(setting) or words.get(re.sub(
+        r'[._][xyz]$', '', setting), '')
+
+
 #: The snappyHexMesh dictionary each registry area writes into.
 _SNAPPY_SECTIONS: tuple[tuple[str, str], ...] = (
     ('castellation/', 'snappyHexMeshDict / castellatedMeshControls'),
@@ -647,6 +820,19 @@ _OPENFOAM_QUALITY_MANUAL = ('https://doc.cfd.direct/openfoam/user-guide-v13/'
 
 
 
+@dataclass(frozen=True)
+class SettingHelp:
+    """What the Help pane shows of a setting the registry has no field for:
+    an option of the Gmsh table, or a box a page makes itself (DP-8174)."""
+
+    id: str
+    title: str
+    explanation: str
+    keyword: str = ''
+    manual_url: str = ''
+    diagram: str = ''
+
+
 def keyword_for(field_id: str, storage_path: str = '') -> str:
     """The OpenFOAM or Gmsh keyword the field is written as, or ``''``."""
     if field_id in _GMSH_KEYWORDS:
@@ -684,5 +870,6 @@ def two_lines(text: str) -> str:
     return ' '.join(sentences[:2]).strip()
 
 
-__all__ = ['FIELD_HELP', 'DIAGRAMS', 'keyword_for', 'manual_url',
-           'diagram_for', 'two_lines']
+__all__ = ['FIELD_HELP', 'ROW_HELP', 'DIAGRAMS', 'SettingHelp',
+           'keyword_for', 'manual_url', 'diagram_for', 'row_help',
+           'two_lines']

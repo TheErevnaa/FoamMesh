@@ -19,6 +19,8 @@ import sys
 import threading
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
+
 
 def _end_with_parent() -> None:
     """The parent holds our stdin open and never writes to it; end of file
@@ -81,7 +83,7 @@ def main(argv=None) -> int:
         partial = folder / (names.REPORT + '.part')
         with open(partial, 'wb') as stream:
             pickle.dump(report, stream)
-        os.replace(partial, folder / names.REPORT)
+        replace_retrying(partial, folder / names.REPORT)
     except WrapError as error:
         fail({'kind': 'wrap_error', 'code': error.code,
               'message': getattr(error, 'message', str(error)),

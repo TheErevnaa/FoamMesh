@@ -29,12 +29,12 @@ def format_extent(extent: float) -> str:
     """
     if extent <= 0:
         return ''
-    if display_unit.is_chosen():
+    if display_unit.is_settled():
         # Plan 40 UXB3 (#58): the project display unit, not a guess per number.
         scale, suffix = 1.0 / display_unit.metres_per_unit(), display_unit.current()
     else:
         scale, suffix = unit_for(extent)
-    return f'{extent * scale:.4g} {suffix} across'
+    return f'{display_unit.significant(extent * scale)} {suffix} across'
 
 
 def format_lengths(values) -> str:
@@ -46,7 +46,7 @@ def format_lengths(values) -> str:
     lengths = [float(value) for value in values]
     if not lengths or min(lengths) <= 0:
         return ''
-    if display_unit.is_chosen():
+    if display_unit.is_settled():
         body = ' × '.join(aligned(
             length / display_unit.metres_per_unit() for length in lengths))
         return f'{body} {display_unit.current()}'

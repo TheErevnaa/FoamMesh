@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
 from foammesh.view.workflow_controls.field_group_page import FieldGroupPage
 from foammesh.view.workflow_controls.task_page import EngineTaskPage
 from foammesh.core.facade.feature_angle import included_angle, project_angle
+from foammesh.core.quantities import names_text, names_tip
 from foammesh.view.facade_client import query, submit
 from .walls_default import apply_project_angle, ensure_walls_group
+from foammesh.view.widgets.table_filling import filling
 from foammesh.view.theming.metrics import (
     CompactDoubleSpinBox, apply_form_metrics, unit_cell,
 )
@@ -52,7 +54,7 @@ ADD_FEATURES_FIELD = 'meshing.surface_features.add_features_file'
 
 INCLUDED_ANGLE_HELP = (
     'surfaceFeatures keeps an edge whose two faces meet at less than this '
-    'angle, so a low angle keeps almost every edge and a high one keeps only '
+    'angle, so a high angle keeps almost every edge and a low one keeps only '
     'sharp creases.')
 
 
@@ -125,6 +127,7 @@ class SnappySurfaceFeaturesPage(EngineTaskPage):
             self.tr('Feature edges extracted per surface'))
         self._features.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._features.setTabKeyNavigation(False)
         self._features.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         # R22/R80. Every column sized itself to its content, so a three-column
@@ -214,13 +217,6 @@ class SnappySurfaceFeaturesPage(EngineTaskPage):
             # Plan 40 UXA2. A new case gets its walls group before the first
             # extraction, so the stage reads a group at the derived levels.
             ensure_walls_group(self._client, then=self._populate_angle)
-        for name in ('_filters', '_diagnostics'):
-            group = getattr(self, name, None)
-            if group is not None:
-                # DP-339. A refresh keeps an uncommitted edit.
-                group.reload(discard_pending=False)
-        # After the panels reload, for the reason given on the QA page.
-        self._align_field_columns()
         if hasattr(self, '_features'):
             self._populate_features()
 
@@ -323,26 +319,27 @@ class SnappySurfaceFeaturesPage(EngineTaskPage):
             rows = tuple(payload.get('surfaces') or ())
         except Exception:                                    # noqa: BLE001
             rows = ()
-        self._features.setRowCount(len(rows))
-        for row, entry in enumerate(rows):
-            # R21/R136. The Surface column read the staged file's stem, which
-            # is the prepared-geometry uuid: the one row said
-            # `surface_0ff6ff6343d247a39df11ad5dffa94ce` for the geometry the
-            # rest of the app calls `annulus`, and with several surfaces the
-            # ids are indistinguishable at a glance. The name is the whole
-            # point of the column.
-            path = str(entry.get('path') or '')
-            values = (str(entry.get('display_name') or entry.get('name') or ''),
-                      f'{int(entry.get("edges") or 0):,}')
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 0 and path:
-                    # R80/DP-512. The .eMesh this surface's edges were
-                    # written to stays reachable for diagnosis, as the
-                    # tooltip of the surface it belongs to.
-                    item.setToolTip(self.tr('{0}\nEdges file: {1}').format(
-                        value, path))
-                self._features.setItem(row, column, item)
+        with filling(self._features):
+            self._features.setRowCount(len(rows))
+            for row, entry in enumerate(rows):
+                # R21/R136. The Surface column read the staged file's stem, which
+                # is the prepared-geometry uuid: the one row said
+                # `surface_0ff6ff6343d247a39df11ad5dffa94ce` for the geometry the
+                # rest of the app calls `annulus`, and with several surfaces the
+                # ids are indistinguishable at a glance. The name is the whole
+                # point of the column.
+                path = str(entry.get('path') or '')
+                values = (str(entry.get('display_name') or entry.get('name') or ''),
+                          f'{int(entry.get("edges") or 0):,}')
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 0 and path:
+                        # R80/DP-512. The .eMesh this surface's edges were
+                        # written to stays reachable for diagnosis, as the
+                        # tooltip of the surface it belongs to.
+                        item.setToolTip(self.tr('{0}\nEdges file: {1}').format(
+                            value, path))
+                    self._features.setItem(row, column, item)
         self._features.setVisible(bool(rows))
         # F11. The label and the table read the same run: an empty table with
         # no line above it would say "extraction produced nothing", which is a
@@ -381,7 +378,8 @@ class SnappySurfaceFeaturesPage(EngineTaskPage):
                 'The feature subset %s kept no edges on %s. OpenFOAM does not '
                 'report this; check that the coordinates are in the surface '
                 'file\'s frame and actually meet the surface.')
-                % (subset, ', '.join(empty)))
+                % (subset, names_text(empty)))
+            self._subsetNote.setToolTip(names_tip(empty))
         else:
             self._subsetNote.setText('')
         self._subsetNote.setVisible(bool(subset))

@@ -36,6 +36,12 @@ def set_reporter(reporter: Callable[[str], Any] | None) -> None:
     _reporter = reporter
 
 
+def say(text: str) -> None:
+    """*text* on the window's status line, when there is one."""
+    if _reporter is not None:
+        _reporter(text)
+
+
 def running() -> tuple[asyncio.Future, ...]:
     """The tasks :func:`spawn` still holds."""
     _drop_the_stranded()

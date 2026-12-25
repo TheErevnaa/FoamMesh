@@ -2,31 +2,45 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import json
 import logging
+import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
+from foammesh.core.meshing import walls_default
 from foammesh.core.project import Event, Source
 
+from . import (
+    check_of_mesh, imported_surfaces, mesher_results, region_answers,
+    layer_wall_levels, region_places, row_identity, size_field_preview,
+    stage_history)
 from .application_session import ApplicationSession
-from .commands import Actor, ActorKind, Command, CommandSource
+from .command_keys import CommandKeys
+from .commands import Actor, ActorKind, Command, CommandSource, rows_of
 from .domain_operations import DomainOperations, TaskLockedError
 from foammesh.support.simple_db.simple_db import ConcurrentEditError
 
-from .errors import (CaseNotFoundError, OperationNotFoundError,
+from .errors import (CaseNotCreatedError, CaseNotFoundError, OperationNotFoundError,
                      RevisionConflictError, UndoNotAllowedError,
                      PreconditionFailedError, ValidationFailedError)
 from .field_adapters import build_entity_adapters, coerce_for_apply, read_value, values_equal
+from .geometry_settle import GROUPS
 from .field_metadata import (MESH_FINGERPRINT, MESH_STAGE_ENGINE_STAGES, earliest_stage,
                              expand_fingerprints, stales)
 from .fields import READ_ONLY_COLLECTIONS, REGISTRY as FIELD_REGISTRY
-from .operations import OperationKind, build_operation_registry
+from .operations import (
+    OperationKind, build_operation_registry, refuse_other_than_objects)
 from .presentation import PresentationOperations, PresentationState
+from .read_only import refuse_write
 from .results import OperationResult
-from .session import CaseSession
+from .session import CaseSession, case_path_errors
+from .typed_values import refuse_while_putting_back
 from .vertical_slice import VerticalSliceOperations
 from .surface_intent_api import (pop_intent_fields, read_only_operation,
                                  screen_cfd_type, screen_pair_coupling,
@@ -50,16 +64,53 @@ _SCOPED_COLLECTIONS = frozenset({
 _REGION_SCOPED_COLLECTIONS = frozenset({'gmsh.volume_controls.controls'})
 
 
-#: DP-6678. What the undo history calls a row of these tables, as the Edit
-#: menu reads it ("Undo edit periodic pair", beside "Undo edit surface"). A
-#: collection not named here is still called by its id.
-_ROW_WORDS = {'gmsh.periodic_pairs.controls': 'periodic pair',
-              'geometry.interface_pairs': 'pair'}
+#: DP-6678, DP-7864. What the undo history calls a row of these tables, as
+#: the Edit menu reads it ("Undo edit periodic pair", beside "Undo edit
+#: surface"). A new collection gets its word here.
+_ROW_WORDS = {
+    'geometry.items': 'geometry',
+    'geometry.interface_pairs': 'pair',
+    'geometry.surface_relations': 'surface relation',
+    'regions.items': 'region',
+    'base_grid.vertices': 'vertex',
+    'base_grid.blocks': 'block',
+    'base_grid.edges': 'curved edge',
+    'base_grid.patches': 'base grid patch',
+    'base_grid.merge_pairs': 'merge pair',
+    'meshing.castellation.surface_refinements': 'surface refinement',
+    'meshing.castellation.volume_refinements': 'volume refinement',
+    'meshing.castellation.feature_bands': 'feature-edge band',
+    'meshing.castellation.volume_bands': 'volume band',
+    'meshing.castellation.exclude_points': 'excluded point',
+    'meshing.layers.groups': 'layer group',
+    'gmsh.size_fields.controls': 'size field',
+    'gmsh.surface_sizes.controls': 'surface size',
+    'gmsh.curve_controls.controls': 'curve control',
+    'gmsh.volume_controls.controls': 'volume control',
+    'gmsh.periodic_pairs.controls': 'periodic pair',
+}
 
 
 def row_action(verb: str, collection_id: str) -> str:
     """The history label of a row created, edited or removed."""
     return f'{verb} {_ROW_WORDS.get(collection_id, collection_id)}'
+
+
+def patch_action(field_ids) -> str:
+    """The history label of a settings change: the setting, or how many.
+
+    DP-7864. The project feature angle writes the places that follow it, and
+    is called by its own name.
+    """
+    names = tuple(field_ids)
+    if 'mesh.feature_angle' in names:
+        names = ('mesh.feature_angle',)
+    if len(names) != 1:
+        return f'edit {len(names)} settings'
+    title = str(FIELD_REGISTRY.get(names[0]).title or 'setting')
+    if not title[:2].isupper():
+        title = title[:1].lower() + title[1:]
+    return f'edit {title}'
 
 
 #: Plan 49 SR3. The two forms a periodic pair is edited through; each
@@ -162,11 +213,27 @@ _SUPPLEMENTARY_COLLECTION_TASKS = {
 #: as the task's declared ones (declaring them changes the workflow digest),
 #: so a locked Base grid accepted a new standoff while it refused the cell size.
 _SUPPLEMENTARY_PATH_TASKS = {
-    'gmsh': {'gmsh/farfield': 'gmsh.describe_geometry'},
+    'gmsh': {'gmsh/farfield': 'gmsh.describe_geometry',
+             'mesh/sizePreset': 'gmsh.global_sizing'},
     'snappy': {'gmsh/farfield': 'snappy.domain_regions',
                'baseGrid/standoff': 'snappy.base_grid',
                'baseGrid/gradingFine': 'snappy.base_grid',
-               'baseGrid/fineZone': 'snappy.base_grid'},
+               'baseGrid/fineZone': 'snappy.base_grid',
+               # DP-7352. The page of each step shows these too, and is
+               # read-only once the step is locked.
+               'mesh/sizePreset': 'snappy.base_grid',
+               'snappyGeometry/triSurfaceDeclaration': 'snappy.domain_regions',
+               'snappyGeometry/scale': 'snappy.domain_regions',
+               'surfaceFeatures': 'snappy.surface_features',
+               'snappyGeometry/gapDetection': 'snappy.castellation',
+               'snappyGeometry/gapWidth': 'snappy.castellation',
+               'snappyGeometry/tolerance': 'snappy.castellation',
+               'snappyGeometry/maxTreeDepth': 'snappy.castellation',
+               'snappyGeometry/minQuality': 'snappy.castellation',
+               'addLayers/firstLayerMode': 'snappy.layers',
+               'addLayers/firstLayerHeight': 'snappy.layers',
+               'addLayers/firstLayerExpansionRatio': 'snappy.layers',
+               'addLayers/firstLayerCount': 'snappy.layers'},
 }
 
 #: Plan 37 UF5 DP-1063. The geometry and region lists are no one page's
@@ -175,9 +242,10 @@ _SUPPLEMENTARY_PATH_TASKS = {
 #: the tasks that consume it, first choice first: the first of them that is
 #: locked names the refusal (a Gmsh volume page left at its defaults is not
 #: published, and its regions were still meshed under the geometry step). A
-#: few leaves map to the one stage that reads them. An empty tuple is a leaf
-#: the mesh does not consume: a geometry's name is its patch name, which a
-#: rename changes on the mesh too, without a new mesh.
+#: few leaves map to the one stage that reads them.
+#:
+#: DP-7925. A name is the patch or zone name the mesh was written with, and
+#: nothing writes a later one into it: it locks with the mesh (`_RUN_LOCKED`).
 #:
 #: DP-6539. The top-level ``surfaceRelations`` (Plan 49 SR1) and the legacy
 #: ``interfacePairs`` lists are no page's fields either, and both meshers read
@@ -193,8 +261,7 @@ _ITEM_LOCKS = {
                   'region': ('snappy.domain_regions',),
                   'surfaceRelations': ('snappy.castellation',),
                   'interfacePairs': ('snappy.castellation',)},
-        'leaves': {'geometry': {'name': (),
-                                'castellationGroup': ('snappy.castellation',),
+        'leaves': {'geometry': {'castellationGroup': ('snappy.castellation',),
                                 'layerGroup': ('snappy.layers',),
                                 'slaveLayerGroup': ('snappy.layers',)}},
     },
@@ -205,9 +272,20 @@ _ITEM_LOCKS = {
                                        'gmsh.describe_geometry'),
                   'interfacePairs': ('gmsh.periodic',
                                      'gmsh.describe_geometry')},
-        'leaves': {'geometry': {'name': ()}},
+        'leaves': {},
     },
 }
+
+#: DP-7925. Leaves only a run locks. Finishing the step with Proceed, before
+#: any mesh, does not: the Gmsh pages name boundaries after it (`entity_panel`).
+#: DP-8655. Nor, on Gmsh, the snappyHexMesh group of a surface: Gmsh reads none,
+#: and Apply on Sizing makes them for a later change of mesher.
+_GROUP_LEAVES = ('castellationGroup', 'layerGroup', 'slaveLayerGroup')
+_RUN_LOCKED = {'snappy': {'geometry': ('name',)},
+               'gmsh': {'geometry': ('name', *_GROUP_LEAVES)}}
+#: DP-8759. Of these, the leaves of the geometry the mesher does not read:
+#: no step of its mesh is out of date when Undo takes one back.
+_NOT_READ = {'gmsh': _GROUP_LEAVES}
 
 
 def _item_lock_task(engine_id: str, changed: str, locked):
@@ -221,6 +299,9 @@ def _item_lock_task(engine_id: str, changed: str, locked):
     leaves = rules['leaves'].get(parts[0], {})
     candidates = (leaves[parts[2]] if len(parts) > 2 and parts[2] in leaves
                   else rules['roots'][parts[0]])
+    if len(parts) > 2 and parts[2] in _RUN_LOCKED.get(
+            engine_id, {}).get(parts[0], ()):
+        locked = getattr(locked, 'published', locked)
     return next((task for task in candidates if task in locked), None)
 
 
@@ -270,6 +351,12 @@ def _changed_geometry_files(session, data) -> list:
     A checkout shares the VTK objects, so a surface the copy did not touch is
     the same object in both; anything else is a new or re-cut surface.
     """
+    # DP-7234. Asked of the copy itself: one repaired in the case since the
+    # copy was taken differs too, and that is not this copy's change.
+    changed = getattr(data, 'changedFiles', None)
+    if callable(changed):
+        return sorted(f'_files/geometry/{key}'
+                      for key in changed().get('geometry') or {})
     mine = (getattr(data, '_files', None) or {}).get('geometry') or {}
     theirs = (getattr(session.state.db, '_files', None) or {}).get('geometry') or {}
     return sorted(f'_files/geometry/{key}' for key, value in mine.items()
@@ -284,6 +371,117 @@ def _referenced_geometry_ids(session) -> set[str]:
     except Exception:  # noqa: BLE001 - no tree, nothing to follow
         return set()
     return {str(row.value('geometryId')) for row in rows.values()}
+
+
+def _geometry_table(content) -> dict:
+    """``{key: row}`` of the ``geometry`` table of a case document."""
+    return {str(key): row for key, row in
+            ((content or {}).get('geometry') or {}).items()
+            if isinstance(row, dict)}
+
+
+def _geometry_parts(session) -> dict[str, list]:
+    """Which boundaries of which file the surface list names (DP-7690)."""
+    from foammesh.core.geometry.removal import references
+    try:
+        return references(_geometry_table(session.state.db.data()))
+    except Exception:  # noqa: BLE001 - no tree, nothing to follow
+        return {}
+
+
+def _parts_to_remove(session, data) -> dict | None:
+    """What the working copy *data* deletes from files that stay (DP-7690).
+
+    ``{geometry id: (rows before, rows after)}``, or ``None`` when every file
+    goes whole or not at all.
+    """
+    if getattr(data, '_base', '') or not isinstance(
+            getattr(data, '_baseline', None), dict):
+        return None
+    was, now = _geometry_table(data._baseline), _geometry_table(data.data())
+    gone = {key for key, row in was.items()
+            if row.get('geometryId') and key not in now}
+    if not gone:
+        return None
+    held = _geometry_table(session.state.db.data())
+    left = {**{key: row for key, row in held.items() if key not in gone},
+            **{key: row for key, row in now.items() if key not in was}}
+
+    def named(rows, geometry_id):
+        return {str(row.get('patchUuid') or key) for key, row in rows.items()
+                if str(row.get('geometryId')) == geometry_id
+                and (row.get('patchUuid')
+                     or str(row.get('gType')) == 'volume')}
+
+    files = {str(held[key].get('geometryId')) for key in gone if key in held}
+    staying = {str(row.get('geometryId')) for row in left.values()}
+    changed = {geometry_id: (held, left) for geometry_id in files & staying
+               if named(held, geometry_id) - named(left, geometry_id)}
+    return changed or None
+
+
+def _take_parts_out(session, data, parts: dict) -> list[dict]:
+    """Write each file of *parts* without what was deleted from it.
+
+    Nothing is current yet, so a CAD solid that cannot be taken apart leaves
+    the case as it was. The rows of a boundary that also closes a body that
+    stays are put back into *data*, over the part that stays.
+    """
+    from foammesh.core.geometry import GeometryArtifactStore, removal
+    from foammesh.core.geometry.cad.worker_client import CadWorkerError
+
+    def volumes(rows, geometry_id):
+        return {key: str(row.get('regionUuid') or '')
+                for key, row in rows.items()
+                if str(row.get('geometryId')) == geometry_id
+                and str(row.get('gType')) == 'volume'}
+
+    store, changes = GeometryArtifactStore(session.case_path), []
+    for geometry_id, (held, left) in sorted(parts.items()):
+        stay, had = volumes(left, geometry_id), volumes(held, geometry_id)
+        try:
+            change = store.part_removed(
+                geometry_id, removal.references(held).get(geometry_id) or [],
+                removal.references(left).get(geometry_id) or [], stay,
+                {key: uuid for key, uuid in had.items() if key not in stay},
+                removal.rows_removed(held, left, geometry_id))
+        except (OSError, ValueError, CadWorkerError) as error:
+            raise PreconditionFailedError(
+                f'Nothing was deleted: {error}', details={
+                    'geometry_id': geometry_id,
+                    'error': 'part_not_removed'}) from error
+        if change is None:
+            continue
+        removal.keep_rows(data, held, change['after'], change['stays'])
+        changes.append(change)
+    return changes
+
+
+def _record_parts(session, changes: list[dict], before: dict) -> None:
+    """Make what :func:`_take_parts_out` wrote current, after the commit."""
+    from foammesh.core.geometry import GeometryArtifactStore
+
+    after = _geometry_parts(session)
+    for change in changes:
+        geometry_id = str(change['after']['geometry_id'])
+        change['had'] = before.get(geometry_id) or []
+        change['has'] = after.get(geometry_id) or []
+    if changes:
+        GeometryArtifactStore(session.case_path).record_parts(changes)
+
+
+def _follow_history(session, before: set[str]) -> None:
+    """The geometry store after one step back or forward."""
+    _sync_geometry_store(session, before)
+    if getattr(session, 'read_only', False):
+        return
+    from foammesh.core.geometry import GeometryArtifactStore
+    try:
+        GeometryArtifactStore(session.case_path).follow_parts(
+            _geometry_parts(session))
+    except (OSError, ValueError):
+        logger.warning('the geometry store could not follow the tree in %s',
+                       session.case_path, exc_info=True)
 
 
 def _sync_geometry_store(session, before: set[str]) -> None:
@@ -332,8 +530,9 @@ def _settle_removed_geometry(session) -> None:
         return
     from foammesh.core.geometry import GeometryArtifactStore
     try:
-        result = GeometryArtifactStore(session.case_path).settle_removed(
-            _referenced_geometry_ids(session))
+        store = GeometryArtifactStore(session.case_path)
+        result = store.settle_removed(_referenced_geometry_ids(session))
+        store.settle_parts(_geometry_parts(session))
     except (OSError, ValueError):
         logger.warning('removed geometry could not be settled in %s',
                        session.case_path, exc_info=True)
@@ -342,6 +541,48 @@ def _settle_removed_geometry(session) -> None:
         logger.info('removed geometry settled in %s: %d purged, %d restored',
                     session.case_path, len(result['purged']),
                     len(result['restored']))
+
+
+def _mend_orphan_surfaces(session) -> None:
+    """At open, put right surfaces whose volume is gone (DP-7278).
+
+    Deleting a volume over the API used to leave its surfaces behind, and the
+    Geometry page could not show the case again. Not a step of the user's, so
+    it is no undo step; it is saved, and the Console says what was done. While
+    unsaved changes are waiting to be restored nothing is touched, as above.
+    """
+    if getattr(session, 'read_only', False):
+        return
+    autosave = getattr(session, 'autosave', None)
+    try:
+        if autosave is not None and autosave.pending_recovery() is not None:
+            return
+        db = session.state.db
+        rows = db.data().get('geometry') or {}
+        parents = {str(row.get('volume')) for row in rows.values()
+                   if row.get('volume') not in (None, '')}
+        if parents <= {str(key) for key in rows}:
+            return
+        from foammesh.core.geometry.rows import settle_orphan_surfaces
+        data = session.state.checkout()
+        kept, removed = settle_orphan_surfaces(data)
+        db.commit(data)
+        session._configuration_cache = None
+
+        def listed(names):
+            more = f' and {len(names) - 10} more' if len(names) > 10 else ''
+            return ', '.join(names[:10]) + more
+        note = 'Geometry: some surfaces belonged to a volume that was deleted.'
+        if kept:
+            note += f' Kept as surfaces of their own: {listed(kept)}.'
+        if removed:
+            note += f' Removed: {listed(removed)}.'
+        db.loadNotes.append(note)
+        logger.info('%s (%s)', note, session.case_path)
+        db.save()
+    except Exception:  # noqa: BLE001 - never block opening a case
+        logger.warning('surfaces without a volume could not be settled in %s',
+                       session.case_path, exc_info=True)
 
 
 #: Plan 40 UXD9 (#54), found by the round-2 guided walk. The Gmsh quality
@@ -416,18 +657,245 @@ def _changed_paths(data) -> list:
     return paths
 
 
+#: DP-8652. The two pages before the mesher's own. Proceed locks them, and no
+#: task holds what they set until a later step is finished, so a page that took
+#: no edit left the store open. What is changed on Geometry, by storage path;
+#: what is only for a later page (a group, a name) is not held here.
+_GEOMETRY_PAGE_PATHS = ('geometry', 'gmsh/farfield')
+_LATER_PAGE_LEAVES = frozenset(('name', *_GROUP_LEAVES))
+#: The operations the Preparation page makes on the geometry: Geometry being
+#: finished does not refuse them, Preparation being finished does.
+_PREPARATION_OPERATIONS = frozenset({
+    'geometry.repair', 'geometry.repair.apply', 'geometry.repair.rollback',
+    'geometry.wrap.apply', 'geometry.split_interfaces',
+    'geometry.patches.merge', 'geometry.patches.split',
+    'geometry.patches.split_by_angle',
+    'geometry.prepared.create', 'geometry.prepared.select'})
+
+
+def _finished_page(session, step_id: str, paths) -> dict:
+    """DP-8652. ``{step_id: paths}`` when Proceed locked that setup page and
+    *paths*, which it sets, are changed; else nothing."""
+    if not paths:
+        return {}
+    try:
+        document = json.loads(
+            (Path(session.case_path) / 'foammesh' / 'workflow'
+             / 'completion-locks.json').read_text(encoding='utf-8'))
+        held = step_id in document['locked']
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not held:
+        return {}
+    # DP-8759. As the step bar says it: not while the page is out of date.
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+    from foammesh.core.workflow.task_state_store import EngineTaskStateStore
+    try:
+        store = EngineTaskStateStore(session.case_path, ENGINE_REGISTRY.get(
+            _session_engine(session)).workflow_descriptor())
+        held = step_id in store.completion_locked_steps()
+    except (OSError, ValueError, LookupError, AttributeError):
+        logger.debug('the state of the page was not read', exc_info=True)
+    return {step_id: list(paths)} if held else {}
+
+
+def _refuse_hits(session, found, hits: dict, pages: dict) -> None:
+    """Refuse a change that the steps of *hits* hold and the finished setup
+    pages of *pages*, both ``{step: paths}``.
+
+    DP-8680. One refusal for both, that names what has to be opened. A task
+    was named alone while Geometry was finished as well: its unlock opened
+    Preparation only, and the same change was refused again.
+    """
+    if pages:
+        # Unlock of a setup page opens every step after it: the first one of
+        # them is all there is to unlock.
+        from foammesh.core.workflow.task_state_store import (
+            SETUP_STEPS, SETUP_TITLES)
+        first = next(step for step in SETUP_STEPS if step in pages)
+        locked = found[2] if found is not None else ()
+        raise _locked_error(
+            _session_engine(session) if found is None else found[0],
+            [first], [SETUP_TITLES[first]],
+            locked_reason(hits, getattr(locked, 'published', locked),
+                          session.case_path),
+            [*hits.values(), *pages.values()])
+    if found is not None:
+        engine_id, descriptor, locked = found
+        _raise_locked(engine_id, descriptor, hits,
+                      getattr(locked, 'published', None), session.case_path,
+                      store=getattr(locked, 'store', None))
+
+
+def _geometry_page_paths(data) -> list:
+    """What the working copy *data* changed that the Geometry page sets."""
+    found = []
+    for path in _changed_paths(data):
+        parts = path.split('/')
+        if len(parts) > 2 and parts[0] == 'geometry' \
+                and parts[2] in _LATER_PAGE_LEAVES:
+            continue
+        if any(path == root or path.startswith(root + '/')
+               for root in _GEOMETRY_PAGE_PATHS):
+            found.append(path)
+    return found
+
+
+def _rows_of_an_import(session, data) -> tuple:
+    """DP-8654. What *data* adds to list a geometry the case already holds.
+
+    ``geometry.import`` stores the geometry and the window writes its rows a
+    moment later. That lists what the finished page has; it changes nothing.
+    Returns the storage paths of those rows and of their surfaces."""
+    was = (getattr(data, '_baseline', None) or {}).get('geometry') or {}
+    now = (getattr(data, '_content', None) or {}).get('geometry') or {}
+    if str(getattr(data, '_base', '') or '').strip('/') or not all(
+            isinstance(rows, dict) for rows in (was, now)):
+        return ()
+    listed = {str(row.get('geometryId') or '') for row in was.values()}
+    added = {str(key): row for key, row in now.items() if key not in was
+             and str(row.get('geometryId') or '') not in listed}
+    if not added:
+        return ()
+    from foammesh.core.geometry import GeometryArtifactStore
+    from foammesh.core.geometry.store import STAND_IN
+    try:
+        stored = {str(entry.get('geometry_id')) for entry in
+                  GeometryArtifactStore(session.case_path).entries()
+                  if not entry.get(STAND_IN)}
+    except (OSError, ValueError):
+        return ()
+    found = []
+    for key, row in added.items():
+        if str(row.get('geometryId')) in stored:
+            found.append(f'geometry/{key}')
+            if row.get('path'):
+                found.append(f'_files/geometry/{row["path"]}')
+    return tuple(found)
+
+
 def refuse_locked_edit(session, data) -> None:
     """Plan 37 UF5 DP-1040. Refuse an edit to a locked task's mesh inputs.
 
     The lock is the facade's, not the widgets': the GUI's page commits, the
-    CLI's patches and an agent's collection edits all arrive here, and a task
+    CLI's patches and a connected program's collection edits all arrive here, and a task
     whose published result the edit would silently contradict refuses it with
     a typed error that names the task and the way out (unlock).
     """
-    found = _locked_tasks_of(session)
-    if found is None:
-        return
-    engine_id, descriptor, locked = found
+    def changes(paths) -> list:
+        """*paths* without the rows of a geometry that is only listed now."""
+        listed = _rows_of_an_import(session, data) if paths else ()
+        return [path for path in paths if not any(
+            path == row or path.startswith(row + '/') for row in listed)]
+
+    found, hits, pages = _locked_tasks_of(session), {}, {}
+    if found is not None:
+        hits = {task: left for task, paths in _locked_hits(
+            session, data, *found).items() if (left := changes(paths))}
+    if (Path(session.case_path) / 'foammesh' / 'workflow'        # DP-8652
+            / 'completion-locks.json').is_file():
+        pages = {**_finished_page(session, 'setup.geometry',
+                                  changes(_geometry_page_paths(data))),
+                 **_finished_page(session, 'setup.preparation', changes(
+                     _changed_geometry_files(session, data)))}
+    _refuse_hits(session, found, hits, pages)
+
+
+def _ask_again(session, data) -> None:
+    """DP-8012. A step left out and set again is wanted: the next run does it.
+
+    Called with the working copy of an edit, before it is committed. Only a
+    skip that went stale is ended so; a step that reads skipped is asked for
+    on its page.
+    """
+    engine_id = _session_engine(session)
+    tasks = (Path(session.case_path) / 'foammesh' / 'workflow'
+             / f'{engine_id}-tasks.json')
+    try:
+        if not tasks.is_file() or '"left_out"' not in tasks.read_text(
+                encoding='utf-8'):
+            return
+        from foammesh.core.engine.registry import ENGINE_REGISTRY
+        from foammesh.core.workflow.task_state_store import EngineTaskStateStore
+        descriptor = ENGINE_REGISTRY.get(engine_id).workflow_descriptor()
+        store = EngineTaskStateStore(session.case_path, descriptor)
+        left_out = store.left_out()
+        changed = _changed_paths(data)
+        asked = {task_id for path, task_id in _lock_paths(descriptor)
+                 if task_id in left_out and any(
+                     item == path or item.startswith(path + '/')
+                     for item in changed)}
+        if asked:
+            store.ask_again(asked)
+    except (OSError, ValueError, LookupError):
+        logger.warning('the step left out could not be asked for again',
+                       exc_info=True)
+
+
+def _skipped_steps_set(session, command, data) -> tuple:
+    """DP-8974. The steps the mesh was made without that *data* sets now.
+
+    A step that was skipped holds no lock, so its settings can be changed
+    under a finished mesh. The window's page then marks the step to run, which
+    puts the mesh out of date; for every other caller nobody did.
+    """
+    if command.source in (CommandSource.GUI, CommandSource.SYSTEM):
+        return ()
+    from foammesh.core.engine.contracts import TaskState
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+    from foammesh.core.workflow.task_state_store import _PUBLISHED_STATES
+    try:
+        descriptor = ENGINE_REGISTRY.get(
+            _session_engine(session)).workflow_descriptor()
+        store = stage_history.task_store(session, descriptor.engine_id)
+        if store.document_texts()[0] is None:
+            return ()
+        graph, changed = store.load(), _changed_paths(data)
+        waiting = store.waiting_tasks()
+        if not any(graph.state(task.task_id) in _PUBLISHED_STATES
+                   for task in descriptor.ordered_tasks()
+                   if task.engine_stage):
+            return ()
+        # A surface is put in its layer group on the row of the surface.
+        leaves = _ITEM_LOCKS.get(descriptor.engine_id, {}).get(
+            'leaves', {}).get('geometry', {})
+        rows = [task_id for parts in (item.split('/') for item in changed)
+                if len(parts) > 2 and parts[0] == 'geometry'
+                for task_id in leaves.get(parts[2], ())]
+        return tuple(task_id for task_id in dict.fromkeys(
+            [task_id for path, task_id in _lock_paths(descriptor) if any(
+                item == path or item.startswith(path + '/')
+                for item in changed)] + rows)
+            if graph.state(task_id) is TaskState.SKIPPED
+            # DP-8990. The check before it is judged, the run not recorded.
+            or graph.state(task_id) is TaskState.READY and task_id in waiting)
+    except (OSError, ValueError, LookupError):
+        logger.warning('the skipped steps could not be read', exc_info=True)
+        return ()
+
+
+def _mark_skipped_steps_set(session, command, tasks) -> list:
+    """Mark *tasks* to run, as their pages do. Called when the settings are
+    committed: Undo of that step brings the states back with them."""
+    if not tasks:
+        return []
+    before = stage_history._step_states(session)
+    store = stage_history.task_store(session, _session_engine(session))
+    graph, marked = store.load(), []
+    for task_id in tasks:
+        # One after another that was marked goes stale with it: it runs too.
+        marked += (graph.configure(task_id).invalidated
+                   if graph.is_runnable(task_id)
+                   else graph.invalidate(task_id))
+    store.save(graph)
+    session.state.history.newest_moves_states(
+        before, stage_history._step_states(session))
+    stage_history.steps_changed(session, command.operation)
+    return list(dict.fromkeys(marked))
+
+
+def _locked_hits(session, data, engine_id, descriptor, locked) -> dict:
+    """``{locked task: [changed paths]}`` of the settings *data* changed."""
     hits: dict = {}
     for changed in _changed_paths(data):
         item_task = _item_lock_task(engine_id, changed, locked)
@@ -449,8 +917,61 @@ def refuse_locked_edit(session, data) -> None:
     geometry_task = _item_lock_task(engine_id, 'geometry', locked)
     if surfaces and geometry_task not in (None, _UNMATCHED):
         hits.setdefault(geometry_task, []).extend(surfaces)
-    _raise_locked(engine_id, descriptor, hits,
-                  getattr(locked, 'published', None))
+    return hits
+
+
+def settings_of_locked_steps(session):
+    """The settings to compare a move with; ``None`` when no step is locked."""
+    if _locked_tasks_of(session) is None:
+        return None
+    return session.state.db.snapshot()
+
+
+def _not_read(engine_id: str, path: str) -> bool:
+    parts = str(path).strip('/').split('/')
+    return (len(parts) == 3 and parts[0] == 'geometry'
+            and parts[2] in _NOT_READ.get(engine_id, ()))
+
+
+def stale_steps_moved_past(session, before, *, geometry: bool = False) -> list:
+    """DP-7353. Mark stale the locked steps whose settings Undo or Redo moved.
+
+    An edit of a locked step is refused, so a move can only reach one by
+    going past the run that locked it: the first mesh of a case is no step of
+    the history. *before* is :func:`settings_of_locked_steps` from before one
+    step was taken; ``geometry`` says the step moved the geometry files too.
+    Returns the steps marked.
+    """
+    found = _locked_tasks_of(session) if before is not None else None
+    if found is None:
+        return []
+    engine_id, descriptor, locked = found
+    db = session.state.db
+    moved = SimpleNamespace(_base='', _schema=db._schema, _baseline=before,
+                            _content=db._content)
+    hits = {task: paths for task, paths in _locked_hits(
+        session, moved, engine_id, descriptor, locked).items()
+        if any(not _not_read(engine_id, path) for path in paths)}
+    if geometry:
+        task_id = _item_lock_task(engine_id, 'geometry', locked)
+        if task_id not in (None, _UNMATCHED):
+            hits.setdefault(task_id, []).append('geometry')
+    if not hits:
+        return []
+    from foammesh.core.engine.contracts import TaskState
+    from foammesh.core.workflow.task_state_store import EngineTaskStateStore
+    store = EngineTaskStateStore(session.case_path, descriptor)
+    graph = store.load()
+    held = store.held_tasks(graph)
+    marked = [stale for task_id in hits
+              for stale in graph.invalidate(task_id, include_self=True)]
+    for task_id in held:
+        if task_id in hits and task_id not in marked:           # DP-8990
+            graph._state[task_id] = TaskState.STALE
+            marked.append(task_id)
+    if marked:
+        store.save(graph)
+    return marked
 
 
 def refuse_locked_items(session, root: str, *, operation: str = '') -> None:
@@ -462,15 +983,86 @@ def refuse_locked_items(session, root: str, *, operation: str = '') -> None:
     there is no working copy to diff once the artifact store has changed.
     """
     found = _locked_tasks_of(session)
+    paths = [f'{root} ({operation})' if operation else root]
+    hits, pages = {}, {}
+    if found is not None:
+        task_id = _item_lock_task(found[0], root, found[2])
+        if task_id not in (None, _UNMATCHED):
+            hits = {task_id: paths}
+    if root == 'geometry':                                      # DP-8652
+        pages = _finished_page(
+            session, 'setup.preparation' if operation
+            in _PREPARATION_OPERATIONS else 'setup.geometry', paths)
+    _refuse_hits(session, found, hits, pages)
+
+
+def prepares_again(session, parameters) -> bool:
+    """DP-8653. Whether ``geometry.prepared.create`` only makes the prepared
+    geometry anew that a finished Preparation stands for.
+
+    A boundary named on a later page, or a mesher changed with its FoamCAD
+    model, leaves it out of date with the page still locked. A run makes it
+    again by itself; so may a pick or Build solid. Not while a mesh made from
+    it is there, and not with another decision than as it is."""
+    from foammesh.core.geometry import PreparedGeometryStore
+    decision = ((parameters or {}).get('preparation') or {}).get(
+        'decision', 'as_is')
+    found = _locked_tasks_of(session)
+    if decision != 'as_is' or (
+            found is not None and getattr(found[2], 'published', None)):
+        return False
+    try:
+        store = PreparedGeometryStore(session.case_path)
+        return store.current() is None
+    except (OSError, ValueError):
+        return False
+
+
+def locked_paths(session):
+    """DP-7925. ``locked_by(storage path)``, for an operation that writes the
+    settings of several steps and leaves the locked ones as they are: the
+    tab of the locked step the path belongs to, or ``''``.
+
+    DP-7972. The geometry and region lists are judged as
+    :func:`refuse_locked_edit` judges them; left out here, the one such path
+    refused all the others with it.
+    """
+    found = _locked_tasks_of(session)
     if found is None:
-        return
+        return lambda _path: ''
     engine_id, descriptor, locked = found
-    task_id = _item_lock_task(engine_id, root, locked)
-    if task_id in (None, _UNMATCHED):
-        return
-    _raise_locked(engine_id, descriptor,
-                  {task_id: [f'{root} ({operation})' if operation else root]},
-                  getattr(locked, 'published', None))
+    roots = [(path, task_id) for path, task_id in _lock_paths(descriptor)
+             if task_id in locked]
+
+    from foammesh.core.workflow.step_tabs import tab_title
+
+    def locked_by(path) -> str:
+        if not path:
+            return ''
+        task_id = _item_lock_task(engine_id, path, locked)
+        if task_id is _UNMATCHED:
+            task_id = next((task for root, task in roots if path == root
+                            or path.startswith(root + '/')), None)
+        return ('' if task_id is None
+                else tab_title(descriptor, task_id, [path]))
+    return locked_by
+
+
+def locked_fields(session, field_ids) -> dict:
+    """DP-8959. ``{field id: step}`` of the settings an edit would be refused
+    for, by the tab of the locked step, as :func:`refuse_locked_edit` finds
+    it: a finished Geometry page first, then the steps of the mesher."""
+    from foammesh.core.workflow.task_state_store import SETUP_TITLES
+    paths = {field_id: FIELD_STORAGE[field_id] for field_id in field_ids}
+    on_page = [path for path in paths.values() if any(
+        path == root or path.startswith(root + '/')
+        for root in _GEOMETRY_PAGE_PATHS)]
+    finished = _finished_page(session, 'setup.geometry', on_page)
+    locked_by = locked_paths(session)
+    found = {field_id: SETUP_TITLES['setup.geometry']
+             if finished and path in on_page else locked_by(path)
+             for field_id, path in paths.items()}
+    return {field_id: step for field_id, step in found.items() if step}
 
 
 def item_lock_task(session, root: str) -> str | None:
@@ -514,28 +1106,38 @@ def _locked_tasks_of(session):
     if not (store.publications_path.is_file()
             or store.completion_path.is_file()):
         return None
-    locked = _LockedTasks(store.locked_tasks())
+    held = store.held_tasks()                                   # DP-8990
+    locked = _LockedTasks([*store.locked_tasks(), *held])
     if not locked:
         return None
     try:
-        locked.published = frozenset(store.published_locked_tasks())
+        locked.published = frozenset([*store.published_locked_tasks(), *held])
     except Exception:                                   # noqa: BLE001
         locked.published = frozenset(locked)
+    locked.store = store
     return engine_id, descriptor, locked
 
 
 class _LockedTasks(set):
-    """The locked task ids, and (DP-7085) which of them a run published.
+    """The locked task ids, (DP-7085) which of them a run published, and the
+    store that said so.
 
     A set, so every caller that only asks "is it locked" is unchanged."""
 
     published: frozenset = frozenset()
+    store = None
 
 
-def locked_reason(tasks, published) -> str:
+def locked_reason(tasks, published, case_path=None) -> str:
     """DP-7085. ``mesh`` when a run published one of *tasks* (the mesh on
-    disk was made from them), ``finished`` when Proceed alone locked them."""
-    return 'mesh' if any(task in published for task in tasks) else 'finished'
+    disk was made from them), ``finished`` when Proceed alone locked them.
+
+    DP-8033. ``no_mesh`` when a run did and *case_path* holds no mesh any
+    more: an unlock of a later step deleted it."""
+    if not any(task in published for task in tasks):
+        return 'finished'
+    from .mesh_presence import mesh_is_gone
+    return 'no_mesh' if case_path and mesh_is_gone(case_path) else 'mesh'
 
 
 def locked_message(titles, reason: str) -> str:
@@ -549,22 +1151,53 @@ def locked_message(titles, reason: str) -> str:
         return (f'{what}: {"it was" if len(titles) == 1 else "they were"} '
                 'finished with Proceed. Unlock the step (discarding the '
                 'results after it) to change these settings.')
+    if reason == 'no_mesh':
+        return (f'{what}: a run used these settings. There is no mesh any '
+                'more. Unlock the step (press the padlock on its tab) to '
+                'change them.')
     return (f'{what}: the mesh on disk was made from these settings. Unlock '
             'the step (discarding the results after it) to change them.')
 
 
-def _raise_locked(engine_id, descriptor, hits: dict, published=None) -> None:
+def _to_unlock(store, tasks) -> list:
+    """DP-8680. The least of *tasks* whose unlock, one after the other, opens
+    them all: one that an earlier unlock opens is not asked for again."""
+    if store is None or len(tasks) < 2:
+        return list(tasks)
+    wanted, opened = [], set()
+    for task_id in tasks:
+        if not {task_id, store.page_step(task_id)} & opened:
+            wanted.append(task_id)
+            opened.update(store.unlock_scope(task_id))
+    return wanted
+
+
+def _raise_locked(engine_id, descriptor, hits: dict, published=None,
+                  case_path=None, *, store=None) -> None:
     if not hits:
         return
-    tasks = [task.task_id for task in descriptor.ordered_tasks() if task.task_id in hits]
-    titles = [descriptor.task(task_id).title for task_id in tasks]
-    reason = locked_reason(tasks, tasks if published is None else published)
-    raise TaskLockedError(
+    held = [task.task_id for task in descriptor.ordered_tasks() if task.task_id in hits]
+    tasks = _to_unlock(store, held)
+    # DP-8092. Each by the name of its tab, once.
+    from foammesh.core.workflow.step_tabs import tab_title
+    titles = list(dict.fromkeys(tab_title(descriptor, task_id, hits[task_id])
+                                for task_id in tasks))
+    raise _locked_error(
+        engine_id, tasks, titles,
+        locked_reason(held, held if published is None else published,
+                      case_path), hits.values())
+
+
+def _locked_error(engine_id, tasks, titles, reason: str, paths):
+    """The refusal of a change to locked steps. *tasks* is what to unlock, in
+    that order, and with it done the same change goes through (DP-8680)."""
+    return TaskLockedError(
         locked_message(titles, reason),
         details={'tasks': tasks, 'titles': titles, 'engine_id': engine_id,
                  'reason': reason,
-                 'paths': sorted({item for values in hits.values() for item in values}),
+                 'paths': sorted({item for values in paths for item in values}),
                  'unlock_operation': 'mesh.workflow.unlock'})
+
 
 # The ten AF1V fields remain a named, frozen subset of the full registry.
 AF1V_FIELDS = {
@@ -576,6 +1209,55 @@ AF1V_FIELDS = {
         'meshing.layers.growth_cells', 'meshing.layers.feature_angle',
     )
 }
+
+
+#: DP-7651. The Gmsh settings stored as JSON text, each with the reader the
+#: run uses: ``field id: (module of core.gmsh, reader)``.
+_JSON_TEXT_FIELDS = {
+    'gmsh.boundary_layers.stacks': ('layers', 'stacks_from_text'),
+    'gmsh.entity_controls.rows': ('entity_controls', 'rows_from_text'),
+    'gmsh.native_fields.rows': ('field_catalogue', 'rows_from_text'),
+    'gmsh.point_sizes.rows': ('point_sizes', 'rows_from_text'),
+    'gmsh.structure.rows': ('structure', 'rows_from_text'),
+    'gmsh.compute.extra_limits': ('quality', 'extra_limit_rows'),
+    'gmsh.options.overrides': ('option_catalogue', 'overrides_from_text'),
+}
+
+
+def _entity_numbers(session, command, data=None) -> dict:
+    """DP-7950. For a program that sent rows naming entities by number: the
+    geometry the numbers of each are taken for, in the case or in *data*."""
+    from foammesh.core.gmsh import picked_bodies
+
+    patch = command.parameters.get('patch')
+    named = [key for key in picked_bodies.ROW_FIELDS
+             if isinstance(patch, dict) and patch.get(key)]
+    if command.source is CommandSource.GUI or not named:
+        return {}
+    source = session.configuration() if data is None else data.data()
+    return {'entity_numbers': picked_bodies.taken_for(
+        {key: read_value(source, FIELD_STORAGE[key]) for key in named},
+        picked_bodies.bodies_of_case(session.case_path, session.state.db),
+        healed=bool(read_value(source, 'gmsh/healing/healShapes')))}
+
+
+def _refuse_unreadable_rows(changed: dict) -> None:
+    """DP-7651. Text the mesher cannot read is refused when it is stored.
+
+    It was accepted, and the refusal came when the mesh was started. Whether
+    each row can be meshed is still judged there, by the run.
+    """
+    from importlib import import_module
+
+    for field_id in set(changed) & set(_JSON_TEXT_FIELDS):
+        module, reader = _JSON_TEXT_FIELDS[field_id]
+        read = getattr(import_module(f'foammesh.core.gmsh.{module}'), reader)
+        try:
+            read(changed[field_id].get('after'))
+        except ValueError as error:         # every reader's own refusal
+            raise ValidationFailedError(
+                str(error), details={'field_id': field_id,
+                                     'error': str(error)}) from error
 
 
 #: What a commit that names no fields has to be assumed to have changed.
@@ -742,6 +1424,40 @@ def _stamp_change_set(session, before: int, value) -> None:
         payload['change_set_id'] = added[-1]['change_set_id']
 
 
+def _steps_to_revert(history, wanted: set) -> int:
+    """How many of the newest undo steps hold exactly the *wanted* changes.
+
+    DP-7280. The change sets do not say what stands on top of the undo
+    history: a mesh stage run, a geometry operation or an accepted step may.
+    Such a step also moves files, which a revert does not restore. Everything
+    is checked before anything is undone, so a refusal moves nothing.
+    """
+    left, count = set(wanted), 0
+    for label, companion, transactions in history.newest_steps():
+        if not left:
+            break
+        if companion:
+            raise UndoNotAllowedError(
+                f'{label!r} is the newest step and also moves the mesh, the '
+                'geometry or the task state; only Undo in the window takes '
+                'it back', details={
+                    'reason': 'step_moves_more_than_settings',
+                    'latest_step': label,
+                    'kind': companion.get('kind', 'stage')})
+        if not left.issuperset(transactions):
+            raise UndoNotAllowedError(
+                f'{label!r} is a newer step than the change set',
+                details={'reason': 'not_the_newest_step',
+                         'latest_step': label})
+        left.difference_update(transactions)
+        count += 1
+    if left:
+        raise UndoNotAllowedError(
+            'the change set goes back further than the undo history',
+            details={'reason': 'history_too_short'})
+    return count
+
+
 #: Packages that may extend the facade when they are installed beside the app
 #: (DP-6579). A FoamMesh build ships none of them: each is looked for by name
 #: and used only when it can be imported, and it must offer
@@ -802,6 +1518,11 @@ class FoamMeshFacade:
         return (OperationKind.QUERY if operation in self.UNSERIALIZED_OPERATIONS
                 else OperationKind.MUTATION)
 
+    #: DP-8681. In the queue for what they are asked after, and nothing of
+    #: the case changes while they run: a save runs beside them. MEASURED on
+    #: two million triangles: the save waited 55 s for this check.
+    ONLY_CHECKS = frozenset({'geometry.readiness'})
+
     def bypasses_queue(self, operation: str) -> bool:
         return self.operation_kind(operation) is OperationKind.QUERY
 
@@ -811,11 +1532,18 @@ class FoamMeshFacade:
     command_guards: Sequence[Callable] = ()
     change_listeners: Sequence[Callable] = ()
     route_mounts: Sequence[Callable] = ()
+    step_presenters: Sequence[object] = ()
+    _show_joined: Mapping[int, Callable] = MappingProxyType({})
+    #: DP-8566. Set by a window: what answers the refusal (a ``ValueError``
+    #: with a ``code``) while a case is on its way into it, else None.
+    case_on_its_way: Callable | None = None
 
     def __init__(self, *, application_session: ApplicationSession | None = None,
                  capabilities=None, extensions=None):
         self.application = application_session or ApplicationSession()
         self._cases: dict[str, CaseSession] = {}
+        #: The application commands sent with an idempotency key (DP-7282).
+        self._application_keys = CommandKeys()
         self._operations: dict[str, Callable] = {}
         # DP-6579. The seams an optional extension plugs into (see
         # ``OPTIONAL_EXTENSIONS``). A guard is ``guard(session, command)`` and
@@ -827,6 +1555,20 @@ class FoamMeshFacade:
         self.command_guards: list[Callable] = []
         self.change_listeners: list[Callable] = []
         self.route_mounts: list[Callable] = []
+        # Plan 60. The window's View > Show steps made by a connected
+        # program: awaited around each command a connected program sends
+        # (source REST), ``await presenter.before(command)`` and ``await
+        # presenter.after(command, result, error)``. It shows the step and
+        # holds the answer while the window keeps running; a person's own
+        # commands never pass through it.
+        self.step_presenters: list[object] = []
+        #: DP-7761. Shown changes join their case's queue in the order they
+        #: came: the last one's place per case, and what frees it.
+        self._show_places: dict[str, asyncio.Future] = {}
+        self._show_joined: dict[int, Callable[[], None]] = {}
+        # DP-7449. Called with the names of the app settings a patch stored;
+        # the window applies them as Preferences does.
+        self.settings_followers: list[Callable] = []
         self.slice_operations = VerticalSliceOperations()
         self.domain = DomainOperations(capabilities=capabilities)
         self.application.solver_environment_host = (
@@ -913,14 +1655,40 @@ class FoamMeshFacade:
         # registry; importing it here, at attach, keeps that one-time cost
         # off the owner loop's first edit after a publish.
         import foammesh.core.engine.registry  # noqa: F401
+        _mend_orphan_surfaces(session)
         self._publish_prepared_catalogue(session)
         self._recover_interrupted_unlock(session)
         self._recover_interrupted_redistribute(session)
+        self._recover_interrupted_split(session)
         self._resume_pipeline_gates(session)
+        self._follow_mesh_changed_while_closed(session)
         # Plan 50 IP17. A stage a parallel run kept as processor cases is
         # gathered on demand, also for readers outside the facade.
         self.domain._register_kept_gatherer(session)
         return session
+
+    def _follow_mesh_changed_while_closed(self, session: CaseSession) -> None:
+        """DP-8021. The mesh of a case can be replaced while it is closed.
+
+        Asked by the files' sizes and times; only when those differ is the
+        mesh read, off the loop and in the command queue."""
+        if not check_of_mesh.changed_while_closed(session, self.domain):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def run():
+            try:
+                await session.scheduler.submit(lambda: check_of_mesh.follow(
+                    session, self.domain, check_of_mesh.Moment(''),
+                    'case.open'))
+            except Exception:  # noqa: BLE001 - a background task has nobody to raise to
+                logger.warning('the check of the opened mesh was not looked '
+                               'at', exc_info=True)
+        self._opening_check = loop.create_task(
+            run(), name='foammesh-check-of-opened-mesh')
 
     def _resume_pipeline_gates(self, session: CaseSession) -> None:
         """DP-2815. Run the check gates a closed or killed Run to end left.
@@ -990,6 +1758,22 @@ class FoamMeshFacade:
             transaction.finish(session.case_path, item['id'])
         return report
 
+    @staticmethod
+    def _recover_interrupted_split(session: CaseSession) -> None:
+        """DP-7806. The mesh gets its own cell zones back when the program
+        ended while an export was splitting it into its regions."""
+        from foammesh.core.import_export.region_zones import (
+            recover_cell_zones)
+        if getattr(session, 'read_only', False):
+            return
+        try:
+            for mesh in recover_cell_zones(session.case_path):
+                logger.info('put the cell zones of %s back after an export '
+                            'that never ended', mesh)
+        except OSError:
+            logger.warning('the cell zones an export kept aside could not be '
+                           'put back', exc_info=True)
+
     def _recover_interrupted_unlock(self, session: CaseSession) -> dict | None:
         """Plan 37 UF5 DP-1062. Settle an unlock or undo a crash interrupted.
 
@@ -1002,12 +1786,14 @@ class FoamMeshFacade:
         leave to it.
         """
         from foammesh.core.jobs import stage_snapshots, unlock_transaction
+        from foammesh.core.jobs.run_records import put_back_parked_mesh
         if session.read_only:
             return None
         try:
             # Plan 37 UF5: a stage snapshot copy or a replay restore that a
             # crash interrupted is removed or rolled back before any run.
             stage_snapshots.recover(session.case_path)
+            put_back_parked_mesh(session.case_path)
         except OSError:
             logger.warning('stage snapshot recovery failed', exc_info=True)
         if not unlock_transaction.pending_root(session.case_path).is_dir():
@@ -1061,12 +1847,13 @@ class FoamMeshFacade:
             pass
 
     def detach(self, case_id: str, *, save: bool = True,
-               close_file: bool = True) -> None:
+               close_file: bool = True, keep_unsaved: bool = False) -> None:
         session = self._cases.pop(case_id, None)
         if session is not None:
             from foammesh.core.jobs import stage_snapshots
             stage_snapshots.register_gatherer(session.case_path, None)
-            session.close(save=save)
+            self.domain.leave_checks(session)                   # DP-8984
+            session.close(save=save, keep_unsaved=keep_unsaved)
             # Plan 54 Addendum A (AA4). A case opened from a .foammesh file
             # has its changed parts packed into it and its working folder
             # removed (after save=False the file keeps what was saved).
@@ -1075,14 +1862,26 @@ class FoamMeshFacade:
             # go; removed here, Windows kept both and the folder survived.
             if close_file:
                 from foammesh.core.case import project_files
-                project_files.close_file(session.case_path, save=save,
-                                         remove=True)
+                try:
+                    project_files.close_file(session.case_path, save=save,
+                                             remove=True)
+                except project_files.pf.ProjectFileError as error:
+                    raise PreconditionFailedError(
+                        f'{error.message} The case is closed; its work is '
+                        f'kept in its working folder and is offered for '
+                        f'recovery the next time the file is opened.',
+                        details={'code': error.code}) from error
 
     def case(self, case_id: str) -> CaseSession:
         try:
             return self._cases[case_id]
         except KeyError as error:
-            raise CaseNotFoundError('case session was not found', details={'case_id': case_id}) from error
+            text, details = 'case session was not found', {'case_id': case_id}
+            coming = self.case_on_its_way and self.case_on_its_way()
+            if coming:                                      # DP-8566
+                text = f'the case this was asked for was closed. {coming}'
+                details['code'] = coming.code
+            raise CaseNotFoundError(text, details=details) from error
 
     def snapshot(self, case_id: str) -> dict:
         return self.case(case_id).snapshot()
@@ -1104,13 +1903,79 @@ class FoamMeshFacade:
         if engine_id is not None or target_solver is not None:
             from foammesh.core.case import route as case_route
             route = case_route.resolve(engine_id, target_solver)
-        session = CaseSession.open(path, create=True, route=route)
+        live = self._live_session(path, attach_presentation)
+        if live is not None:
+            return live
+        from foammesh.core.case.project_files import is_project_file_path
+        if is_project_file_path(path):
+            # DP-7766. A folder of that name could never be opened again.
+            raise CaseNotCreatedError(
+                f'{Path(str(path)).name} ends like a FoamMesh project file, '
+                'and a new case is a folder. Leave the ending out; nothing '
+                'was written.', details={'path': str(path)})
+        from .file_names import ending_sentence
+        said = ending_sentence(path)
+        if said:                                             # DP-8937
+            raise CaseNotCreatedError(said, details={
+                'error': 'name_ending', 'field': 'path', 'path': str(path)})
+        with case_path_errors(path, create=True):
+            session = CaseSession.open(path, create=True, route=route,
+                                       taken_ids=self._ids_of_others(path))
+        reader = self._reader_kept(path, session)
+        if reader is not None:
+            return reader
         if attach_presentation:
             session.attach_presentation(PresentationState())
         return self.attach(session)
 
+    def _ids_of_others(self, path) -> set[str]:
+        """The case ids of the open cases that are not the one at *path*."""
+        held = self._open_session(path)
+        return {case_id for case_id, session in self._cases.items()
+                if session is not held}
+
+    def _open_session(self, path) -> CaseSession | None:
+        """DP-7279. The session already open on *path*: its case folder, its
+        storage folder or its ``.foammesh`` file, however it is spelled."""
+        from foammesh.core.case import project_files
+
+        def key(folder):
+            return os.path.normcase(str(Path(folder).expanduser().resolve()))
+        held = project_files.session_for(path)
+        wanted = key(path if held is None else held.working)
+        for session in self._cases.values():
+            if wanted in (key(session.case_path), key(session.storage_path)):
+                return session
+        return None
+
+    def _live_session(self, path, attach_presentation: bool) -> CaseSession | None:
+        """The writable session already open on *path*. It is answered as it
+        is: a second one would be read-only and take its place, and the edits
+        accepted so far with it (DP-7279)."""
+        session = self._open_session(path)
+        if session is None or session.read_only:
+            return None
+        if attach_presentation and session.presentation is None:
+            session.attach_presentation(PresentationState())
+        return session
+
+    def _reader_kept(self, path, session) -> CaseSession | None:
+        """The read-only session already open on *path*, when *session*, just
+        opened there in case the lock is free now, is read-only as well. A
+        writable one takes its place."""
+        reader = self._open_session(path)
+        if reader is None:
+            return None
+        if session.read_only:
+            session.close(save=False)
+            return reader
+        self._cases.pop(reader.case_id, None)
+        reader.close(save=False)
+        return None
+
     def open_case(self, path, *, read_only_on_lock: bool = True,
-                  attach_presentation: bool = False) -> CaseSession:
+                  attach_presentation: bool = False,
+                  leftover: str | None = None) -> CaseSession:
         """Open an existing case and attach a persistent session (open_project).
 
         Plan 54 Addendum A (AA4). *path* may be a ``.foammesh`` version
@@ -1118,10 +1983,20 @@ class FoamMeshFacade:
         session works on (``case_path``); a refusal (open in another
         FoamMesh, a leftover working folder, a hand-off, a damaged file) is
         a ``PreconditionFailedError`` with the reason.
+
+        DP-7759. *leftover* answers for unsaved work a stopped session left:
+        ``recover`` or ``discard``. ``session.left_work`` says what became
+        of it, or that it still waits.
         """
         from foammesh.core.case import project_files
+
+        from . import left_work
+        left_work.checked(leftover)
+        live = self._live_session(path, attach_presentation)
+        if live is not None:
+            live.left_work = left_work.answer(live, leftover)
+            return live
         if project_files.is_project_file_path(path):
-            from foammesh.core.case.project_file import ProjectFileError
             target = project_files.classify_open_target(path)
             if target.kind == 'handoff':
                 from foammesh.core.import_export import foammesh_import
@@ -1135,23 +2010,31 @@ class FoamMeshFacade:
                                  'code': getattr(error, 'code', None)}
                     ) from error
                 return self.open_case(
-                    folder, attach_presentation=attach_presentation)
+                    folder, attach_presentation=attach_presentation,
+                    leftover=leftover)
             if target.kind == 'other':
                 raise PreconditionFailedError(target.refusal, details={
                     'path': str(path), 'code': 'not_a_project_file'})
+            held, note = left_work.open_file(path, leftover)
             try:
-                held = project_files.open_file(path)
-            except ProjectFileError as error:
-                raise PreconditionFailedError(error.message, details={
-                    'path': str(path), 'code': error.code}) from error
-            try:
-                return self.open_case(
+                session = self.open_case(
                     held.working, read_only_on_lock=read_only_on_lock,
-                    attach_presentation=attach_presentation)
+                    attach_presentation=attach_presentation,
+                    leftover=leftover)
             except BaseException:
-                held.close(save=False, remove=True)
+                # What was recovered and is not in the file stays.
+                held.close(save=False,
+                           remove=not (note or {}).get('not_saved'))
                 raise
-        session = CaseSession.open(path, read_only_on_lock=read_only_on_lock)
+            if note is not None:
+                session.left_work = {**note, **(session.left_work or {})}
+            return session
+        with case_path_errors(path):
+            session = CaseSession.open(path, read_only_on_lock=read_only_on_lock,
+                                       taken_ids=self._ids_of_others(path))
+        reader = self._reader_kept(path, session)
+        if reader is not None:
+            return reader
         if not session.read_only:
             # Plan 31 CP-05 item 7. A run that was publishing when the
             # application stopped is settled here, once, while the case is
@@ -1164,10 +2047,44 @@ class FoamMeshFacade:
                 reconcile_interrupted_publications(session.case_path)
             except OSError:                                  # noqa: BLE001
                 pass
+            session.left_work = left_work.answer(session, leftover)
             _settle_removed_geometry(session)
+            from .stage_history import settle_old_layers_skip
+            settle_old_layers_skip(session)                     # DP-7974
         if attach_presentation:
             session.attach_presentation(PresentationState())
-        return self.attach(session)
+        self.attach(session)
+        self.settle_ended_run(session)
+        return session
+
+    def settle_ended_run(self, session: CaseSession) -> None:
+        """DP-8947. Clean up after a run in which the program ended, and keep
+        what a Run to end had finished, as the window does when it opens a
+        case (its own sweep, beside the window's thread).
+
+        Only for the session that owns the case. A run whose program is still
+        alive is left alone, and the case opens whatever comes of this: the
+        executor asks again before any run.
+        """
+        from foammesh.core.jobs import pipeline_cancel
+        from foammesh.core.jobs.run_records import run_directory, sweep_case
+        case = session.case_path
+        if (session.read_only or pipeline_cancel.current(case) is not None
+                or not run_directory(case).is_dir()):
+            return
+        try:
+            verdict = sweep_case(
+                case, active_run_ids=tuple(session.jobs.active_job_ids))
+            if verdict.closed or verdict.blocked:
+                session.state.bus.publish(
+                    Event.OPERATION_RECOVERED, operation='run.sweep',
+                    recovery_id=None, job_id=None, runs=list(verdict.closed),
+                    gate=verdict.to_dict())
+            self.domain.settle_ended_pipeline(session)
+        except Exception:  # noqa: BLE001 - the case opens all the same
+            logger.warning('the run that was going when the program ended '
+                           'could not be cleaned up in %s', case,
+                           exc_info=True)
 
     def close_case(self, case_id: str, *, save: bool = True) -> None:
         """Close and detach a case (close_project)."""
@@ -1237,12 +2154,11 @@ class FoamMeshFacade:
         return (await self.execute(command)).payload
 
     def artifacts(self, case_id: str, *, limit: int = 200) -> dict:
-        """Artifact-producing/mutating events recorded for the case."""
+        """The newest artifact-producing/mutating events kept for the case."""
         session = self.case(case_id)
-        artifact_events = [event for event in session.events_after(0, limit=10_000)
-                           if event['event'].startswith('artifact.')
-                           or event['event'] in ('state.restored',)]
-        return {'artifacts': artifact_events[-limit:],
+        # DP-7286. Not from event 0: old events are pruned.
+        return {'artifacts': session.newest_events(
+                    ('artifact.', 'state.restored'), limit=limit),
                 'artifact_sequence': session.artifact_sequence}
 
     def register(self, operation: str, handler: Callable) -> None:
@@ -1261,6 +2177,137 @@ class FoamMeshFacade:
                     descriptor, parameters_schema=inferred)
 
     async def execute(self, command: Command) -> OperationResult:
+        """Run *command*. One sent with an idempotency key runs once.
+
+        DP-7282. The same command sent again while the first still runs waits
+        for the first one's answer; it used to run beside it, because the key
+        was written down only at the end. The run is a task of its own, so a
+        caller that gives up waiting does not stop it.
+        """
+        key = command.idempotency_key
+        if not key:
+            return await self._execute_shown(command)
+        keys, fingerprint = self._command_keys(command), command.fingerprint()
+        if keys.is_running(key):
+            if not self._is_beside_the_case(command):
+                # Whoever joins a command is judged as if they had sent it.
+                for check in self.command_guards:
+                    check(self.case(command.case_id), command)
+            running = keys.running(key, fingerprint)
+            return self._replayed(await asyncio.shield(running))
+        task = asyncio.ensure_future(self._execute_shown(command))
+        keys.start(key, fingerprint, task)
+        return await asyncio.shield(task)
+
+    @staticmethod
+    def _is_application(command: Command) -> bool:
+        return (command.scope == 'application'
+                or command.operation.startswith('application.'))
+
+    def _is_beside_the_case(self, command: Command) -> bool:
+        """An application or presentation command: no case edit."""
+        return (self._is_application(command) or command.scope == 'presentation'
+                or command.operation.startswith('presentation.'))
+
+    def _command_keys(self, command: Command) -> CommandKeys:
+        return (self._application_keys if self._is_application(command)
+                else self.case(command.case_id).command_keys)
+
+    @staticmethod
+    def _replayed(result: OperationResult) -> OperationResult:
+        return replace(result, idempotent_replay=True)
+
+    async def _execute_shown(self, command: Command) -> OperationResult:
+        presenters = self._step_presenters_for(command)
+        if not presenters:
+            return await self._execute_any(command)
+        try:
+            async with self._show_place(command):
+                for presenter in presenters:
+                    await self._present('before', presenter, command)
+                result = await self._execute_any(command)
+        except Exception as error:
+            for presenter in presenters:
+                await self._present('after', presenter, command, None, error)
+            raise
+        for presenter in presenters:
+            await self._present('after', presenter, command, result, None)
+        return result
+
+    @contextlib.asynccontextmanager
+    async def _show_place(self, command: Command):
+        """DP-7761. A change is shown before it joins its case's queue, so a
+        later one with less to show overtook it, and the one sent first was
+        saved last. Each waits here until the one before it has joined.
+        Nothing that skips the queue waits, a cancel least of all."""
+        if self._is_beside_the_case(command) or self.bypasses_queue(
+                command.operation):
+            yield
+            return
+        loop, case_id = asyncio.get_running_loop(), command.case_id
+        before = self._show_places.get(case_id)
+        if before is not None and before.get_loop() is not loop:
+            before = None
+        mine = self._show_places[case_id] = loop.create_future()
+
+        def free(_future=None):
+            if not mine.done():
+                mine.set_result(None)
+            if self._show_places.get(case_id) is mine:
+                del self._show_places[case_id]
+            self._show_joined.pop(id(command), None)
+        self._show_joined[id(command)] = free
+        try:
+            if before is not None and not before.done():
+                await asyncio.wait([before])
+            yield
+        finally:
+            if before is not None and not before.done():
+                before.add_done_callback(free)      # given up while waiting
+            else:
+                free()
+
+    def _step_presenters_for(self, command: Command) -> Sequence[object]:
+        """Plan 60. The presenters a command passes: a connected program's
+        command only, never a case read."""
+        if not self.step_presenters or command.source is not CommandSource.REST:
+            return ()
+        scope = command.scope
+        if (scope not in ('application', 'presentation')
+                and not command.operation.startswith(('application.', 'presentation.'))
+                and self.bypasses_queue(command.operation)
+                # DP-7763. A control of the window is declared a read; the
+                # presenter judges it by what it is given.
+                and not command.operation.startswith('window.')
+                and command.operation != 'quality.selections.show'):
+            return ()
+        return tuple(self.step_presenters)
+
+    @staticmethod
+    async def _present(phase: str, presenter, command, *arguments) -> None:
+        """Showing a step never changes or stops it: a fault is logged."""
+        try:
+            waiting = getattr(presenter, phase)(command, *arguments)
+            if inspect.isawaitable(waiting):
+                await waiting
+        except Exception:                                   # noqa: BLE001
+            logger.exception('showing step %s (%s) failed', command.operation, phase)
+
+    async def _execute_any(self, command: Command) -> OperationResult:
+        if not command.idempotency_key or not self._is_beside_the_case(command):
+            return await self._execute_scoped(command)
+        # DP-7282. A case command keeps its own answer, in `_execute_case`.
+        keys, fingerprint = self._command_keys(command), command.fingerprint()
+        replay = keys.result(command.idempotency_key, fingerprint)
+        if replay is not None:
+            return self._replayed(replay)
+        result = await self._execute_scoped(command)
+        keys.remember(command.idempotency_key, fingerprint, result)
+        return result
+
+    async def _execute_scoped(self, command: Command) -> OperationResult:
+        refuse_other_than_objects(self.operations.get(command.operation),
+                                  command.parameters)
         if command.scope == 'application' or command.operation.startswith('application.'):
             value = self._application_answer(command)
             return await value if inspect.isawaitable(value) else value
@@ -1272,13 +2319,14 @@ class FoamMeshFacade:
             try:
                 return await self._execute_presentation_guarded(command)
             except Exception as error:                     # noqa: BLE001
+                from foammesh.support.error_words import error_words
                 from .errors import FacadeError, PresentationFailedError
                 if isinstance(error, FacadeError):
                     raise
                 logger.exception('presentation op %s failed', command.operation)
                 raise PresentationFailedError(
                     f'the window could not apply {command.operation}: '
-                    f'{type(error).__name__}: {error}',
+                    f'{error_words(error)}',
                     details={'operation': command.operation,
                              'exception': type(error).__name__}) from error
         return await self._execute_case(command)
@@ -1300,8 +2348,15 @@ class FoamMeshFacade:
         settle = getattr(renderer, 'settle', None)
         if callable(settle):
             waiting = settle()
-            if inspect.isawaitable(waiting):
-                await waiting
+            late = await waiting if inspect.isawaitable(waiting) else None
+            if isinstance(late, dict):
+                # DP-7640. What the op started ended after its answer.
+                session = self.case(command.case_id)
+                refresh = getattr(renderer, 'refresh', None)
+                if callable(refresh) and session.presentation is not None:
+                    refresh(session.presentation)
+                    result.payload['state'] = session.presentation.to_dict()
+                result.payload['presentation'].update(late)
         return result
 
     async def _execute_case(self, command: Command) -> OperationResult:
@@ -1312,9 +2367,7 @@ class FoamMeshFacade:
         fingerprint = command.fingerprint()
         replay = session.get_idempotent(command.idempotency_key, fingerprint)
         if replay is not None:
-            return OperationResult(
-                replay.status, replay.operation, replay.revisions, replay.changed_fields,
-                replay.invalidated_outputs, replay.warnings, replay.payload, True)
+            return self._replayed(replay)
         try:
             handler = self._operations[command.operation]
         except KeyError as error:
@@ -1326,6 +2379,15 @@ class FoamMeshFacade:
             raise OperationNotFoundError('operation is not registered', details={
                 'operation': command.operation,
             }) from error
+        # DP-7284. The one place a write to a read-only case is refused.
+        refuse_write(session, command, self.operation_kind)
+        refuse_while_putting_back(session, command)             # DP-9000
+        # DP-7515. What is typed in the window is stored before a run, a
+        # check, an export or a preview reads the settings.
+        await session.typed_values_stored(command)
+        joined = self._show_joined.get(id(command))
+        command = await session.run_resources_recorded(command)
+        await layer_wall_levels.ready(self.domain, session, command)
 
         # Queries run beside the write queue rather than inside it (F-09).
         # Cancellation must not wait behind the command it stops; a runtime
@@ -1338,13 +2400,19 @@ class FoamMeshFacade:
             outer = session.set_event_context(command)
             try:
                 session.assert_revision(command.expected_revision)
+                # DP-8091. Of a large geometry, off the window's thread.
+                value = await region_answers.answer(session, command)
+                if value is None:                               # DP-8215
+                    value = await size_field_preview.answer(
+                        self.domain, session, command)
                 # Measured like a queued command. Skipping the queue is not a
                 # licence to sit on the event loop: a query that blocks for
                 # 40 ms freezes every dialog just as thoroughly from here, and
                 # the owner-loop budget is the only thing that says so.
-                with session.monitor.measure(
-                        'owner_loop_slice', context=command.operation):
-                    value = handler(session, command)
+                if value is None:
+                    with session.monitor.measure(
+                            'owner_loop_slice', context=command.operation):
+                        value = handler(session, command)
                 if inspect.isawaitable(value):
                     value = await value
                 await session.flush_events()
@@ -1352,20 +2420,47 @@ class FoamMeshFacade:
             finally:
                 session.clear_event_context(outer)
 
-        async def invoke():
+        async def invoke(beside=False):
             session.assert_revision(command.expected_revision)
             outer = session.set_event_context(command)
             change_sets = len(getattr(session, 'change_sets', ()))
             # DP-6454. Whoever sent it, a window hears the command start and
             # end -- returned or raised -- and shows a run the same way.
             session.notify_command_started(command)
+            if not beside:
+                session.running_operation = command.operation
+                stage_history.run_begins(session, command.operation)
             ended = None
+            # DP-7252: the project file learns whose the next mesh is.
+            from foammesh.core.case import project_files
+            held = project_files.session_for(session.case_path)
+            if held is not None:
+                held.command_began()
+            files = getattr(session, 'case_files', None)
+            alone = files is not None and files.commandBegan()
             try:
+                if alone:
+                    # DP-7517. Before this command writes: what differs now
+                    # another program changed. Hashed off the GUI thread.
+                    await asyncio.to_thread(files.noteOutsideChanges)
+                mesher = mesher_results.before(session, command)
+                checked = check_of_mesh.before(session)
+                places = await region_places.begin(
+                    session, command, self.operation_kind)
                 with session.monitor.measure(
                         'owner_loop_slice', context=command.operation):
                     value = handler(session, command)
                 if inspect.isawaitable(value):
                     value = await value
+                # DP-7874. The mesh shown is the one this mesher made.
+                await mesher_results.follow(session, mesher,
+                                            command.operation)
+                await check_of_mesh.follow(                 # DP-8021
+                    session, self.domain, checked, command.operation)
+                await region_places.end(                    # DP-7993
+                    session, places, value)
+                stage_history.follow_loaded_mesh(           # DP-8144
+                    session, command.operation)
                 _stamp_change_set(session, change_sets, value)
                 with session.monitor.measure(
                         'owner_loop_slice',
@@ -1374,6 +2469,10 @@ class FoamMeshFacade:
                         listener(session, command, value)
                     session.remember_idempotent(command.idempotency_key, fingerprint, value)
                 await session.flush_events()
+                pack = self._pack_of_new_mesh(
+                    session, held, command.operation)
+                if pack is not None:
+                    await asyncio.to_thread(pack)
                 # Rebuild the immutable snapshot DTO off-loop while the
                 # scheduler still serializes access, so the next command
                 # slice never parses the configuration on the owner loop.
@@ -1385,12 +2484,34 @@ class FoamMeshFacade:
                 return value
             except BaseException as error:
                 ended = (None, error)
+                if held is not None and held.mesh_is_new:
+                    # DP-8116. It lists every file of the case.
+                    await asyncio.to_thread(held.mesh_given_up)
                 raise
             finally:
+                if held is not None:
+                    held.command_ended()
+                if files is not None:
+                    try:
+                        if alone or beside:
+                            # DP-2712. A hash of the whole mesh: in a worker.
+                            await asyncio.to_thread(files.acceptOwnWrites)
+                    finally:
+                        files.commandEnded()
+                if not beside:
+                    session.running_operation = session.mesh_before_run = None
                 session.notify_command_ended(command, *(ended or (None, None)))
                 session.clear_event_context(outer)
 
-        return await session.scheduler.submit(invoke, human_priority=command.is_human_gui_command)
+        if (command.operation == 'case.save' and session.running_operation
+                in self.ONLY_CHECKS and session.scheduler.one_alone):
+            if joined is not None:
+                joined()
+            return await session.scheduler.beside(
+                lambda: invoke(beside=True))
+        return await session.scheduler.submit(
+            invoke, human_priority=command.is_human_gui_command,
+            joined=joined)
 
     def execute_sync(self, command: Command) -> OperationResult:
         """Synchronous command path for the in-process desktop GUI's Qt slots.
@@ -1408,22 +2529,101 @@ class FoamMeshFacade:
             return self._execute_presentation(command)
         session = self.case(command.case_id)
         session.assert_revision(command.expected_revision)
+        refuse_write(session, command, self.operation_kind)     # DP-7284
         # DP-6666. Put back the identity found here: a synchronous command
         # made inside another command's work must not leave it with none.
         outer = session.set_event_context(command)
         change_sets = len(getattr(session, 'change_sets', ()))
+        files = getattr(session, 'case_files', None)
+        reads = self.bypasses_queue(command.operation)
+        if reads:
+            files = None                                    # writes nothing
+        alone = files is not None and files.commandBegan()
         try:
-            value = self._operations[command.operation](session, command)
+            if alone:
+                files.noteOutsideChanges()                  # DP-7517
+            mesher = mesher_results.before(session, command)
+            checked = check_of_mesh.before(session)
+            # DP-8091. Nor does a read need the bodies round the points: a
+            # page asking for something held the window for 5 s with them.
+            places = None if reads else region_places.begin_now(
+                session, command, self.operation_kind)
+            value = region_answers.kept(session, command)   # DP-8091
+            if value is None:
+                value = self._operations[command.operation](session, command)
             if inspect.isawaitable(value):
                 if inspect.iscoroutine(value):
                     value.close()
                 raise RuntimeError(f'{command.operation} requires the async execute() path')
+            mesher_results.follow_now(session, mesher,      # DP-7874
+                                      command.operation)
+            if checked is not None:
+                check_of_mesh.follow_now(               # DP-8021
+                    session, self.domain, checked, command.operation)
+            region_places.end_now(session, places, value)   # DP-7993
+            stage_history.follow_loaded_mesh(session, command.operation)
             _stamp_change_set(session, change_sets, value)
             for listener in self.change_listeners:
                 listener(session, command, value)
+            from foammesh.core.case import project_files
+            # DP-8255. What the window reads while an Undo puts a mesh back
+            # took that mesh for a new one of its own.
+            pack = None if session.running_operation else \
+                self._pack_of_new_mesh(
+                    session, project_files.session_for(session.case_path),
+                    command.operation)
+            if pack is not None:
+                threading.Thread(target=pack, name='foammesh-mesh-finished',
+                                 daemon=True).start()
             return value
         finally:
+            if files is not None:
+                try:
+                    if alone:
+                        files.acceptOwnWrites()
+                finally:
+                    files.commandEnded()
             session.clear_event_context(outer)
+
+    #: DP-8255. The commands that put an earlier mesh of the case back, or
+    #: take the mesh away, and make none.
+    PUTS_MESH_BACK = frozenset({
+        'history.undo', 'history.redo', 'history.revert_change_set',
+        'mesh.restore', 'mesh.workflow.unlock', 'mesh.workflow.undo_unlock',
+        'mesh.engine.select', 'mesh.target_solver.set',
+        'workflow.reset_stage', 'artifact.stage.clear'})
+
+    @classmethod
+    def _pack_of_new_mesh(cls, session: CaseSession, held, operation=''):
+        """DP-7252. What packs the mesh the command just made into the
+        case's project file *held*, to be called off the event loop; None
+        when it made none, or the case has no project file.
+
+        Asked at the end of the command and before the next one runs: the
+        settings and step states that made the mesh are written by now, and
+        no later edit is among them."""
+        if held is None or not (held.mesh_is_new
+                                or operation == 'mesh.restore'):
+            return None
+        files = getattr(session, 'case_files', None)
+        if files is not None and files.outsideChanges():
+            # DP-7517. The mesh stays in the case; it is packed with the
+            # settings the person keeps, once they have said which.
+            return None
+        if not session.read_only and session.state.db.isModified():
+            session.save_state()
+
+        def pack():
+            try:
+                if operation in cls.PUTS_MESH_BACK:
+                    held.mesh_put_back()
+                else:
+                    held.mesh_finished()
+            except Exception as error:  # noqa: BLE001 - the mesh is made
+                # The case keeps it; the next save packs it.
+                logger.warning('the mesh was not packed into %s: %s',
+                               held.path.name, error)
+        return pack
 
     def _normalize_patch(self, session: CaseSession, patch, *, read_only_check: bool):
         """Validate a scalar patch against the registry; return the changed diff."""
@@ -1469,6 +2669,53 @@ class FoamMeshFacade:
                    if key in FIELD_STORAGE}, **patch}
 
     @staticmethod
+    def _with_picked_bodies(session: CaseSession, patch, program=False):
+        """DP-7581. Rows that name entities by tag keep a mark of the bodies
+        the tags were picked among, whoever writes them. *program*: they were
+        not picked in the window (DP-7950)."""
+        from foammesh.core.gmsh import picked_bodies
+
+        named = ([key for key in picked_bodies.ROW_FIELDS if patch.get(key)]
+                 if isinstance(patch, dict) else [])
+        if not named:
+            return patch
+        configuration = session.configuration()
+        head = 'gmsh/healing/'                                    # DP-8221
+        bodies = picked_bodies.bodies_of_case(
+            session.case_path, session.state.db, healing={
+                FIELD_STORAGE[key][len(head):]: value
+                for key, value in patch.items()
+                if FIELD_STORAGE.get(key, '').startswith(head)})
+        try:
+            return {**patch, **{key: picked_bodies.marked(
+                patch[key], read_value(configuration, FIELD_STORAGE[key]),
+                bodies, healed=bool(read_value(
+                    configuration, 'gmsh/healing/healShapes')),
+                program=program) for key in named}}
+        except picked_bodies.MarkRefusal as error:
+            raise ValidationFailedError(str(error)) from error
+
+    @staticmethod
+    def _with_size_field_row(session: CaseSession, patch):
+        """DP-8275. The settings row of the automatic size field and the
+        fields it stands for are stored together, whoever writes either."""
+        from foammesh.core.gmsh import field_catalogue as catalogue
+        if not isinstance(patch, dict):
+            return patch
+        return catalogue.in_step_with_row(patch, read_value(
+            session.configuration(), FIELD_STORAGE[catalogue.FIELD_ID]))
+
+    @staticmethod
+    def _target_typed_over_field(session: CaseSession, command: Command) -> bool:
+        """DP-8792. Whether this patch types a target size over the automatic
+        size field, which then is no longer the background."""
+        from foammesh.core.sizing import background
+        return command.source is not CommandSource.SYSTEM \
+            and background.typed_instead(
+                session.state.db, session.case_path,
+                command.parameters.get('patch'))
+
+    @staticmethod
     def _follow_project_angle(data, changed: dict) -> None:
         """DP-7141. Every surface refinement group takes the included angle
         of the new project angle, as the window's Included angle box writes."""
@@ -1484,16 +2731,28 @@ class FoamMeshFacade:
             data.setValue(f'{path}/{key}/includedAngle', included,
                           'includedAngle')
 
-    def _patch(self, session: CaseSession, command: Command) -> OperationResult:
-        session.require_writable()
-        patch = command.parameters.get('patch')
+    def _prepared_patch(self, session: CaseSession, command: Command, patch):
+        """Everything a patch is judged by, short of the commit.
+
+        Returns ``(changed, working copy)``, the copy ``None`` when nothing
+        changes. DP-7288: the dry run had its own shorter reading, so it
+        approved patches the patch refuses and left out the fields that
+        follow. Both come through here, each reading its own ``patch``, which
+        is where the published parameters are found.
+        """
         session.field_claims.assert_available(
             patch if isinstance(patch, dict) else (), actor_id=command.actor.id)
         patch = self._with_project_angle(session, patch)
+        patch = self._with_picked_bodies(
+            session, patch, command.source is not CommandSource.GUI)
+        if self._target_typed_over_field(session, command):
+            from foammesh.core.sizing import background
+            patch = {**background.set_aside(
+                session.state.db, session.case_path), **patch}
+        patch = self._with_size_field_row(session, patch)
         changed = self._normalize_patch(session, patch, read_only_check=True)
         if not changed:
-            return OperationResult('accepted', command.operation, session.revisions,
-                                   payload={'transaction_id': None, 'no_op': True})
+            return changed, None
         data = session.state.checkout()
         try:
             for field_id, diff in changed.items():
@@ -1506,18 +2765,50 @@ class FoamMeshFacade:
             }) from error
         self._validate_configuration_patch(changed, data)
         refuse_locked_edit(session, data)
-        transaction = session.state.commit(
-            data, action='facade configuration patch', source=_source(command.source),
-            target=','.join(sorted(changed)), reason=f'actor={command.actor.id}')
+        return changed, data
+
+    #: DP-8657. What a run writes into the case of itself, when it starts.
+    WRITTEN_BY_A_RUN = frozenset({
+        'mesh.execution.mode', 'mesh.execution.max_cpu_cores'})
+
+    def _patch(self, session: CaseSession, command: Command) -> OperationResult:
+        session.require_writable()
+        from foammesh.core.sizing import background, foamcad_fill
+        set_aside = self._target_typed_over_field(session, command)
+        changed, data = self._prepared_patch(
+            session, command, command.parameters.get('patch'))
+        if not changed:
+            return OperationResult('accepted', command.operation, session.revisions,
+                                   payload={'transaction_id': None, 'no_op': True,
+                                            **_entity_numbers(session, command)})
+        _ask_again(session, data)
+        skipped = _skipped_steps_set(session, command, data)
+        with (foamcad_fill.field_set_aside(session) if set_aside
+              else contextlib.nullcontext()):
+            transaction = session.state.commit(
+                data, action=patch_action(
+                    sorted(set(changed)
+                           & set(command.parameters.get('patch') or ()))
+                    or sorted(changed)),
+                source=_source(command.source),
+                target=','.join(sorted(changed)),
+                reason=f'actor={command.actor.id}',
+                # DP-8657. What a run writes down of itself is nobody's edit.
+                step=not (command.source is CommandSource.SYSTEM
+                          and self.WRITTEN_BY_A_RUN.issuperset(changed)))
         latest = session.latest_change_set()
         engine_id = _session_engine(session)
         invalidated = _invalidation_for(changed, engine_id)
-        staled_tasks = _stale_engine_stages(session, engine_id, changed)
+        staled_tasks = [*_mark_skipped_steps_set(session, command, skipped),
+                        *_stale_engine_stages(session, engine_id, changed)]
         _publish_verdict_staleness(session, invalidated, tuple(sorted(changed)))
         payload = {'transaction_id': transaction.tx_id,
                    'change_set_id': latest['change_set_id'] if latest else None}
         if staled_tasks:
             payload['staled_tasks'] = list(staled_tasks)
+        if set_aside:
+            payload['notes'] = [background.TYPED_INSTEAD]       # DP-8792
+        payload.update(_entity_numbers(session, command))
         return OperationResult('accepted', command.operation, session.revisions,
                                tuple(sorted(changed)), invalidated,
                                payload=payload)
@@ -1531,7 +2822,7 @@ class FoamMeshFacade:
         goes through the command dispatcher, revision domains, change-set, and
         event journal, so views hold no direct ``ProjectState`` write path.
 
-        This command is intentionally NOT reachable from the REST/agent surface:
+        This command is intentionally NOT reachable over the local API:
         a serialized JSON body cannot supply a live editable db, and the type
         guard below rejects anything that is not one.
         """
@@ -1541,12 +2832,47 @@ class FoamMeshFacade:
             raise ValidationFailedError('commit_working_copy requires an editable working copy')
         action = command.parameters.get('action') or 'gui edit'
         reason = command.parameters.get('reason') or f'actor={command.actor.id}'
-        before = _referenced_geometry_ids(session)
+        # Read here, where the published parameters are found.
+        target = command.parameters.get('target')
+        # DP-7864. The steps of the same action, taken since this mark.
+        since = command.parameters.get('since')
         try:
             refuse_locked_edit(session, data)
+        except ConcurrentEditError as error:
+            raise RevisionConflictError(
+                'another change landed while this working copy was open',
+                details={'paths': list(error.paths)}) from error
+        parts = _parts_to_remove(session, data)
+        if parts is None:
+            return self._commit_copy(
+                session, command, data, action, reason, target, since=since)
+
+        async def without_parts():
+            changes = await asyncio.to_thread(
+                _take_parts_out, session, data, parts)
+            return self._commit_copy(session, command, data, action, reason,
+                                     target, changes)
+        return without_parts()
+
+    def _commit_copy(self, session: CaseSession, command: Command, data,
+                     action: str, reason: str, target,
+                     parts=(), since=None) -> OperationResult:
+        if not parts and not data.isChanged():
+            # DP-7864. OK on a form nobody changed is no step of the history:
+            # the Undo after it undid nothing.
+            if since is not None:
+                session.state.fold_since(since, action)
+            return OperationResult(
+                'accepted', command.operation, session.revisions,
+                payload={'transaction_id': None, 'no_op': True,
+                         'remapped_keys': {}})
+        before, held = _referenced_geometry_ids(session), _geometry_parts(session)
+        known = session.latest_change_set()
+        try:
+            _ask_again(session, data)
             transaction = session.state.commit(
                 data, action=action, source=_source(command.source),
-                target=command.parameters.get('target'), reason=reason)
+                target=target, reason=reason)
         except ConcurrentEditError as error:
             # The copy this dialog held is stale on the leaves it changed.
             # Same shape as any other revision conflict, plus the leaves, so
@@ -1554,8 +2880,13 @@ class FoamMeshFacade:
             raise RevisionConflictError(
                 'another change landed while this working copy was open',
                 details={'paths': list(error.paths)}) from error
+        if since is not None:
+            session.state.fold_since(since, action)
+        _record_parts(session, parts, held)
         _sync_geometry_store(session, before)
         latest = session.latest_change_set()
+        if latest is known:
+            latest = None           # DP-8999: it only moved the place
         # Plan 32 W4 (DP-242). A working copy handed in whole says nothing
         # about which fields moved, so there is no stage to scope to and the
         # honest answer is the widest one: from the first stage onwards, which
@@ -1574,31 +2905,41 @@ class FoamMeshFacade:
                                         'change_set_id': latest['change_set_id'] if latest else None})
 
     def _dry_run(self, session: CaseSession, command: Command) -> OperationResult:
-        """Validate a patch and report the diff/invalidation without mutating."""
-        changed = self._normalize_patch(session, command.parameters.get('patch'),
-                                        read_only_check=True)
+        """Validate a patch and report the diff/invalidation without mutating.
+
+        The patch is made on a working copy, which is thrown away (DP-7288).
+        """
+        changed, data = self._prepared_patch(
+            session, command, command.parameters.get('patch'))
         diff = [{'field_id': field_id, **values} for field_id, values in sorted(changed.items())]
         return OperationResult('accepted', command.operation, session.revisions,
                                tuple(sorted(changed)),
                                _invalidation_for(changed, _session_engine(session)),
                                payload={'dry_run': True, 'diff': diff,
-                                        'would_change': bool(changed)})
+                                        'would_change': bool(changed),
+                                        **_entity_numbers(
+                                            session, command, data)})
 
     # -- entity collection commands ---------------------------------------- #
 
     def _geometry_primitive_create(self, session: CaseSession,
                                    command: Command) -> OperationResult:
+        # DP-7677. Every shape the window draws, the open ones too.
+        from foammesh.core.geometry.shape_rules import (
+            JUDGED_SHAPES as primitive_shapes)
+
         fields = dict(command.parameters.get('fields') or {})
-        primitive_shapes = {'hex', 'hex6', 'cylinder', 'sphere'}
         if fields.get('shape') not in primitive_shapes:
             raise ValidationFailedError('unsupported geometry primitive', details={
                 'shape': fields.get('shape'), 'supported': sorted(primitive_shapes)})
         fields.setdefault('geometry_type', 'volume')
         fields.setdefault('cfd_type', 'none')
         translated = replace(command, parameters={**command.parameters, 'fields': fields})
-        return self._make_collection_create('geometry.items')(session, translated)
+        return self._make_collection_create(
+            'geometry.items', primitive=True)(session, translated)
 
-    def _make_collection_create(self, collection_id: str) -> Callable:
+    def _make_collection_create(self, collection_id: str, *,
+                                primitive: bool = False) -> Callable:
         def handler(session: CaseSession, command: Command) -> OperationResult:
             session.require_writable()
             adapter = self.entities[collection_id]
@@ -1616,6 +2957,8 @@ class FoamMeshFacade:
                 session, collection_id, normalized)
             self._stamp_surface_reference(session, collection_id, normalized)
             data = session.state.checkout()
+            if collection_id == 'geometry.items':
+                row_identity.judge_shape_name(data, None, normalized)
             # DP-6678. A form the method or the target cannot make.
             screen_pair_form(collection_id, data.data(), normalized)
             key, _element = data.addNewElement(adapter.storage_path)
@@ -1628,9 +2971,15 @@ class FoamMeshFacade:
                 if intent_edit is not None:
                     surface_issues = write_surface_edit(data, [key],
                                                         intent_edit)
-            self._share_layer_relative_sizes(  # DP-595
-                collection_id, data, adapter.storage_path, key, normalized,
-                created=True)
+            self._layers_start_as_the_others(  # DP-595
+                collection_id, data, adapter.storage_path, key, normalized)
+            if collection_id == 'meshing.castellation.surface_refinements':
+                # DP-8429. The case has had its say with the group. The mark
+                # came as a step of its own, between the group and its faces.
+                walls_default.mark_with_group(data, key)
+            note = self._keep_thickness_kinds(  # DP-8186
+                session, collection_id, data, adapter.storage_path, key,
+                normalized, created=True)
             self._validate_collection_row(
                 collection_id, data, f'{adapter.storage_path}/{key}',
                 normalized)
@@ -1639,14 +2988,34 @@ class FoamMeshFacade:
             refuse_locked_edit(session, data)
             self._refuse_unreadable_row(
                 collection_id, data, f'{adapter.storage_path}/{key}')
+            if collection_id == 'geometry.items':
+                imported_surfaces.give_surface(session, data, key)  # DP-7758
+            surfaces = []
+            if primitive and normalized.get('gType') == 'volume':
+                # DP-7285. The surfaces the shape dialog makes, in one step
+                # with the volume they bound.
+                from foammesh.core.geometry.rows import add_primitive_surfaces
+                surfaces = add_primitive_surfaces(
+                    data, key, normalized['name'], normalized['shape'])
+            _ask_again(session, data)
+            skipped = _skipped_steps_set(session, command, data)
             transaction = session.state.commit(
                 data, action=row_action('create', collection_id), source=_source(command.source),
                 target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
+            staled = _mark_skipped_steps_set(session, command, skipped)
             # DP-16. The entity id handed back has to be the one the element
             # ended up under: a merge that found the allocated key already
             # taken moves the new element rather than refusing it.
             key = data.remappedKey(adapter.storage_path, key)
             result = self._collection_result(session, command, collection_id, key, transaction)
+            if staled:
+                result.payload['staled_tasks'] = staled
+            if surfaces:
+                result.payload['surface_ids'] = [
+                    data.remappedKey(adapter.storage_path, surface)
+                    for surface in surfaces]
+            if note:
+                result = replace(result, warnings=(*result.warnings, note))
             return _with_surface_issues(session, result, surface_issues)
         return handler
 
@@ -1678,6 +3047,8 @@ class FoamMeshFacade:
     def _make_collection_patch(self, collection_id: str) -> Callable:
         def handler(session: CaseSession, command: Command) -> OperationResult:
             session.require_writable()
+            if collection_id == 'geometry.items' and rows_of(command):
+                return self._bind_rows(session, command, rows_of(command))
             adapter = self.entities[collection_id]
             key = str(command.parameters.get('entity_id', ''))
             data = session.state.checkout()
@@ -1687,6 +3058,9 @@ class FoamMeshFacade:
             self._precheck_band_fields(
                 collection_id, command.parameters.get('fields') or {})
             normalized = adapter.normalize_patch(command.parameters.get('fields') or {})
+            if collection_id == 'geometry.items':
+                row_identity.refuse_other_surface(data, key, normalized)
+                row_identity.judge_shape_name(data, key, normalized)
             # Plan 49 SR8. As at create: the role fields go through the
             # surface tab's planner, read-only and retired ones are refused.
             intent_edit = (pop_intent_fields(normalized, key)
@@ -1705,24 +3079,107 @@ class FoamMeshFacade:
             if collection_id == 'geometry.items':
                 intent_edit = screen_cfd_type(data, key, normalized,
                                               intent_edit, created=False)
+            if collection_id == 'meshing.castellation.surface_refinements':
+                self._forget_unread_zone_point(
+                    data, f'{adapter.storage_path}/{key}', normalized)
+            kinds = self._thickness_kinds(
+                collection_id, data, f'{adapter.storage_path}/{key}')
             for relative_path, value in normalized.items():
                 data.setValue(f'{adapter.storage_path}/{key}/{relative_path}', value, relative_path)
+            kept_note = self._keep_thickness_kinds(  # DP-8186
+                session, collection_id, data, adapter.storage_path, key,
+                normalized, kinds)
+            if (collection_id == 'geometry.items'
+                    and imported_surfaces.NAMING & set(normalized)):
+                imported_surfaces.give_surface(session, data, key)  # DP-7758
             if intent_edit is not None:
                 surface_issues = write_surface_edit(data, [key], intent_edit)
-            self._share_layer_relative_sizes(  # DP-595
-                collection_id, data, adapter.storage_path, key, normalized)
             self._validate_collection_row(
                 collection_id, data, f'{adapter.storage_path}/{key}',
                 normalized)
             _relate_periodic_edit(session, collection_id, data,
                                   f'{adapter.storage_path}/{key}')
+            if not data.isChanged():
+                # DP-7864. The row as it is stored: no step of the history.
+                return OperationResult(
+                    'accepted', command.operation, session.revisions,
+                    payload={'transaction_id': None, 'no_op': True,
+                             'entity_id': key})
             refuse_locked_edit(session, data)
-            transaction = session.state.commit(
-                data, action=row_action('edit', collection_id), source=_source(command.source),
-                target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
+            # DP-7619. A boundary has one name: the mesh's moves with the row's.
+            renamed = (self.domain.rename_with_row(session, data, key)
+                       if collection_id == 'geometry.items'
+                       and 'name' in normalized else None)
+            note = kept_note
+            _ask_again(session, data)
+            skipped = _skipped_steps_set(session, command, data)
+            try:
+                transaction = session.state.commit(
+                    data, action=row_action('edit', collection_id), source=_source(command.source),
+                    target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
+            except Exception:
+                if renamed is not None:
+                    renamed(command.operation, failed=True)
+                raise
+            staled = _mark_skipped_steps_set(session, command, skipped)
+            if renamed is not None:
+                note = renamed(command.operation, failed=False) or note
             result = self._collection_result(session, command, collection_id, key, transaction)
+            if staled:
+                result.payload['staled_tasks'] = staled
+            if note:
+                result = replace(result, warnings=(*result.warnings, note))
             return _with_surface_issues(session, result, surface_issues)
         return handler
+
+    def _bind_rows(self, session: CaseSession, command: Command,
+                   rows) -> OperationResult:
+        """Bind many geometry rows to their groups: all of them or none.
+
+        DP-8265. The same rules as for one row, one transaction, one step of
+        the history and one redraw of the window for the whole set.
+        """
+        collection_id = 'geometry.items'
+        adapter = self.entities[collection_id]
+        data = session.state.checkout()
+        for key, fields in rows.items():
+            if not data.hasElement(adapter.storage_path, key):
+                raise ValidationFailedError('entity does not exist', details={
+                    'collection': collection_id, 'entity_id': key})
+            normalized = adapter.normalize_patch(fields)
+            other = sorted(set(normalized) - set(GROUPS))
+            if other:
+                raise ValidationFailedError(
+                    'only the groups of many rows are changed together',
+                    details={'collection': collection_id, 'fields': other})
+            path = f'{adapter.storage_path}/{key}'
+            for name, value in normalized.items():
+                data.setValue(f'{path}/{name}', value, name)
+            self._validate_collection_row(
+                collection_id, data, path, normalized)
+        payload = {'entity_ids': list(rows)}
+        if not data.isChanged():                                # DP-7864
+            return OperationResult(
+                'accepted', command.operation, session.revisions,
+                payload={'transaction_id': None, 'no_op': True, **payload})
+        refuse_locked_edit(session, data)
+        _ask_again(session, data)
+        skipped = _skipped_steps_set(session, command, data)
+        transaction = session.state.commit(
+            data, action=row_action('edit', collection_id),
+            source=_source(command.source), target=collection_id,
+            reason=f'actor={command.actor.id}')
+        staled = _mark_skipped_steps_set(session, command, skipped)
+        if staled:
+            payload['staled_tasks'] = staled
+        latest = session.latest_change_set()
+        return OperationResult(
+            'accepted', command.operation, session.revisions,
+            tuple(f'{collection_id}/{key}' for key in rows),
+            ('mesh', 'quality'),
+            payload={**payload, 'transaction_id': transaction.tx_id,
+                     'change_set_id': (latest['change_set_id'] if latest
+                                       else None)})
 
     @staticmethod
     def _validate_configuration_patch(changed: dict, data) -> None:
@@ -1734,6 +3191,7 @@ class FoamMeshFacade:
         dropped that box's refinement. Only a ``hex6`` volume can be the
         background block, so any other id is refused here, by name.
         """
+        _refuse_unreadable_rows(changed)
         field_id = 'meshing.base_grid.bounding_hex6'
         if field_id not in changed:
             return
@@ -1771,35 +3229,127 @@ class FoamMeshFacade:
                      'value': selected, 'hex6_ids': hex6})
 
     @staticmethod
-    def _share_layer_relative_sizes(collection_id: str, data, storage_path: str,
-                                    key: str, normalized,
-                                    created: bool = False) -> None:
-        """Keep ``relativeSizes`` one value across every layer group.
+    def _layers_start_as_the_others(collection_id: str, data,
+                                    storage_path: str, key: str,
+                                    normalized) -> None:
+        """A new layer group takes the ``relativeSizes`` the others have.
 
-        DP-595 (field audit 0924 snappy-back D3). OpenFOAM 13 reads
-        ``relativeSizes`` once, for the whole ``addLayersControls`` block, and
-        the writer refuses to guess between groups that disagree. The box sat
-        on each group, so two groups set differently were saved without a word
-        and the dictionary build then failed. It is one setting shown on every
-        group: changing it on one changes it on all, and a new group takes the
-        value the others already share.
+        DP-595. DP-8134: a change of it on one group is that group's alone.
+        It was copied to every group, since OpenFOAM 13 reads it once for all
+        of them, and the shares of the others were read as metres from then
+        on: 0.3 of the wall cell became 300 mm, and no layer grew there. The
+        writer puts groups that differ into one unit
+        (``CaseBuilder._layers_in_one_unit``).
         """
+        if (collection_id != 'meshing.layers.groups'
+                or 'relativeSizes' in (normalized or {})):
+            return
+        others = [other for other in data.getKeys(storage_path)
+                  if str(other) != str(key)]
+        if others:
+            data.setValue(
+                f'{storage_path}/{key}/relativeSizes',
+                data.getValue(f'{storage_path}/{others[0]}/relativeSizes'),
+                'relativeSizes')
+
+    @staticmethod
+    def _thickness_kinds(collection_id: str, data, row_path: str):
+        """``(thickness model, Relative sizes)`` of a layer group."""
         if collection_id != 'meshing.layers.groups':
-            return
-        try:
-            others = [other for other in data.getKeys(storage_path)
-                      if str(other) != str(key)]
-        except Exception:  # noqa: BLE001 - no groups: nothing to share
-            return
-        if 'relativeSizes' in (normalized or {}):
-            value = data.getValue(f'{storage_path}/{key}/relativeSizes')
-            for other in others:
-                data.setValue(f'{storage_path}/{other}/relativeSizes', value,
+            return None
+        model, relative = (data.getValue(f'{row_path}/{name}')
+                           for name in ('thicknessModel', 'relativeSizes'))
+        return str(getattr(model, 'value', model)), bool(relative)
+
+    def _keep_thickness_kinds(self, session, collection_id: str, data,
+                              storage_path: str, key: str, normalized,
+                              before=('finalAndExpansion', True),
+                              created: bool = False) -> str:
+        """The thicknesses of a layer group stay what they stand for.
+
+        DP-8186. Relative sizes switched off left 0.5 of the wall cell as
+        0.5 m. A thickness that comes with the switch is taken as given; the
+        others are put into the kind they are now, from the smallest cell at
+        the group's walls, as the writer does for groups that differ
+        (DP-8134). Returns what was changed; a cell that is not known yet
+        refuses the switch. *before* is what a new group starts from.
+        """
+        row_path = f'{storage_path}/{key}'
+        after = self._thickness_kinds(collection_id, data, row_path)
+        if after is None or after == before:
+            return ''
+        from foammesh.core.meshing.layers import (
+            THICKNESS_NAMES, in_the_other_kind, thickness_is_read,
+            thickness_is_share)
+        turned = [name for name in THICKNESS_NAMES
+                  if name not in normalized
+                  and thickness_is_share(name, *before)
+                  != thickness_is_share(name, *after)]
+        if not turned:
+            return ''
+        read = [name for name in turned if thickness_is_read(name, after[0])]
+        group = str(data.getValue(f'{row_path}/groupName') or '')
+        cell = self._layer_wall_cell(session, data, row_path, key)
+        if cell is None:
+            if not read:
+                return ''
+            if created and 'relativeSizes' not in normalized:
+                # Only taken over from the other groups: the new one keeps
+                # its shares, and the writer puts the groups into one unit.
+                data.setValue(f'{row_path}/relativeSizes', True,
                               'relativeSizes')
-        elif created and others:
-            value = data.getValue(f'{storage_path}/{others[0]}/relativeSizes')
-            data.setValue(f'{storage_path}/{key}/relativeSizes', value,
-                          'relativeSizes')
+                return self._keep_thickness_kinds(
+                    session, collection_id, data, storage_path, key,
+                    normalized)
+            names = ', '.join(THICKNESS_NAMES[name] for name in read)
+            raise ValidationFailedError(
+                f'{names} of layer group {group}: with this change a share '
+                f'of the cell at the wall would be read as a length, or the '
+                f'reverse, and the size of that cell is not known yet. '
+                f'Import the geometry and set the base grid first, or send '
+                f'these thicknesses in the same edit.',
+                details={'collection': collection_id, 'entity_id': str(key),
+                         'error': 'wall_cell_unknown', 'fields': read})
+        said = []
+        for name in turned:
+            path = f'{row_path}/{name}'
+            share = thickness_is_share(name, *after)
+            old = float(data.getValue(path))
+            new = in_the_other_kind(old, share, cell)
+            data.setValue(path, new, name)
+            if name in read:
+                said.append(
+                    f'{THICKNESS_NAMES[name]} from '
+                    + (f'{old:g} m to {new:g} of the cell' if share else
+                       f'{old:g} of the cell to {new:g} m'))
+        return (f'Layer group {group}: {", ".join(said)}, so that it stays '
+                f'as thick; the cell at its walls is {cell:.4g} m.'
+                if said else '')
+
+    def _layer_wall_cell(self, session, data, row_path: str, key):
+        """The smallest cell at the walls of one layer group, or None."""
+        from foammesh.core.geometry import BBox
+        from foammesh.openfoam.case_builder import CaseBuilder
+
+        from .default_layers import surface_groups
+        try:
+            bounds = self.domain._generation_bounds(session)
+            pattern = data.getValue(f'{row_path}/patchPattern')
+            by_pattern = str(getattr(
+                value := data.getValue(f'{row_path}/patchSelector'),
+                'value', value)) == 'pattern'
+            walls = [other for other in data.getKeys('geometry') if str(key) in
+                     (str(data.getValue(f'geometry/{other}/{side}'))
+                      for side in ('layerGroup', 'slaveLayerGroup'))]
+            builder = CaseBuilder(
+                data, None if bounds is None else BBox(*bounds))
+            if by_pattern:
+                builder.take_groups(surface_groups(session.case_path, data))
+            return builder.layer_wall_cell(
+                walls, str(pattern or '') if by_pattern else '')
+        except Exception:  # noqa: BLE001 - said by the caller, by name
+            logger.debug('no wall cell for layer group %s', key, exc_info=True)
+            return None
 
     @staticmethod
     def _validate_collection_row(collection_id: str, data, row_path: str,
@@ -1981,6 +3531,31 @@ class FoamMeshFacade:
                              'value': name})
 
     @staticmethod
+    def _zone_point_given(data, row_path: str) -> bool:
+        return any(
+            float(data.getValue(f'{row_path}/zoneInsidePoint/{axis}') or 0)
+            for axis in ('x', 'y', 'z'))
+
+    @staticmethod
+    def _by_zone_point(mode) -> bool:
+        return str(getattr(mode, 'value', mode)) == 'insidePoint'
+
+    @staticmethod
+    def _forget_unread_zone_point(data, row_path: str, normalized) -> None:
+        """DP-8088. A row that starts to choose its zone by a point has none
+        from before, unless a coordinate stands in it.
+
+        The form of a group sent its three zeros with every OK, and each such
+        group was marked as having its point; those marks are in saved cases.
+        """
+        if (FoamMeshFacade._by_zone_point(normalized.get('zoneMode'))
+                and not FoamMeshFacade._by_zone_point(
+                    data.getValue(f'{row_path}/zoneMode'))
+                and bool(data.getValue(f'{row_path}/zoneInsidePointSet'))
+                and not FoamMeshFacade._zone_point_given(data, row_path)):
+            data.setValue(f'{row_path}/zoneInsidePointSet', False)
+
+    @staticmethod
     def _validate_surface_group_entry(data, row_path: str,
                                       normalized) -> None:
         """A patch group is a word; a point zone needs its point.
@@ -2002,24 +3577,24 @@ class FoamMeshFacade:
                                  'error': 'invalid_patch_group',
                                  'value': name})
         point_keys = [key for key in normalized
-                      if key.startswith('zoneInsidePoint')]
-        if point_keys:
-            # The flag tells a seed typed at the origin from the (0 0 0) every
-            # row starts with; the case builder reads it too.
-            data.setValue(f'{row_path}/zoneInsidePointSet', True)
-        if not point_keys and 'zoneMode' not in normalized:
+                      if key.startswith('zoneInsidePoint/')]
+        mark = 'zoneInsidePointSet'
+        if not point_keys and not {'zoneMode', mark} & set(normalized):
             return
-        mode = data.getValue(f'{row_path}/zoneMode')
-        if str(getattr(mode, 'value', mode)) != 'insidePoint':
-            return
-        if bool(data.getValue(f'{row_path}/zoneInsidePointSet')):
-            return
-        if any(float(data.getValue(f'{row_path}/zoneInsidePoint/{axis}') or 0)
-               for axis in ('x', 'y', 'z')):
+        by_point = FoamMeshFacade._by_zone_point(
+            data.getValue(f'{row_path}/zoneMode'))
+        given = FoamMeshFacade._zone_point_given(data, row_path)
+        # The mark tells a seed typed at the origin from the (0 0 0) every
+        # row starts with; the case builder reads it too. DP-8088: three
+        # zeros are a point only where the zone is chosen by one, and not
+        # where the sender says that nobody typed them.
+        if point_keys and (given or (by_point and mark not in normalized)):
+            data.setValue(f'{row_path}/{mark}', True)
+        if not by_point or given or bool(data.getValue(f'{row_path}/{mark}')):
             return
         raise ValidationFailedError(
             'A cell zone selected by a point needs the point. Give a '
-            'coordinate inside the region you want.',
+            'coordinate inside the region you want; for the origin, type 0.',
             details={'field': 'zone_inside_point',
                      'error': 'zone_point_missing'})
 
@@ -2301,16 +3876,51 @@ class FoamMeshFacade:
             if not data.hasElement(adapter.storage_path, key):
                 raise ValidationFailedError('entity does not exist', details={
                     'collection': collection_id, 'entity_id': key})
-            data.removeElement(adapter.storage_path, key)
+            if collection_id == 'geometry.items':
+                # DP-7278. The Geometry page's own rule: a volume goes with
+                # its surfaces, and one of them does not go alone.
+                from foammesh.core.geometry.rows import (
+                    VolumeSurfaceError, freed_note, remove_geometry)
+                freed = []
+                try:
+                    remove_geometry(data, [key], freed)
+                except VolumeSurfaceError as error:
+                    raise ValidationFailedError(str(error), details={
+                        'collection': collection_id, 'entity_id': key,
+                        'volume': error.volume}) from error
+            else:
+                data.removeElement(adapter.storage_path, key)
             refuse_locked_edit(session, data)
-            before = _referenced_geometry_ids(session)
-            transaction = session.state.commit(
-                data, action=row_action('remove', collection_id), source=_source(command.source),
-                target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
-            # DP-1211. `geometry.delete` is this handler, and the tree is not
-            # the only place a geometry lives.
-            _sync_geometry_store(session, before)
-            return self._collection_result(session, command, collection_id, key, transaction)
+
+            def removed(parts=()):
+                before = _referenced_geometry_ids(session)
+                held = _geometry_parts(session) if parts else {}
+                skipped = _skipped_steps_set(session, command, data)
+                transaction = session.state.commit(
+                    data, action=row_action('remove', collection_id), source=_source(command.source),
+                    target=f'{collection_id}/{key}', reason=f'actor={command.actor.id}')
+                staled = _mark_skipped_steps_set(session, command, skipped)
+                # DP-1211. `geometry.delete` is this handler, and the tree is not
+                # the only place a geometry lives.
+                _record_parts(session, parts, held)
+                _sync_geometry_store(session, before)
+                result = self._collection_result(session, command, collection_id, key, transaction)
+                if staled:
+                    result.payload['staled_tasks'] = staled
+                if collection_id == 'geometry.items' and freed:     # DP-8858
+                    result = replace(result, warnings=(
+                        *result.warnings, freed_note(freed)))
+                return result
+
+            parts = (_parts_to_remove(session, data)
+                     if collection_id == 'geometry.items' else None)
+            if parts is None:
+                return removed()
+
+            async def without_parts():
+                return removed(await asyncio.to_thread(
+                    _take_parts_out, session, data, parts))
+            return without_parts()
         return handler
 
     @staticmethod
@@ -2372,8 +3982,27 @@ class FoamMeshFacade:
             raise ValidationFailedError('values must be a non-empty settings object')
         outcome = self.application.patch(
             values, expected_revision=command.parameters.get('expected_settings_revision'))
+        self._follow_settings(outcome['changed_settings'])
         return OperationResult('accepted', command.operation, RevisionSnapshot(0, 0, 0, 0),
                                tuple(outcome['changed_settings']), payload=outcome)
+
+    def _follow_settings(self, changed) -> None:
+        """DP-7449. A stored setting is used now, not at the next start."""
+        from foammesh.settings.app_settings import AppSettings, appSettings
+        from .plan48.solver_environment_routes import tell_the_host
+        solver = {key.value for key in
+                  AppSettings.SOLVER_ENVIRONMENT_KEYS.values()}
+        if solver & set(changed):
+            mode = AppSettings.SOLVER_ENVIRONMENT_KEYS['wsl_mode'].value
+            tell_the_host(self.application, search=(
+                mode in changed
+                and appSettings.getSolverEnvironment().get('wsl_mode') == 'auto'))
+        for follower in tuple(self.settings_followers):
+            try:
+                follower(changed)
+            except Exception:                              # noqa: BLE001
+                logger.warning('a stored setting was not followed',
+                               exc_info=True)
 
     def _execute_presentation(self, command: Command) -> OperationResult:
         """Presentation ops mutate the attached desktop surface only (§6.7).
@@ -2444,16 +4073,22 @@ class FoamMeshFacade:
             steps = max(1, int(command.parameters.get('steps') or 1))
         except (TypeError, ValueError):
             raise ValidationFailedError('steps must be a whole number') from None
-        from . import stage_history
-        before = _referenced_geometry_ids(session)
-        taken = await stage_history.step(session, direction, steps)
-        _sync_geometry_store(session, before)
+        moved: set = set()
+        history = session.state.history
+        stage_history.refuse_away(history, direction, steps)
+        if (history.can_undo() if direction == 'undo'
+                else history.can_redo()):
+            await self.domain.checks_make_way(session)          # DP-8984
+        taken = await stage_history.step(session, direction, steps, moved)
         key, tx_key = (('undone', 'transaction_id') if direction == 'undo'
                        else ('redone', 'transaction_id'))
         last = session.state.log.to_list()[-1] if taken else None
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={key: taken > 0, 'steps': taken,
-                                        tx_key: last.get('tx_id') if last else None})
+                                        tx_key: last.get('tx_id') if last else None,
+                                        # DP-7830. Restore previous mesh has it.
+                                        **({'loaded_mesh_kept': True}
+                                           if 'loaded_mesh' in moved else {})})
 
     def _revert_latest(self, session: CaseSession, command: Command,
                        change_set_id: str | None) -> list:
@@ -2484,19 +4119,32 @@ class FoamMeshFacade:
             })
         # A confirmed plan may have applied several transactions; they form one
         # atomic undo group, so revert every trailing entry of the change set.
-        count = 0
+        wanted = set()
         for record in reversed(applied):
             if record['change_set_id'] != change_set_id:
                 break
-            count += 1
+            wanted.add(record.get('transaction_id'))
+        count = _steps_to_revert(session.state.history, wanted)
+        stage_history.refuse_away(  # DP-8144
+            session.state.history, 'undo', count)
+        self.domain._stop_checks_after_run(session)             # DP-8984
         transactions = []
-        before = _referenced_geometry_ids(session)
+        marked = []
         for _ in range(count):
+            before = _referenced_geometry_ids(session)
+            settings = settings_of_locked_steps(session)
+            states = stage_history._step_states(session)
             transaction = session.state.undo()
             if transaction is None:
                 break
             transactions.append(transaction)
-        _sync_geometry_store(session, before)
+            _follow_history(session, before)
+            marked += stale_steps_moved_past(session, settings)
+            # DP-8974. As Undo does: the states the change moved come back.
+            if stage_history._bring_states_back(session, 'undo', states):
+                marked.append('states')
+        if marked:
+            stage_history.steps_changed(session, command.operation)
         return transactions
 
     async def _cancel_active_jobs(self, session: CaseSession,

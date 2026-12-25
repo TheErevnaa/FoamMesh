@@ -70,6 +70,87 @@ def matching_patches(pattern: str, names) -> tuple[str, ...]:
                  if expression.fullmatch(str(name)))
 
 
+def _parts(pattern: str) -> list[str]:
+    """*pattern* cut at the ``|`` that part its whole alternatives, the signs
+    kept: joined again it is the text it was."""
+    parts, depth, inside, at = [''], 0, False, 0
+    while at < len(pattern):
+        sign = pattern[at]
+        if sign == '\\':
+            parts[-1] += pattern[at:at + 2]
+            at += 2
+            continue
+        if inside:
+            inside = sign != ']'
+        elif sign == '[':
+            inside = True
+        elif sign in '()':
+            depth += 1 if sign == '(' else -1
+        if sign == '|' and not depth and not inside:
+            parts += ['|', '']
+        else:
+            parts[-1] += sign
+        at += 1
+    if len(parts) == 1 and pattern[:1] == '(' and pattern[-1:] == ')' \
+            and pattern[:2] != '(?':
+        inner = _parts(pattern[1:-1])
+        if len(inner) > 1:                  # (inlet|outlet), the whole of it
+            return ['(', *inner, ')']
+    return parts
+
+
+#: DP-8525. How a note on names no boundary has ends; the Layers page finds
+#: such notes among its warnings by it.
+CORRECT_THE_PATTERN = 'Correct its Patch name pattern on the Layers page.'
+
+
+def alternatives(pattern: str) -> tuple[str, ...]:
+    """The whole alternatives of *pattern*: ``a|b.*`` holds two."""
+    return tuple(part for part in _parts(str(pattern or '').strip())
+                 if part.strip() and part not in ('|', '(', ')'))
+
+
+def renamed_pattern(pattern, names) -> str:
+    """DP-8522. *pattern* after patches were renamed, *names* old to new.
+
+    An alternative that is the old name takes the new one. A wildcard is left
+    as it is: it was meant for more than one patch.
+    """
+    text = str(pattern or '')
+    parts = _parts(text)
+    for at, part in enumerate(parts):
+        old = part.strip()
+        # As typed first: a dot is a sign of the expression and in a name.
+        new = names.get(old, names.get(re.sub(r'\\(\W)', r'\1', old)))
+        if old and new is not None:
+            parts[at] = part.replace(old, re.escape(str(new)))
+    return ''.join(parts)
+
+
+def renamed_list(text, names, separators: str = ',\n') -> str:
+    """*text*, a list of names, after a rename; its spacing is kept, so the
+    rename taken back gives the text it was."""
+    parts = re.split(f'([{re.escape(separators)}])', str(text or ''))
+    for at, part in enumerate(parts):
+        old = part.strip()
+        if old in names:
+            parts[at] = part.replace(old, str(names[old]))
+    return ''.join(parts)
+
+
+def unmatched_alternatives(pattern: str, names) -> tuple[str, ...]:
+    """The alternatives of *pattern* that select none of *names*."""
+    names = tuple(names)
+    found = []
+    for part in alternatives(pattern):
+        try:
+            if not matching_patches(part, names):
+                found.append(part)
+        except PatternError:    # reads only as a part of the whole
+            continue
+    return tuple(found)
+
+
 def quoted_key(pattern: str) -> str:
     """The dictionary key OpenFOAM reads as a pattern rather than a word."""
     return f'"{compile_pattern(pattern).pattern}"'

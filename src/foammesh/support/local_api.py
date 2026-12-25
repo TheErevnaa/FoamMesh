@@ -23,6 +23,10 @@ Command line::
 names that process's pid and a token nobody serves any more, and the next
 start overwrites it.
 
+DP-7398. That one file names the window that started last. Every window also
+has its own, ``~/.FoamMesh/local-api/<pid>.json``, with the same content; it
+goes when the window closes, and the next start clears those of dead ones.
+
 Plan 57. ``--project-folder DIR`` names the project folder of the program that
 starts FoamMesh: cases are proposed and saved there, in ``DIR/FoamMesh``. A
 program that starts FoamMesh with ``--api-attach`` inside its project folder
@@ -30,7 +34,9 @@ program that starts FoamMesh with ``--api-attach`` inside its project folder
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +48,7 @@ DISCOVERY_FLAG = '--api-discovery'
 ALLOW_ROOT_FLAG = '--api-allow-root'
 PROJECT_FLAG = '--project-folder'
 DISCOVERY_NAME = 'local-api.json'
+WINDOWS_FOLDER = 'local-api'
 
 
 @dataclass(frozen=True)
@@ -96,6 +103,14 @@ def parse_arguments(arguments: Sequence[str]) -> tuple[Request, list[str]]:
     return Request(attach, discovery, tuple(roots), project), rest
 
 
+def started_by_a_program(arguments: Sequence[str]) -> bool:
+    """Whether these arguments hold one of the options above. A person's double
+    click never does; a program that gives one wants a window of its own."""
+    return any(item.partition('=')[0] in (
+        ATTACH_FLAG, DISCOVERY_FLAG, ALLOW_ROOT_FLAG, PROJECT_FLAG)
+        for item in arguments)
+
+
 def project_folder_of_start(request: Request, named_a_file: bool,
                             current: Path | None = None,
                             program: Path | None = None) -> Path | None:
@@ -131,17 +146,39 @@ def default_discovery_path(settings) -> Path:
     return Path(settings.settingsPath()) / DISCOVERY_NAME
 
 
+def window_discovery_folder(settings) -> Path:
+    return Path(settings.settingsPath()) / WINDOWS_FOLDER
+
+
+def _clear_dead_windows(folder: Path) -> None:
+    from foammesh.core.case.locking import _pid_alive
+    for path in folder.glob('*.json'):
+        if path.stem.isdecimal() and not _pid_alive(int(path.stem)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug('could not remove %s', path, exc_info=True)
+
+
 class LocalApi:
     """Starts and stops the loopback host over the window's facade."""
 
     def __init__(self, facade, *, discovery_path: Path,
-                 allowed_roots: Sequence[Path] = (), client_trust=None):
+                 allowed_roots: Sequence[Path] = (), client_trust=None,
+                 windows_folder: Path | None = None):
         self._facade = facade
         #: Who may drive the API; None means the Erevnaa key a stock build trusts.
         self._client_trust = client_trust
         self.discovery_path = Path(discovery_path)
+        #: This window's own discovery file (DP-7398).
+        self.window_discovery_path = (
+            None if windows_folder is None
+            else Path(windows_folder) / f'{os.getpid()}.json')
         self.allowed_roots = tuple(Path(root) for root in allowed_roots)
         self._host = None
+        #: DP-7443. Turning on and off happen one after the other, in the
+        #: order asked. Never held while an old host ends its last requests.
+        self._switching = asyncio.Lock()
         self._listeners: list[Callable[[], None]] = []
         #: Why the last start failed, for the person (empty when it did not).
         self.problem = ''
@@ -167,6 +204,10 @@ class LocalApi:
 
     async def start(self) -> bool:
         """Serve; False (and ``problem`` says why) when it cannot."""
+        async with self._switching:
+            return await self._start()
+
+    async def _start(self) -> bool:
         if self._host is not None:
             return True
         from foammesh.core.facade.desktop_host import DesktopHost
@@ -175,8 +216,11 @@ class LocalApi:
         host = DesktopHost(self._facade, enabled=True,
                            allowed_case_roots=self.allowed_roots,
                            discovery_path=self.discovery_path,
+                           window_discovery_path=self.window_discovery_path,
                            client_trust=self._client_trust or ClientTrust.erevnaa())
         try:
+            if self.window_discovery_path is not None:
+                _clear_dead_windows(self.window_discovery_path.parent)
             await host.start()
         except Exception as error:                          # noqa: BLE001
             self.problem = str(error) or type(error).__name__
@@ -191,22 +235,31 @@ class LocalApi:
         return True
 
     async def stop(self) -> None:
-        host, self._host = self._host, None
-        if host is None:
-            return
-        try:
-            await host.stop()
-        finally:
+        """Off at once: no program finds it any more and the window says so.
+        Returns when the requests it was answering have ended (DP-7443); it
+        can be turned on again before that."""
+        async with self._switching:
             self.remove_discovery_file()
-            logger.info('Local API stopped')
+            host, self._host = self._host, None
+            if host is None:
+                return
             self._changed()
+        await host.stop()
+        logger.info('Local API stopped')
 
     def remove_discovery_file(self) -> None:
-        """At exit, when there is no event loop left to stop the host on."""
-        try:
-            self.discovery_path.unlink(missing_ok=True)
-        except OSError:
-            logger.debug('could not remove %s', self.discovery_path, exc_info=True)
+        """Take this window's discovery files away (at exit too, when there is
+        no event loop left to stop the host on)."""
+        if self._host is None:
+            return
+        from foammesh.core.facade.desktop_host import remove_own_discovery
+        for path in (self.discovery_path, self.window_discovery_path):
+            if path is None:
+                continue
+            try:
+                remove_own_discovery(path, self._host.token)
+            except OSError:
+                logger.debug('could not remove %s', path, exc_info=True)
 
 
 #: The window's local API, once main() has made one.
@@ -222,7 +275,8 @@ def install(facade, settings, request: Request) -> LocalApi:
     global _current
     discovery = request.discovery_path or default_discovery_path(settings)
     _current = LocalApi(facade, discovery_path=discovery,
-                        allowed_roots=request.allowed_roots)
+                        allowed_roots=request.allowed_roots,
+                        windows_folder=window_discovery_folder(settings))
     return _current
 
 

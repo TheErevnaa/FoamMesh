@@ -369,7 +369,12 @@ GROUP_METADATA: dict[str, dict] = {
                               'exports'),
         'ui_location': 'workflow.geometry.interfaces',
         # Plan 40 UXB1 (#34). A match tolerance is a distance.
-        'units': {'match_tolerance': 'm'},
+        # DP-7650. So are the translation and the centre of a rotation, which
+        # were typed in metres in a project shown in mm.
+        'units': {'match_tolerance': 'm',
+                  'translation_x': 'm', 'translation_y': 'm',
+                  'translation_z': 'm', 'rotation_centre_x': 'm',
+                  'rotation_centre_y': 'm', 'rotation_centre_z': 'm'},
     },
     'region': {
         'invalidates': stales('mesh.base_grid', 'quality'),
@@ -525,7 +530,7 @@ GROUP_METADATA['meshQuality/relaxed'] = {
 #: DP-609. Why the priority box is greyed on the rows the combiner merges.
 _INERT_PRIORITY = ('Not used: this row is combined with the others by the '
                    'background-field combiner (Field combiner, Min or Max, '
-                   'on the Size page), which gives the same size in any order, so '
+                   'on the Sizing page), which gives the same size in any order, so '
                    'a priority cannot make one row override another. '
                    'Under Min the finest size wins.')
 
@@ -642,11 +647,15 @@ FIELD_OVERRIDES: dict[str, dict] = {
     },
     'meshing.geometry.scale': {
         'title': 'Surface scale factor',
-        'documentation': 'Scaling applied to the staged surface points. '
-                         'FoamMesh stages geometry in metres, so leave this '
-                         'unset unless the surface file itself is in other '
-                         'units — setting it scales again on top of the '
-                         'import.',
+        # DP-7566: any other value scaled the surfaces and nothing else.
+        'documentation': 'Leave this unset, or at 1. The geometry is put in '
+                         'metres when it is imported, and the base grid, the '
+                         'feature edges, the region points and the cell sizes '
+                         'are measured on it. Any other value would resize '
+                         'the surfaces alone, so the dictionaries are not '
+                         'written with it. To resize the geometry, scale it '
+                         'on the Geometry page or import it with the unit it '
+                         'was drawn in.',
     },
     'meshing.geometry.gap_detection': {
         # Plan 40 UXD9 (#38): acts at castellation's surface intersection.
@@ -751,7 +760,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'export format is the default, and which check the '
                          'QA row runs. Changed only by '
                          'mesh.target_solver.set, so the mesher it strands '
-                         'can be reported at the same time.',
+                         'can be reported at the same time, and with the '
+                         'mesher by mesh.engine.select.',
         'default': 'unselected',
         'read_only': True,
         # Plan 30 WP-07 (F-07) added this, because the switch used to
@@ -790,15 +800,18 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'ui_location': 'meshing_method',
     },
     # Plan 54 R1 (R0 decision 2). The preset chosen, stored; Apply preset
-    # (window.mesh_size apply) still does the filling.
+    # (window.mesh_size apply) does the filling, and so does the making of a
+    # project with one chosen (DP-7645).
     'mesh.physics_preset': {
         'title': 'Physics preset',
         'documentation': 'The kind of problem the case is meshed for: '
                          'internal flow, external aerodynamics, heat '
                          'exchanger or rotating zone, or none. The choice is '
-                         'kept with the case. Choosing it changes no other '
-                         'setting: Apply preset fills the settings you have '
-                         'not changed and lists them.',
+                         'kept with the case. Chosen for a new project, it '
+                         'fills its settings in when the project is made. '
+                         'Choosing it later changes no other setting: Apply '
+                         'preset fills the settings you have not changed '
+                         'and lists them.',
         'default': 'none',
         # The choice changes no meshing input by itself, so no mesh stage
         # is staled: only the plan is read again.
@@ -817,7 +830,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'angles and the split angle on import all follow it.',
         'unit': 'deg',
         'invalidates': stales('engine_plan', 'quality'),
-        'ui_location': 'snappy_workflow',
+        # DP-7855: its one control stands on Preparation (Plan 42 SG5).
+        'ui_location': 'workflow.geometry_repair',
     },
     'meshing.castellation.defaulted': {
         'title': 'Default walls group made',
@@ -1234,7 +1248,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Region on the neighbour side of an interface. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/transform': {'title': 'Transform', 'read_only': True,
         'documentation': 'How a periodic pair maps one side onto the other. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/match_tolerance': {'title': 'Match tolerance', 'read_only': True,
+    'geometry.surface_relations/{id}/match_tolerance': {'title': 'Match tolerance', 'read_only': True, 'unit': 'm',
         'documentation': 'Distance within which two periodic faces count as matched. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/state': {'title': 'State', 'read_only': True,
         'documentation': 'Valid, or unresolved with the reason in state_reason. Computed when the case is saved. Read only: written by the surface tab and the periodic pair tables.'},
@@ -1254,17 +1268,17 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'The form a periodic pair states: conformal or nonConformal. Empty when the pair states none and so has the form its mesher makes by itself (Gmsh conformal, snappyHexMesh nonConformal), and for a region interface, whose form is its kind (the role of its two surfaces). Read only here: it is the form field of the pair row (geometry.interface_pairs, gmsh.periodic_pairs.controls), carried into the relation on every change.'},
     'geometry.surface_relations/{id}/legacy_source': {'title': 'Legacy source', 'read_only': True,
         'documentation': 'The older field this relation was converted from, if any. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/translation_x': {'title': 'Translation x', 'read_only': True,
+    'geometry.surface_relations/{id}/translation_x': {'title': 'Translation x', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/translation_y': {'title': 'Translation y', 'read_only': True,
+    'geometry.surface_relations/{id}/translation_y': {'title': 'Translation y', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/translation_z': {'title': 'Translation z', 'read_only': True,
+    'geometry.surface_relations/{id}/translation_z': {'title': 'Translation z', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/rotation_centre_x': {'title': 'Rotation centre x', 'read_only': True,
+    'geometry.surface_relations/{id}/rotation_centre_x': {'title': 'Rotation centre x', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/rotation_centre_y': {'title': 'Rotation centre y', 'read_only': True,
+    'geometry.surface_relations/{id}/rotation_centre_y': {'title': 'Rotation centre y', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
-    'geometry.surface_relations/{id}/rotation_centre_z': {'title': 'Rotation centre z', 'read_only': True,
+    'geometry.surface_relations/{id}/rotation_centre_z': {'title': 'Rotation centre z', 'read_only': True, 'unit': 'm',
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
     'geometry.surface_relations/{id}/rotation_axis_x': {'title': 'Rotation axis x', 'read_only': True,
         'documentation': 'Periodic transform component. Read only: written by the surface tab and the periodic pair tables.'},
@@ -1612,10 +1626,11 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'title': 'Merge layer faces on one cell',
         'documentation': (
             'Whether layer addition merges the faces a cell has on one '
-            'patch into one face. Default, which is OpenFOAM\'s own rule, '
-            'merges them only on patches that are being given layers; On '
-            'merges them on every '
-            'patch; Off never merges them, which keeps more, smaller faces.'),
+            'patch into one face. Off, which a new project uses, never '
+            'merges them, so edges and corners stay sharp. On merges them on '
+            'every patch; Default, which is OpenFOAM\'s own rule, only on '
+            'patches that are being given layers. Both can cut off edges and '
+            'corners of the geometry by up to a cell.'),
     },
     # Plan 50 IP27 (SN-9, DP-6393). The optional first-layer-height mode.
     'meshing.layers.first_layer_mode': {
@@ -1728,8 +1743,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'gmsh.dimensionality.mode == axisymmetric',),
         'documentation': 'Axis the section is revolved about. The section '
                          'must lie on one side of it, in a plane through it. '
-                         'Not used for SU2, whose AXISYMMETRIC= YES option '
-                         'always revolves about x.',
+                         'For SU2 it has to be x, with the section in the XY '
+                         'plane at y = 0 or above: its AXISYMMETRIC= YES '
+                         'option always revolves about x.',
     },
     'gmsh.dimensionality.front_patch': {
         'applies_when': ('mesh.engine == gmsh',
@@ -1952,9 +1968,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'gmsh.size_fields.controls/{id}/wake_widening': {
         'title': 'Wake widening',
         'documentation': (
-            'How much wider the wake gets on each side for each'
-            ' metre behind the body, in metres. 0 keeps it as '
-            'wide as the body.'),
+            'How much wider the wake gets on each side, as a share of '
+            'the distance behind the body: 0.1 widens it by a tenth of '
+            'that distance. 0 keeps it as wide as the body.'),
     },
     'gmsh.size_fields.controls/{id}/band_axis': {
         'title': 'Along',
@@ -2010,7 +2026,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
     'gmsh.curve_controls.controls/{id}/local_size': {
         'documentation': 'Local size mode: element size at the end points of '
                          'each curve in scope. Gmsh reads point sizes only '
-                         'while "From points" is ticked on the Global sizing '
+                         'while "From points" is ticked on the Sizing '
                          'page; with it off the row is skipped with a '
                          'warning.',
     },
@@ -2368,23 +2384,25 @@ FIELD_OVERRIDES: dict[str, dict] = {
     # Plan 37 UF16.
     'meshing.castellation.exclude_points/{id}/name': {
         'title': 'Exclude point',
-        'documentation': 'A name for the space this point removes, shown '
+        'documentation': 'A name for the space this point leaves out, shown '
                          'beside its marker in the viewport.',
     },
     'meshing.castellation.exclude_points/{id}/point.x': {
-        'documentation': 'X of a point inside a space to remove from the '
-                         'mesh (snappyHexMesh outsidePoints). A space that '
-                         'also holds a region seed is kept: the seed wins.',
+        'documentation': 'X of a point inside a space to leave out of the '
+                         'mesh. In a case with a region seed only the seeded '
+                         'spaces are meshed, and the run fails if this space '
+                         'is in the mesh all the same. Without a region seed '
+                         'it is written as snappyHexMesh outsidePoints.',
         'unit': 'm',
     },
     'meshing.castellation.exclude_points/{id}/point.y': {
-        'documentation': 'Y of a point inside a space to remove from the '
-                         'mesh (snappyHexMesh outsidePoints).',
+        'documentation': 'Y of a point inside a space to leave out of the '
+                         'mesh.',
         'unit': 'm',
     },
     'meshing.castellation.exclude_points/{id}/point.z': {
-        'documentation': 'Z of a point inside a space to remove from the '
-                         'mesh (snappyHexMesh outsidePoints).',
+        'documentation': 'Z of a point inside a space to leave out of the '
+                         'mesh.',
         'unit': 'm',
     },
     'meshing.castellation.volume_refinements/{id}/distance': {'unit': 'm'},
@@ -2432,13 +2450,15 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'the mesh at run time, so the editor shows what it '
                          'currently matches.',
     },
-    # DP-595: OpenFOAM 13 reads relativeSizes once for all the layers.
+    # DP-8134: OpenFOAM 13 reads relativeSizes once for all the layers; the
+    # writer puts groups that differ into one unit.
     'meshing.layers.groups/{id}/relative_sizes': {
         'documentation': 'Whether the thicknesses are fractions of the local '
-                         'cell size rather than lengths. OpenFOAM reads this '
-                         'once for every layer group, so it is one setting '
-                         'shown on each group: changing it here changes it '
-                         'on all of them.',
+                         'cell size rather than lengths. It is this '
+                         'group\'s own setting. OpenFOAM reads one kind for '
+                         'the whole mesh, so where groups differ the '
+                         'fractions are written as lengths, each from the '
+                         'cell at its own wall.',
     },
     'meshing.layers.groups/{id}/patch_pattern': {
         'title': 'Patch name pattern',
@@ -2460,7 +2480,9 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Whether patches that end up with no faces survive '
                          'into the written mesh. Keeping them lets a boundary '
                          'condition still refer to a patch the mesh did not '
-                         'reach. OpenFOAM 13 defaults it off.',
+                         'reach. The exported OpenFOAM case keeps them too, '
+                         'unless it is exported in 2D or has several '
+                         'regions. OpenFOAM 13 defaults it off.',
     },
 
     # Plan 31 (parallel.decompose_extras). The `constraints {}` block of
@@ -2519,7 +2541,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
                          'writes that file from the very limits above that '
                          'snappyHexMesh was given, so the mesh is checked '
                          'against what it was asked for. Offending faces are '
-                         'written to a meshQualityFaces set.',
+                         'written to a meshQualityFaces set. A mesh made by '
+                         'Gmsh has no such limits, and the check says so.',
     },
     'quality.check.skip_topology': {
         'title': 'Skip the topology checks',
@@ -2660,9 +2683,8 @@ FIELD_OVERRIDES: dict[str, dict] = {
         'documentation': 'Inside box keeps only the feature edges whose '
                          'midpoint is inside the box; Outside box keeps only '
                          'those whose midpoint is outside it. None, the '
-                         'default, keeps every edge. Coordinates are in the '
-                         'surface file\'s own frame: surfaceFeatures does not '
-                         'apply the geometry scale snappyHexMesh uses. A box '
+                         'default, keeps every edge. Coordinates are '
+                         'those of the geometry, in metres. A box '
                          'whose minimum is above its maximum is refused — '
                          'OpenFOAM 13 would keep no edges and not say so.',
     },
@@ -2737,7 +2759,7 @@ FIELD_OVERRIDES: dict[str, dict] = {
     # the run throws away, offered as a choice. The clause is the guard the
     # derivation applies, written where the form can read it.
     # Plan 41 GN2 (DP-1396, G2): the guard is gone. It reaches Gmsh whatever
-    # the target; the polyMesh publisher declines the result at export.
+    # the target.
     'gmsh.volume_controls.automatic': {
         'title': 'Automatic structured meshing',
     },
@@ -2906,4 +2928,18 @@ MASTER_CLAUSES = {
     # `patch_mode` and `patches` are deliberately not here: the layers page
     # stores a proposed selection while the switch is off, and its tick list
     # is disabled with the switch by the page itself.
+}
+
+#: DP-7653. Settings read in one choice of another setting: only Parallel mode
+#: reads these (``DecompositionSettings.read``), as DP-6477 says of the method,
+#: and at element order 1 there are no mid-side nodes to leave out or keep
+#: straight.
+CHOICE_CLAUSES = {
+    **{f'mesh.execution.{name}': ('mesh.execution.mode == parallel',)
+       for name in ('decomposition_order', 'decomposition_cells',
+                    'decomposition_weight_field', 'preserve_face_zones',
+                    'preserve_baffles', 'preserve_patches',
+                    'preserve_refinement_history')},
+    **{f'gmsh.compute.{name}': ('gmsh.compute.element_order != 1',)
+       for name in ('second_order_incomplete', 'second_order_linear')},
 }

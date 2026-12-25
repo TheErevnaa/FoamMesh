@@ -6,10 +6,16 @@ is not a QObject; disconnecting or deleting the sender does not free it. Code
 that connects such a method on every project opened therefore grew by one
 reference (and its callback) a project. Connect ``weak_slot(obj.method)``
 instead: a plain function, which PySide drops with the connection.
+
+DP-7967. ``QTimer.singleShot(0, widget, widget.refresh)`` is not called once
+the widget is deleted, but PySide 6.11 then never drops the call, and the
+method in it holds the widget for good. Pass ``weak_slot(widget.refresh)``.
 """
 from __future__ import annotations
 
 import weakref
+
+from PySide6.QtCore import QObject
 
 
 def weak_slot(method):
@@ -20,9 +26,17 @@ def weak_slot(method):
     Anything that is not a bound method (a plain function) is returned as it
     is: PySide keeps nothing for those.
     """
-    if getattr(method, '__self__', None) is None or not hasattr(method, '__func__'):
+    owner = getattr(method, '__self__', None)
+    if isinstance(owner, QObject) and not hasattr(method, '__func__'):
+        # A method of Qt's own, as ``widget.setFocus``.
+        one, name = weakref.ref(owner), method.__name__
+
+        def held():
+            return getattr(one(), name, None)
+    elif owner is None or not hasattr(method, '__func__'):
         return method
-    held = weakref.WeakMethod(method)
+    else:
+        held = weakref.WeakMethod(method)
 
     def slot(*args):
         target = held()

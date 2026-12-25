@@ -5,7 +5,7 @@
 
 The single source of truth for a project. Every mutation flows through
 ``ProjectState`` so it can be validated, recorded as a :class:`Transaction`,
-published on the :class:`EventBus`, and undone/redone. Agent and "preview"
+published on the :class:`EventBus`, and undone/redone. Suggested
 changes enter as :class:`Proposal` objects that the user accepts or rejects.
 """
 

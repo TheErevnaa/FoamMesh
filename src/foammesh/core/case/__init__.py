@@ -23,7 +23,9 @@ from .model import (
     classify_case,
     fingerprint_poly_mesh,
     load_case_metadata,
+    new_case_metadata,
     record_generated_mesh,
+    record_mesh_removed,
     resolve_workflow,
     save_case_metadata,
     validate_poly_mesh_headers,
@@ -34,7 +36,8 @@ from .launch import startup_case_path, startup_import_path, without_import
 from .copying import CaseCopyResult, copy_case_directory
 from .scratch import (
     SCRATCH_DIRNAME, create_scratch_dir, discard_scratch_case, is_scratch_case,
-    prune_stale, scratch_root, suggested_name,
+    mark_discarded, prune_stale, scratch_root, suggested_name, take_up,
+    untitled_cases,
 )
 from .locking import (
     LOCK_INFO_FILE, CaseLockInfo, CaseLockInspection, CaseLockState,
@@ -67,7 +70,9 @@ __all__ = [
     'classify_case',
     'fingerprint_poly_mesh',
     'load_case_metadata',
+    'new_case_metadata',
     'record_generated_mesh',
+    'record_mesh_removed',
     'resolve_workflow',
     'save_case_metadata',
     'validate_poly_mesh_headers',
@@ -76,7 +81,8 @@ __all__ = [
     'startup_case_path', 'startup_import_path', 'without_import',
     'copy_case_directory',
     'SCRATCH_DIRNAME', 'create_scratch_dir', 'discard_scratch_case',
-    'is_scratch_case', 'prune_stale', 'scratch_root', 'suggested_name',
+    'is_scratch_case', 'mark_discarded', 'prune_stale', 'scratch_root',
+    'suggested_name', 'take_up', 'untitled_cases',
     'LOCK_INFO_FILE', 'CaseLockInfo', 'CaseLockInspection', 'CaseLockState',
     'inspect_case_lock',
     'CaseConflictError', 'CaseExternalSnapshot',

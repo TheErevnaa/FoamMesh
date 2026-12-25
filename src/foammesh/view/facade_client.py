@@ -5,7 +5,7 @@ submit facade commands instead of touching ``ProjectState`` or ``Configurations`
 directly. This client wraps the shared ``FoamMeshFacade`` already attached to
 the desktop's live case session (``app._attachFacadeSession``), so GUI edits go
 through the very same command dispatcher, revision domains, history, and event
-stream as REST/CLI/agent edits — no shadow state (§4.1).
+stream as REST/CLI edits — no shadow state (§4.1).
 
 Every GUI edit is submitted as a *local human GUI command*, the highest
 authority in the supersession order (§4.6). This module imports no Qt.
@@ -13,12 +13,23 @@ authority in the supersession order (§4.6). This module imports no Qt.
 from __future__ import annotations
 
 import asyncio
+import re
+import time
+import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from functools import partial
 
 from foammesh.core.facade import (
-    Actor, ActorKind, Command, CommandSource, FIELD_REGISTRY, OperationResult)
+    Actor, ActorKind, CaseNotFoundError, Command, CommandSource,
+    FIELD_REGISTRY, OperationResult)
+from foammesh.core.project import Event
 from foammesh.core.facade.field_adapters import read_value
 from foammesh.support import lifecycle
+from foammesh.support.late_answer import give
+from foammesh.view import closed_case
 
 
 class NoOpenCaseError(RuntimeError):
@@ -81,6 +92,23 @@ class DesktopFacadeClient:
         path = self.case_path
         return path if (path / 'constant').is_dir() else path / 'case'
 
+    def geometry_refusal(self, operation: str) -> str:
+        """DP-8656. Why *operation* would be refused on the geometry because
+        its page is locked, in the operation's own words; '' when it is not.
+
+        For a command that asks something first. The operation is asked again
+        when it runs, so what cannot be told here is left to it."""
+        from foammesh.core.facade.domain_operations import TaskLockedError
+        from foammesh.core.facade.facade import refuse_locked_items
+        try:
+            refuse_locked_items(self.session(), 'geometry',
+                                operation=operation)
+        except TaskLockedError as error:
+            return str(error)
+        except (NoOpenCaseError, OSError, ValueError):
+            return ''
+        return ''
+
     # -- commands ---------------------------------------------------------- #
 
     def _is_query(self, operation: str) -> bool:
@@ -122,11 +150,30 @@ class DesktopFacadeClient:
         return lifecycle.begin_running(operation)
 
     async def _execute(self, command: Command) -> OperationResult:
+        if getattr(command, 'operation', '') in ('history.undo',
+                                                 'history.redo'):
+            await _steps_written(self)
         token = self._running_token(command)
+        of_case = getattr(command, 'scope', 'case') == 'case'
+        asked = self._session_provider() if of_case else None
         try:
+            # DP-8104. What was begun in a case that is closed by now writes
+            # nothing into the next one.
+            if (of_case and closed_case.left()
+                    and not self._is_query(command.operation)):
+                raise CaseNotFoundError('the case this was asked for was '
+                                        'closed')
             return await self._facade.execute(command)
         finally:
             lifecycle.end_running(token)
+            if asked is not None and await closed_case.was_closed(
+                    asked, self._session_provider):
+                closed_case.note()
+
+    def moving(self):
+        """The block in which the open case is opened again at its new place
+        (Save case as): what was begun in it goes on there (DP-8104)."""
+        return closed_case.moving(self._session_provider)
 
     def _execute_sync(self, command: Command) -> OperationResult:
         token = self._running_token(command)
@@ -165,13 +212,41 @@ class DesktopFacadeClient:
         return self.session().state.view(path)
 
     async def commit_working_copy(self, working_copy, *, action: str,
-                                  reason: str | None = None, target: str | None = None
-                                  ) -> OperationResult:
-        """Commit an edited working copy (from :meth:`checkout`) via the facade."""
+                                  reason: str | None = None, target: str | None = None,
+                                  since: int | None = None) -> OperationResult:
+        """Commit an edited working copy (from :meth:`checkout`) via the facade.
+
+        With *since*, a :meth:`history_mark`, this commit and the steps taken
+        after the mark are one step of the history (DP-7864).
+        """
+        from foammesh.db import file_db
+        # DP-8505. The journal holds the text of every new surface, and it is
+        # written on this thread: 2.8 s for a part of 906 faces.
+        new = file_db.shapesToWrite(
+            (getattr(working_copy, '_files', None) or {}).get('geometry', {})
+            .values())
+        if new:
+            await asyncio.to_thread(
+                lambda: [file_db.shapeText(surface) for surface in new])
+        parameters = {'working_copy': working_copy, 'action': action,
+                      'reason': reason, 'target': target}
+        if since is not None:
+            parameters['since'] = since
         return await self._execute(self._command(
-            'configuration.commit_working_copy',
-            {'working_copy': working_copy, 'action': action,
-             'reason': reason, 'target': target}))
+            'configuration.commit_working_copy', parameters))
+
+    def fold_history(self, transactions, label: str, task_id: str = '') -> tuple:
+        """Make the last steps, if these are theirs, one step (DP-8333)."""
+        session = self.session()
+        folded = session.state.fold_own(transactions, label, task_id)
+        if folded:
+            # The menu may have read the name of the last write by now.
+            session.state.bus.publish(Event.PROJECT_UNSAVED)
+        return folded
+
+    def history_mark(self) -> int:
+        """Where the undo history stands now."""
+        return self.session().state.history_mark()
 
     async def cancel_active_job(self) -> OperationResult | None:
         """Cancel the newest tracked case job through the semantic cancel path."""
@@ -181,14 +256,19 @@ class DesktopFacadeClient:
         return await self.run('job.cancel', {'job_id': active[-1]})
 
     async def cancel_all_jobs(self) -> None:
-        for job_id in tuple(self.session().jobs.active_job_ids):
-            await self.run('job.cancel', {'job_id': job_id})
+        """Stop the run of this case, between two of its programs as well."""
+        await self.cancel_active_jobs()
 
     def history_status(self) -> dict:
         state = self.session().state
+        undo, redo = state.can_undo(), state.can_redo()
         return {
-            'can_undo': state.can_undo(), 'can_redo': state.can_redo(),
-            'undo_label': state.undo_label(), 'redo_label': state.redo_label(),
+            'can_undo': undo, 'can_redo': redo,
+            # A step that cannot be taken is not offered by its name.
+            'undo_label': state.undo_label() if undo else '',
+            'redo_label': state.redo_label() if redo else '',
+            'undo_reason': state.history.away_reason('undo'),
+            'redo_reason': state.history.away_reason('redo'),
         }
 
     async def presentation(self, operation: str, parameters: dict | None = None) -> OperationResult:
@@ -223,30 +303,14 @@ class DesktopFacadeClient:
             {'working_copy': working_copy, 'action': action,
              'reason': reason, 'target': target}))
 
-    @staticmethod
-    def _resync_external_baseline() -> None:
-        """Re-baseline the case after a write this application performed.
-
-        ``Project`` fingerprints the FoamMesh-owned files to detect edits made
-        outside the app. Every desktop write now travels through the facade, so
-        without this the app's own saves and meshing artifacts would be reported
-        back to the user as foreign changes by the pre-operation guards.
-        """
-        from foammesh.app import app
-        project = getattr(app, 'project', None)
-        if project is not None:
-            project.acceptExternalChanges()
-
     def run_sync(self, operation: str, parameters: dict | None = None) -> OperationResult:
         """Submit a registered *write* from a synchronous Qt slot.
 
-        Reads belong on :meth:`query`. The difference is not cosmetic: this
-        path re-baselines the project fingerprint afterwards, which walks the
-        case directory, and a read has nothing to re-baseline.
+        Reads belong on :meth:`query`: this path looks at the files of the
+        case before and after the write (``case_files``), and a read has
+        nothing to look for.
         """
-        result = self._execute_sync(self._command(operation, parameters or {}))
-        self._resync_external_baseline()
-        return result
+        return self._execute_sync(self._command(operation, parameters or {}))
 
     def query(self, operation: str, parameters: dict | None = None) -> OperationResult:
         """Read through the facade from a synchronous Qt slot (Plan 30 WP-08).
@@ -257,7 +321,7 @@ class DesktopFacadeClient:
         the GUI's synchronous path skips the serialized command queue, so
         refusing one here is the point of the method, not a formality.
 
-        No fingerprint re-baseline, because a query writes nothing.
+        The files of the case are not looked at, because a query writes none.
         """
         kind = self._facade.operation_kind(operation)
         if getattr(kind, 'value', str(kind)) != 'query':
@@ -281,6 +345,15 @@ class DesktopFacadeClient:
         return await self._execute(
             self._command(operation, parameters or {}))
 
+    def region_answers_ready(self, name: str = 'seeds') -> bool:
+        """Whether :meth:`query` answers this now: where the region points
+        are ('seeds'), or a point for a new one ('suggest'). When not, a
+        large geometry is to be measured, and :meth:`query_async` waits for
+        it with the window free (DP-8091)."""
+        from foammesh.core.facade import region_answers
+
+        return region_answers.ready(self._facade.case(self.case_id), name)
+
     async def cancel_active_jobs(self) -> OperationResult:
         """Stop whatever this case is running, from any progress surface.
 
@@ -299,13 +372,15 @@ class DesktopFacadeClient:
         raises ``RuntimeError`` by design.
         """
         result = await self._execute(self._command(operation, parameters or {}))
-        # DP-2712. The re-baseline hashes every polyMesh file (and the
-        # triSurface directory). MEASURED on the guided pipe walk: it ran on
-        # the GUI thread right after blockMesh, under the "Running Base grid"
-        # modal, and its length grows with the mesh. It reads files only, so
-        # it goes to a worker and the loop keeps painting while it hashes.
-        await asyncio.to_thread(self._resync_external_baseline)
         return await self._offer_retry(operation, parameters or {}, result)
+
+    async def write_down(self, patch: dict) -> OperationResult:
+        """DP-8657. A run writes the cores it takes into the case: a change
+        of the settings that nobody made, so no step of the history."""
+        command = self._command('configuration.patch', {'patch': patch})
+        return await self._execute(replace(
+            command, actor=Actor('foammesh-run', ActorKind.SYSTEM),
+            source=CommandSource.SYSTEM))
 
     #: The runs a failure may offer [Retry] for (Plan 35 CR6).
     RETRYABLE_OPERATIONS = frozenset({
@@ -337,9 +412,7 @@ class DesktopFacadeClient:
         if not action:
             return result
         retried = retry_parameters(parameters, action, offer)
-        again = await self._execute(self._command(operation, retried))
-        self._resync_external_baseline()
-        return again
+        return await self._execute(self._command(operation, retried))
 
     # -- queries ----------------------------------------------------------- #
 
@@ -384,6 +457,11 @@ class DesktopFacadeClient:
                     configuration, FIELD_REGISTRY.get(field_id).storage_path)
         return {field_id: values[field_id] for field_id in field_ids}
 
+    def locked_fields(self, field_ids) -> dict:
+        """DP-8959. ``{field id: step}`` of those a locked step holds."""
+        from foammesh.core.facade.facade import locked_fields
+        return locked_fields(self.session(), field_ids)
+
     def revisions(self) -> dict:
         return self.session().revisions.to_dict()
 
@@ -420,6 +498,46 @@ def query(client, operation: str, parameters: dict | None = None) -> OperationRe
     return reader(operation, parameters or {})
 
 
+def shows_undone(client) -> bool:
+    """DP-8254. Whether the case stands where an Undo or a Redo put it.
+
+    A page that is drawn then writes nothing of its own: the write would be a
+    new step on top, so that Undo came back to it for ever, and Redo would be
+    gone. The next change to the case ends this.
+    """
+    try:
+        return bool(client.session().state.history.moved)
+    except Exception:  # noqa: BLE001 - no case open, or no history to ask
+        return False
+
+
+def keeps_still(client) -> bool:
+    """DP-8999. Whether the program makes no proposal of its own now: the
+    case stands where an Undo, a Redo or a Restore put it."""
+    if shows_undone(client):
+        return True
+    try:
+        return bool(client.session().state.history.restored)
+    except Exception:  # noqa: BLE001 - no case open, or no history to ask
+        return False
+
+
+def patch_refusal(client, patch: dict) -> str:
+    """DP-7925. Why ``configuration.patch`` would refuse *patch* now; ''.
+
+    For a press that says at once what it wrote: the write itself answers
+    only later, and the button said "Wrote ..." of one a lock refused.
+    """
+    from foammesh.core.facade.errors import FacadeError
+    try:
+        query(client, 'configuration.dry_run', {'patch': patch})
+    except FacadeError as error:
+        return str(error)
+    except Exception:                                        # noqa: BLE001
+        return ''           # no way to ask: the write answers for itself
+    return ''
+
+
 async def query_async(client, operation: str,
                       parameters: dict | None = None) -> OperationResult:
     """:func:`query` for a read that runs in a worker (Plan 35 CR2).
@@ -452,6 +570,141 @@ class FailedResult:
         self.error = error
 
 
+class OneStep:
+    """What one press writes, however many writes it takes: one step of Undo.
+
+    DP-8333. A group is stored, then its faces are bound to it, then the
+    task is marked as edited: each was a step of the history. Every
+    :func:`submit` sent while the step is open, or from the answer to one of
+    it, belongs to it. It ends with the last answer.
+    """
+
+    def __init__(self, client, label: str):
+        self._client, self._label = client, label
+        self._transactions, self._task, self._waiting = set(), '', 1
+        _OPEN_STEPS.add(self)
+
+    @property
+    def open(self) -> bool:
+        return self._waiting > 0
+
+    def of(self, client) -> bool:
+        return self._client is client or getattr(
+            self._client, 'facade', self) is getattr(client, 'facade', None)
+
+    def sent(self) -> None:
+        self._waiting += 1
+
+    def done(self) -> None:
+        self._waiting -= 1
+        if not self.open:
+            _OPEN_STEPS.discard(self)
+
+    def cancelled(self, task) -> None:
+        if task.cancelled():
+            self.done()
+
+    def answered(self, operation: str, parameters, then, result) -> None:
+        try:
+            self.took(operation, parameters or {}, result)
+            if then is not None:
+                then(result)
+        finally:
+            self.done()
+
+    def took(self, operation: str, parameters: dict, result) -> None:
+        """*result* is the answer to a write of this step."""
+        if getattr(result, 'status', '') != 'accepted':
+            return
+        payload = getattr(result, 'payload', None)
+        written = payload.get('transaction_id') if isinstance(
+            payload, dict) else None
+        if operation == 'mesh.workflow.task_transition':
+            self._task = str(parameters.get('task_id') or '')
+        elif written:
+            self._transactions.add(written)
+        else:
+            return
+        fold = getattr(self._client, 'fold_history', None)
+        if fold is not None and self._transactions:
+            try:
+                self._transactions.update(
+                    fold(self._transactions, self._label, self._task))
+            except NoOpenCaseError:
+                pass                        # the case was closed meanwhile
+
+
+_STEP: ContextVar = ContextVar('foammesh_one_step', default=None)
+
+#: DP-8422. The steps whose writes are not all answered.
+_OPEN_STEPS: weakref.WeakSet = weakref.WeakSet()
+#: Seconds an Undo waits for them at the most.
+STEP_WAIT = 60.0
+
+
+async def _steps_written(client) -> None:
+    """Wait until each press made before now is written whole (DP-8422).
+
+    OK of a group on a part of 210 faces takes seconds. An Undo in that time
+    took the row away, the faces then came in as a step of their own, and Redo
+    was gone.
+    """
+    own = _STEP.get()
+    under_way = [step for step in list(_OPEN_STEPS)
+                 if step is not own and step.of(client)]
+    until = time.monotonic() + STEP_WAIT
+    while (any(step.open for step in under_way)
+           and time.monotonic() < until):
+        await asyncio.sleep(0.02)
+
+
+@contextmanager
+def one_step(client, label: str):
+    """What is submitted in here, and from its answers, is one step."""
+    outer = _STEP.get()
+    if outer is not None and outer.open:
+        yield outer
+        return
+    step = OneStep(client, label)
+    token = _STEP.set(step)
+    try:
+        yield step
+    finally:
+        _STEP.reset(token)
+        step.done()
+
+
+@contextmanager
+def in_open_step(client):
+    """What is submitted in here is part of the step that is being written
+    for *client*, if there is one (DP-8429)."""
+    step = _STEP.get() or next((
+        step for step in _OPEN_STEPS if step.open and step.of(client)), None)
+    token = _STEP.set(step)
+    try:
+        yield step
+    finally:
+        _STEP.reset(token)
+
+
+def one_press(client, operation: str):
+    """The row of a table that *operation* writes, what is bound to it and
+    the mark on its step: one step, called by what was done to the row."""
+    from foammesh.core.facade.facade import row_action
+    collection, _, verb = operation.rpartition('.')
+    return one_step(client, row_action(
+        'edit' if verb == 'patch' else verb, collection))
+
+
+def one_edit(client, page: str):
+    """DP-8432. The settings a person stores on *page* and the mark on its
+    step are one step, called by the setting, or by how many of which page."""
+    def said(label: str) -> str:
+        return f'{label} of {page}' if page and re.fullmatch(
+            r'edit \d+ settings', label) else label
+    return one_step(client, said)
+
+
 def submit(client, operation: str, parameters: dict | None = None, *,
            then=None, on_error=None):
     """Send a facade *write* from a synchronous Qt slot without freezing it.
@@ -480,6 +733,15 @@ def submit(client, operation: str, parameters: dict | None = None, *,
     when given, receives the exception instead.
     """
     import asyncio
+
+    step = _STEP.get()
+    if step is not None and not step.open:
+        step = None
+    if step is not None:
+        step.sent()
+        then = partial(step.answered, operation, parameters, then)
+        if on_error is not None:
+            on_error = partial(step.answered, operation, parameters, on_error)
 
     def failed(error):
         if on_error is not None:
@@ -534,10 +796,13 @@ def submit(client, operation: str, parameters: dict | None = None, *,
         try:
             result = await runner(operation, parameters or {})
         except Exception as error:                           # noqa: BLE001
-            loop.call_soon(failed, error)
+            if on_error is not None:                         # DP-8081
+                loop.call_soon(give, on_error, error)
+            elif then is not None:
+                loop.call_soon(give, then, FailedResult(error))
             return
         if then is not None:
-            loop.call_soon(then, result)
+            loop.call_soon(give, then, result)
 
     # DP-79, MEASURED. This asked `ensure_future` to raise `RuntimeError` and
     # took that as "no loop". It does not: on Python 3.11
@@ -553,4 +818,7 @@ def submit(client, operation: str, parameters: dict | None = None, *,
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return run_blocking()
-    return loop.create_task(call())
+    task = loop.create_task(call())
+    if step is not None:
+        task.add_done_callback(step.cancelled)
+    return task

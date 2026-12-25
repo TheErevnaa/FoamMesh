@@ -113,6 +113,19 @@ def measure(gmsh, faces) -> dict:
             'centre': centre.tolist(), 'scale': scale, **stats}
 
 
+def stopped(code, printed) -> str:
+    """Why there is no result, in words (DP-8979): the last line said, which
+    was the warning of FoamMesh's own start option, or that none was."""
+    lines = [line.strip() for line in str(printed).splitlines()
+             if line.strip() and 'Skipping unknown option' not in line]
+    how = 'signal %d' % -code if code < 0 else 'exit code %s' % code
+    why = (': %s.' % lines[-1].rstrip('.') if lines
+           else ' and gave no reason. Try another number of Sites, or fewer '
+                'surfaces at once.')
+    return ('Gmsh stopped while remeshing (%s)%s The run was isolated, so the '
+            'session and the model are as they were' % (how, why))
+
+
 def run(gmsh, faces, directory, options=None, target_edge_length=None,
         mode='keep', tolerance=None, timeout=900.0, python=None,
         worker_path=None) -> dict:
@@ -144,15 +157,9 @@ def run(gmsh, faces, directory, options=None, target_edge_length=None,
         return {'refused': 'the CVT remesh took more than %g s and was '
                            'stopped; the model was left as it was' % timeout}
     report_path = os.path.join(directory, 'report.json')
-    tail = [line for line in (done.stdout + done.stderr).splitlines()
-            if line.strip()]
-    last = tail[-1].strip() if tail else ''
     if done.returncode != 0 or not os.path.exists(report_path):
-        return {'refused': (
-            'Gmsh stopped while remeshing (exit code %s): %s. The run was '
-            'isolated, so the session and the model are as they were'
-            % (done.returncode, last or 'no message')),
-            'exit_code': done.returncode}
+        return {'refused': stopped(done.returncode, done.stdout + done.stderr),
+                'exit_code': done.returncode}
     with open(report_path, encoding='utf-8') as handle:
         report = json.load(handle)
     if 'refused' in report:

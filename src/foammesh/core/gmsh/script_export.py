@@ -16,10 +16,14 @@ Nothing here depends on the target solver or on Gmsh being installed.
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from foammesh.core.quantities import agreeing, count_text
+from foammesh.core.wsl_paths import MOUNT_ROOT, lasting_runtime_path
+from foammesh.support.whole_files import write_text
 
 CALLS_NAME = 'script.calls.jsonl'
 
@@ -31,7 +35,22 @@ class Script:
     rebuildable: bool = True
     #: One sentence for each call the script could not carry.
     gaps: list = field(default_factory=list)
+    #: DP-8791. The calls in *text*, with those it could not carry; not what
+    #: was taken out of the model before it.
     calls: int = 0
+
+
+#: DP-8530. The row the session writes before a volume pass on what read
+#: surfaces hold.
+ON_READ_SURFACES = '#read_surfaces'
+READ_SURFACES_GAP = (
+    'the 3D pass below keeps the surface mesh of the read body in FoamMesh; '
+    'Gmsh alone makes that surface again in it, as other elements')
+
+#: DP-8800. The row of ``.geo`` lines or a merged file that failed half way.
+FAILED = '#failed'
+FAILED_GAP = ('lines or a file that stopped at an error; what they had made '
+              'before it is on the model and not in this script')
 
 
 def calls_path(case_path: str | Path) -> Path:
@@ -51,6 +70,85 @@ def read_calls(case_path: str | Path) -> list[dict]:
         if isinstance(value, dict) and 'f' in value:
             rows.append(value)
     return rows
+
+
+#: The view that says how thick the layers are where (``stages/layers.py``).
+_LAYER_VIEW = 'foammesh-layer-scale'
+
+
+def _layer_views(calls: list) -> dict:
+    """The extrusions with layers that read a view: ``{position: the row
+    that filled the view}``, ``None`` for a view with no values here.
+
+    The view is made just before its extrusion; walls with stacks of their own
+    get its values later, before the mesh reads them.
+    """
+    found = {}
+    made = None
+    for position, row in enumerate(calls):
+        if row['f'] == 'view.add' and _arg(row, 0, 'name') == _LAYER_VIEW:
+            made = position
+        elif row['f'].endswith('.extrudeBoundaryLayer') \
+                and _arg(row, 5, 'viewIndex', -1) >= 0:
+            filled = [later for later in calls[made:]
+                      if later['f'] == 'view.addListData'
+                      and _arg(later, 0, 'tag') == calls[made].get('r')
+                      ] if made is not None else []
+            found[position] = filled[-1] if filled else None
+    return found
+
+
+def _view_text(row: dict) -> str:
+    """``View "name" { SH(x, y, z, ...){v, ...}; };`` of list data."""
+    if row.get('file'):
+        return 'Merge %s;' % _quote(row['file'])
+    code, count, data = row['a'][1], int(row['a'][2]), row['a'][3]
+    size = len(data) // count
+    corners = {'P': 1, 'L': 2, 'T': 3, 'Q': 4, 'S': 4, 'H': 8, 'I': 6,
+               'Y': 5}[code[1]]
+    lines = ['View "%s" {' % _LAYER_VIEW]
+    for start in range(0, count * size, size):
+        one = data[start:start + size]
+        places = [_num(one[axis * corners + corner])
+                  for corner in range(corners) for axis in range(3)]
+        lines.append('%s(%s){%s};' % (
+            code, ', '.join(places),
+            ', '.join(_num(value) for value in one[3 * corners:])))
+    return '\n'.join([*lines, '};'])
+
+
+def _living(calls: list) -> list:
+    """*calls* without what the last ``gmsh.clear`` took out of the model.
+
+    DP-7726. An earlier try is not in the model, and one with layers has no
+    ``.geo`` statement for some of its volumes, so the script stopped in it.
+    What Gmsh keeps over a clear stays: the options, each as it was set last,
+    and the parameters.
+    """
+    last = max((position for position, row in enumerate(calls)
+                if row['f'] == 'clear'), default=None)
+    if last is None:
+        return calls
+    options, rest = {}, []
+    for row in calls[:last]:
+        f, a = row['f'], row.get('a') or []
+        if f.startswith('option.set') and a:
+            options.pop(a[0], None)
+            options[a[0]] = row
+        elif f == '#geo' and a:
+            for line in a[0].splitlines():
+                found = _OPTION_LINE.match(line)
+                if found:
+                    options.pop(found[1], None)
+                    options[found[1]] = {'f': '#geo', 'a': [line.strip()]}
+        elif f.startswith(('onelab.', 'parser.')):
+            rest.append(row)
+    return [*options.values(), *rest, *calls[last + 1:]]
+
+
+def _count(calls: list) -> int:
+    """How many of *calls* the session made; the other row is a remark."""
+    return sum(row['f'] != ON_READ_SURFACES for row in calls)
 
 
 # -- Python ------------------------------------------------------------------ #
@@ -85,8 +183,27 @@ def _literal(value) -> str:
     return repr(value)
 
 
+_VIEW_DATA = '''\
+def _view_data(tag, path):
+    gmsh.merge(path)
+    read = gmsh.view.getTags()[-1]
+    kinds, counts, values = gmsh.view.getListData(read)
+    gmsh.view.remove(read)
+    gmsh.view.addListData(tag, kinds[0], counts[0], values[0])
+
+'''
+
+
 def _call_text(row: dict) -> str:
-    args = [_literal(a) for a in row.get('a', [])]
+    if row.get('file'):
+        return '_view_data(%d, %s)' % (row['a'][0], _literal(row['file']))
+    given = list(row.get('a', []))
+    if row['f'] == 'view.add' and len(given) == 1 and not row.get('k') \
+            and isinstance(row.get('r'), int):
+        # DP-8532. MEASURED (4.15.2): views count from 1, and from 0 after a
+        # clear, which the script leaves out: "Unknown view with tag 0".
+        given.append(row['r'])
+    args = [_literal(a) for a in given]
     args += ['%s=%s' % (k, _literal(v)) for k, v in
              (row.get('k') or {}).items()]
     return 'gmsh.%s(%s)' % (row['f'], ', '.join(args))
@@ -96,12 +213,22 @@ def to_python(calls: list, *, write: str = '') -> Script:
     """The calls as a Python script; *write* adds a final ``gmsh.write``."""
     lines = [_PRELUDE]
     gaps = []
-    for row in calls:
+    living = _living(calls)
+    if any(row.get('file') for row in living):
+        lines.append(_VIEW_DATA)
+    for row in living:
         if row.get('omitted'):
             gaps.append('%s carried %d bytes of data, more than the call '
                         'file keeps' % (row['f'], row['omitted']))
             lines.append('# NOT REBUILT: %s (its arguments were too large '
                          'to keep)' % row['f'])
+        elif row['f'] == ON_READ_SURFACES:
+            gaps.append(READ_SURFACES_GAP)
+            lines.append('# NOT THE SAME: ' + READ_SURFACES_GAP)
+        elif row['f'] == FAILED:
+            gaps.append(FAILED_GAP)
+            lines += ['# NOT IN THIS SCRIPT (%s):' % FAILED_GAP,
+                      *('#   ' + text for text in row['a'][0].splitlines())]
         elif row['f'] == '#geo':
             lines.append('_geo_text(%s)' % _literal(row['a'][0]))
         else:
@@ -113,7 +240,7 @@ def to_python(calls: list, *, write: str = '') -> Script:
     lines.append('if __name__ == "__main__":')
     lines.append('    pass  # add gmsh.fltk.run() here to open the Gmsh window')
     lines.append('gmsh.finalize()')
-    return Script('\n'.join(lines) + '\n', not gaps, gaps, len(calls))
+    return Script('\n'.join(lines) + '\n', not gaps, gaps, _count(living))
 
 
 # -- .geo -------------------------------------------------------------------- #
@@ -271,12 +398,92 @@ def _creation(name: str, row: dict) -> str:
     return '%s(%d) = %s;' % (word, _tag(row, tag_index), _list(given))
 
 
+_HEAD = ('// Written by FoamMesh from the Gmsh calls the session made.',
+         '// Open it in Gmsh, or in FoamMesh with Reload script.')
+_NOT_COMPLETE = '// This script is NOT complete: '
+_OPTION_LINE = re.compile(r'\s*([A-Z]\w*(?:\.\w+)+)\s*=\s*[^;]+;\s*$')
+_ONELAB_LINE = re.compile(
+    r'foammesh_onelab_\d+ = Define(?:Number|String)\[ .*'
+    r', Name ("(?:[^"\\]|\\.)*") \];$')
+
+
+def _onelab_lines(calls: list) -> dict:
+    """``{quoted name: statement}`` of the ONELAB values set by hand.
+
+    DP-7827. ``DefineNumber[...]`` is an expression and needs a variable.
+    Gmsh keeps the first value a parameter gets, so these lines come before
+    anything that defines it, each with the value set last.
+    """
+    values = {}
+    for position, row in enumerate(calls):
+        f, a = row['f'], row.get('a', [])
+        if f == 'onelab.clear':
+            for name in [a[0]] if a and a[0] else list(values):
+                values.pop(name, None)
+        elif f in ('onelab.setNumber', 'onelab.setString') and len(a) > 1 \
+                and a[1] and not (position and calls[position - 1]['f']
+                                  == 'parser.setNumber') \
+                and not a[0].startswith('ONELAB/'):
+            values.pop(a[0], None)
+            values[a[0]] = (f == 'onelab.setString', a[1][0])
+    return {
+        _quote(name): 'foammesh_onelab_%d = Define%s[ %s, Name %s ];' % (
+            count, 'String' if text else 'Number',
+            _quote(value) if text else _num(value), _quote(name))
+        for count, (name, (text, value)) in enumerate(values.items(), 1)}
+
+
+def _reloaded(calls: list) -> tuple:
+    """``(lines, how many calls they are, the calls after them)`` when the
+    model came from a reload.
+
+    DP-7822. The person's own script replaced the model, so it stands for
+    every call before it. What lives on in Gmsh across a reload comes first:
+    the options set and the ONELAB values.
+    """
+    last = max((position for position, row in enumerate(calls)
+                if row['f'] == '#geo' and (row.get('k') or {}).get('whole')),
+               default=None)
+    onelab = _onelab_lines(calls if last is None else calls[:last])
+    if last is None:
+        return list(onelab.values()), 0, calls      # they are in *calls*
+    options = {}
+    for row in calls[:last]:
+        f, a = row['f'], row.get('a', [])
+        if f in ('option.setNumber', 'option.setString') and a:
+            options[a[0]] = '%s = %s;' % (
+                a[0], _num(a[1]) if f.endswith('Number') else _quote(a[1]))
+        elif f == '#geo':
+            for line in a[0].splitlines():
+                found = _OPTION_LINE.match(line)
+                if found:
+                    options[found[1]] = line.strip()
+    text = []
+    for line in calls[last]['a'][0].strip('\n').splitlines():
+        found = _ONELAB_LINE.match(line)
+        if line in _HEAD or line.startswith(_NOT_COMPLETE) or (
+                found and found[1] in onelab):
+            continue
+        text.append(line)
+    while text and not text[0].strip():
+        del text[0]
+    present = {line.strip() for line in text}
+    kept = [line for line in options.values() if line not in present] \
+        + list(onelab.values())
+    return kept + text, len(kept) + 1, calls[last + 1:]
+
+
 def to_geo(calls: list) -> Script:
     """The calls as a ``.geo`` script; calls without a statement are comments."""
-    out = ['// Written by FoamMesh from the Gmsh calls the session made.',
-           '// Open it in Gmsh, or in FoamMesh with Reload script.', '']
+    before, total, calls = _reloaded(_living(calls))
+    total += _count(calls)
+    out = [*_HEAD, '', *before]
     gaps = []
     names = {}                          # (dim, tag) -> name set later
+    layer_views, views = _layer_views(calls), 0
+    told = any(row is not None for row in layer_views.values())
+    layer_tags = {row.get('r') for row in calls if row['f'] == 'view.add'
+                  and _arg(row, 0, 'name') == _LAYER_VIEW}
     for row in calls:
         if row['f'] == 'model.setPhysicalName' and len(row.get('a', [])) >= 3:
             names[(int(row['a'][0]), int(row['a'][1]))] = row['a'][2]
@@ -291,7 +498,9 @@ def to_geo(calls: list) -> Script:
 
     def gap(row, why='no .geo statement'):
         gaps.append('%s: %s' % (row['f'], why))
-        out.append('// NOT IN THIS SCRIPT (%s): %s' % (why, _call_text(row)))
+        text = _call_text(row)
+        out.append('// NOT IN THIS SCRIPT (%s): %s' % (
+            why, text if len(text) <= 400 else text[:400] + ' ...'))
 
     skip = -1
     for position, row in enumerate(calls):
@@ -299,6 +508,15 @@ def to_geo(calls: list) -> Script:
             continue
         f = row['f']
         a = row.get('a', [])
+        if f == ON_READ_SURFACES:
+            gaps.append(READ_SURFACES_GAP)
+            out.append('// NOT THE SAME: ' + READ_SURFACES_GAP)
+            continue
+        if f == FAILED:
+            gaps.append(FAILED_GAP)
+            out += ['// NOT IN THIS SCRIPT (%s):' % FAILED_GAP,
+                    *('//   ' + text for text in a[0].splitlines())]
+            continue
         if row.get('omitted'):
             gap(row, 'its arguments were too large to keep')
             continue
@@ -315,10 +533,8 @@ def to_geo(calls: list) -> Script:
             else:
                 out.append('%s = %s;' % (a[0], _num(a[1][0])))
             continue
-        if f == 'onelab.setNumber':
-            out.append('DefineNumber[ %s, Name %s ];' % (
-                _num(a[1][0]), _quote(a[0])))
-            continue
+        if f in ('onelab.setNumber', 'onelab.setString'):
+            continue                    # at the top (_onelab_lines)
         if f == '#geo':
             out.append(a[0].rstrip())
             continue
@@ -342,6 +558,45 @@ def to_geo(calls: list) -> Script:
             out.append('Merge %s;' % _quote(a[0]))
         elif kernel and last in ('synchronize',):
             continue
+        elif kernel and last == 'setMaxTag' and int(a[0]) in _KIND:
+            use(kernel)                 # DP-8476
+            out.append('SetMaxTag %s(%d);' % (_KIND[int(a[0])], int(a[1])))
+        elif kernel and last == 'removeAllDuplicates':
+            use(kernel)
+            out.append('Coherence;')
+        elif f == 'model.removeEntities':
+            out.append('%sDelete { %s }' % (
+                'Recursive ' if _arg(row, 1, 'recursive', False) else '',
+                _dimtags(a[0])))
+        elif kernel == 'geo' and last == 'extrudeBoundaryLayer':
+            # DP-7726. As a comment, the volume closed around its surfaces
+            # named surfaces that were not there, and the script stopped.
+            use('geo')
+            using = ''
+            if position in layer_views:
+                filled = layer_views[position]
+                if filled is None:
+                    gap(row, 'the thickness of each place was not kept')
+                else:
+                    out.append(_view_text(filled))
+                    using, views = ' Using View[%d];' % views, views + 1
+            if _arg(row, 4, 'second', False):
+                # DP-8067. Without it Gmsh joins these layers to the first
+                # ones on the same surfaces and stops.
+                using = ' Using Index[1];' + using
+            made = [int(tag) for dim, tag in row.get('r') or [] if dim == 3]
+            if made:
+                # Gmsh numbers the volumes of a script after every one there
+                # was, the session after those of this kernel.
+                out.append('SetMaxTag Volume(%d);' % (min(made) - 1))
+            out.append('Extrude { %s Layers{ %s, %s };%s%s }' % (
+                _dimtags(a[0]), _list(a[1]), _list(a[2]),
+                ' Recombine;' if _arg(row, 3, 'recombine', False) else '',
+                using))
+        elif f.startswith('view.') and told and (
+                _arg(row, 0, 'name') == _LAYER_VIEW if f == 'view.add'
+                else _arg(row, 0, 'tag') in layer_tags):
+            continue                    # beside its extrusion
         elif kernel and last == 'importShapes':
             use('occ')
             out.append('Merge %s;' % _quote(a[0]))
@@ -540,6 +795,10 @@ def to_geo(calls: list) -> Script:
             out.append('BoundaryLayer Field = %d;' % a[0])
         elif f == 'model.mesh.generate':
             out.append('Mesh %d;' % int(_arg(row, 0, 'dim', 3)))
+        elif f == 'model.mesh.clear' and not _arg(row, 0, 'dimTags', []):
+            # DP-7726. As a comment, the mesh before it stayed in place and
+            # the volumes were filled from its surfaces.
+            out.append('Delete Meshes;')
         elif f == 'model.mesh.refine':
             out.append('RefineMesh;')
         elif f == 'model.mesh.recombine':
@@ -555,22 +814,113 @@ def to_geo(calls: list) -> Script:
     out.append('')
     if gaps:
         count = len(gaps)
-        out.insert(2, f'// This script is NOT complete: '
+        out.insert(2, f'{_NOT_COMPLETE}'
                       f'{count_text(count, "call")} '
                       f'{agreeing(count, "has", "have")} no .geo '
                       f'statement and {agreeing(count, "is", "are")} '
                       f'{agreeing(count, "a comment", "comments")} below.')
-    return Script('\n'.join(out) + '\n', not gaps, gaps, len(calls))
+    return Script('\n'.join(out) + '\n', not gaps, gaps, total)
 
 
 # -- files ------------------------------------------------------------------- #
 
 def save_text(path: str | Path, text: str) -> str:
     """Write *text* to *path*, making the folder; the path as a string."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding='utf-8')
-    return str(target)
+    return str(write_text(path, text))                       # DP-7971
+
+
+_PATH = re.compile(r'''(["'])((?:/|[A-Za-z]:[\\/])[^"'\n]+)\1''')
+_LITERAL = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""")
+_BESIDE = '''
+
+def _beside(name):
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, name).replace(os.sep, '/')
+'''
+
+
+def save_script(path: str | Path, text: str, case_path, host_of) -> list:
+    """Write the script *text* so that it can be opened anywhere (DP-7726).
+
+    The geometry a script reads lies in the folder the case is worked on in,
+    which is gone once the case is closed. Each such file is copied beside the
+    script, which then reads the copy. *host_of*: the name on this computer of
+    a path as Gmsh is given it. Returns the copies.
+    """
+    path, case = Path(path), Path(case_path or path.parent).resolve()
+    copies, lasting = {}, {}
+    for _quote_mark, written in _PATH.findall(text):
+        if written in copies:
+            continue
+        host = host_of(written.replace('\\\\', '\\'))
+        source = Path(host)
+        if case_path and source.is_file() \
+                and source.resolve().is_relative_to(case):
+            copies[written] = _copy_beside(source, path)
+        elif written.startswith(MOUNT_ROOT + '/') and host != written:
+            lasting[written] = lasting_runtime_path(host)
+    names = {written: copy.name for written, copy in copies.items()}
+    # DP-8899. FoamMesh's own name of a folder with a space ends with WSL.
+    # A quote is written so that it ends no string of either language.
+    for written in sorted(lasting, key=len, reverse=True):
+        text = text.replace(written, lasting[written].replace("'", "\\'")
+                            if path.suffix.lower() == '.py'
+                            else lasting[written])
+    if path.suffix.lower() == '.py':
+        text = _reading_beside(text, names)
+    else:
+        text = '\n'.join(_geo_beside(line, names)
+                         for line in text.split('\n'))
+    save_text(path, text)
+    return list(copies.values())
+
+
+def _copy_beside(source: Path, script: Path) -> Path:
+    """A copy of *source* beside *script*; a file that is there already and
+    holds something else is left alone."""
+    count, wanted = 1, source.read_bytes()
+    what = 'layers' if source.suffix == '.pos' else 'geometry'
+    while True:
+        target = script.with_name(
+            f'{script.stem}-{what}{"" if count == 1 else f"-{count}"}'
+            f'{source.suffix}')
+        if not target.exists():
+            script.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            return target
+        if target.read_bytes() == wanted:
+            return target
+        count += 1
+
+
+def _geo_beside(line: str, names: dict) -> str:
+    """Gmsh looks for a merged file beside the script, for others not."""
+    for written, name in names.items():
+        line = line.replace(f'"{written}"', _quote(name) if line.lstrip(
+            ).startswith('Merge ') else f'StrCat(CurrentDirectory, '
+                                        f'{_quote(name)})')
+    return line
+
+
+def _reading_beside(text: str, names: dict) -> str:
+    if not names:
+        return text
+
+    def replaced(found):
+        literal = found[0]
+        for written, name in names.items():
+            if literal[1:-1] == written:
+                return f'_beside({name!r})'
+            if written in literal:
+                actual = written.replace('\\\\', '\\')
+                literal += f'.replace({actual!r}, _beside({name!r}))'
+        return literal
+
+    return _LITERAL.sub(replaced, text).replace(
+        'import gmsh\n', 'import gmsh\n' + _BESIDE, 1).replace(
+        'files it reads keep the paths the session used',
+        'the geometry it reads lies beside it', 1)
 
 
 def model_geo_path(case_path: str | Path) -> Path:

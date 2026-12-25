@@ -6,10 +6,9 @@ from PySide6.QtWidgets import QDialog, QLabel, QWidget, QVBoxLayout
 
 from widgets.async_message_box import AsyncMessageBox
 from widgets.new_project_widget import NewProjectWidget
-from widgets.selector_dialog import SelectorDialog, SelectorItem
+from widgets.selector_dialog import SelectorDialog
 
 from foammesh.app import app
-from foammesh.db.configurations_schema import CFDType
 from foammesh.core.mesh.extrusion_options import ExtrudeOptions, ExtrudeModel
 from foammesh.view import inline_error
 from foammesh.core import display_unit
@@ -19,7 +18,8 @@ from foammesh.view.widgets.limited_inputs import (
     DirectionPicker, LimitedNumber, VectorRow)
 from .export_2D_plane_dialog import _replace
 from .export_2D_wedge_dialog_ui import Ui_Export2DWedgeDialog
-from .export_2D_region_widgets import Export2DWedgeRegionWidget
+from .export_2D_region_widgets import (
+    Export2DWedgeRegionWidget, extruded_regions, extruded_sides)
 
 
 class Export2DWedgeDialog(QDialog):
@@ -30,6 +30,7 @@ class Export2DWedgeDialog(QDialog):
         self._ui.setupUi(self)
 
         self._pathWidget = NewProjectWidget(self._ui.path, suffix=None)
+        self._pathWidget.setEmptyFolderFree(True)               # DP-8755
 
         self.setWindowTitle(self.tr('Export 2D wedge mesh'))
 
@@ -61,7 +62,7 @@ class Export2DWedgeDialog(QDialog):
         # the direction is an axis choice whose Custom refuses 0, 0, 0.
         form = self._ui.formLayout
         self._origin = VectorRow(self._ui.widget, value=(0.0, 0.0, 0.0),
-                                 unit=display_unit.current())
+                                 unit=display_unit.current(), grows=True)
         self._origin.setObjectName('origin')
         self._direction = DirectionPicker(self._ui.widget,
                                           value=(1.0, 0.0, 0.0))
@@ -106,21 +107,16 @@ class Export2DWedgeDialog(QDialog):
         layout.setContentsMargins(0, FORM_MARGIN, 0, 0)
 
         db = app.facadeClient.checkout()
-        for region in db.getElements('region').values():
-            widget = Export2DWedgeRegionWidget(region.value('name'))
+        for region in extruded_regions(db):
+            widget = Export2DWedgeRegionWidget(region)
             widget.p1SelectClicked.connect(self._openBoundarySelectorDialog)
             widget.p2SelectClicked.connect(self._openBoundarySelectorDialog)
             layout.addWidget(widget)
             self._regionWidgets.append(widget)
 
-        for gId, geometry in db.getElements(
-                'geometry', lambda i, e: e['cfdType'] == CFDType.BOUNDARY.value).items():
-            name = geometry.value('name')
-            self._boundaries.append(SelectorItem(name, name, gId))
-
-        # DP-6599. With no regions the container was an empty band at the
-        # top of the parameters box.
-        regionsWidget.setVisible(bool(self._regionWidgets))
+        self._boundaries, front, back = extruded_sides(db)
+        for widget in self._regionWidgets:
+            widget.offerSides(front, back)
 
         self._connectSignalsSlots()
         self._updateOk()
@@ -190,6 +186,10 @@ class Export2DWedgeDialog(QDialog):
 
             if not widget.p2():
                 inline_error.show(self, self.tr('Select P2 — {0}').format(widget.rname()))
+                return
+
+            if problem := widget.sidesProblem():                 # DP-8000
+                inline_error.show(self, problem)
                 return
 
         if not self._direction.isValid():

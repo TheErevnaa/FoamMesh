@@ -1,6 +1,6 @@
 """Plan 48 GM3: the one execution path, on the local API.
 
-Plain remote control of what the window does, nothing agent-specific:
+Plain remote control of what the window does:
 
 ``gmsh.execution.page_controls``
     The option rows the page controls turn into, for the importer (applied

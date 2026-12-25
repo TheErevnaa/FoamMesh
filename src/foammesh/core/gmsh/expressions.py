@@ -23,17 +23,20 @@ import math
 import re
 
 from foammesh.core.quantities import agreeing
+from foammesh.support import resource_module
+
+#: DP-8262. Gmsh's own rules, shared with the run and the step by step session.
+_gmsh = resource_module.load('foammesh._expression_text',
+                             'gmsh/expression_text.py')
 
 #: Variables Gmsh binds when evaluating a size expression.
 VARIABLES = frozenset({'x', 'y', 'z'})
 
 #: Functions Gmsh's expression parser provides. Anything outside this is
 #: rejected by name rather than discovered at mesh time.
-FUNCTIONS = frozenset({
-    'abs', 'acos', 'asin', 'atan', 'atan2', 'ceil', 'cos', 'cosh', 'exp',
-    'fabs', 'floor', 'fmod', 'hypot', 'log', 'log10', 'max', 'min', 'pow',
-    'sin', 'sinh', 'sqrt', 'step', 'tan', 'tanh',
-})
+#: DP-8262. atan2, fmod, hypot and pow were in here: Gmsh has none of them,
+#: and ended on each.
+FUNCTIONS = frozenset(_gmsh.FUNCTIONS)
 
 #: Named constants the parser understands.
 #:
@@ -115,6 +118,7 @@ def validate_syntax(expression: str) -> str:
     unknown = sorted({
         name for name in names
         if name not in VARIABLES and name not in FUNCTIONS
+        and name[:1].lower() + name[1:] not in FUNCTIONS
         and name not in CONSTANTS})
     if unknown:
         raise ExpressionError(
@@ -126,6 +130,10 @@ def validate_syntax(expression: str) -> str:
         raise ExpressionError(
             'the expression does not use x, y or z, so it is a constant size; '
             'use a box, ball or cylinder field instead')
+    reason = _gmsh.refusal(text)
+    if reason:
+        raise ExpressionError(
+            f'Gmsh cannot read the expression {text!r}: {reason}')
     return text
 
 
@@ -133,10 +141,20 @@ def _to_python(expression: str) -> str:
     """Rewrite Gmsh's expression syntax into Python for costing.
 
     Only used to *estimate* the mesh, never to produce it -- Gmsh evaluates
-    the original string. The rewrite is limited to the caret operator, which
-    is the one real difference.
+    the original string. Written from the tree Gmsh's rules give, as Gmsh
+    takes ``-x^2`` for ``(-x)^2``.
     """
-    return expression.replace('^', '**')
+    def write(tree):
+        kind = tree[0]
+        if kind in ('number', 'name'):
+            return repr(tree[1]) if kind == 'number' else tree[1]
+        if kind == 'call':
+            return f'{tree[1]}({", ".join(map(write, tree[2]))})'
+        if kind == 'neg':
+            return f'(-{write(tree[1])})'
+        sign = {'^': '**'}.get(kind, kind)
+        return f'({write(tree[1])} {sign} {write(tree[2])})'
+    return write(_gmsh.read(expression))
 
 
 def _stations(low: float, high: float, zone=None) -> list:
@@ -183,13 +201,8 @@ def cost(expression: str, bbox, zone=None) -> ExpressionCost:
         raise ExpressionError(
             'the geometry has no usable bounding box') from error
 
-    environment = {name: getattr(math, name) for name in FUNCTIONS
-                   if hasattr(math, name)}
-    environment.update({
-        'pi': math.pi, 'Pi': math.pi, 'e': math.e,
-        'max': max, 'min': min, 'abs': abs, 'pow': pow,
-        'step': lambda value: 1.0 if value > 0 else 0.0,
-    })
+    environment = {name: _gmsh.FUNCTIONS[name][1] for name in FUNCTIONS}
+    environment.update(_gmsh.CONSTANTS)
     try:
         compiled = compile(_to_python(text), '<size>', 'eval')
     except (SyntaxError, ValueError) as error:
@@ -253,7 +266,7 @@ def cost(expression: str, bbox, zone=None) -> ExpressionCost:
         raise ExpressionError(
             f'the expression asks for roughly {estimate:,} elements '
             f'(sizes from {smallest:.6g} to {largest:.6g} m across a '
-            f'{box_volume:.6g} m3 domain): {refusal}. Raise the smallest '
+            f'{box_volume:.6g} m³ domain): {refusal}. Raise the smallest '
             'size it produces, or restrict it to a smaller region.')
     return ExpressionCost(
         minimum_size=smallest, maximum_size=largest,

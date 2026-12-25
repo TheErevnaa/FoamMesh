@@ -33,6 +33,7 @@ from typing import Callable
 
 import numpy as np
 
+from foammesh.support.foam_word import WORD_BYTES
 from foammesh.core.mesh.poly_mesh_boundary import (
     _FOAMFILE, PolyMeshReadError, Zone, _parse_header, _read_bytes)
 
@@ -329,6 +330,9 @@ def read_ascii_compact_faces(payload: bytes) -> tuple[np.ndarray, np.ndarray]:
     return flat, offsets
 
 
+_WORD = re.compile(WORD_BYTES)
+
+
 def read_binary_zones(path: Path, name: str, *, label_width: int | None = None
                       ) -> tuple[Zone, ...]:
     """Zones from a binary ``cellZones`` (dictionary text, binary labels)."""
@@ -346,11 +350,11 @@ def read_binary_zones(path: Path, name: str, *, label_width: int | None = None
     zones = []
     for _index in range(count):
         at = skip_blank(raw, at)
-        word = re.compile(rb'[A-Za-z_][\w.\-:]*').match(raw, at)
+        word = _WORD.match(raw, at)
         if word is None:
             raise PolyMeshReadError(
                 'malformed_list', f'{name} zone {_index} has no name')
-        zone_name = word.group().decode('ascii')
+        zone_name = word.group().decode('utf-8', 'replace')
         at = skip_blank(raw, word.end())
         if raw[at:at + 1] != b'{':
             raise PolyMeshReadError(

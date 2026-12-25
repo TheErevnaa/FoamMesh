@@ -8,15 +8,13 @@ faces). No Qt, no VTK.
 """
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from foammesh.support import resource_budget
 
 from . import snappy_mapping
-from .features import feature_edges
-from .staging import read_stl_solids
+from .features import surface_edges
+from .staging import staged_solids
 
 #: Triangles sampled per surface for the histogram and the thin-face mask.
 MAX_SAMPLES = 20000
@@ -24,7 +22,7 @@ BINS = 24
 
 
 def _triangles(staged_surface) -> np.ndarray:
-    parts = [t for _, t in read_stl_solids(staged_surface.path)]
+    parts = [t for _, t in staged_solids(staged_surface.path)]
     return np.concatenate(parts) if parts else np.zeros((0, 3, 3))
 
 
@@ -53,10 +51,16 @@ def histogram(field, staged, bins: int = BINS) -> dict:
             'median': float(np.median(values))}
 
 
-def estimate(field, engine: str, available_bytes=None) -> dict:
-    """O7 with the RAM the mesher would need. No cap, only the RAM."""
+def estimate(field, engine: str, available_bytes=None, cells=None) -> dict:
+    """O7 with the RAM the mesher would need. No cap, only the RAM.
+
+    ``cells`` is the count of the snappy mesh of the proposals (DP-7535,
+    ``service.snappy_cells``) or of the Gmsh mesh of an outer domain (DP-7715,
+    ``service.gmsh_cells``); without it the field's own octree is counted.
+    """
     gmsh = engine == 'gmsh'
-    cells = field.estimated_tets() if gmsh else field.estimated_hex_cells()
+    cells = cells or (field.estimated_tets() if gmsh
+                      else field.estimated_hex_cells())
     need = resource_budget.mesher_memory_needed(
         'gmsh' if gmsh else 'snappy', cells)
     limit_place = ''
@@ -83,17 +87,25 @@ def describe_estimate(found: dict) -> str:
     return text
 
 
-def layer_totals(field, expansion=snappy_mapping.DEFAULT_EXPANSION) -> dict:
-    """Total layer thickness per patch, from the wall size the field gives."""
-    return {name: snappy_mapping.layer_thicknesses(
-        row['size_p50'], expansion)['total']
+def layer_totals(field, expansion=snappy_mapping.DEFAULT_EXPANSION,
+                 base=None) -> dict:
+    """Total layer thickness per patch, as the layers are proposed.
+
+    ``base`` (DP-7534) is the cell of the base grid the case has; without one
+    the wall size the field gives stands for the cell at the wall.
+    """
+    nodes = (getattr(field, 'settings', None) or {}).get('nPointsPerGap', 0)
+    gaps = snappy_mapping.wall_gaps(field, int(nodes or 0))
+    return {name: snappy_mapping.snappy_layer_stack(
+        snappy_mapping.wall_cell(base, row) if base else row['size_p50'],
+        expansion, gaps.get(name))['metres']
         for name, row in field.per_surface().items()
         if row.get('size_p50')}
 
 
-def thin_regions(field, totals=None) -> list[dict]:
+def thin_regions(field, totals=None, base=None) -> list[dict]:
     """Patches whose feature size is under twice their layer thickness."""
-    totals = layer_totals(field) if totals is None else totals
+    totals = layer_totals(field, base=base) if totals is None else totals
     return snappy_mapping.thin_region_warnings(field, totals)
 
 
@@ -104,25 +116,26 @@ def describe_thin(warning: dict, unit_scale=1000.0, unit='mm') -> str:
         warning['layer_thickness'] * unit_scale, unit, warning['ratio'])
 
 
-def split_offers(field, bounds, hbulk=None) -> list[dict]:
+def split_offers(field, bounds, base=None) -> list[dict]:
     """The "Split where levels differ" proposals for the base cell the field
-    would give."""
-    _rows, base = snappy_mapping.base_grid(field, bounds)
+    would give. ``base`` (DP-7530) is the cell of the grid the case has."""
+    if not base:
+        _rows, base = snappy_mapping.base_grid(field, bounds)
     return snappy_mapping.split_where_levels_differ(field, base)
 
 
-def summary(field, staged, bounds, engine: str, *, available_bytes=None
-            ) -> dict:
+def summary(field, staged, bounds, engine: str, *, available_bytes=None,
+            base_cell=None, cells=None) -> dict:
     """The one dictionary the facade hands the card."""
     out = {'histogram': histogram(field, staged),
-           'estimate': estimate(field, engine, available_bytes),
+           'estimate': estimate(field, engine, available_bytes, cells),
            'per_surface': field.per_surface(),
            'leaves': field.leaf_count, 'engine': engine}
     out['estimate_text'] = describe_estimate(out['estimate'])
     if engine != 'gmsh':
-        out['thin'] = thin_regions(field)
+        out['thin'] = thin_regions(field, base=base_cell)
         out['thin_text'] = [describe_thin(w) for w in out['thin']]
-        out['split'] = split_offers(field, bounds)
+        out['split'] = split_offers(field, bounds, base_cell)
     else:
         out['thin'], out['thin_text'], out['split'] = [], [], []
     return out
@@ -139,7 +152,7 @@ def overlay_arrays(field, staged, feature_angle: float, thin_names=()) -> dict:
     ``features`` is (k, 2, 3) end points of the O5 edges.
     """
     points, triangles, thin, segments = [], [], [], []
-    base = 0
+    base, named = 0, []
     for item in staged:
         tris = _triangles(item)
         if not len(tris):
@@ -149,9 +162,14 @@ def overlay_arrays(field, staged, feature_angle: float, thin_names=()) -> dict:
         triangles.append(np.arange(len(flat)).reshape(-1, 3) + base)
         thin.append(np.full(len(tris), 1 if item.name in thin_names else 0))
         base += len(flat)
-        edges = feature_edges(tris, feature_angle)
-        if len(edges):
-            segments.append(edges.segments)
+        named.append((item.name, item.source, tris))
+    # DP-7532. An edge between two faces is drawn once, from the first.
+    seen = set()
+    for edges in surface_edges(named, feature_angle)[0].values():
+        rows = [row for row in edges.segments if row.tobytes() not in seen]
+        seen.update(row.tobytes() for row in rows)
+        if rows:
+            segments.append(np.array(rows))
     if not points:
         return {'points': np.zeros((0, 3)), 'triangles': np.zeros((0, 3), int),
                 'log_size': np.zeros(0), 'thin': np.zeros(0, int),

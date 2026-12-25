@@ -10,6 +10,7 @@ import logging
 import os
 import re
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -67,6 +68,9 @@ class JobRequest:
     record_case: Path | None = None
     #: Extra facts for that record (operation, recovery id, ranks).
     record_fields: dict | None = None
+    #: DP-7520. Whether the run this job belongs to was cancelled: asked after
+    #: every wait before the program is started, and once it is.
+    cancelled: Callable[[], bool] | None = None
 
 
 class JobErrorCategory(str, Enum):
@@ -78,6 +82,8 @@ class JobErrorCategory(str, Enum):
     PARSE = 'parse'
     RECOVERY = 'recovery'
     TRANSPORT = 'transport'
+    #: DP-7983. The program ended well; what it made was refused.
+    RESULT = 'result'
 
 
 #: Idle limits by job kind, seconds (plan 35 CR5 step 1).
@@ -114,6 +120,17 @@ def default_idle_timeout(argv) -> float:
 def is_wrapped(argv) -> bool:
     """The command runs inside the CR5 WSL wrapper (it names the run id)."""
     return any(RUN_ID_VARIABLE in str(item) for item in argv)
+
+
+def wsl_distribution(argv) -> str:
+    """The WSL distribution *argv* runs in, or ``''``."""
+    items = [str(item) for item in argv or ()]
+    if not items or 'wsl' not in Path(items[0]).name.lower():
+        return ''
+    for flag, value in zip(items, items[1:]):
+        if flag in ('-d', '--distribution'):
+            return value
+    return ''
 
 
 def _bounded_queue(size: int):
@@ -158,10 +175,9 @@ class _LogSink:
 
     @classmethod
     def open(cls, path: Path) -> '_LogSink':
-        # Opened here, not on a worker: the process is already running, and
-        # an await at this point let a flood pile up unread in the stream
-        # buffer (Plan 35 CR4 measured a 106 MB peak). The open was never
-        # one of the measured holds.
+        # DP-7661. Opened before the process is started, on a worker: a log
+        # that cannot be opened is then a run that did not start, and no
+        # output waits unread for it (Plan 35 CR4).
         return cls(Path(path).open('w', encoding='utf-8', newline='\n'))
 
     def write(self, text: str) -> None:
@@ -176,6 +192,17 @@ class _LogSink:
             self._pending = []
             self._pending_chars = 0
             self._queue.put(batch)
+
+    def hand_over_when_idle(self) -> None:
+        """Put the lines so far in the file, if the writer has nothing to do.
+
+        DP-7838. MEASURED: a Gmsh run that never ended had written its passes
+        and "still meshing" lines, and its log was empty for as long as it
+        ran: under a full batch nothing was handed over before the end. Never
+        waits: with the writer busy the lines stay for the next call.
+        """
+        if self._pending and self._queue.empty():
+            self._hand_over()
 
     async def sync(self) -> None:
         import threading
@@ -213,6 +240,8 @@ class _LogSink:
                     continue
                 try:
                     handle.write(item)
+                    if self._queue.empty():
+                        handle.flush()      # DP-7838: readable while it runs
                 except (OSError, ValueError) as error:
                     self.error = error
         finally:
@@ -487,6 +516,11 @@ def redact_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(redacted)
 
 
+def _same_path(one, other) -> bool:
+    return os.path.normcase(os.path.abspath(one)) == os.path.normcase(
+        os.path.abspath(other))
+
+
 class JobManager:
     """Run argv-based jobs without shell construction or pipe backpressure."""
 
@@ -522,6 +556,15 @@ class JobManager:
     @property
     def active_job_ids(self) -> tuple[str, ...]:
         return tuple(self._jobs)
+
+    def job_writing(self, log_path) -> str | None:
+        """The job running now that writes *log_path*, if any (DP-7764)."""
+        for job_id in tuple(self._jobs):
+            request = self._requests.get(job_id)
+            if request is not None and request.log_path is not None and (
+                    _same_path(request.log_path, log_path)):
+                return job_id
+        return None
 
     @property
     def has_cancelling_job(self) -> bool:
@@ -674,7 +717,10 @@ class JobManager:
 
     def _notify_state(self):
         for callback in tuple(self._state_callbacks):
-            callback()
+            try:
+                callback()
+            except Exception:   # noqa: BLE001 - a display never ends a run
+                logger.exception('a job observer failed')
 
     async def run(self, request: JobRequest, *, on_line=None) -> JobResult:
         if not request.argv:
@@ -697,7 +743,10 @@ class JobManager:
                     request, f'transport-error: {reason}',
                     category=JobErrorCategory.TRANSPORT,
                     exit={'kind': 'transport', 'reason': reason, 'signal': '',
-                          'actions': ['retry'], 'hint': ''})
+                          'actions': ['retry'], 'hint': '',
+                          'distribution': monitor.distribution})
+        if self._run_cancelled(request):
+            return await self._never_started(request)
 
         # DP-485. Counted as mutating from here, so no viewport read can
         # start while this job waits out the reads already in flight.
@@ -705,9 +754,12 @@ class JobManager:
         if starting:
             self._starting_mutations += 1
         records = None
+        log_file = None
         try:
             if starting:
                 await self._wait_for_readers()
+            if self._run_cancelled(request):
+                return await self._never_started(request)
             job_id = uuid4().hex
             started_at = _now()
             environment = os.environ.copy()
@@ -733,10 +785,25 @@ class JobManager:
                 # Only a wrapped run may carry a run id: the orphan sweep
                 # finds a run's processes by it.
                 environment.pop(RUN_ID_VARIABLE, None)
-            if request.log_path:
-                request.log_path.parent.mkdir(parents=True, exist_ok=True)
             launch_error = None
-            if request.record_case is not None:
+            if request.log_path:
+                # DP-7661. It used to be opened after the program was
+                # started: one that could not be opened left the program
+                # running with nobody watching it, and the case refused every
+                # later run.
+                try:
+                    await asyncio.to_thread(
+                        request.log_path.parent.mkdir, parents=True,
+                        exist_ok=True)
+                    log_file = await asyncio.to_thread(
+                        _LogSink.open, request.log_path)
+                except OSError as error:
+                    launch_error = (
+                        f'its log file {request.log_path} could not be '
+                        f'opened ({getattr(error, "strerror", None) or error}'
+                        '). Close the program that holds the file, or free '
+                        'some disk space, and run again')
+            if launch_error is None and request.record_case is not None:
                 # Written and fsynced before anything is spawned (step 4).
                 from .run_records import RunRecordStore, wsl_target
                 try:
@@ -762,13 +829,17 @@ class JobManager:
                 except OSError as error:
                     launch_error = str(error)
             if process is None:
+                if log_file is not None:
+                    log_file.write(f'could not be started: {launch_error}\n')
+                    log_file.close()
                 run_state = None
                 if records is not None:
                     self._record(records, job_id, 'closed', resolution='never-launched',
                                  reason=launch_error)
                     run_state = 'closed'
                 result = JobResult(
-                    job_id, request.name, JobStatus.FAILED, None, '', request.log_path,
+                    job_id, request.name, JobStatus.FAILED, None, '',
+                    request.log_path if log_file is not None else None,
                     launch_error, JobErrorCategory.LAUNCH, started_at=started_at,
                     finished_at=_now(), argv=safe_argv, cwd=str(request.cwd),
                     environment_fingerprint=environment_id, mutation=request.mutation,
@@ -783,6 +854,10 @@ class JobManager:
                 self._publish(Event.JOB_FAILED, job_id=job_id, result=result.to_dict())
                 return result
 
+        except BaseException:
+            if log_file is not None:
+                log_file.close()
+            raise
         finally:
             if starting:
                 self._starting_mutations -= 1
@@ -799,23 +874,29 @@ class JobManager:
         self._requests[job_id] = request
         if request.mutation:
             self._mutating_job = job_id
-        self._notify_state()
-        self._publish(
-            Event.JOB_STARTED, job_id=job_id, name=request.name,
-            argv=list(safe_argv), cwd=str(request.cwd), mutation=request.mutation,
-            environment_fingerprint=environment_id,
-            # CR4. The log is the record of the output; say where it is.
-            log_path=str(request.log_path) if request.log_path else None)
+        late_cancel = None
         retained = bytearray()
         output_truncated = False
         transport = _Transport(asyncio.get_running_loop(), request.argv, request.idle_timeout)
         self._transports[job_id] = transport
-        log_file = _LogSink.open(request.log_path) if request.log_path else None
         watchdog = None
         transport_watch = None
         if monitor is not None:
             monitor.job_started()
         try:
+            # DP-7520. Cancelled while the program was being made: ended now
+            # that it can be reached.
+            if self._run_cancelled(request):
+                late_cancel = asyncio.ensure_future(self.cancel(job_id))
+            self._notify_state()
+            self._publish(
+                Event.JOB_STARTED, job_id=job_id, name=request.name,
+                argv=list(safe_argv), cwd=str(request.cwd), mutation=request.mutation,
+                environment_fingerprint=environment_id,
+                # DP-8301. The step of a run whose name does not say it.
+                stage=str((request.record_fields or {}).get('stage') or ''),
+                # CR4. The log is the record of the output; say where it is.
+                log_path=str(request.log_path) if request.log_path else None)
             assert process.stdout is not None
             reader = _LineReader(process.stdout)
             # CR4 (F4). Lines are published in batches -- every 100 ms or
@@ -846,6 +927,8 @@ class JobManager:
                 while True:
                     await asyncio.sleep(OUTPUT_BATCH_SECONDS)
                     publish_batch()
+                    if log_file:
+                        log_file.hand_over_when_idle()
 
             async def read_output():
                 ticker = asyncio.ensure_future(publish_on_time())
@@ -984,14 +1067,24 @@ class JobManager:
                 status = JobStatus.FAILED
                 error = f'process exited with code {returncode}'
                 category = JobErrorCategory.PROCESS
-                from foammesh.core.run_result import read_progress_failure
-                why = read_progress_failure(request.log_path)
+                from foammesh.core.run_result import (
+                    crash_sentence, fatal_or_crash, packing_crash,
+                    read_progress_failure)
+                why = (packing_crash(output, returncode)       # DP-8916
+                       or read_progress_failure(request.log_path)
+                       or fatal_or_crash(output)
+                       or crash_sentence(decoded_exit.get('kind') or ''))
                 if why:
                     error = f'{error}: {why}'
             else:
                 status = JobStatus.DONE
                 error = None
                 category = None
+            if decoded_exit.get('kind') == 'transport':
+                # DP-7667. Which distribution, for the message.
+                name = wsl_distribution(request.argv)
+                if name:
+                    decoded_exit = {**decoded_exit, 'distribution': name}
 
             artifacts = []
             missing = []
@@ -1006,8 +1099,17 @@ class JobManager:
                 status = JobStatus.FAILED
                 category = JobErrorCategory.VALIDATION
                 error = 'expected output was not produced: ' + ', '.join(missing)
+            log_error = log_file.error if log_file else None
+            log_error = getattr(log_error, 'strerror', None) or log_error
             if output_truncated:
                 warnings = ('in-memory output was truncated; the full stream remains in the log',)
+                if log_error is not None:
+                    warnings = ('only the last part of the output was kept',)
+            if log_error is not None:                          # DP-8879
+                warnings = (*warnings,
+                            'the log of this run is not complete, because it '
+                            'could not be written: '
+                            f'{log_error} ({request.log_path})')
             if reader.truncated_lines:
                 cut = reader.truncated_lines
                 warnings = (*warnings,
@@ -1061,7 +1163,16 @@ class JobManager:
             }[status]
             self._publish(event, job_id=job_id, result=result.to_dict())
             return result
+        except Exception:
+            # DP-7661. Whatever ended the watching, no program is left
+            # running that nobody watches.
+            if process.returncode is None:
+                await self._kill_tree(process)
+                await self._run_cleanup(request)
+            raise
         finally:
+            if late_cancel is not None:
+                await asyncio.gather(late_cancel, return_exceptions=True)
             if watchdog is not None:
                 watchdog.cancel()
             if transport_watch is not None:
@@ -1108,6 +1219,26 @@ class JobManager:
         self._retain(result)
         self._persist_result(request.cwd, result)
         self._publish(Event.JOB_FAILED, job_id=job_id, result=result.to_dict())
+        return result
+
+    @staticmethod
+    def _run_cancelled(request: JobRequest) -> bool:
+        return request.cancelled is not None and bool(request.cancelled())
+
+    async def _never_started(self, request: JobRequest) -> JobResult:
+        """DP-7520. The result of a job whose run was cancelled before the
+        program was started."""
+        job_id, now = uuid4().hex, _now()
+        result = JobResult(
+            job_id, request.name, JobStatus.CANCELLED, None, '', None,
+            'operation was cancelled', JobErrorCategory.CANCELLATION,
+            started_at=now, finished_at=now, argv=redact_argv(request.argv),
+            cwd=str(request.cwd), mutation=request.mutation,
+            transport='not-started')
+        self._retain(result)
+        await asyncio.to_thread(self._persist_result, request.cwd, result)
+        self._publish(Event.JOB_CANCELLED, job_id=job_id,
+                      result=result.to_dict())
         return result
 
     @staticmethod

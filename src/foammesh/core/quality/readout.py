@@ -32,6 +32,9 @@ import functools
 from dataclasses import dataclass
 from typing import Mapping
 
+from foammesh.core.quality.level import (
+    LEVELS, finding_level, level_word, metric_level)
+
 #: Worst-last, matching :data:`core.quality.summary.SEVERITY`. Spelled out here
 #: rather than imported so a readout cannot drag the summary module -- and its
 #: file IO -- into a widget's import graph.
@@ -59,6 +62,18 @@ class ReadoutRow:
     name: str
     verdict: str
     detail: str = ''
+    #: DP-7375. How good the mesh is by this row (:mod:`core.quality.level`);
+    #: empty where the row is not a judgement of a mesh check.
+    level: str = ''
+    #: A count of cells or markers: there is nothing to judge, so no word.
+    count: bool = False
+
+    @property
+    def shown(self) -> str:
+        """The word a person reads for this row."""
+        if self.count:
+            return ''
+        return level_word(self.level) if self.level else self.verdict
 
 
 @dataclass(frozen=True)
@@ -74,12 +89,18 @@ class Readout:
     caveat: str = ''
     measured: int = 0
     total: int = 0
+    level: str = ''
+    #: DP-8181. What else a person has to know of a mesh that passed.
+    mention: str = ''
 
     def to_dict(self) -> dict:
         return {'kind': self.kind, 'verdict': self.verdict,
                 'headline': self.headline, 'caveat': self.caveat,
+                'mention': self.mention,
                 'measured': self.measured, 'total': self.total,
+                'level': self.level,
                 'rows': [{'name': row.name, 'verdict': row.verdict,
+                          'level': row.level, 'shown': row.shown,
                           'detail': row.detail} for row in self.rows]}
 
 
@@ -273,7 +294,7 @@ def summary_readout(document: Mapping | None) -> Readout:
             parts.append('diagnostic only, does not gate qualification')
         rows.append(ReadoutRow(name.replace('_', ' '),
                                str(block.get('verdict') or 'unrated'),
-                               '; '.join(parts)))
+                               '; '.join(parts), str(detail.get('level') or '')))
     disposition = str(document.get('disposition') or 'unqualified')
     qualified = bool(document.get('qualified'))
     worst = str(document.get('worst_verdict') or 'unrated')
@@ -282,7 +303,7 @@ def summary_readout(document: Mapping | None) -> Readout:
                 f'block verdict {worst}.')
     caveats = []
     if document.get('stale'):
-        caveats.append('Stale: ' + str(
+        caveats.append('Out of date: ' + str(
             document.get('stale_reason')
             or 'a block was computed against a different mesh.'))
     if disposition == 'report_only':
@@ -334,21 +355,31 @@ def plain_engine_message(text: str) -> str:
     return body or text.strip()
 
 
-def checkmesh_readout(document: Mapping | None) -> Readout:
+def checkmesh_readout(document: Mapping | None,
+                      judged: Mapping | None = None) -> Readout:
     """Project a stored ``checkMesh`` report for the QA page.
 
     R100: the run reported ``Failed 1 mesh checks`` and 1,451 concave cells,
     the row went to warning, and no word of it appeared on the page, in the
     strip or in the console. Every finding checkMesh recorded gets a row.
+
+    ``judged`` is the case's whole verdict where the caller has it
+    (:func:`core.quality.verdict.verdict_of_payload`), so the headline is the
+    strip's own sentence (DP-137).
     """
     if not document:
         return absent('checkmesh', 'checkMesh')
     result = dict(document.get('result') or {})
+    judged = dict(judged or judged_document(document))
     rows = []
-    for finding in result.get('blocking_findings') or ():
-        rows.append(ReadoutRow('blocking', 'fail', str(finding)))
-    for finding in result.get('advisory_findings') or ():
-        rows.append(ReadoutRow('advisory', 'warning', str(finding)))
+    for finding in (result.get('blocking_findings')
+                    or document.get('blocking') or ()):
+        rows.append(ReadoutRow('blocking', 'fail', str(finding),
+                               finding_level(finding, judged, blocking=True)))
+    for finding in (result.get('advisory_findings')
+                    or document.get('advisory') or ()):
+        rows.append(ReadoutRow('advisory', 'warning', str(finding),
+                               finding_level(finding, judged)))
     if not rows:
         # Older reports carry the raw warning lines and no classified
         # findings; dropping those would show an empty panel beside a
@@ -360,15 +391,20 @@ def checkmesh_readout(document: Mapping | None) -> Readout:
         for finding in substantive_warnings(result.get('warnings') or ()):
             rows.append(ReadoutRow(
                 'warning', 'warning', plain_engine_message(str(finding))))
-    for label, key, spec in (('max non-orthogonality', 'max_non_ortho', '.4g'),
-                             ('max skewness', 'max_skewness', '.4g'),
-                             ('max aspect ratio', 'max_aspect_ratio', '.4g'),
-                             ('min determinant', 'min_determinant', '.4g'),
-                             ('cells', 'cells', '.0f')):
+    levels = {str(row.get('measure')): metric_level(row, judged)
+              for row in judged.get('metrics') or ()}
+    for label, key, spec, measure in (
+            ('max non-orthogonality', 'max_non_ortho', '.4g',
+             'non-orthogonality'),
+            ('max skewness', 'max_skewness', '.4g', 'skewness'),
+            ('max aspect ratio', 'max_aspect_ratio', '.4g', 'aspect ratio'),
+            ('min determinant', 'min_determinant', '.4g', 'cell determinant'),
+            ('cells', 'cells', '.0f', '')):
         if result.get(key) is not None:
             rows.append(ReadoutRow(
                 label, 'pass' if result.get('mesh_ok') else 'unrated',
-                _number(result[key], spec)))
+                _number(result[key], spec), levels.get(measure, ''),
+                count=not measure))
     # Plan 37 F-2. A snappy mesh in more pieces than its seeds ask for: the
     # count beside the metrics, and the sentence -- cause and what to do --
     # as the caveat, where the page shows it in the warning style.
@@ -378,25 +414,48 @@ def checkmesh_readout(document: Mapping | None) -> Readout:
         rows.append(ReadoutRow(
             'regions', 'fail',
             f"{int(retained['regions']):,} "
-            f"({int(retained.get('expected') or 1):,} expected)"))
+            f"({int(retained.get('expected') or 1):,} expected)",
+            LEVELS[-1]))
     severity = str(result.get('severity') or 'unrated')
-    failed = int(result.get('failed_checks') or 0)
-    headline = (f'{severity} — {failed} failed mesh check'
-                f'{"" if failed == 1 else "s"}, '
-                f'{len(result.get("blocking_findings") or ())} blocking and '
-                f'{len(result.get("advisory_findings") or ())} advisory '
-                'findings.')
+    # DP-542. checkMesh's own tally, in a row of its own: it is a fact about
+    # the log, and the headline says how good the mesh is (DP-7375).
+    if judged.get('failedCheckLine'):
+        rows.append(ReadoutRow('failed checks', severity,
+                               str(judged['failedCheckLine']),
+                               judged['level']))
+    headline = str(judged.get('levelLine') or '')
+    # The page shows its headline on one line, which would cut this off.
+    mention = str(judged.get('notInMesh') or '')
+    if mention:
+        headline = headline.replace(' ' + mention, '')
+    missed = str(judged.get('notChecked') or '')                # DP-8424
+    if missed:
+        headline = headline.replace(' ' + missed, '')
     caveat = ''
     if document.get('stale'):
         caveat = ('This report was written against a different mesh than the '
                   'one the case holds now; re-run the check.')
-    elif result.get('incomplete'):
+    elif result.get('incomplete') and not result.get('stopped'):
         caveat = ('The checkMesh log was truncated, so this is an incomplete '
                   'reading rather than a pass.')
     elif split:
         caveat = str(retained.get('message') or '')
+    if missed:
+        caveat = f'{caveat} {missed}'.strip()
     return Readout('checkmesh', severity, headline, tuple(rows), caveat,
-                   len(rows), len(rows))
+                   len(rows), len(rows), str(judged.get('level') or ''),
+                   mention)
+
+
+def judged_document(document: Mapping) -> dict:
+    """A stored report's verdict and level, by the strip's own projection."""
+    from foammesh.core.quality.checkmesh_service import QualityReport
+    from foammesh.core.quality.verdict import verdict_from_report
+
+    if not document.get('result') and document.get('level'):
+        # The projection itself, as ``quality.evidence.read`` hands it over.
+        return dict(document)
+    return verdict_from_report(QualityReport.from_dict(dict(document)))
 
 
 #: Which projection a qualification task's report needs, keyed on the task id

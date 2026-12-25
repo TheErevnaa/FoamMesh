@@ -486,7 +486,8 @@ def overrides_to_text(mapping) -> str:
 SCALING_OPTION = 'Geometry.OCCScaling'
 SCALING_HELD_NOTE = (
     'the import scaling is held at 1: the unit is chosen when the file is '
-    'imported (File\u00a0\u2192\u00a0Import), and a second factor would size '
+    'imported (File\u00a0\u2192\u00a0Import\u00a0\u2192\u00a0'
+    'Geometry), and a second factor would size '
     'the mesh apart from the viewport and every size on the Gmsh pages')
 
 
@@ -671,4 +672,7 @@ def read_opt_file(path) -> dict:
 
 def write_opt_file(path, mapping) -> None:
     """Write *mapping* as a Gmsh ``.opt`` file."""
-    Path(path).write_text(to_opt_text(mapping), encoding='utf-8')
+    from foammesh.support.whole_files import write_text
+    if not Path(path).parent.is_dir():
+        raise FileNotFoundError(f'there is no folder {Path(path).parent}')
+    write_text(path, to_opt_text(mapping))                   # DP-7971

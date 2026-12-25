@@ -27,6 +27,7 @@ import shlex
 from typing import Callable, Iterable, Sequence
 
 from foammesh.core import solver_environment
+from foammesh.core.jobs.wsl_wrapper import HWLOC_WITHOUT_PCI
 
 PREFERRED_USER = 'foamuser'
 
@@ -56,7 +57,7 @@ _PROBE_SCRIPT = (
     # Plan 41 GN25e: the automatic size-field tool, first copy that starts.
     # DP-1442: an isolated MPI singleton (no orted) under a watchdog.
     'export OMPI_MCA_ess_singleton_isolated=1 OMPI_MCA_btl=self '
-    'OMPI_MCA_plm=isolated; '
+    'OMPI_MCA_plm=isolated; ' + HWLOC_WITHOUT_PCI + '; '      # DP-8417
     'for p in ' + ' '.join(f'"{path}"' for path in SIZEFIELD_CANDIDATES)
     + '; do [ -x "$p" ] || continue; '
     'v=$(timeout -k 5 30 "$p" --version 2>/dev/null | head -n 1); '

@@ -51,7 +51,8 @@ from foammesh.view.theming.metrics import (
     CompactDoubleSpinBox, CompactSpinBox, unit_cell,
 )
 from foammesh.view.theming.theme_manager import ThemeMode
-from foammesh.support.tasks import spawn
+from foammesh.view.main_window import settings_follower
+from foammesh.view.widgets.enable_in_place import enable_in_place
 from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
 _BUDGET_LABELS = {
@@ -232,6 +233,9 @@ class PreferencesDialog(QDialog):
             from foammesh.core.openfoam_runtime import detect
             listDistributions = detect.list_distributions
         self._listDistributions = listDistributions
+        # DP-7791. What is shown is what is stored now: another window may
+        # have written the settings since this one read them.
+        self._reread()
         self._runtime = self._readRuntime()
         #: Plan 44 MF26. The page forms, laid on the 78 px label column.
         self._forms: list[QFormLayout] = []
@@ -284,12 +288,44 @@ class PreferencesDialog(QDialog):
         hint = self.sizeHint()
         self.resize(hint.width(), max(min(hint.height(), PREFERRED_HEIGHT),
                                       self.minimumSizeHint().height()))
+        #: DP-7791. What the pages show before anything is picked; OK writes
+        #: what differs from it and nothing else.
+        self._shown = self._choices()
         self._startListing()
 
     def _form(self, page) -> QFormLayout:
         form = QFormLayout(page)
         self._forms.append(form)
         return form
+
+    def _reread(self) -> None:
+        """DP-7791. Take in what another window has stored since."""
+        reread = getattr(self._settings, 'storedValues', None)
+        if callable(reread):
+            reread()
+
+    def _choices(self) -> dict:
+        """DP-7791. What the pages say now, by preference."""
+        return {
+            'theme': self.themeCombo.currentData(),
+            'scale': float(self.scaleCombo.currentData()),
+            'hidpi': self.hidpiCombo.currentData(),
+            'density': self.densityCombo.currentData(),
+            'font': self.fontCombo.currentData(),
+            'label_font': self.labelFontCombo.currentData(),
+            'label_size': self.labelSizeCombo.currentData(),
+            'gpu': self.useDedicatedGpu.isChecked(),
+            'colour': (None if self.colourScale is None
+                       else self.colourScale.value()),
+            'budget': self.budgetPolicy.currentData(),
+            'budget_seconds': float(self.budgetSeconds.value()),
+            'qualification': self.qualificationMode.currentData(),
+            'local_api': self.localApi.isChecked(),
+        }
+
+    def _picked(self, name: str) -> bool:
+        """Whether *name* differs from what this dialog showed (DP-7791)."""
+        return self._choices()[name] != self._shown[name]
 
     def _onThemePicked(self, _index) -> None:
         self._themePicked = True
@@ -686,6 +722,8 @@ class PreferencesDialog(QDialog):
             'meshing never fills it. A stage snapshot is not kept, and an '
             'unlock or a run that must keep a copy is refused, when writing '
             'it would leave less than this free.'))
+        # DP-7791. As the boxes show it: OK writes what was changed in them.
+        self._policy = self._diskValues()
         form.addRow(self.tr('Stage snapshot quota'),
                     unit_cell(self.snapshotQuota, 'GiB', page))
         form.addRow(self.tr('Free space kept on the disk'),
@@ -747,6 +785,11 @@ class PreferencesDialog(QDialog):
         if value and not Path(value).expanduser().is_absolute():
             return self.tr('Enter the working folder as a full path, such as '
                            'D:\\FoamMeshWork, or leave it empty.')
+        if value and value != self._workFolder:
+            # DP-7792. A folder that cannot be made was taken, and after that
+            # no case opened. One that is stored already is not asked about.
+            from foammesh.core.case import project_files
+            return project_files.work_folder_problem(value)
         return ''
 
     def _writePolicy(self, policy) -> None:
@@ -754,12 +797,14 @@ class PreferencesDialog(QDialog):
             return
         writer = getattr(self._settings, '_set', None)
         if callable(writer):
-            # The application's own store: a second instance writing the
-            # same file would be overwritten by this one's next save.
-            writer(stage_snapshots._SettingKey(stage_snapshots.QUOTA_SETTING),
-                   int(policy.quota_bytes))
-            writer(stage_snapshots._SettingKey(stage_snapshots.RESERVE_SETTING),
-                   int(policy.reserve_bytes))
+            # DP-7791. Only the one that was changed here.
+            for name, value, shown in (
+                    (stage_snapshots.QUOTA_SETTING, policy.quota_bytes,
+                     self._policy.quota_bytes),
+                    (stage_snapshots.RESERVE_SETTING, policy.reserve_bytes,
+                     self._policy.reserve_bytes)):
+                if value != shown:
+                    writer(stage_snapshots._SettingKey(name), int(value))
         else:
             stage_snapshots.save_policy(policy)
         self._policy = policy
@@ -880,13 +925,8 @@ class PreferencesDialog(QDialog):
         if not callable(setter):
             return
         wanted = self.localApi.isChecked()
-        if not setter(wanted):
-            return
-        from foammesh.support import local_api
-        api = local_api.current()
-        if api is not None and api.active != wanted:
-            spawn(api.start() if wanted else api.stop(),
-                  what='Switching the local API')
+        if setter(wanted):
+            settings_follower.switch_local_api(wanted)
 
     def _privacyPage(self, privacy) -> QWidget:
         page = QWidget()
@@ -912,7 +952,7 @@ class PreferencesDialog(QDialog):
     # Finding the runtime ---------------------------------------------------
     def findRuntime(self):
         """Search WSL off the GUI thread; the fields are filled when it answers."""
-        self.findRuntimeButton.setEnabled(False)
+        enable_in_place(self.findRuntimeButton, False)
         self._findNote.setText(self.tr(
             'Looking through WSL; a stopped distribution can take 20 s to start…'))
 
@@ -927,7 +967,7 @@ class PreferencesDialog(QDialog):
                          daemon=True).start()
 
     def _showFoundRuntime(self, found):
-        self.findRuntimeButton.setEnabled(True)
+        enable_in_place(self.findRuntimeButton, True)
         if found is None:
             self._findNote.setText(self.tr(
                 'No WSL distribution with OpenFOAM 13 (/opt/openfoam13) was found.'))
@@ -1002,7 +1042,7 @@ class PreferencesDialog(QDialog):
             self.validateNote.setText(refusal)
             return
         given = self._changedEnvironment()
-        self.validateButton.setEnabled(False)
+        enable_in_place(self.validateButton, False)
         self.validateNote.setText(self.tr(
             'Looking; a stopped WSL machine can take a minute to start…'))
 
@@ -1021,7 +1061,7 @@ class PreferencesDialog(QDialog):
 
     def _showValidated(self, found) -> None:
         from foammesh.core import solver_environment_check
-        self.validateButton.setEnabled(True)
+        enable_in_place(self.validateButton, True)
         self.validateNote.setText(
             found if isinstance(found, str)
             else solver_environment_check.describe(found))
@@ -1043,7 +1083,14 @@ class PreferencesDialog(QDialog):
                 self._settings.setOpenFoamStageTimeout(
                     runtime['stage_timeout'])
             else:
-                self._settings.updateOpenFoamRuntime(**runtime)
+                # DP-7791. Over what is stored now, so a value that was not
+                # changed here is not put back.
+                self._reread()
+                now = self._settings.getOpenFoamRuntime()
+                self._settings.updateOpenFoamRuntime(**{
+                    key: value if value != current[key]
+                    else now.get(key, value)
+                    for key, value in runtime.items()})
         if given:
             search = solver_environment.change(given, self._settings)['search']
         self._runtime = dict(runtime)
@@ -1089,7 +1136,7 @@ class PreferencesDialog(QDialog):
         # own choice even when it is the saved one: it ends the following.
         hosted_pick = (self._themePicked
                        and getattr(self._themes, 'host', None) is not None)
-        if theme != ThemeMode(self._themes.mode).value or hosted_pick:
+        if self._picked('theme') or hosted_pick:
             self._themes.set_mode(theme)
             self._themePicked = False
             if getattr(self._themes, 'host', None) is None:
@@ -1103,55 +1150,63 @@ class PreferencesDialog(QDialog):
             self._settings.setWorkFolder(work)
             self._workFolder = work
 
-        self._settings.updateDiagnosticBudget(
-            BudgetPolicy(self.budgetPolicy.currentData()),
-            float(self.budgetSeconds.value()))
-        self._settings.setQualificationMode(
-            QualificationMode(self.qualificationMode.currentData()))
-        self._applyLocalApi()
+        # DP-7791. These three were written with every OK, as they were when
+        # the dialog opened, over what another window had stored since.
+        chosen = self._choices()
+        if self._picked('budget') or self._picked('budget_seconds'):
+            self._reread()
+            limit, seconds = self._settings.getDiagnosticBudget()
+            self._settings.updateDiagnosticBudget(
+                BudgetPolicy(chosen['budget']) if self._picked('budget')
+                else limit,
+                chosen['budget_seconds'] if self._picked('budget_seconds')
+                else seconds)
+        if self._picked('qualification'):
+            self._settings.setQualificationMode(
+                QualificationMode(self.qualificationMode.currentData()))
+        if self._picked('local_api'):
+            self._applyLocalApi()
+        self._shown = self._choices()
         return True
 
     def _applyAppearance(self) -> None:
         """Store the four choices; density and font take effect at once."""
-        stored = appearance.Appearance.from_settings(self._settings)
-        chosen = appearance.Appearance(
-            float(self.scaleCombo.currentData()), self.densityCombo.currentData(),
-            self.fontCombo.currentData(), self.hidpiCombo.currentData())
-        # Only a changed choice is written, so a plain OK rewrites nothing.
-        if chosen.scale != stored.scale:
-            self._settings.setScale(chosen.scale)
-        if chosen.hidpi != stored.hidpi:
-            self._settings.setHiDpiPolicy(chosen.hidpi)
-        if chosen.density != stored.density:
-            self._settings.setDensity(chosen.density)
-        if chosen.font != stored.font:
-            self._settings.setUiFont(chosen.font)
-        self._applyLabelStyle()
-        wanted = self.useDedicatedGpu.isChecked()
-        if wanted != bool(self._settings.getUseDedicatedGpu()):
+        chosen = self._choices()
+        # Only a choice changed here is written, so a plain OK rewrites
+        # nothing (DP-7791: nor what another window stored meanwhile).
+        if self._picked('scale'):
+            self._settings.setScale(chosen['scale'])
+        if self._picked('hidpi'):
+            self._settings.setHiDpiPolicy(chosen['hidpi'])
+        if self._picked('density'):
+            self._settings.setDensity(chosen['density'])
+        if self._picked('font'):
+            self._settings.setUiFont(chosen['font'])
+        if self._picked('label_font') or self._picked('label_size'):
+            self._applyLabelStyle()
+        if self._picked('gpu'):
             from foammesh.rendering import gpu_preference
-            gpu_preference.set_enabled(self._settings, wanted)
-        self._applyColourScale()
-        before = appearance.current()
-        after = appearance.set_live(self.densityCombo.currentData(),
-                                    self.fontCombo.currentData())
-        if after != before and hasattr(self._themes, 'apply'):
-            self._themes.apply()
+            gpu_preference.set_enabled(self._settings, chosen['gpu'])
+        if self._picked('colour'):
+            self._applyColourScale()
+        settings_follower.show_density_and_font(
+            self._themes, self.densityCombo.currentData(),
+            self.fontCombo.currentData())
 
     def _applyLabelStyle(self) -> None:
         """Store the labels font and size, and put them on the open viewport."""
         from foammesh.rendering import label_style
-        chosen = label_style.normalise(self.labelFontCombo.currentData(),
-                                       self.labelSizeCombo.currentData())
-        if chosen == label_style.load():
+        self._reread()
+        stored = label_style.load()
+        chosen = label_style.normalise(
+            self.labelFontCombo.currentData() if self._picked('label_font')
+            else stored.font,
+            self.labelSizeCombo.currentData() if self._picked('label_size')
+            else stored.size)
+        if chosen == stored:
             return
         label_style.save(chosen)
-        try:
-            from foammesh.app import app
-            view = app.window._ui.renderingView
-            view.setLabelStyle(chosen)
-        except Exception:                                     # noqa: BLE001
-            pass                                  # no window: stored for the next start
+        settings_follower.show_label_style(chosen)
 
     def _applyColourScale(self) -> None:
         """Save the colour standard if the draft differs from the stored one."""

@@ -17,10 +17,14 @@ records, and neither has Qt.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 #: Where captures live inside a case. Beside the other FoamMesh sidecars, so a
 #: case stays one directory a user can copy.
@@ -92,8 +96,32 @@ class CaptureRecord:
         return ''
 
 
+class CapturesFolderRefused(OSError):
+    """The folder for new pictures is not there and cannot be made."""
+
+
 def captures_dir(case_root: Path | str) -> Path:
-    return Path(case_root) / CAPTURES_DIRNAME
+    """Where new pictures and reports go: a folder of the case, or, for the
+    working copy of a project file (Close removes it, DP-7969), of the
+    project's exports folder."""
+    exports = _exports(case_root)
+    return Path(case_root) / CAPTURES_DIRNAME if exports is None \
+        else exports / CAPTURES_DIRNAME.name
+
+
+def _exports(case_root: Path | str) -> Path | None:
+    """*case_root* is the project's working folder, or its OpenFOAM case."""
+    from foammesh.core.case import project as projects
+    root = Path(case_root)
+    exports = projects.exports_folder(root)
+    if exports is None and root.name == 'case':
+        exports = projects.exports_folder(root.parent)
+    return exports
+
+
+def kept_with_the_project(case_root: Path | str | None) -> bool:
+    """Whether the pictures of the case go beside its project file."""
+    return bool(case_root) and _exports(case_root) is not None
 
 
 def ensure_captures_dir(case_root: Path | str) -> Path:
@@ -104,8 +132,25 @@ def ensure_captures_dir(case_root: Path | str) -> Path:
     has a single writer.
     """
     directory = captures_dir(case_root)
-    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:                                 # DP-8567
+        raise CapturesFolderRefused(
+            f'the folder for pictures, {directory}, cannot be made: '
+            f'{str(error.strerror or error).rstrip(".")}.') from error
     return directory
+
+
+@contextlib.contextmanager
+def all_or_none(case_root: Path | str):
+    """A folder for the pictures of one recording and their records: they all
+    go to the captures at the end, or none when it is broken off (DP-8125)."""
+    directory = ensure_captures_dir(case_root)
+    with tempfile.TemporaryDirectory(dir=directory, prefix='.recording-',
+                                     ignore_cleanup_errors=True) as folder:
+        yield Path(folder)
+        for made in sorted(Path(folder).iterdir()):
+            replace_retrying(made, directory / made.name)
 
 
 def capture_paths(case_root: Path | str, stamp: str) -> tuple[Path, Path]:
@@ -143,6 +188,11 @@ def write_record(sidecar: Path, record: CaptureRecord) -> Path:
     return sidecar
 
 
+def drop_record(image: Path | str) -> None:
+    """Take away the record of a picture that was not written (DP-8124)."""
+    sidecar_for(image).unlink(missing_ok=True)
+
+
 def read_record(sidecar: Path) -> CaptureRecord | None:
     try:
         document = json.loads(Path(sidecar).read_text(encoding='utf-8'))
@@ -164,31 +214,43 @@ def list_captures(case_root: Path | str) -> list[CaptureRecord]:
     A PNG whose sidecar is missing or unreadable is still listed -- the picture
     exists and dropping it silently would be worse than listing it without a
     view to restore.
+
+    ``image`` is a name in :func:`captures_dir`, or the whole path of a
+    picture an earlier version put in the working copy of a project file.
     """
-    directory = captures_dir(case_root)
-    if not directory.is_dir():
-        return []
-
     records = []
-    for image in sorted(path for path in directory.iterdir()
-                        if path.suffix.lower() in IMAGE_SUFFIXES):
-        sidecar = sidecar_for(image)
-        record = read_record(sidecar) if sidecar.is_file() else None
-        if record is None:
-            record = CaptureRecord(
-                image=image.name,
-                created=datetime.fromtimestamp(
-                    image.stat().st_mtime, timezone.utc).isoformat())
-        else:
-            record.image = image.name
-        records.append(record)
-
+    directory = captures_dir(case_root)
+    inside = Path(case_root) / CAPTURES_DIRNAME
+    for folder in dict.fromkeys((directory, inside)):
+        records += _captures_in(folder, whole=folder != directory)
     records.sort(key=lambda item: item.created, reverse=True)
     return records
 
 
+def _captures_in(directory: Path, *, whole: bool) -> list[CaptureRecord]:
+    if not directory.is_dir():
+        return []
+    records = []
+    for image in sorted(path for path in directory.iterdir()
+                        if path.suffix.lower() in IMAGE_SUFFIXES):
+        name = str(image) if whole else image.name
+        sidecar = sidecar_for(image)
+        record = read_record(sidecar) if sidecar.is_file() else None
+        if record is None:
+            record = CaptureRecord(
+                image=name,
+                created=datetime.fromtimestamp(
+                    image.stat().st_mtime, timezone.utc).isoformat())
+        else:
+            record.image = name
+        records.append(record)
+    return records
+
+
 def delete_capture(case_root: Path | str, image_name: str) -> bool:
-    directory = captures_dir(case_root)
+    inside = Path(case_root) / CAPTURES_DIRNAME
+    directory = inside if Path(image_name).parent == inside \
+        else captures_dir(case_root)
     image = directory / Path(image_name).name
     if not image.is_file():
         return False

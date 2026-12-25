@@ -5,16 +5,19 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import struct
 import re
 import shutil
+import unicodedata
 from typing import Iterable, Mapping
 
 from foammesh.core.engine.contracts import PreparedGeometryRef
 from foammesh.core.quantities import count_text
+from foammesh.support.utils import link_or_copy, replace_retrying
 
-from . import domain_topology
+from . import domain_topology, surface_work
 from .store import (GeometryArtifactStore, is_cad_entry,
                     ordered_entries as _ordered_sources,
                     read_back_unit, stored_tessellation)
@@ -24,6 +27,11 @@ PREPARED_SCHEMA_VERSION = 1
 GROUP_SCHEMA_VERSION = 1
 CURRENT_SCHEMA_VERSION = 1
 _SAFE_NAME = re.compile(r'[^A-Za-z0-9_]+')
+#: Letters that are no plain letter with a mark on it. DP-7620.
+_PLAIN_LETTERS = str.maketrans({
+    'ß': 'ss', 'æ': 'ae', 'Æ': 'AE', 'œ': 'oe', 'Œ': 'OE', 'ø': 'o',
+    'Ø': 'O', 'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', 'ð': 'd', 'Ð': 'D',
+    'þ': 'th', 'Þ': 'Th', 'ı': 'i'})
 
 
 class PreparedGeometryError(ValueError):
@@ -163,12 +171,14 @@ def _gmsh_shared_face_refusal(topology) -> str | None:
         return None
     first = split[0]
     source = first.get('source') or 'the import'
+    shared = int(first.get('shared_faces', 0))
     return (f'{source} holds {count_text(int(first.get("regions", 0)), "region")} '
-            f'that share {count_text(int(first.get("shared_faces", 0)), "face")} '
+            + (f'that share {count_text(shared, "face")} ' if shared
+               else 'that touch ') +
             'in one surface. snappyHexMesh meshes that as it is; Gmsh needs '
-            'each region as a closed shell of its own, so import the regions '
-            'as separate STL files or as a STEP of solids, or mesh this '
-            'geometry with snappyHexMesh.')
+            'each region as a closed shell of its own, so import each region '
+            'as a closed STL file of its own or all of them as a STEP of '
+            'solids, or mesh this geometry with snappyHexMesh.')
 
 
 def _gmsh_repeated_surface_refusal(topology) -> str | None:
@@ -342,6 +352,46 @@ def domain_refusal(store, *, engine_id: str | None = None,
     return None
 
 
+def boundary_digest(entries: Iterable[Mapping]) -> str:
+    """What the boundaries and regions of the source files are, as one hash.
+
+    DP-7412. Their names and the faces they stand for are in the records,
+    not in the files, so the fingerprint of the files says nothing of a
+    rename or a merge.
+    """
+    from .patches.manifest import members_of, records
+
+    return _json_digest([{
+        'geometry_id': str(entry.get('geometry_id')),
+        'patches': [{
+            'patch_uuid': str(patch.get('patch_uuid') or ''),
+            'name': str(patch.get('name') or ''),
+            'members': [str(member.get('patch_uuid') or '')
+                        for member in members_of(patch)],
+            'no_faces': bool(patch.get('no_faces')),
+        } for patch in records(entry)],
+        'regions': [{
+            'region_uuid': str(region.get('region_uuid') or ''),
+            'name': str(region.get('name') or ''),
+            'patches': [str(value) for value in
+                        region.get('boundary_patch_uuids') or ()],
+            'included': bool(region.get('included', True)),
+        } for region in entry.get('regions') or ()],
+    } for entry in _ordered_sources(entries)])
+
+
+def _describes(document: Mapping, source: tuple[str, str]) -> bool:
+    """Whether a prepared revision was made of the geometry as it is now.
+
+    A revision that does not say what its boundaries were is judged by the
+    files alone.
+    """
+    fingerprint, boundaries = source
+    return (document.get('source_geometry_fingerprint') == fingerprint
+            and document.get('source_boundary_digest')
+            in (None, boundaries))
+
+
 @dataclass(frozen=True)
 class PreparedGroup:
     patch_uuid: str
@@ -464,11 +514,9 @@ class PreparedGeometryStore:
         unique across files (a second file's ``face0`` is ``face01`` there)
         while the artifact manifest keeps the importer's name, so the two
         clashing ``face0`` patches were published as ``face0_<hash>``, names
-        shown on no page. A patch whose manifest name another patch also has
-        is now prepared, and so published, under the tree's name; a patch
-        with no row keeps the disambiguated form. A name no other patch has
-        is left as it was: the tree also suffixes a surface named after its
-        own volume (``cube_surface``), and DP-6472 maps that one.
+        shown on no page. A patch with a row is prepared, and so published,
+        under the tree's name (:func:`_tree_names`); one without keeps the
+        disambiguated form.
         """
         entries = self.source.entries()
         if not entries:
@@ -490,6 +538,7 @@ class PreparedGeometryStore:
         manifest_seed = {
             'schema_version': PREPARED_SCHEMA_VERSION,
             'source_geometry_fingerprint': geometry_fingerprint,
+            'source_boundary_digest': boundary_digest(entries),
             'units': 'm',
             'transform': list(transform or (1, 0, 0, 0,
                                              0, 1, 0, 0,
@@ -503,6 +552,12 @@ class PreparedGeometryStore:
         }
         revision_digest = _json_digest(manifest_seed)
         revision_id = f'pg-{revision_digest[:16]}'
+        if not (self.root / revision_id).exists():
+            # DP-7595. The digest covers where the case lay: in a case that
+            # was moved, what was prepared before is the same revision, and
+            # the mesh made from it is not out of date.
+            revision_id, revision_digest = self._made_elsewhere(
+                manifest_seed) or (revision_id, revision_digest)
         destination = self.root / revision_id
         manifest_path = destination / 'prepared-geometry.json'
         group_path = destination / 'group-manifest.json'
@@ -536,17 +591,19 @@ class PreparedGeometryStore:
         try:
             for record in sources:
                 for representation in self._representations(record):
+                    surface_work.check()                     # DP-7973
                     source_path = Path(representation['source_path'])
                     target = source_stage / representation['prepared_name']
                     if not target.exists():
-                        shutil.copy2(source_path, target)
+                        link_or_copy(source_path, target)        # DP-8845
                     if _file_sha256(target) != representation['sha256']:
                         raise PreparedGeometryError(
                             f'checksum changed while preparing geometry: {source_path}')
             _write_json_atomic(temporary / 'prepared-geometry.json', manifest)
             _write_json_atomic(temporary / 'group-manifest.json', group_manifest)
             self.root.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary, destination)
+            surface_work.check()
+            replace_retrying(temporary, destination)
         except Exception:
             if temporary.exists():
                 shutil.rmtree(temporary)
@@ -558,6 +615,20 @@ class PreparedGeometryStore:
             manifest, group_manifest, True)
         self._publish_current(result)
         return result
+
+    def _made_elsewhere(self, seed: Mapping) -> tuple[str, str] | None:
+        """The ``(id, digest)`` of the revision that was prepared from the
+        same *seed* while the case lay in another folder."""
+        wanted = json.loads(json.dumps(seed))
+        for folder in sorted(self.root.glob('pg-*')):
+            try:
+                held = _read_json(folder / 'prepared-geometry.json')
+                if {key: held.get(key) for key in wanted} == wanted \
+                        and held['revision_id'] == folder.name:
+                    return folder.name, str(held['prepared_fingerprint'])
+            except (OSError, ValueError, KeyError, PreparedGeometryError):
+                continue
+        return None
 
     def current(self, *, require_source_match: bool = True) -> PreparedGeometryResult | None:
         """Return the atomically published prepared revision, if it is current.
@@ -575,8 +646,9 @@ class PreparedGeometryStore:
         head = _stat_key(self.current_path)
         if head is None:
             return None
-        source = (self.source.geometry_fingerprint() if require_source_match
-                  else None)
+        source = ((self.source.geometry_fingerprint(),
+                   boundary_digest(self.source.entries()))
+                  if require_source_match else None)
         cache_key = (str(self.current_path), bool(require_source_match))
         hit = _CURRENT_CACHE.get(cache_key)
         if (hit is not None and hit['head'] == head and hit['source'] == source
@@ -585,8 +657,7 @@ class PreparedGeometryStore:
         document = _read_json(self.current_path)
         if document.get('schema_version') != CURRENT_SCHEMA_VERSION:
             raise PreparedGeometryError('unsupported current prepared geometry schema')
-        if require_source_match and document.get(
-                'source_geometry_fingerprint') != source:
+        if require_source_match and not _describes(document, source):
             _CURRENT_CACHE[cache_key] = {'head': head, 'source': source,
                                          'files': (), 'result': None}
             return None
@@ -603,10 +674,11 @@ class PreparedGeometryStore:
     def select(self, revision_id: str, *, require_source_match: bool = True
                ) -> PreparedGeometryResult:
         result = self.load(revision_id)
-        if (require_source_match and result.manifest.get(
-                'source_geometry_fingerprint') != self.source.geometry_fingerprint()):
+        if require_source_match and not _describes(result.manifest, (
+                self.source.geometry_fingerprint(),
+                boundary_digest(self.source.entries()))):
             raise PreparedGeometryError(
-                'prepared geometry revision is stale for the active geometry')
+                'the geometry changed after it was prepared; prepare it again')
         self._publish_current(result)
         return result
 
@@ -741,6 +813,9 @@ class PreparedGeometryStore:
                     # the entry was written.
                     'tessellation': stored_tessellation(entry),
                 })
+            if entry.get('numbered_by'):
+                # DP-7733. For the rows that name entities by their number.
+                record['numbered_by'] = dict(entry['numbered_by'])
             role = _declared_shell_role(entry)
             if role:
                 record['shell_role'] = role
@@ -775,6 +850,8 @@ class PreparedGeometryStore:
             'prepared_fingerprint': result.reference.fingerprint,
             'source_geometry_fingerprint':
                 result.manifest['source_geometry_fingerprint'],
+            'source_boundary_digest':
+                result.manifest.get('source_boundary_digest'),
         })
 
     @staticmethod
@@ -790,7 +867,8 @@ class PreparedGeometryStore:
         for entry in _ordered_sources(entries):
             patches = entry.get('patches') or ({
                 'patch_uuid': entry.get('patch_uuid'),
-                'name': entry.get('name') or entry['geometry_id'],
+                'name': (entry.get('patch_name') or entry.get('name')
+                         or entry['geometry_id']),
                 'source_ref': entry.get('source_ref', {}),
             },)
             for patch in patches:
@@ -835,7 +913,7 @@ class PreparedGeometryStore:
                     intent=(json.loads(json.dumps(intent[patch_uuid]))
                             if intent.get(patch_uuid) is not None else None),
                 ))
-        return _with_solver_names(_tree_names_where_clashing(groups, shown))
+        return _with_solver_names(_tree_names(groups, shown))
 
     @staticmethod
     def _regions(entries: list[dict], *, reserved: set | None = None,
@@ -894,6 +972,15 @@ class PreparedGeometryStore:
                     boundary_patch_uuids=tuple(bounds),
                     included=bool(item.get('included', True)),
                 ))
+        # DP-8535. "Part 1" of ea.step and "Part 1" of eb.step were
+        # Part_1_ and eight characters: nobody could tell which was which.
+        from foammesh.core.mesh.cad_solids import distinct_body_names
+
+        names = distinct_body_names(
+            [(item.display_name, item.geometry_id) for item in regions],
+            entries)
+        regions = [replace(item, display_name=name)
+                   for item, name in zip(regions, names)]
         return _with_region_solver_names(regions, reserved or set())
 
     @staticmethod
@@ -991,22 +1078,49 @@ def _native_token(patch_uuid: str, *, prefix: str = 'p') -> str:
     return f'{prefix}_{digest}'
 
 
-def _tree_names_where_clashing(groups, shown) -> list:
-    """DP-6711. *groups*, the clashing ones renamed to the tree's name.
+def _tree_names(groups, shown) -> list:
+    """*groups* under the names the geometry tree shows (DP-6711).
 
-    Only a group whose solver stem another group shares, and only where the
-    tree has a row for it.
+    DP-7622. A patch used to take its tree name only while another patch had
+    the same name in its file, so the second file's ``xm1`` was meshed as
+    ``xm`` once the first file's ``xm`` was renamed, cut away or removed. The
+    one tree name not taken is the ``<volume>_surface`` a surface gets there
+    because its volume has the name already (DP-6472), unless two files clash.
     """
     groups = list(groups)
     if not shown:
         return groups
-    stems = [solver_stem(item.display_name) for item in groups]
-    return [replace(item, display_name=shown[item.patch_uuid],
-                    solver_name=_solver_name(shown[item.patch_uuid],
-                                             item.patch_uuid))
-            if stems.count(stem) > 1 and shown.get(item.patch_uuid)
-            else item
-            for item, stem in zip(groups, stems)]
+    held = Counter(solver_stem(item.display_name) for item in groups)
+    named = []
+    for item in groups:
+        name = shown.get(item.patch_uuid)
+        alone = held[solver_stem(item.display_name)] < 2
+        if name and not (alone and name == f'{item.display_name}_surface'):
+            item = replace(item, display_name=name,
+                           solver_name=_solver_name(name, item.patch_uuid))
+        named.append(item)
+    return named
+
+
+def patch_names_of_rows(rows) -> dict[str, str]:
+    """``{key: patch}`` of ``(key, name, name of the body, patch uuid)``.
+
+    DP-8304. The names :func:`_tree_names` and :func:`_with_solver_names`
+    give, from the geometry tree alone, for who has no prepared groups at
+    hand: ``<body>_surface`` is the patch ``<body>``.
+    """
+    from .patches.ops import RESERVED_NAMES
+
+    rows = [row for row in rows if row[1]]
+    own = Counter(solver_stem(name) for _key, name, _body, _uuid in rows)
+    shown = [(key, body if body and name == f'{body}_surface'
+              and not own[solver_stem(body)] else name, token)
+             for key, name, body, token in rows]
+    held = Counter(solver_stem(name) for _key, name, _token in shown)
+    return {key: _solver_name(name, token) if token and (
+                held[solver_stem(name)] > 1
+                or solver_stem(name) in RESERVED_NAMES) else solver_stem(name)
+            for key, name, token in shown}
 
 
 def _intent_sheets(surface_intent) -> set:
@@ -1018,17 +1132,49 @@ def _intent_sheets(surface_intent) -> set:
             and str(found.get('role') or '') in SHEET_ROLES}
 
 
+def plain_letters(text: str) -> str:
+    """*text* with a letter that has a mark on it as the plain one."""
+    return ''.join(
+        letter for letter in unicodedata.normalize(
+            'NFKD', str(text).translate(_PLAIN_LETTERS))
+        if not unicodedata.combining(letter))
+
+
 def solver_stem(display_name: str) -> str:
     """The name the user typed, made safe for a solver dictionary.
 
     R97. This is the name a boundary condition will be written against, so it
     is the user's own word for the surface with only the characters OpenFOAM
-    cannot carry replaced.
+    cannot carry replaced. DP-7620. An accented letter is written as the
+    plain one; it used to be left out, and ``\xe9t\xe9`` was written ``t``.
     """
-    value = _SAFE_NAME.sub('_', display_name.strip()).strip('_')
+    value = _SAFE_NAME.sub('_', plain_letters(display_name.strip())).strip('_')
     if not value or not value[0].isalpha():
         value = f'patch_{value}' if value else 'patch'
     return value[:48]
+
+
+#: How that sentence starts. A page finds it among its notes by this.
+THE_MESH_WRITES = 'The mesh writes '
+
+
+def written_names_note(names: Iterable[tuple[str, str]]) -> str:
+    """What the mesh calls the boundaries it cannot call by their name.
+
+    *names* are ``(name shown, name written)``; empty when they agree.
+    DP-7620: the names were changed in the mesh and nothing said so.
+    """
+    changed = [(shown, written) for shown, written in names
+               if shown != written]
+    if not changed:
+        return ''
+    said = ', '.join(f'"{shown}" as {written}' for shown, written in
+                     changed[:5])
+    if len(changed) > 5:
+        said += f' and {len(changed) - 5} more'
+    return (f'{THE_MESH_WRITES}{said}. A name there starts with a letter, holds '
+            'up to 48 plain letters, digits and _, and belongs to one boundary '
+            'only.')
 
 
 def _solver_name(display_name: str, patch_uuid: str) -> str:
@@ -1065,13 +1211,14 @@ def _with_solver_names(groups: Iterable[PreparedGroup]) -> tuple[PreparedGroup, 
     # A name OpenFOAM keeps for itself was harmless while every name carried a
     # suffix; unsuffixed it would collide with a polyMesh file, so those keep
     # the disambiguated form.
-    names = [stem if stems.count(stem) == 1 and stem not in RESERVED_NAMES
+    held = Counter(stems)
+    names = [stem if held[stem] == 1 and stem not in RESERVED_NAMES
              else _solver_name(item.display_name, item.patch_uuid)
              for stem, item in zip(stems, groups)]
     # A display name that already reads like a disambiguated one ("wall_9b41")
     # could land on a suffixed name. Rare, but the collision it would cause is
     # the merge of two boundaries, so suffix every member of the clash.
-    clashing = {name for name in names if names.count(name) > 1}
+    clashing = {name for name, count in Counter(names).items() if count > 1}
     return tuple(
         replace(item, solver_name=(
             _solver_name(item.display_name, item.patch_uuid)
@@ -1107,11 +1254,17 @@ def _with_region_solver_names(
              else _solver_name(item.display_name, item.region_uuid)
              for stem, item in zip(stems, regions)]
     clashing = {name for name in names if names.count(name) > 1}
-    return tuple(
+    named = [
         replace(item, solver_name=(
             _solver_name(item.display_name, item.region_uuid)
             if name in clashing else name))
-        for item, name in zip(regions, names))
+        for item, name in zip(regions, names)]
+    # DP-7990. The layer rules know a volume by the name shown. Two bodies
+    # with one name were one volume to them.
+    shown = Counter(item.display_name for item in regions)
+    return tuple(
+        item if shown[item.display_name] == 1
+        else replace(item, display_name=item.solver_name) for item in named)
 
 
 def _file_sha256(path: Path) -> str:
@@ -1133,7 +1286,7 @@ def _write_json_atomic(path: Path, document: dict) -> None:
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(
         json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
 
 
 #: DP-2717: case path as given -> resolved. A store is built per read, and

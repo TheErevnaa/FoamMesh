@@ -44,6 +44,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from foammesh.support.foam_word import WORD_BYTES
+from foammesh.support.utils import rename_retrying, replace_retrying
 from . import case_lease
 from .run_records import _write_durably
 
@@ -90,51 +92,48 @@ PROCESSOR_PATCH_TYPES = ('processor', 'processorCyclic')
 _ACTIVE: set[str] = set()
 
 REASONS = {
-    'undecomposed': 'the mesh is not decomposed: there are no processor '
-                    'cases to redistribute',
-    'single_rank': 'the mesh is decomposed into one processor case; '
-                   'redistributePar needs at least two ranks, so gather it '
-                   'and mesh in parallel instead',
-    'single_rank_target': 'one core is a serial mesh: gather the processor '
-                          'cases (Reconstruct) and set the mode to serial '
-                          'instead of redistributing',
+    'undecomposed': 'the mesh is not split over the cores, so there are '
+                    'no parts to spread again',
+    'single_rank': 'the mesh is in one part, and this needs at least two. '
+                   'Join it (Reconstruct) and mesh in parallel instead',
+    'single_rank_target': 'one core is a serial mesh: join the parts '
+                          '(Reconstruct) and set the mode to serial instead',
     'target_invalid': 'the new core count must be a whole number of at '
                       'least 2',
     'unchanged': 'the mesh is already split over that many cores',
-    'too_many_ranks': 'redistributePar runs on as many ranks as the larger '
+    'too_many_ranks': 'this runs on as many cores as the larger '
                       'of the two counts, and this machine does not have '
                       'that many cores',
-    'collated': 'the processor cases are written collated (processors<N>/), '
-                'which this transaction does not handle',
-    'regions': 'the processor cases hold region meshes; redistributePar '
-               'moves one region per run, and that is not qualified',
-    'incomplete': 'the processor cases are incomplete or numbered with gaps',
-    'inconsistent_patches': 'the processor cases disagree about the patch '
-                            'list',
-    'results_present': 'the processor cases hold more than one time, or a '
-                       'mesh written at a later time; redistribute only a '
-                       'mesh in constant/ with at most its start time',
-    'fields_need_internal_patch': 'the processor cases carry fields, and '
-                                  'redistributePar then needs a patch of '
+    'collated': 'the parts of the mesh are all in one folder '
+                '(processors<N>/), which this cannot change',
+    'regions': 'the parts hold a mesh for each region, and those cannot be '
+               'spread over other cores here',
+    'incomplete': 'the parts of the mesh are incomplete or numbered with gaps',
+    'inconsistent_patches': 'the parts of the mesh do not have the same '
+                            'patches',
+    'results_present': 'the parts hold more than one time, or a mesh '
+                       'written at a later time; only a mesh in constant/ '
+                       'with at most its start time can be spread again',
+    'fields_need_internal_patch': 'the parts carry fields, and OpenFOAM '
+                                  'then needs a patch of '
                                   'type internal to hold exposed faces; '
                                   'this mesh has none',
-    'unreadable_mesh': 'a processor mesh could not be read',
+    'unreadable_mesh': 'a part of the mesh could not be read',
     'pending_transaction': 'an earlier core-count change of this case is '
                            'not settled yet',
     'insufficient_disk': 'there is not enough free disk space for the '
                          'staging copy and its result',
-    'stale_revision': 'the processor cases changed since the preview',
+    'stale_revision': 'the parts of the mesh changed since the preview',
     'case_busy': 'another run holds this case',
-    'not_leased': 'the case lease is not held',
-    'method_needs_cells': 'the decomposition method needs a cell split that '
+    'not_leased': 'the case is not open for writing',
+    'method_needs_cells': 'the way the mesh is split needs a cell split that '
                           'multiplies to the new core count',
     'settings_locked': 'the core-count setting cannot be changed now',
-    'staging_failed': 'the staging copy of the processor cases could not be '
-                      'made',
-    'validation_failed': 'the redistributed mesh does not match the source',
-    'launch_failed': 'redistributePar did not finish',
-    'check_failed': 'checkMesh -parallel did not confirm the redistributed '
-                    'mesh',
+    'staging_failed': 'a copy of the parts of the mesh could not be made',
+    'validation_failed': 'the mesh spread over the new cores is not the same mesh',
+    'launch_failed': 'the change of cores did not finish',
+    'check_failed': 'the mesh check did not pass the mesh spread over the '
+                    'new cores',
 }
 
 
@@ -174,7 +173,7 @@ def _write_text(path: Path, text: str) -> None:
         stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
 
 
 #: Pauses between attempts to remove a folder Windows still holds open.
@@ -259,7 +258,7 @@ def _free_bytes(path: Path) -> int:
 
 _FOAMFILE = re.compile(rb'FoamFile\s*\{(.*?)\}', re.DOTALL)
 _ZONE_TOKEN = re.compile(
-    rb'(?P<name>[A-Za-z_][\w.:\-]*)\s*\{'
+    rb'(?P<name>' + WORD_BYTES + rb')\s*\{'
     rb'|(?P<kind>cell|face|point)Labels\s+List<label>\s*(?P<count>\d+)\s*(?P<open>[({])'
     rb'|flipMap\s+List<bool>\s*(?P<flips>\d+)\s*(?P<fopen>[({])')
 
@@ -313,7 +312,7 @@ def zone_counts(mesh: Path, name: str) -> dict[str, int]:
         if token is None:
             break
         if token.group('name') is not None:
-            current = token.group('name').decode('ascii', 'replace')
+            current = token.group('name').decode('utf-8', 'replace')
             counts.setdefault(current, 0)
             position = token.end()
             continue
@@ -743,7 +742,7 @@ def validate(case_path, transaction_id: str) -> dict:
                              'cells': cells})
     if problems:
         raise RedistributeError('validation_failed',
-                                'the redistributed mesh does not match the source',
+                                'the mesh spread over the new cores is not the same mesh',
                                 details={'problems': problems})
     for processor in surplus:
         _remove(processor)
@@ -760,7 +759,7 @@ def validate(case_path, transaction_id: str) -> dict:
                              'found': after.get(key)})
     if problems:
         raise RedistributeError('validation_failed',
-                                'the redistributed mesh does not match the source',
+                                'the mesh spread over the new cores is not the same mesh',
                                 details={'problems': problems})
     dropped = sorted(set(manifest.get('dropped') or ()) | set(stripped))
     mark(case_path, transaction_id, VALIDATED, result=result.to_dict(),
@@ -820,7 +819,7 @@ def _forward(case_path: Path, manifest: dict) -> None:
     for name in manifest.get('live') or ():
         live, parked = case_path / name, retired / name
         if live.is_dir() and not parked.exists():
-            live.rename(parked)
+            rename_retrying(live, parked)
     for name in manifest.get('staged') or ():
         staged, live = stage / name, case_path / name
         if staged.is_dir():
@@ -828,13 +827,13 @@ def _forward(case_path: Path, manifest: dict) -> None:
                 # Only a rank this transaction installed can be here now:
                 # every live rank was retired above.
                 _remove(live)
-            staged.rename(live)
+            rename_retrying(staged, live)
     staged_dict = stage / 'system' / 'decomposeParDict'
     if staged_dict.is_file():
         (case_path / 'system').mkdir(parents=True, exist_ok=True)
         temporary = case_path / 'system' / 'decomposeParDict.redistribute'
         shutil.copy2(staged_dict, temporary)
-        os.replace(temporary, case_path / 'system' / 'decomposeParDict')
+        replace_retrying(temporary, case_path / 'system' / 'decomposeParDict')
     marker = _pending_gather(case_path)
     if marker.is_file():
         document = _read_json(marker)
@@ -863,7 +862,7 @@ def _rollback(case_path: Path, manifest: dict) -> None:
     for name in live_names:
         parked = retired / name
         if parked.is_dir() and not (case_path / name).exists():
-            parked.rename(case_path / name)
+            rename_retrying(parked, case_path / name)
     saved = retired / 'system' / 'decomposeParDict'
     if saved.is_file():
         shutil.copy2(saved, case_path / 'system' / 'decomposeParDict')

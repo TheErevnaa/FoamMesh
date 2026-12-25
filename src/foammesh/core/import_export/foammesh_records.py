@@ -100,8 +100,10 @@ def check_summary(results: dict, *, source: str,
     and the line checkMesh printed, and counts in neither figure.
     """
     from foammesh.core.quality.checkmesh_parser import plain_checks
+    from foammesh.core.quality.level import level_of_result, rank
 
-    regions, extra, details = {}, [], []
+    regions, extra, details, stopped = {}, [], [], []
+    worst_level = {'level': 'unchecked', 'levelLine': ''}
     for name, result in (results or {}).items():
         result = result or {}
         figures = _figures(result)
@@ -112,6 +114,14 @@ def check_summary(results: dict, *, source: str,
         figures['failed_checks'] = plain['failed_checks']
         figures['extra_checks_failed'] = [item['check']
                                           for item in plain['extra']]
+        # DP-7375. How good the mesh is, beside the figures. It never decides
+        # ``validation.status``, which is about the hand-off itself.
+        said = level_of_result(result)
+        figures['level'] = said['level']
+        if rank(said['level']) > rank(worst_level['level']):
+            worst_level = said
+        if result.get('stopped'):                               # DP-8911
+            stopped.append(said['levelLine'])
         regions[name] = figures
         details.extend(plain['details'])
         extra.extend({**item, 'region': name} for item in plain['extra'])
@@ -142,8 +152,25 @@ def check_summary(results: dict, *, source: str,
         'meshOk': (all(value is True for value in ok)
                    if ok and all(value is not None for value in ok)
                    else None),
+        'level': worst_level['level'],
+        'levelLine': worst_level['levelLine'] or (stopped or [''])[0],
+        'stopped': list(dict.fromkeys(stopped)),
         'regions': regions,
     }
+
+
+def case_level(summary: dict, source_case) -> dict:
+    """*summary* of a reused report, with the level the case itself shows.
+
+    The window also reads the layers, the Gmsh element limits and an Accept
+    decision; one mesh gets one word (DP-137).
+    """
+    from foammesh.core.quality.verdict import stored_case_verdict
+
+    said = stored_case_verdict(source_case)
+    if said.get('level') in (None, 'unchecked') or said.get('stale'):
+        return summary
+    return {**summary, 'level': said['level'], 'levelLine': said['levelLine']}
 
 
 def stored_extra_check_warnings(source_case) -> list[str]:
@@ -176,7 +203,13 @@ def stored_extra_check_warnings(source_case) -> list[str]:
         f'{item["check"]} ({item["option"]}): '
         f'{str(item["detail"]).strip().rstrip(".")}. '
         'Plain checkMesh does not run this check.'
-        for item in plain['extra']]
+        for item in plain['extra']] + [
+        # DP-7561. The mesh is not the one asked for: that travels with it.
+        f'The Quality step found: {finding}.'
+        for finding in (result.get('asked_for') or {}).get('findings') or ()] + (
+        # DP-8911. The check did not end well.
+        [f"The Quality step's checkMesh: {result['level_line']}"]
+        if result.get('stopped') else [])
 
 
 #: DP-7225. The slot of the check an export ran on a mesh it kept unchanged
@@ -233,9 +266,13 @@ def reusable_check(source_case, exported: dict[str, str], *,
             why = ('the exported mesh is not byte for byte the mesh the '
                    'stored report checked')
             continue
-        return check_summary({name: report.result.to_dict()}, source=REUSED,
-                             fingerprints=exported,
-                             checked_at=report.checked_at), ''
+        if report.result.stopped and report.result.incomplete:
+            why = 'the stored checkMesh did not finish'         # DP-8911
+            continue
+        summary = check_summary({name: report.result.to_dict()},
+                                source=REUSED, fingerprints=exported,
+                                checked_at=report.checked_at)
+        return case_level(summary, source_case), ''
     return None, why
 
 
@@ -410,12 +447,26 @@ def layer_records(source_case, patches, *, expansion=None) -> tuple:
 # --------------------------------------------------------------------------- #
 
 def case_id(source_case) -> str | None:
-    """The case's own id (``foammesh/project.json`` ``case_id``)."""
+    """The case's own id (``foammesh/project.json`` ``case_id``).
+
+    DP-7393. A case made without the window has no ``project.json``. Its id
+    is the one its last hand-off was written with, which travels in the
+    project file, and before the first hand-off the id its session keeps.
+    With none, SU2Flow refused the hand-off as damaged.
+    """
     if source_case is None:
         return None
-    document = _read_json(Path(source_case) / 'foammesh' / 'project.json')
-    value = document.get('case_id') if isinstance(document, dict) else None
-    return str(value) if value else None
+    case = Path(source_case)
+    for path, key in (('foammesh/project.json', 'case_id'),
+                      ('foammesh/handoff/provenance.json', 'caseId'),
+                      ('foammesh/handoff_previous/provenance.json', 'caseId'),
+                      ('foammesh/facade.session.json', 'case_id'),
+                      ('facade.session.json', 'case_id')):
+        document = _read_json(case / path)
+        value = document.get(key) if isinstance(document, dict) else None
+        if value:
+            return str(value)
+    return None
 
 
 def _kept_run(source_case) -> tuple[Path | None, dict]:
@@ -525,10 +576,17 @@ def sizing_summary(db, source_case, engine: str) -> dict:
     elif engine == 'snappy' and db is not None:
         target = _number(_value(db, 'baseGrid/targetCellSize'))
         mode = _value(db, 'baseGrid/sizingMode')
-        summary['baseSize'] = target
-        summary['baseSizeSource'] = ('typed' if target else
-                                     str(getattr(mode, 'value', mode) or '')
-                                     or None)
+        mode = str(getattr(mode, 'value', mode) or '')
+        # DP-8303. The cell the base grid really has: a size typed before the
+        # grid was divided by counts is not in use, and Auto has one too.
+        from foammesh.core.sizing.foamcad_fill import base_cell
+        try:
+            cell = base_cell(db, source_case) if source_case else None
+        except Exception:                                   # noqa: BLE001
+            cell = None
+        typed = target if mode == 'target_size' else None
+        summary['baseSize'] = typed or _number(cell)
+        summary['baseSizeSource'] = 'typed' if typed else mode or None
         summary['resolveFeatureAngleDegrees'] = _number(
             _value(db, 'castellation/resolveFeatureAngle'))
         summary['sizeField'] = (Path(source_case) / 'foammesh' / 'sizing'
@@ -630,4 +688,4 @@ def su2_check(source_case, su2_path) -> dict:
     summary = check_summary({'region0': report.result.to_dict()},
                             source=REUSED, checked_at=report.checked_at)
     summary['check'] = SU2_READINESS_CHECK
-    return summary
+    return case_level(summary, source_case)

@@ -34,6 +34,12 @@ arrow is can move reads as a plane that will not move. The sheet can be hidden
 on its own (:meth:`setSheetVisible`, which also stops it taking a press, so a
 hidden sheet leaves every drag to the camera) and its opacity is a setting
 (:meth:`setSheetOpacity`) rather than a constant. Lock still stops every drag.
+
+DP-7631. The sheet spans the model, and the widget keeps every press it takes
+from the rest of the view: with a section on, no click selected a part and
+Measure got no point. A press on the sheet that ends where it began is a click
+on what the sheet covers, so it is played again with the widget out of the way.
+A press on a handle (arrow, origin, outline) is the handle's own.
 """
 from __future__ import annotations
 
@@ -72,6 +78,13 @@ _TRANSLATING_STATES = (vtkImplicitPlaneRepresentation.Moving,
                        vtkImplicitPlaneRepresentation.MovingOrigin,
                        vtkImplicitPlaneRepresentation.Pushing)
 _ROTATING_STATE = vtkImplicitPlaneRepresentation.Rotating
+#: The state of a press on the sheet itself.
+_SHEET_STATE = vtkImplicitPlaneRepresentation.Pushing
+#: The state of any press with Ctrl held.
+_FREE_STATE = vtkImplicitPlaneRepresentation.Moving
+#: How far, in pixels, the pointer moves before a press on the sheet is a
+#: drag: the click distance of the view (``MouseHandler.CLICK_SLOP``).
+_CLICK_SLOP = 3
 
 
 class PlaneWidget(QObject):
@@ -95,7 +108,15 @@ class PlaneWidget(QObject):
         self._locked = False
         self._ctrlDrag = False
         self._interacting = False
+        #: DP-7631. Where the sheet was pressed while that can still be a
+        #: click, else None; and True while such a click is played again.
+        self._sheetPress = None
+        self._replaying = False
         self._gateTags = []
+        #: DP-8465. ``(renderer, tag)`` while the plane is on, and the state
+        #: of the camera its handles were last sized for.
+        self._sizing = None
+        self._sizedFor = None
         self._sheetVisible = True
         self._sheetOpacity = PLANE_OPACITY
 
@@ -127,9 +148,13 @@ class PlaneWidget(QObject):
 
         self._widget.AddObserver(
             vtkCommand.StartInteractionEvent, self._interactionStarted)
+        self._widget.AddObserver(
+            vtkCommand.StartInteractionEvent, self._notePress)
         self._widget.AddObserver(vtkCommand.InteractionEvent, self._planeMoved)
         self._widget.AddObserver(
             vtkCommand.EndInteractionEvent, self._interactionEnded)
+        self._widget.AddObserver(
+            vtkCommand.EndInteractionEvent, self._noteRelease)
         interactor = view.interactor()
         if interactor is not None and hasattr(interactor, 'AddObserver'):
             self._gateTags = [
@@ -268,10 +293,35 @@ class PlaneWidget(QObject):
         if normal is not None:
             self._representation().SetNormal(*normal)
         self._widget.On()
+        self._followCamera(True)
         if self._tokens is not None:
             self.applyTheme(self._tokens)
 
+    def _followCamera(self, on: bool) -> None:
+        """DP-8465. Size the handles again when the camera has changed.
+
+        VTK works out their size, so many pixels, when the plane or the window
+        changes but not when the camera does: they grew with a zoom.
+        """
+        if self._sizing is not None:
+            renderer, tag = self._sizing
+            renderer.RemoveObserver(tag)
+            self._sizing = None
+        renderer = getattr(self._view, 'renderer', None)
+        if on and callable(renderer):
+            renderer = renderer()
+            self._sizing = (renderer, renderer.AddObserver(
+                'StartEvent', self._sizeHandles))
+
+    def _sizeHandles(self, renderer, _event) -> None:
+        camera = renderer.GetActiveCamera()
+        seen = (id(camera), camera.GetMTime())
+        if seen != self._sizedFor:
+            self._sizedFor = seen
+            self._representation().Modified()
+
     def off(self):
+        self._followCamera(False)
         self._widget.Off()
         self._view.refresh()
 
@@ -282,6 +332,7 @@ class PlaneWidget(QObject):
         for interactor, tag in self._gateTags:
             interactor.RemoveObserver(tag)
         self._gateTags = []
+        self._followCamera(False)
         self._widget.RemoveAllObservers()
         self._widget.Off()
         self._widget = None
@@ -298,7 +349,7 @@ class PlaneWidget(QObject):
 
     def _ctrlPressGate(self, interactor, event):
         """DP-735. Ctrl opens a locked plane to the press about to reach it."""
-        if (self._widget is None or not self._locked
+        if (self._widget is None or not self._locked or self._replaying
                 or not interactor.GetControlKey()):
             return
         self._ctrlDrag = True
@@ -331,6 +382,10 @@ class PlaneWidget(QObject):
         self._dragStartTravel = (None if direction is None
                                  else self._pointerTravel(direction))
 
+    def _notePress(self, obj, event):
+        """DP-7631. Where the sheet was pressed: it may be a click."""
+        self._sheetPress = self._pointer() if self._onSheet() else None
+
     def _interactionEnded(self, obj, event):
         self._interacting = False
         end = getattr(self._view, 'endHandleDrag', None)
@@ -345,8 +400,65 @@ class PlaneWidget(QObject):
             self._relock()
         self.interactionFinished.emit()
 
+    def _noteRelease(self, obj, event):
+        clicked, self._sheetPress = self._sheetPress, None
+        if clicked is not None:
+            self._replayClick()
+
+    def _pointer(self):
+        getInteractor = getattr(self._widget, 'GetInteractor', None)
+        interactor = getInteractor() if getInteractor is not None else None
+        return (None if interactor is None
+                else tuple(interactor.GetEventPosition()))
+
+    def _onSheet(self) -> bool:
+        """Whether the press just taken is on the sheet, not on a handle."""
+        state = self._interactionState()
+        if state != _FREE_STATE:
+            return state == _SHEET_STATE
+        # Ctrl makes any press a free move: ask again what is under it.
+        rep = self._representation()
+        pointer = self._pointer()
+        if pointer is None:
+            return False
+        # The picking manager would answer with the pick it already made.
+        managed = rep.GetPickingManaged()
+        rep.PickingManagedOff()
+        # As the widget asks: what is found stands in for Moving.
+        rep.SetInteractionState(_FREE_STATE)
+        found = rep.ComputeInteractionState(int(pointer[0]), int(pointer[1]))
+        rep.SetPickingManaged(managed)
+        rep.SetInteractionState(state)
+        return found == _SHEET_STATE
+
+    def _replayClick(self):
+        """DP-7631. Give the click to what is under the sheet.
+
+        Press and release go through the interactor once more, so every tool
+        that listens there (selection, Measure, a pick) gets the click it
+        would get with no plane in the way.
+        """
+        interactor = self._widget.GetInteractor()
+        self._replaying = True
+        self._setProcessEvents(False)
+        try:
+            interactor.LeftButtonPressEvent()
+            interactor.LeftButtonReleaseEvent()
+        finally:
+            self._replaying = False
+            if self._widget is not None:
+                self._setProcessEvents(not self._locked)
+
     def _planeMoved(self, obj, event):
         rep = self._representation()
+        if self._sheetPress is not None:
+            pointer = self._pointer()
+            if (pointer is not None and self._dragOrigin is not None
+                    and all(abs(a - b) <= _CLICK_SLOP for a, b in
+                            zip(pointer, self._sheetPress))):
+                rep.SetOrigin(*self._dragOrigin)
+                return
+            self._sheetPress = None
         origin = self._constrain(self.origin())
         rep.SetOrigin(*origin)
         rep.GetPlane(self._plane)

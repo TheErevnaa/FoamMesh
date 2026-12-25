@@ -209,6 +209,15 @@ class GmshLaunchProfile:
         except WslPathError as error:
             raise GmshProfileError(str(error)) from error
 
+    def host_path(self, path: str, near) -> str:
+        """DP-7374. The host's name of a runtime path this profile wrote for
+        a file of the project at *near*: ``translate_host_path`` undone."""
+        if self.kind == 'native':
+            return str(path)
+        from foammesh.core.wsl_paths import host_from_runtime
+        return host_from_runtime(str(path), near=near,
+                                 distribution=self.distribution)
+
     def _wsl_prefix(self) -> tuple[str, ...]:
         if self.kind == 'native':
             return ()

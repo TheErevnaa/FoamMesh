@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 
+from quantities import place_text
+
 from .common import (MeshFailure)
 
 
@@ -55,16 +57,100 @@ class PeriodicStage:
             centre = self.entity_point_centre(dim, tag)
             target = (self.carried(affine, centre) if centre is not None
                       else None)
-            best = min((other for other in free
-                        if where[other] is not None and target is not None),
-                       key=lambda other: math.dist(where[other], target),
-                       default=None)
-            if best is None or math.dist(where[best], target) > reach:
+            near = [] if target is None else sorted(
+                (math.dist(where[other], target), index, other)
+                for index, other in enumerate(free)
+                if where[other] is not None)
+            near = [other for gap, _index, other in near if gap <= reach]
+            if not near:
                 pairs.append((int(tag), None))
                 continue
+            # DP-7616. A square in a square frame, or the two halves of a
+            # circle, have one centre: their outlines tell them apart.
+            best = (near[0] if len(near) == 1 else
+                    min(near, key=lambda other: self.outline_gap(
+                        dim, tag, other, affine)))
             free.remove(best)
             pairs.append((int(tag), int(best)))
         return pairs, free
+
+    def outline(self, dim, tag):
+        """The points bounding an entity, and the middle of a curve."""
+        points = {abs(int(point)) for _dim, point in self.gmsh.model.getBoundary(
+            [(int(dim), int(tag))], combined=False, oriented=False,
+            recursive=True)}
+        found = [list(self.gmsh.model.getValue(0, point, []))
+                 for point in points]
+        if int(dim) == 1:
+            try:
+                low, high = self.gmsh.model.getParametrizationBounds(
+                    1, int(tag))
+                found.append(list(self.gmsh.model.getValue(
+                    1, int(tag), [(low[0] + high[0]) / 2.0])))
+            except Exception:                                # noqa: BLE001
+                pass
+        return found
+
+    def outline_gap(self, dim, master, slave, affine):
+        """How far *master*'s outline lands from *slave*'s, both ways."""
+        moved = [self.carried(affine, point)
+                 for point in self.outline(dim, master)]
+        theirs = self.outline(dim, slave)
+        if not moved or not theirs:
+            return math.inf
+        return max(max(min(math.dist(one, other) for other in second)
+                       for one in first)
+                   for first, second in ((moved, theirs), (theirs, moved)))
+
+    def unlike_sides(self, masters, slaves, affine):
+        """The master and slave faces with no partner, in words, or ''."""
+        def at(tag, centre):
+            place = (f' at {place_text(centre)}' if centre is not None
+                     else '')                                    # DP-8512
+            return f'surface {int(tag)}{place}'
+
+        pairs, left = self.match_by_transform(2, masters, slaves, affine,
+                                              self.model_reach())
+        alone = [int(tag) for tag, other in pairs if other is None]
+        parts = []
+        if len(masters) != len(slaves):
+            parts.append(f'the master side has {len(masters)} '
+                         f'{"face" if len(masters) == 1 else "faces"} and '
+                         f'the slave side {len(slaves)}')
+        for side, tags in (('master', alone), ('slave', left)):
+            if not tags:
+                continue
+            shown = [at(tag, self.entity_point_centre(2, tag))
+                     for tag in tags[:3]]
+            more = f' and {len(tags) - 3} more' if len(tags) > 3 else ''
+            other = 'slave' if side == 'master' else 'master'
+            parts.append(', '.join(shown) + more + f' of the {side} side '
+                         f'{"has" if len(tags) == 1 else "have"} no partner '
+                         f'on the {other} side under the transform')
+        return '; '.join(parts)
+
+    def sides_in_step(self, pair, master, slave, affine):
+        """*master* and *slave* with each face beside its own partner.
+
+        DP-7616. ``setPeriodic`` pairs its two lists by position, and a side
+        lists its faces in the order the file gives them, which need not be
+        one order on both sides. MEASURED (three openings at each end, the
+        third and the second changed over at one): "No corresponding point 5
+        for periodic connection of surface 2 to 5". A face the transform
+        lands on none is handed over with what is left, for Gmsh to judge.
+        """
+        if len(master) == 1 and len(slave) == 1:
+            return list(master), list(slave)
+        if len(master) != len(slave):
+            raise MeshFailure(
+                f'periodic pair {pair["name"]!r}: its two sides do not '
+                f'correspond: {self.unlike_sides(master, slave, affine)}.')
+        pairs, left = self.match_by_transform(2, master, slave, affine,
+                                              self.model_reach())
+        left = list(left)
+        return ([one for one, _other in pairs],
+                [left.pop(0) if other is None else other
+                 for _one, other in pairs])
 
     def rebuilt_sides(self, pair, master, slave):
         """The pieces of a pair the layer stage rebuilt, matched; or None.
@@ -101,8 +187,10 @@ class PeriodicStage:
                 f'its sides into {len(masters)} '
                 f'{"piece" if len(masters) == 1 else "pieces"} on the master side '
                 f'and {len(slaves)} on the slave side, and they do not '
-                'correspond under its transform. Grow the same layers on the '
-                'walls around both sides, or turn layers off.')
+                'correspond under its transform: '
+                f'{self.unlike_sides(masters, slaves, affine)}. Check the '
+                'transform and the faces of both sides; grow the same layers '
+                'on the walls around both sides, or turn layers off.')
         side = getattr(self, 'layer_side_curves', {}) or {}
         edges, _left = self.match_by_transform(
             1, [curve for tag in master for curve in side.get(int(tag), ())],
@@ -124,6 +212,8 @@ class PeriodicStage:
         so Gmsh is held to no tighter a figure.
         """
         option = self.gmsh.option
+        # DP-8479. Never so wide that it joins the points of a thin layer.
+        floor = min(floor, getattr(self, 'layer_tolerance', None) or floor)
         if float(option.getNumber('Geometry.Tolerance')) < floor:
             option.setNumber('Geometry.Tolerance', floor)
 
@@ -146,6 +236,9 @@ class PeriodicStage:
                 continue
             affine = [float(item) for item in pair['affine']]
             rebuilt = self.rebuilt_sides(pair, master, slave)
+            if rebuilt is None:
+                master, slave = self.sides_in_step(pair, master, slave,
+                                                   affine)
             try:
                 if rebuilt is None:
                     self.gmsh.model.mesh.setPeriodic(2, slave, master, affine)
@@ -162,10 +255,13 @@ class PeriodicStage:
             except Exception as error:
                 # The commonest cause by far is a transform pointing the wrong
                 # way: it must map the master surface onto the slave.
+                unlike = self.unlike_sides(master, slave, affine)
                 raise MeshFailure(
                     f'periodic pair {pair["name"]!r} was rejected by Gmsh: '
-                    f'{error}. Check that the transform maps the master '
-                    f'surface onto the slave and not the reverse.') from error
+                    f'{str(error).rstrip(".")}. '
+                    + (f'{unlike[0].upper()}{unlike[1:]}. ' if unlike else '')
+                    + 'Check that the transform maps the master '
+                    'surface onto the slave and not the reverse.') from error
             applied += 1
             self.periodic_applied.append({
                 'name': pair['name'], 'transform': pair['transform'],
@@ -203,10 +299,18 @@ class PeriodicStage:
         laterals = {int(tag) for tag in getattr(self, 'layer_laterals', ())}
         for copy in self.periodic_copies:
             affine = copy['affine']
-            for master, slave in copy['pieces']:
+            # DP-7617. The strips first: a rebuilt face stands on their tops.
+            paired = {}
+            for master, slave in sorted(
+                    copy['pieces'],
+                    key=lambda piece: int(piece[1]) not in laterals):
                 mapping = self.land_nodes(master, slave, affine, reach)
-                if (mapping is None and int(slave) in laterals
-                        and self.strip_pairing(master, slave, affine) is not None):
+                strip = (self.strip_pairing(master, slave, affine)
+                         if mapping is None and int(slave) in laterals
+                         else mapping if int(slave) in laterals else None)
+                paired.update({one: other for other, one
+                               in (strip or {}).items()})
+                if mapping is None and strip is not None:
                     # DP-6129. The stacks are extruded along normals averaged
                     # over each side's own wall triangles, which differ, so
                     # the two strips sit a few microns apart. They are moved
@@ -217,15 +321,11 @@ class PeriodicStage:
                 elif mapping is None:
                     if int(slave) in laterals:
                         raise MeshFailure(
-                            f'periodic pair {copy["name"]!r}: the boundary '
-                            f'layer was not extruded alike on its two sides (surface {int(master)} '
-                            f'against surface {int(slave)}), so the strips '
-                            'it stands on them do not correspond. Grow the '
-                            'same layers on the walls around both sides, or '
-                            'turn layers off.')
+                            f'periodic pair {copy["name"]!r}: '
+                            + self.unlike_strips(master, slave))
                     self.copy_surface_mesh(
                         master, slave, affine,
-                        max(reach, self.layer_slack()), copy['name'])
+                        max(reach, self.layer_slack()), copy['name'], paired)
                 # The tags are renumbered after meshing, so the map is read
                 # again from the finished mesh (`copied_periodic_nodes`).
                 self.periodic_node_maps[int(slave)] = (int(master),
@@ -285,6 +385,29 @@ class PeriodicStage:
         mapping = self.node_map(master, slave, affine, self.model_reach())
         return master, list(mapping), list(mapping.values()), affine
 
+    def landed_periodic_nodes(self, pair, slave, master=0):
+        """:meth:`copied_periodic_nodes` for a side Gmsh structured itself.
+
+        DP-8905. Gmsh keeps no node map of a side it meshed as a structured
+        grid: a pair whose faces matched to 3e-17 m was said to have no
+        correspondence at all. Only nodes the transform lands on each other
+        are paired, so two sides that differ are still said to.
+        """
+        affine = [float(item) for item in pair.get('affine') or ()]
+        best = (int(master or 0), [], [], affine)
+        if len(affine) != 16:
+            return best
+        reach = self.model_reach()
+        for other in ([int(master)] if master else pair['master']):
+            mapping = self.node_map(int(other), slave, affine, reach)
+            if len(mapping) > len(best[1]):
+                best = (int(other), list(mapping), list(mapping.values()),
+                        affine)
+        if best[1] and self.land_nodes(best[0], slave, affine, reach):
+            # the native file's $Periodic section named the pair and no node
+            self.declare_copied_periodic(best[0], slave, affine)
+        return best
+
     def surface_nodes(self, tag, boundary=True):
         tags, coords, _param = self.gmsh.model.mesh.getNodes(
             2, int(tag), includeBoundary=boundary)
@@ -343,20 +466,153 @@ class PeriodicStage:
             found = self.nearest_node(grid, self.carried(affine, point),
                                       allowed)
             if found is None or found in pairing:
-                return None
+                return self.stack_pairing(master, slave, affine, theirs, mine)
             pairing[found] = node
         return pairing
+
+    def ordered_faces(self, tag):
+        """One surface's faces as rings of corner nodes."""
+        mesh = self.gmsh.model.mesh
+        types, _tags, nodes = mesh.getElements(2, int(tag))
+        faces = []
+        for etype, group in zip(types, nodes):
+            shape, _dim, _order, width = mesh.getElementProperties(etype)[:4]
+            corners = 4 if shape.startswith('Quadrilateral') else 3
+            faces.extend([int(node) for node in group[index:index + corners]]
+                         for index in range(0, len(group), width))
+        return faces
+
+    def stack_pairing(self, master, slave, affine, theirs, mine):
+        """``{slave node: master node}`` by place in the layer stack, or None.
+
+        DP-7617. The stacks grow along normals averaged over the wall facets
+        on their own side of the pair only, so beside a curved wall they lean
+        away from the periodic plane, half a facet angle each way, and no
+        distance tied to the first layer covers that. MEASURED on a 60 degree
+        sector (radii 20 and 50 mm, 3 mm cells, three layers from 0.4 mm):
+        0.26 mm apart at the top. The wall edges correspond exactly, so the
+        nodes are paired from there, face by face up the stack. The heights
+        have to agree, and the slave may move by half the spacing of the wall
+        nodes at most; why a strip is refused is kept for `unlike_strips`.
+        """
+        exact = {one: other for other, one in self.node_map(
+            master, slave, affine, self.model_reach()).items()}
+        sides = [self.faces_by_edge(tag) for tag in (master, slave)]
+        queue, pairing, base, spacing = [], {}, {}, {}
+        walls = self.wall_edge_nodes()
+        for edge, faces in sides[0].items():
+            ends = tuple(edge)
+            if walls and not walls.issuperset(ends):
+                # A column shared with a strip already snapped is no foot.
+                continue
+            partner = (frozenset(exact.get(node) for node in ends)
+                       if len(faces) == 1 else None)
+            across = sides[1].get(partner) or ()
+            if len(across) != 1:
+                continue
+            length = math.dist(theirs[ends[0]], theirs[ends[1]])
+            for node in ends:
+                base[node] = node
+                pairing[node] = exact[node]
+                spacing[node] = min(length, spacing.get(node, length))
+            queue.append((ends, faces[0], across[0]))
+        seen = set()
+        for ends, face, other in queue:          # it grows as it is walked
+            if tuple(face) in seen:
+                continue
+            seen.add(tuple(face))
+            ring = self.ring_from(face, *ends)
+            image = self.ring_from(other, *(pairing[node] for node in ends))
+            if len(ring) != len(image):
+                return None
+            for one, two in zip(ring, image):
+                if pairing.setdefault(one, two) != two:
+                    return None
+                if one not in base:
+                    base[one] = min(
+                        (base[node] for node in ends),
+                        key=lambda node: math.dist(theirs[node], theirs[one]))
+            for index, node in enumerate(ring):
+                edge = (node, ring[(index + 1) % len(ring)])
+                beyond = [item for item in sides[0][frozenset(edge)]
+                          if item is not face]
+                there = [item for item in sides[1].get(frozenset(
+                    pairing[end] for end in edge)) or () if item is not other]
+                if len(beyond) != len(there):
+                    return None
+                if beyond:
+                    queue.append((edge, beyond[0], there[0]))
+        if set(pairing) != set(theirs) or len(set(pairing.values())) != len(
+                mine):
+            return None
+        for node, other in pairing.items():
+            foot = base[node]
+            heights = (math.dist(theirs[node], theirs[foot]),
+                       math.dist(mine[other], mine[pairing[foot]]))
+            if abs(heights[0] - heights[1]) > max(self.layer_slack(),
+                                                  0.1 * max(heights)):
+                return None
+        lean, foot = max((math.dist(self.carried(affine, theirs[node]),
+                                    mine[other]), base[node])
+                         for node, other in pairing.items())
+        if any(math.dist(self.carried(affine, theirs[node]), mine[other])
+               > 0.5 * spacing[base[node]]
+               for node, other in pairing.items()):
+            tallest = max(math.dist(theirs[node], theirs[base[node]])
+                          for node in pairing)
+            self.strips_that_lean[int(master), int(slave)] = (
+                lean, tallest, theirs[foot])
+            return None
+        return {other: node for node, other in pairing.items()}
+
+    def wall_edge_nodes(self):
+        """The nodes of the wall edges the strips of every pair stand on."""
+        curves = {int(curve) for found in (getattr(
+            self, 'layer_side_curves', None) or {}).values()
+            for curve in found}
+        return {int(node) for curve in curves
+                for node in self.gmsh.model.mesh.getNodes(
+                    1, curve, includeBoundary=True)[0]}
+
+    def faces_by_edge(self, tag):
+        edges = {}
+        for face in self.ordered_faces(tag):
+            for index, node in enumerate(face):
+                edges.setdefault(frozenset(
+                    (node, face[(index + 1) % len(face)])), []).append(face)
+        return edges
+
+    @staticmethod
+    def ring_from(face, first, second):
+        """*face* read from *first* towards *second*, whichever way it winds."""
+        start = face.index(first)
+        ring = face[start:] + face[:start]
+        return ring if ring[1] == second else [ring[0]] + ring[1:][::-1]
+
+    def unlike_strips(self, master, slave):
+        """Why the layer strips on the two sides of a pair cannot meet."""
+        lean = self.strips_that_lean.get((int(master), int(slave)))
+        if lean is not None:
+            apart, height, at = lean
+            return (
+                f'on the curved wall beside it the boundary layer leans away '
+                f'from the two sides, which end up {apart:.3g} m apart at the '
+                f'top of a stack of {height:.3g} m, near '
+                f'{place_text(at)}. That is more than half the '
+                'spacing of the wall mesh there. Use a thinner layer on that '
+                'wall, or turn layers off.')
+        return (
+            f'the boundary layer was not extruded alike on its two sides '
+            f'(surface {int(master)} against surface {int(slave)}), so the '
+            'strips it stands on them do not correspond. Grow the same '
+            'layers on the walls around both sides, or turn layers off.')
 
     def snap_strip(self, master, slave, affine):
         """Move a strip's nodes onto its master's image (DP-6129)."""
         pairing = self.strip_pairing(master, slave, affine)
         if pairing is None:
-            raise MeshFailure(
-                f'the boundary layer was not extruded alike on the two sides '
-                f'of a periodic pair (surface {int(master)} against '
-                f'surface {int(slave)}), so the strips it stands on them do '
-                'not correspond. Grow the same layers on the walls around '
-                'both sides, or turn layers off.')
+            raise MeshFailure('a periodic pair: '
+                              + self.unlike_strips(master, slave))
         theirs = self.surface_nodes(master)
         for slave_node, master_node in pairing.items():
             self.gmsh.model.mesh.setNode(
@@ -386,17 +642,21 @@ class PeriodicStage:
                             best, distance = node, gap
         return best
 
-    def copy_surface_mesh(self, master, slave, affine, reach, name):
+    def copy_surface_mesh(self, master, slave, affine, reach, name,
+                          paired=None):
         """Replace *slave*'s surface mesh with *master*'s, moved onto it.
+
+        *paired* is ``{master node: slave node}`` of the layer strips the
+        face stands on, already matched by their place in the stack.
 
         Returns ``{slave node: master node}``. The copy is wound the way the
         slave's own mesh was, so the face keeps the orientation Gmsh gave it.
         """
         gmsh = self.gmsh
         own_inner = self.surface_nodes(slave, boundary=False)
-        edge = self.node_grid({
-            node: point for node, point in self.surface_nodes(slave).items()
-            if node not in own_inner}, reach)
+        rim = {node: point for node, point
+               in self.surface_nodes(slave).items() if node not in own_inner}
+        edge = self.node_grid(rim, reach)
         inner = self.surface_nodes(master, boundary=False)
         everything = self.surface_nodes(master)
         before_types, _tags, before_nodes = gmsh.model.mesh.getElements(
@@ -406,15 +666,25 @@ class PeriodicStage:
         for node, point in everything.items():
             if node in inner:
                 continue
-            found = self.nearest_node(edge, self.carried(affine, point), reach)
-            if found is None:
-                raise MeshFailure(
-                    f'periodic pair {name!r}: an edge node of the master '
-                    'side has no partner on the slave side after the surface '
-                    'pass, so the two sides cannot be made to correspond. '
-                    'Grow the same layers on the walls around both sides, or '
-                    'turn layers off.')
-            mapping[node] = found
+            found = (paired or {}).get(node)
+            if found not in rim:
+                found = self.nearest_node(edge, self.carried(affine, point),
+                                          reach)
+            if found is not None:
+                mapping[node] = found
+        if len(mapping) + len(inner) < len(everything):
+            self.pair_rebuilt_edges(master, slave, affine, everything, rim,
+                                    mapping)
+        lost = [point for node, point in everything.items()
+                if node not in inner and node not in mapping]
+        if lost:
+            raise MeshFailure(
+                f'periodic pair {name!r}: an edge node of the master '
+                'side has no partner on the slave side after the surface '
+                f'pass, near {place_text(lost[0])}, so the two sides cannot be made to '
+                'correspond. Grow the same layers on the walls around both '
+                'sides; if they are the same, use a slightly different cell '
+                'size or a thinner layer, or turn layers off.')
         self.snap_rebuilt_edges(mapping, everything, affine)
         gmsh.model.mesh.clear([(2, int(slave))])
         start = int(gmsh.model.mesh.getMaxNodeTag()) + 1
@@ -441,6 +711,69 @@ class PeriodicStage:
                 int(slave), etype, [], [node for row in rows for node in row])
         return {slave_node: master_node for master_node, slave_node
                 in mapping.items()}
+
+    def pair_rebuilt_edges(self, master, slave, affine, theirs, rim,
+                           mapping):
+        """Pair what is left of a rebuilt face's edge by its order along it.
+
+        DP-7617. An edge between the periodic side and another patch without
+        a layer runs from one column top to the next, and beside a curved
+        wall those lean apart (`stack_pairing`), so its nodes do too: by more
+        than the layer slack near the wall. Such a stretch starts and ends on
+        nodes already paired; where the slave has a stretch of as many nodes
+        between the partners of those two, the nodes go together in order. No
+        node may be further off than the ends that lean, or half a spacing:
+        an edge that differs for any other reason is not a pair. *mapping* is filled in place, and left alone where nothing fits.
+        """
+        taken = set(mapping.values())
+        there = self.open_stretches(slave, lambda node: node not in taken)
+        for stretch in self.open_stretches(master,
+                                           lambda node: node not in mapping):
+            ends = mapping[stretch[0]], mapping[stretch[-1]]
+            moved = [self.carried(affine, theirs[node]) for node in stretch]
+            apart = {}
+            for other in there:
+                for way in (other, other[::-1]):
+                    if (len(way) == len(stretch)
+                            and (way[0], way[-1]) == ends):
+                        gaps = [math.dist(one, rim[node])
+                                for one, node in zip(moved, way)]
+                        if max(gaps[1:-1]) <= (max(gaps[0], gaps[-1])
+                                               + self.layer_slack()
+                                               + self.model_reach()):
+                            apart[max(gaps)] = way
+            spacing = min(math.dist(one, two)
+                          for one, two in zip(moved, moved[1:]))
+            if apart and min(apart) <= 0.5 * spacing:
+                mapping.update(zip(stretch[1:-1], apart[min(apart)][1:-1]))
+
+    def open_stretches(self, tag, is_open):
+        """The runs of open nodes along a face's edge, with both ends."""
+        beside = {}
+        for edge, faces in self.faces_by_edge(tag).items():
+            if len(faces) == 1:
+                one, two = edge
+                beside.setdefault(one, []).append(two)
+                beside.setdefault(two, []).append(one)
+        stretches, done = [], set()
+        for start in beside:
+            if is_open(start):
+                continue
+            for node in beside[start]:
+                if not is_open(node) or node in done:
+                    continue
+                stretch = [start]
+                while is_open(node) and node not in done:
+                    done.add(node)
+                    stretch.append(node)
+                    following = [item for item in beside[node]
+                                 if item != stretch[-2]]
+                    if len(following) != 1:
+                        break
+                    node = following[0]
+                if not is_open(node):
+                    stretches.append(stretch + [node])
+        return stretches
 
     def snap_rebuilt_edges(self, mapping, points, affine):
         """Move a copied side's edge nodes onto their master's image.

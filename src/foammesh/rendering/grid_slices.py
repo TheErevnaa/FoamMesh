@@ -18,6 +18,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from foammesh.core.mesh import grid_lines
 from foammesh.core.mesh.zone_guides import Guide, Handle
 from foammesh.rendering.zone_handles import ZoneHandles
+from foammesh.support.weak_slot import weak_slot
 
 #: Two lines nearer than this on screen are drawn as one.
 LEAST_PIXELS = 5.0
@@ -228,7 +229,7 @@ class GridSlices(QObject):
         if (self._spacing > 0) != self._is_thinned:
             self._is_thinned = self._spacing > 0
             # Said after the render this may be called from.
-            QTimer.singleShot(0, self, self._say_thinned)
+            QTimer.singleShot(0, self, weak_slot(self._say_thinned))
 
     def _say_thinned(self) -> None:
         if not self._closed:

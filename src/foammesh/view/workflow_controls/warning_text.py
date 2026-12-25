@@ -12,12 +12,15 @@ render the same entries, and three formatters would drift.
 """
 from __future__ import annotations
 
+from foammesh.core import display_unit
+
 
 def format_warning(item) -> str:
     """One warning as a single line, with its substitution if it has one."""
     if not isinstance(item, dict):
-        return f'- {item}'
-    message = str(item.get('message') or '').strip() or str(item)
+        return f'- {display_unit.in_text(item)}'
+    message = (display_unit.in_text(item.get('message') or '').strip()
+               or str(item))
     line = f'- {message}'
     field_id = str(item.get('field_id') or '').strip()
     if field_id:

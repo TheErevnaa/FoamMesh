@@ -10,6 +10,8 @@ places the legend and Display Control lists nothing.
 """
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 from vtkmodules.vtkCommonCore import vtkPoints
@@ -17,11 +19,13 @@ from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkRenderingAnnotation import vtkScalarBarActor
 from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
+from foammesh.core import display_unit
+from foammesh.rendering.render_style import paintInFront
 from foammesh.view.theming.vtk_theme import apply_scalar_bar_theme, rgb
 
 FIELD_LEGEND_KEY = 'sizeField'
 CONFORMITY_LEGEND_KEY = 'sizeConformity'
-FIELD_TITLE = 'Size field (model length)'
+FIELD_TITLE = 'Size field'
 CONFORMITY_TITLE = 'Size conformity (cell size / field)'
 
 #: Cells at or above this ratio are drawn as too coarse, at or below the
@@ -122,7 +126,7 @@ def _thin_actor(arrays: dict, colour: str):
     mapper = vtkPolyDataMapper()
     mapper.SetInputData(data)
     mapper.ScalarVisibilityOff()
-    mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    paintInFront(mapper)
     actor = vtkActor()
     actor.SetMapper(mapper)
     actor.SetObjectName('sizeFieldThinRegions')
@@ -137,12 +141,22 @@ def _thin_actor(arrays: dict, colour: str):
 class SizeFieldOverlay:
     """Owns the actors and legends the size field puts in the viewport."""
 
+    _numbers = itertools.count(1)
+
     def __init__(self, display, tokens=None):
         self._display = display
         self._tokens = tokens
         self._actors: list = []
         self._legends: list = []
+        # DP-7244. A legend of its own: the viewport holds one per key, and
+        # the two sizing cards of the snappy route took each other's away.
+        number = next(SizeFieldOverlay._numbers)
+        self.field_legend_key = f'{FIELD_LEGEND_KEY}:{number}'
+        self.conformity_legend_key = f'{CONFORMITY_LEGEND_KEY}:{number}'
         self.field_actor = None
+        #: What the size legend says: ``(title, smallest, largest)`` in metres.
+        self._field_scale = None
+        display_unit.subscribe(self._on_display_unit)
 
     def _token(self, role, fallback):
         try:
@@ -187,10 +201,30 @@ class SizeFieldOverlay:
             if marked is not None:
                 self._add(marked)
                 drawn['thin_faces'] = int(np.asarray(arrays['thin']).sum())
-        bar = _legend(table, FIELD_TITLE, FIELD_LEGEND_KEY, self._tokens)
-        self._legends.append(FIELD_LEGEND_KEY)
-        self._display.addLegend(FIELD_LEGEND_KEY, bar)
+        self._field_legend(FIELD_TITLE, *table.GetRange())
         return drawn
+
+    def _field_legend(self, title: str, low: float, high: float) -> None:
+        """The size legend, in the project's length unit (DP-7721).
+
+        It read "model length" over sizes in metres beside fields in mm. The
+        colours stay those of the actor: only the numbers are converted.
+        """
+        self._field_scale = (title, low, high)
+        table = lookup_table(display_unit.to_display(low),
+                             display_unit.to_display(high))
+        bar = _legend(table, f'{title} ({display_unit.current()})',
+                      FIELD_LEGEND_KEY, self._tokens)
+        if self.field_legend_key in self._legends:
+            self._display.removeLegend(self.field_legend_key)
+        else:
+            self._legends.append(self.field_legend_key)
+        self._display.addLegend(self.field_legend_key, bar)
+
+    def _on_display_unit(self) -> None:
+        if (self._field_scale is not None
+                and self.field_legend_key in self._legends):
+            self._field_legend(*self._field_scale)
 
     # -- one field, sampled where Gmsh asks for a size (Plan 48 GM8) -------- #
 
@@ -229,9 +263,7 @@ class SizeFieldOverlay:
         actor.PickableOff()
         self.field_actor = actor
         self._add(actor)
-        bar = _legend(table, title, FIELD_LEGEND_KEY, self._tokens)
-        self._legends.append(FIELD_LEGEND_KEY)
-        self._display.addLegend(FIELD_LEGEND_KEY, bar)
+        self._field_legend(title, *table.GetRange())
         return int(len(points))
 
     # -- the conformity of a mesh ------------------------------------------ #
@@ -265,8 +297,8 @@ class SizeFieldOverlay:
         self._add(actor)
         bar = _legend(table, CONFORMITY_TITLE, CONFORMITY_LEGEND_KEY,
                       self._tokens)
-        self._legends.append(CONFORMITY_LEGEND_KEY)
-        self._display.addLegend(CONFORMITY_LEGEND_KEY, bar)
+        self._legends.append(self.conformity_legend_key)
+        self._display.addLegend(self.conformity_legend_key, bar)
         return int(len(centres))
 
     # -- bookkeeping --------------------------------------------------------- #
@@ -286,11 +318,11 @@ class SizeFieldOverlay:
     def clear_field(self) -> None:
         self._clear({'sizeFieldSurface', 'sizeFieldFeatures',
                      'sizeFieldThinRegions', 'sizeFieldSamples'},
-                    FIELD_LEGEND_KEY)
+                    self.field_legend_key)
         self.field_actor = None
 
     def clear_conformity(self) -> None:
-        self._clear({'sizeConformityCells'}, CONFORMITY_LEGEND_KEY)
+        self._clear({'sizeConformityCells'}, self.conformity_legend_key)
 
     def clear(self) -> None:
         self.clear_field()

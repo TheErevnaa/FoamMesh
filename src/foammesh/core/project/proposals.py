@@ -1,14 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-"""Proposals: changes suggested by the agent (or a preview) that the user
-accepts, modifies, or rejects before they touch the project state.
+"""Proposals: suggested changes that the user accepts, modifies, or rejects
+before they touch the project state.
 
 A proposal bundles the changes it *would* make as descriptive items, each with a
 rationale and (optionally) the estimated numeric effect. Accepting a proposal is
 what actually applies the change through ``ProjectState`` (producing real
-transactions tagged ``source=agent``). This keeps every agent action visible and
-reversible — the agent never mutates state directly.
+transactions that carry its ``proposal_id``), so every suggestion stays visible
+and reversible.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def _now() -> str:
 
 @dataclass
 class ProposalItem:
-    """One described change within a proposal (shown in the Agent Changes panel)."""
+    """One described change within a proposal."""
     action: str
     target: str | None = None
     reason: str = ''
@@ -51,8 +51,8 @@ class ProposalItem:
 @dataclass
 class Proposal:
     title: str
-    source: str = 'agent'
-    strategy: str = ''          # name of the strategy that produced it (phase 10)
+    source: str = 'automation'
+    strategy: str = ''          # name of the recipe that produced it
     status: ProposalStatus = ProposalStatus.PROPOSED
     items: list[ProposalItem] = field(default_factory=list)
     proposal_id: str = field(default_factory=lambda: f'P-{uuid.uuid4().hex[:10]}')
@@ -73,7 +73,7 @@ class Proposal:
     def from_dict(cls, d: dict) -> 'Proposal':
         return cls(
             title=d['title'],
-            source=d.get('source', 'agent'),
+            source=d.get('source', 'automation'),
             strategy=d.get('strategy', ''),
             status=ProposalStatus(d.get('status', 'proposed')),
             items=[ProposalItem.from_dict(i) for i in d.get('items', [])],

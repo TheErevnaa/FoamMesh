@@ -13,14 +13,18 @@ operation registry only (§4.3, §4.4, §11).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import logging
 import secrets
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 from foammesh.core.facade import (
-    Actor, ActorKind, Command, CommandSource, FacadeError, FoamMeshFacade,
+    Actor, ActorKind, CaseNotFoundError, Command, CommandSource, FacadeError, FoamMeshFacade,
     SecurityPolicyError, ValidationFailedError)
+from foammesh.support.client_trust import same_secret
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,13 @@ _CONFLICT_CODES = {
     'revision_conflict', 'case_locked', 'interaction_busy',
     'idempotency_conflict', 'event_replay_gap'}
 _AUTH_CODES = {'authorization_required'}
+#: DP-7447. The parameters that name what an operation writes, and the ones of
+#: the operations whose ``path`` is not it.
+_WRITTEN = ('destination', 'copy_destination', 'subset_destination')
+_WRITTEN_BY = {'gmsh.provenance.record': ('root',)}
+#: DP-7444. What an ``OSError`` says when the name itself cannot be used.
+_BAD_NAME_ERRNO = (errno.EINVAL, errno.ENAMETOOLONG)
+_BAD_NAME_WINERROR = (123, 161, 206)
 
 
 def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
@@ -50,7 +61,19 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     actor_id = actor_id or f'api-{secrets.token_hex(6)}'
     bearer_token = token  # server bearer; kept distinct from any query param
     allowed_roots = tuple(Path(root).resolve() for root in allowed_case_roots)
-    app = FastAPI(title=title, docs_url=None, redoc_url=None)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        yield
+        if lifecycle:
+            # DP-7759. The cases are this program's own: they do not outlive it.
+            from foammesh.core.facade import case_closing
+            await case_closing.close_all(facade)
+
+    app = FastAPI(title=title, docs_url=None, redoc_url=None,
+                  # DP-7768: only the guarded route below answers it.
+                  openapi_url=None, lifespan=lifespan)
+    app.state.facade = facade
 
     def path_allowed(path) -> bool:
         if not allowed_roots:
@@ -74,7 +97,16 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         if verdict is None:
             if len(session_verdicts) >= 256:
                 session_verdicts.clear()
-            verdict = session_verdicts[key] = path_allowed(session.case_path)
+            # DP-7755. A project file is worked on in a folder of the program's
+            # own, outside every root: the case is where its file is. Only a
+            # file this process opened has such a folder, and what a client
+            # sends is still judged by ``path_allowed``.
+            from foammesh.core.case import project_files
+            verdict = path_allowed(session.case_path)
+            if not verdict:
+                file = project_files.file_of(session.case_path)
+                verdict = file is not None and path_allowed(file)
+            session_verdicts[key] = verdict
         return verdict
 
     def _bearer(authorization):
@@ -83,12 +115,19 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         return authorization[len('Bearer '):]
 
     def _is_token(value):
-        return value is not None and secrets.compare_digest(value, bearer_token)
+        return value is not None and same_secret(value, bearer_token)
 
     def _granted(value) -> bool:
         if client_trust is not None:
             return client_trust.session_valid(value)
         return bearer_token is None or _is_token(value)
+
+    def _still_granted(value) -> bool:
+        """``_granted`` asked again by a stream, which is no use of the
+        session token: listening never keeps a session alive (DP-7290)."""
+        if client_trust is not None:
+            return client_trust.session_held(value)
+        return _granted(value)
 
     async def authenticate(authorization: str | None = Header(default=None)) -> None:
         value = _bearer(authorization)
@@ -135,9 +174,52 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
                     'received': type(parameters).__name__})
         return parameters
 
+    def _written_inside_the_roots(operation, parameters):
+        """DP-7447. What an operation writes stays in the allowed folders, as
+        the cases do. A file that is only read may be anywhere."""
+        descriptor = facade.operations.get(operation) if allowed_roots else None
+        impact = getattr(getattr(descriptor, 'impact', None), 'value', 'read')
+        if impact == 'read':
+            return
+        names = _WRITTEN_BY.get(operation, _WRITTEN + (
+            ('path',) if impact == 'file_producing' else ()))
+        for name in names:
+            path = parameters.get(name)
+            if not isinstance(path, str) or not path:
+                continue        # the operation says what it needs
+            if not Path(path).is_absolute():
+                raise SecurityPolicyError(
+                    f'{name} must be a full path inside an allowed folder',
+                    details={'field': name, 'path': path})
+            if not path_allowed(path):
+                raise SecurityPolicyError(
+                    f'{name} is outside the allowed folders: {path}',
+                    details={'field': name, 'path': path})
+
+    def _envelope(body, parameters):
+        """DP-7448. A revision sent as text never equals the case's number, so
+        it was answered as a change nobody had made."""
+        for name, value in (
+                ('expected_revision', body.get('expected_revision')),
+                ('expected_settings_revision',
+                 parameters.get('expected_settings_revision'))):
+            whole = (isinstance(value, int) and not isinstance(value, bool)
+                     or isinstance(value, float) and value.is_integer())
+            if value is not None and not whole:
+                raise ValidationFailedError(
+                    f'{name} must be a whole number or left out',
+                    details={'field': name, 'received': type(value).__name__})
+        key = body.get('idempotency_key')
+        if key is not None and not isinstance(key, str):
+            raise ValidationFailedError(
+                'idempotency_key must be text or left out', details={
+                    'field': 'idempotency_key', 'received': type(key).__name__})
+
     def rest_command(operation, case_id, parameters, *, scope='case', body=None):
         body = body or {}
         parameters = _object_parameters(parameters)
+        _envelope(body, parameters)
+        _written_inside_the_roots(operation, parameters)
         return Command(
             operation=operation, case_id=case_id, parameters=parameters or {}, scope=scope,
             actor=Actor(actor_id, ActorKind.API_CLIENT), source=CommandSource.REST,
@@ -168,7 +250,49 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     for _kind in (KeyError, TypeError, ValueError):
         app.add_exception_handler(_kind, _bad_parameters)
 
+    # DP-7289. A path that is not there, or may not be read, is the caller's
+    # input too, and so is one that is taken or whose name cannot be used
+    # (DP-7444). Any other OSError (a full disk) stays a 500, with its text.
+    def _bad_path(code, status=400):
+        def answer(_request, error: OSError):
+            logger.warning('operation could not use a path', exc_info=error)
+            path = error.filename
+            what = error.strerror or str(error) or type(error).__name__
+            return JSONResponse(status_code=status, content={'error': {
+                'code': code, 'message': f'{what}: {path}' if path else what,
+                'details': {'path': None if path is None else str(path),
+                            'exception': type(error).__name__}}})
+        return answer
+
+    app.add_exception_handler(FileNotFoundError, _bad_path('path_not_found'))
+    for _kind in (PermissionError, NotADirectoryError, IsADirectoryError):
+        app.add_exception_handler(_kind, _bad_path('path_not_accessible'))
+    app.add_exception_handler(FileExistsError, _bad_path('already_exists'))
+    _bad_name = _bad_path('path_not_accessible')
+    _other_io = _bad_path('io_error', 500)
+
+    @app.exception_handler(OSError)
+    def _any_os_error(request, error: OSError):
+        named = (error.errno in _BAD_NAME_ERRNO
+                 or getattr(error, 'winerror', None) in _BAD_NAME_WINERROR)
+        return (_bad_name if named else _other_io)(request, error)
+
+    # DP-7444. What nothing above knows is a defect: a 500, but one that says
+    # what went wrong. The server still logs its traceback.
+    @app.exception_handler(Exception)
+    def _internal_error(_request, error: Exception):
+        return JSONResponse(status_code=500, content={'error': {
+            'code': 'internal_error',
+            'message': str(error) or type(error).__name__,
+            'details': {'exception': type(error).__name__}}})
+
     # ---- events WebSocket (registered first so nothing shadows it) -------- #
+
+    async def _client_left(websocket) -> None:
+        """DP-7315. Ends when the client has: by a close frame, by hanging up,
+        or by not answering the server's ping. What it says is not read."""
+        while (await websocket.receive())['type'] != 'websocket.disconnect':
+            pass
 
     async def _event_stream(websocket):
         case_id = websocket.path_params['case_id']
@@ -177,28 +301,61 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             cursor = int(params.get('after_sequence', 0))
         except (TypeError, ValueError):
             cursor = 0
+        value = _bearer(websocket.headers.get('authorization'))
         if client_trust is not None or bearer_token is not None:
             # DP-6565. Only the ``Authorization: Bearer`` header opens the
             # stream. A token in the ``?token=`` query is not read: URLs are
             # logged (proxies, access logs, crash reports), headers are not.
             # No client of this API used the query (checked 2026-11-30).
-            ok = _granted(_bearer(websocket.headers.get('authorization')))
-            if not ok:
+            if not _granted(value):
                 await websocket.close(code=4401)
                 return
         await websocket.accept()
+        left = None
         try:
             session = guard(case_id)
+            left = asyncio.ensure_future(_client_left(websocket))
+            # DP-7290. Who listens, and to what, is asked again before every
+            # event: the session token may have expired or been revoked, and
+            # the case may have closed (another one under its id is not it).
+            seen = None
             while True:
-                for item in session.events_after(cursor, limit=1000):
-                    cursor = item['sequence']
-                    await websocket.send_json(item)
-                await asyncio.sleep(0.05)
+                items, latest = [], session.event_sequence
+                if latest != seen:      # an idle case is not read at all
+                    items = await session.read_events_after(cursor, limit=1000)
+                closed = facade._cases.get(case_id) is not session
+                if closed:
+                    items += session.closing_events(
+                        items[-1]['sequence'] if items else cursor)
+                for item in items or (None,):
+                    if left.done():
+                        return
+                    if not _still_granted(value):
+                        await websocket.close(code=4401)
+                        return
+                    if item is not None:
+                        cursor = item['sequence']
+                        await websocket.send_json(item)
+                if closed:
+                    raise CaseNotFoundError('the case was closed', details={
+                        'case_id': case_id})
+                if len(items) < 1000:
+                    seen = latest
+                await asyncio.wait((left,), timeout=0.05)
         except WebSocketDisconnect:
             return
         except FacadeError as error:
-            await websocket.send_json({'error': error.to_dict()})
-            await websocket.close(code=4409)
+            try:
+                if left is None or not left.done():
+                    await websocket.send_json({'error': error.to_dict()})
+                if left is None or not left.done():
+                    await websocket.close(code=4409)
+            except WebSocketDisconnect:
+                return
+        finally:
+            if left is not None:
+                left.cancel()
+                await asyncio.gather(left, return_exceptions=True)
 
     app.add_websocket_route('/api/v1/cases/{case_id}/events/stream', _event_stream)
 
@@ -294,10 +451,50 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
             raise ValidationFailedError(str(error), details={
                 'engine_id': body.get('engine_id'),
                 'target_solver': body.get('target_solver')}) from error
+        # DP-7645. The preset of a new project, as on the Get started box.
+        from foammesh.core.presets import PRESETS
+        preset = body.get('physics_preset') or 'none'
+        if str(preset) not in ('none', *PRESETS):
+            raise ValidationFailedError(
+                f'physics_preset is one of: none, {", ".join(PRESETS)}',
+                details={'physics_preset': preset})
+        # A case already open here is answered as it is (DP-7279).
+        held = facade._open_session(path)                    # noqa: SLF001
         session = facade.create_case(
             path, engine_id=route.engine_id,
             target_solver=route.target_solver)
-        return facade.snapshot(session.case_id)
+        if preset == 'none' or session is held:
+            return facade.snapshot(session.case_id)
+        filled = await _fill_preset(session, preset)
+        return {**facade.snapshot(session.case_id), 'physics_preset': filled}
+
+    async def _fill_preset(session, preset) -> dict:
+        """Store *preset* and fill its settings in, as Apply preset does."""
+        from foammesh.core.facade.field_adapters import read_value
+        from foammesh.core.presets import plan_for_case
+
+        def patch(values):
+            return facade.execute(rest_command(
+                'configuration.patch', session.case_id, {'patch': values}))
+
+        def read(ids):
+            configuration = session.configuration()
+            return {field_id: read_value(
+                configuration, facade.fields.get(field_id).storage_path)
+                for field_id in ids}
+        answer = {'preset': preset, 'filled': {}, 'refusal': ''}
+        try:
+            await patch({'mesh.physics_preset': preset})
+            plan = plan_for_case(
+                preset, read,
+                lambda field_id: facade.fields.get(field_id).default)
+            if plan.fill:
+                await patch(dict(plan.fill))
+            answer['filled'] = dict(plan.fill)
+        except FacadeError as error:
+            # The case is made all the same, and the answer says why.
+            answer['refusal'] = str(error)
+        return answer
 
     @app.post('/api/v1/cases:open')
     async def open_case(body: dict, _auth=Depends(authenticate)):
@@ -305,8 +502,13 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
         path = body.get('path')
         if not path or not path_allowed(path):
             raise SecurityPolicyError('path is missing or outside the configured roots')
-        session = facade.open_case(path)
-        return facade.snapshot(session.case_id)
+        # DP-7759. What the window asks a person about work a stopped session
+        # left: ``leftover`` is recover or discard.
+        session = facade.open_case(path, leftover=body.get('leftover'))
+        answer = facade.snapshot(session.case_id)
+        if session.left_work is not None:
+            answer = {**answer, 'left_work': session.left_work}
+        return answer
 
     @app.post('/api/v1/cases/{case_id}:save')
     async def save_case(case_id: str, _auth=Depends(authenticate)):
@@ -316,24 +518,34 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     @app.post('/api/v1/cases/{case_id}:close')
     async def close_case(case_id: str, body: dict | None = Body(default=None),
                          _auth=Depends(authenticate)):
+        session = guard(case_id)
+        # DP-7281: read and checked for both hosts; the headless one saved
+        # the case whatever it was sent.
+        save = (body or {}).get('save')
+        if save is not None and not isinstance(save, bool):
+            raise ValidationFailedError('save is true, false or left out',
+                                        details={'save': save})
+        # DP-7756. What the window asks of a person during a run: without an
+        # answer the case stays open, and the refusal says what runs.
+        cancel_run = (body or {}).get('cancel_run', False)
+        if not isinstance(cancel_run, bool):
+            raise ValidationFailedError('cancel_run is true, false or left out',
+                                        details={'cancel_run': cancel_run})
         if lifecycle:
-            guard(case_id)
-            facade.close_case(case_id)
+            from foammesh.core.facade import case_closing
+            await case_closing.close_case(
+                facade, case_id, save=save is not False, cancel_run=cancel_run)
             return {'closed': case_id}
         # DP-2764 (user, 2026-10-20). On the window's API a signed client may
         # close the case the window has open, as the window's own close does:
         # unsaved changes ask the person (*Save changed*), unless ``save``
         # answers it as the dialog's Ok (true) or Discard (false). Nothing
         # here opens a case or reaches any case but the window's.
-        session = guard(case_id)
-        save = (body or {}).get('save')
-        if save is not None and not isinstance(save, bool):
-            raise ValidationFailedError('save is true, false or left out',
-                                        details={'save': save})
         closer = getattr(session.presentation_renderer, 'close_case', None)
         if client_trust is None or session.presentation is None or not callable(closer):
             _require_lifecycle()
-        return await closer(save=save)
+        return await closer(save=save, **(
+            {'cancel_run': True} if cancel_run else {}))
 
     # ---- case queries + commands ----------------------------------------- #
 
@@ -383,8 +595,7 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
                      limit: int = Query(1000, ge=1, le=1000), _auth=Depends(authenticate)):
         session = guard(case_id)
         # DP-6467: the journal is read off the serving thread.
-        return {'events': await asyncio.to_thread(
-            session.events_after, after_sequence, limit=limit)}
+        return {'events': await session.read_events_after(after_sequence, limit=limit)}
 
     # ---- optional extensions (DP-6579) -------------------------------- #
     # Routes an optional package adds to the facade it extends. A FoamMesh
@@ -463,15 +674,44 @@ def create_facade_app(facade: FoamMeshFacade, *, token: str | None = None,
     return app
 
 
+def _server(app, **options):
+    """A server that closes the cases of *app* when it is told to stop.
+
+    DP-7759. uvicorn waits for the open requests before it ends the app, and
+    a request that waits for a mesh run may take hours: the cases are closed,
+    and their runs stopped, first. A second Ctrl+C waits for nothing.
+    """
+    import uvicorn
+
+    from foammesh.core.facade import case_closing
+
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            await case_closing.close_all(app.state.facade,
+                                         hurry=lambda: self.force_exit)
+            await super().shutdown(sockets=sockets)
+
+    return Server(uvicorn.Config(app, **options))
+
+
+def run_server(app, **options) -> None:
+    """Serve *app* until Ctrl+C or a stop signal."""
+    server = _server(app, **options)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(3)
+
+
 async def serve(facade: FoamMeshFacade, *, host: str = '127.0.0.1', port: int = 8000,
                 token: str | None = None, allowed_case_roots=()):  # pragma: no cover
     """Host the versioned facade app headlessly (``foammesh serve``)."""
-    import uvicorn
     from foammesh.support.client_trust import ClientTrust
     app = create_facade_app(facade, token=token, allowed_case_roots=allowed_case_roots,
                             lifecycle=True, title='FoamMesh headless API v1',
                             client_trust=ClientTrust.erevnaa())
     # DP-6495: no log_config, so uvicorn leaves the process's log handlers open.
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level='warning',
-                                           log_config=None))
+    server = _server(app, host=host, port=port, log_level='warning', log_config=None)
     await server.serve()

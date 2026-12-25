@@ -295,6 +295,28 @@ QRadioButton[foammeshReadOnly="true"]:disabled {
 QWidget[foammeshRole="segmentGroup"][foammeshReadOnly="true"] {
     border-style: dashed;
 }
+/* DP-8007. A button of a locked step looks as a disabled one does, because a
+ * press on it is refused (ReadOnlyGuard says why). The property is asked for
+ * twice so that the rule wins over a button's role and its hover look. */
+QPushButton[foammeshHeld="true"][foammeshHeld],
+QToolButton[foammeshHeld="true"][foammeshHeld],
+QPushButton[foammeshHeld="true"][foammeshHeld]:hover,
+QToolButton[foammeshHeld="true"][foammeshHeld]:hover {
+    color: {{disabled.foreground}};
+    background: {{disabled.background}};
+    border-color: {{border.default}};
+    text-decoration: none;
+}
+QPushButton[foammeshHeld="true"][foammeshFlat="true"],
+QToolButton[foammeshHeld="true"][foammeshFlat="true"],
+QPushButton[foammeshHeld="true"][foammeshRole="link"],
+QPushButton[foammeshHeld="true"][foammeshRole="toolAction"],
+QPushButton[foammeshHeld="true"][foammeshFlat="true"]:hover,
+QToolButton[foammeshHeld="true"][foammeshFlat="true"]:hover,
+QPushButton[foammeshHeld="true"][foammeshRole="link"]:hover,
+QPushButton[foammeshHeld="true"][foammeshRole="toolAction"]:hover {
+    background: transparent;
+}
 
 /* -- notices and hints (Plan 44 MF18, mockup `.hint`) --------------------- */
 /* A notice is a quiet card: a 14px glyph in the status colour carries the

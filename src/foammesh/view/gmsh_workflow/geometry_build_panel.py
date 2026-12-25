@@ -31,25 +31,38 @@ The session work runs on a worker thread; the panel only shows what it reports.
 from __future__ import annotations
 
 import threading
+from functools import partial
 
-from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import checkpoints
 from foammesh.core.gmsh import geometry_build as gb
 from foammesh.core.gmsh import layer_preview
+from foammesh.core.naming import humanise_option
 from foammesh.core.gmsh import session_entities as entities
+from foammesh.support.weak_slot import weak_slot
+from foammesh.view.case_change import AsBuilt
 from foammesh.view.combo_items import set_item_enabled
+from foammesh.view.gmsh_workflow.prepare_first import when_prepared
 from foammesh.view.workflow_controls.length_box import (
     LengthExpressionEdit, LengthListEdit, format_model_units,
     length_expression_cell,
 )
+from foammesh.view.widgets.answer_label import AnswerLabel
+from widgets.typed_number import NumberEdit
 
+#: The form fields that say how long an extrusion is.
+_DISTANCES = ('distance', 'thickness', 'dz', 'dx', 'dy')
+#: DP-8480. The kinds of step after which a number may be another entity's.
+_RENUMBERS = ('fillet', 'chamfer', 'defeature', 'boolean', 'delete', 'heal',
+              'to_nurbs', 'split_curve', 'farfield')
 _FILTER = {0: 'Points', 1: 'Curves', 2: 'Surfaces', 3: 'Volumes'}
 
 
@@ -91,18 +104,22 @@ class _Bridge(QObject):
     removed = Signal(object)
     previewed = Signal(object)
     rolesFound = Signal(object)
+    #: The model is put back after a Cancel: '' or what is wrong.
+    recovered = Signal(str)
 
 
-def typed_entities(text: str, dim=None) -> list:
-    """[dimension, tag] pairs from a typed list (DP-6165).
+def typed_entities(text: str, dim=None, directed: bool = False) -> list:
+    """[dimension, tag] pairs from a typed list (DP-6165). A minus is kept
+    where it is a direction (*directed*), else refused (DP-8454).
 
     ``1, 2`` where the field has one dimension; ``2:5, 3:1`` (dimension:tag)
-    always, and the only form where the field takes any dimension.
+    or ``S5, V1``, as the lists of the page write them (DP-8810), always, and
+    the only forms where the field takes any dimension.
     """
     tr = QCoreApplication.translate
     out = []
     for part in text.replace(',', ' ').split():
-        given, _, tag = part.rpartition(':')
+        given, tag = entities.typed_entity(part)
         try:
             tag = int(tag)
             given = int(given) if given else None
@@ -113,7 +130,7 @@ def typed_entities(text: str, dim=None) -> list:
             raise ValueError(tr(
                 'GmshGeometryBuildPanel',
                 'this field takes points, curves, surfaces or volumes: '
-                'type dimension:tag, as 2:5, 3:1'))
+                'type S5, V1, or dimension:tag, as 2:5, 3:1'))
         if given is not None and dim is not None and given != int(dim):
             raise ValueError(tr(
                 'GmshGeometryBuildPanel',
@@ -121,8 +138,10 @@ def typed_entities(text: str, dim=None) -> list:
         if given is not None and not 0 <= given <= 3:
             raise ValueError(tr('GmshGeometryBuildPanel',
                                 'a dimension is 0, 1, 2 or 3: %s') % part)
-        if tag > 0:
-            out.append((int(dim) if given is None else given, tag))
+        reason = gb.number_refusal(tag, directed)
+        if reason:
+            raise ValueError(reason)
+        out.append((int(dim) if given is None else given, tag))
     return out
 
 
@@ -131,10 +150,12 @@ class _EntityField(QWidget):
 
     pickRequested = Signal(object)          # this field
 
-    def __init__(self, spec, parent=None):
+    def __init__(self, spec, parent=None, directed=False):
         super().__init__(parent)
         self.spec = spec
+        self._directed = directed               # a minus is a direction
         self.value: tuple = ()
+        self._held: dict = {}                   # model -> what was picked on it
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         self._button = QPushButton(self.tr('Pick'), self)
@@ -154,7 +175,7 @@ class _EntityField(QWidget):
         # A field that takes any dimension needs it typed with each tag.
         self._typed.setPlaceholderText(
             self.tr('or type tags: 1, 2') if spec.dim is not None
-            else self.tr('or type dimension:tag: 2:5, 3:1'))
+            else self.tr('or type tags: S5, V1 or 2:5, 3:1'))
         self._typed.setAccessibleName(self.tr('Type %s tags') % spec.title)
         self._typed.setMinimumWidth(0)
         self._typed.editingFinished.connect(self._fromTyped)
@@ -163,17 +184,19 @@ class _EntityField(QWidget):
         row.addWidget(self._typed)
         row.addWidget(self._clear)
 
-    def _fromTyped(self) -> None:
+    def _fromTyped(self) -> str:
+        """Take what is typed; why it was not taken, or ``''``."""
         text = self._typed.text().strip()
         if not text:
-            return
+            return ''
         try:
-            picked = typed_entities(text, self.spec.dim)
+            picked = typed_entities(text, self.spec.dim, self._directed)
         except ValueError as error:
-            self._chips.setText(str(error))
-            return
+            self._chips.setText(display_unit.in_text(error))
+            return display_unit.in_text(error)
         self.set(picked)
         self._typed.clear()
+        return ''
 
     def set(self, picked) -> None:
         self.value = tuple(tuple(e) for e in picked)
@@ -181,8 +204,37 @@ class _EntityField(QWidget):
             ' '.join(entities.chip_text(e) for e in self.value)
             or self.tr('nothing picked'))
 
+    def followModel(self, before, now, made) -> None:   # noqa: N802
+        """DP-8480. The picks were of the model *before*. On the one there is
+        *now* only what the step *made* is known; a model that comes back
+        (Remove last command) brings its picks back."""
+        self._held[before] = self.value
+        self.set(self._held.get(now)
+                 or [e for e in self.value if (e[0], abs(e[1])) in made])
+
     def filterName(self):
         return _FILTER.get(self.spec.dim)
+
+
+class _FirstHeight(LengthExpressionEdit):
+    """The first layer's height: a length as the distance is, or a bare part
+    of the whole while no distance is typed (DP-7328)."""
+
+    isPart = False
+
+    def setPart(self, part: bool) -> None:              # noqa: N802
+        self.isPart = part
+        self.unit_label.setVisible(not part)
+
+    def modelText(self) -> str:                         # noqa: N802
+        return self.text() if self.isPart else super().modelText()
+
+    def _reword(self) -> None:
+        if self.isPart:                 # a part has no unit to follow
+            self._unit = display_unit.current()
+            self._given = self._typed = None
+        else:
+            super()._reword()
 
 
 class GmshGeometryBuildPanel(QWidget):
@@ -196,8 +248,11 @@ class GmshGeometryBuildPanel(QWidget):
     #: draws them before anything is built.
     sweepPreview = Signal(object)
 
-    def __init__(self, controller_provider, entity_panel=None, parent=None):
+    def __init__(self, controller_provider, entity_panel=None, parent=None,
+                 client=None):
         super().__init__(parent)
+        #: DP-8343. What prepares an import that waits, and that it does.
+        self._client, self._preparing = client, False
         self._provider = controller_provider
         self._entityPanel = entity_panel
         if entity_panel is not None and hasattr(entity_panel, 'groupsChanged'):
@@ -208,16 +263,20 @@ class GmshGeometryBuildPanel(QWidget):
         self._worker = None
         self._fields: dict = {}
         self._target = None
-        self._lastLoop = None
+        self._lastLoop = self._pickedOn = None
         self._bridge = _Bridge(self)
         self._bridge.done.connect(self._onDone)
         self._bridge.failed.connect(self._onFailed)
         self._bridge.removed.connect(self._onRemoved)
         self._bridge.previewed.connect(self._onPreviewed)
         self._bridge.rolesFound.connect(self.showRoles)
+        self._bridge.recovered.connect(self._onRecovered)
         self.setObjectName('gmshGeometryBuildPanel')
         if entity_panel is not None:
             entity_panel.pickAccepted.connect(self._onPicked)
+            refused = getattr(entity_panel, 'pickRefused', None)
+            if refused is not None:
+                refused.connect(self._onPickRefused)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -303,13 +362,13 @@ class GmshGeometryBuildPanel(QWidget):
         self._grading.setAccessibleName(self.tr('Layer grading'))
         for key, title in layer_preview.GRADINGS:
             self._grading.addItem(self.tr(title), key)
-        self._gradeLayers = QLineEdit('5', self._layers)
+        self._gradeLayers = NumberEdit('5', self._layers, empty_ok=True)
         self._gradeLayers.setObjectName('gmshBuildGradeLayers')
         self._gradeLayers.setAccessibleName(self.tr('Number of layers'))
-        self._gradeRatio = QLineEdit('1.2', self._layers)
+        self._gradeRatio = NumberEdit('1.2', self._layers, empty_ok=True)
         self._gradeRatio.setObjectName('gmshBuildGradeRatio')
         self._gradeRatio.setAccessibleName(self.tr('Growth ratio'))
-        self._gradeFirst = QLineEdit('', self._layers)
+        self._gradeFirst = _FirstHeight(self._layers)
         self._gradeFirst.setObjectName('gmshBuildGradeFirst')
         self._gradeFirst.setAccessibleName(self.tr('First layer thickness'))
         self._gradeFirst.setPlaceholderText(self.tr('first height'))
@@ -317,7 +376,8 @@ class GmshGeometryBuildPanel(QWidget):
         self._makeTable.setObjectName('gmshBuildMakeTable')
         self._makeTable.clicked.connect(self.makeLayerTable)
         for widget in (self._grading, self._gradeLayers, self._gradeRatio,
-                       self._gradeFirst, self._makeTable):
+                       length_expression_cell(self._gradeFirst, self._layers),
+                       self._makeTable):
             grading.addWidget(widget)
         box.addRow(self.tr('Grading'), grading)
         self._table = QLineEdit(self._layers)
@@ -382,11 +442,11 @@ class GmshGeometryBuildPanel(QWidget):
             [self.tr('Patch'), self.tr('Role'), self.tr('Publishes as')])
         self._roles.setMaximumHeight(110)
         layout.addWidget(self._roles)
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshBuildStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
         self._fillOperations()
+        self._asBuilt = AsBuilt(self, but=(self._kernel,))
         # Plan 48 PA3: the local API drives this panel as a person does.
         self._api = BuildApi(self)
         session = pa3_routes.announce_from_app('build', self._api)
@@ -446,7 +506,7 @@ class GmshGeometryBuildPanel(QWidget):
 
     def _followCase(self, controller) -> None:
         """Show the open case's build, not the one before it."""
-        self._lastLoop = None
+        self._lastLoop = self._pickedOn = None
         self._target = None
         self._steps.clear()
         try:
@@ -481,13 +541,36 @@ class GmshGeometryBuildPanel(QWidget):
         except Exception:                               # noqa: BLE001
             return False
         lines = [self._stepLine(step) for step in builder.steps]
-        if lines == self.steps():
+        shown = self.steps()
+        if lines == shown:
             return False
         self._steps.clear()
         for line in lines:
             self._steps.addItem(line)
+        self._followModel()
+        # DP-8812. The line was still that of the step built here before.
+        self._say(lines[-1] + '.' if len(lines) > len(shown) else '')
         self.showRoles()
         return True
+
+    def _shapes(self) -> tuple:
+        """DP-8480. The steps that gave the entities the numbers they have."""
+        try:
+            return tuple(
+                (step.op_id, repr(step.values))
+                for step in self._controller.builder().steps
+                if gb.operation(step.op_id).kind in _RENUMBERS)
+        except Exception:                               # noqa: BLE001
+            return ()
+
+    def _followModel(self, made=()) -> None:            # noqa: N802
+        before, self._pickedOn = self._pickedOn, self._shapes()
+        if before is None or before == self._pickedOn:
+            return
+        made = {tuple(entity) for entity in made}
+        for field in self._fields.values():
+            if isinstance(field, _EntityField):
+                field.followModel(before, self._pickedOn, made)
 
     def _builder(self):
         controller = self._currentController()
@@ -520,6 +603,8 @@ class GmshGeometryBuildPanel(QWidget):
             builder = self._builder()
             if builder.kernel == kernel:
                 return True
+            # DP-7902: said before the question, which it would undo
+            builder.refuse_if_meshed('geometry kernel', built_only=True)
             built = [s for s in builder.steps if s.op_id != 'parameter']
             if built:
                 if confirmed is None:
@@ -575,14 +660,20 @@ class GmshGeometryBuildPanel(QWidget):
 
     def _created(self, step) -> str:
         made = ' '.join(entities.chip_text(tuple(c)) for c in step.created)
+        # DP-8454. What a loop took, in the order and direction it took it.
+        dim = 1 if getattr(step, 'op_id', '') in (
+            'curve_loop', 'surface_from_curves') else 2
+        taken = ' '.join(entities.chip_text((dim, int(tag)))
+                         for tag in getattr(step, 'taken', None) or ())
+        taken = taken and ' (%s)' % taken
         if made:
-            return made
+            return made + taken
         # A loop or a parametric geometry is not a model entity; its number
         # is what a later step asks for (DP-5558).
         if getattr(step, 'geometry', None) is not None:
             return self.tr('geometry %d') % step.geometry
         if getattr(step, 'loop', None) is not None:
-            return self.tr('loop %d') % step.loop
+            return self.tr('loop %d') % step.loop + taken
         if getattr(step, 'op_id', '') == 'parameter':
             # DP-7177 / DP-7208: a parameter makes no entity; the status
             # line and the list of commands both name it as set.
@@ -602,6 +693,7 @@ class GmshGeometryBuildPanel(QWidget):
         except Exception as error:                      # noqa: BLE001
             self._say(str(error))
             return
+        self._pickedOn = self._shapes()
         self._say(self.tr('Removing the last command…'))
 
         def work():
@@ -616,14 +708,20 @@ class GmshGeometryBuildPanel(QWidget):
 
     def _onRemoved(self, result) -> None:
         self._worker = None
-        for _ in result.get('removed', ()):
+        for _ in range(result.get('steps_removed', 0)):      # DP-8292
             if self._steps.count():
                 self._steps.takeItem(self._steps.count() - 1)
+        self._followModel()
         self._say(self.tr(result.get('text') or 'Removed.'))
         self.showRoles()
         self.removedLast.emit(result)
-        if self._entityPanel is not None:
-            self._entityPanel.showModel()
+        if self._entityPanel is None:
+            return
+        left = result.get('entities')
+        if left and not any(left.values()):
+            self._entityPanel.modelGone()                    # DP-8105
+        else:
+            self.showModel()
 
     def operationId(self) -> str:
         return self._operation.currentData()
@@ -646,15 +744,20 @@ class GmshGeometryBuildPanel(QWidget):
             return
         for spec in gb.operation(op_id).fields:
             if spec.kind == gb.ENTITIES:
-                widget = _EntityField(spec, self)
+                widget = _EntityField(spec, self, gb.takes_direction(
+                    self.operationId(), spec.name))
                 widget.pickRequested.connect(self._requestPick)
             elif spec.kind == gb.BOOLEAN:
                 widget = QCheckBox(self)
                 widget.setChecked(bool(spec.default))
             elif spec.kind == gb.CHOICE:
                 widget = QComboBox(self)
-                widget.addItems(list(spec.choices))
-                widget.setCurrentText(str(spec.default))
+                for choice in spec.choices:             # DP-8964
+                    widget.addItem(self.tr(gb.choice_words(spec, choice)),
+                                   choice)
+                widget.setCurrentIndex(widget.findData(spec.default))
+                if spec.help:
+                    widget.setToolTip(self.tr(spec.help))
             elif spec.kind == gb.TEXT and spec.length:
                 # DP-6549: a list of lengths (fillet radii, chamfer
                 # distances), each typed in the display unit
@@ -673,6 +776,8 @@ class GmshGeometryBuildPanel(QWidget):
                     else str(default))
                 if spec.length:
                     widget.setModelText(text)
+                    if spec.name in _DISTANCES:
+                        widget.textChanged.connect(self._distanceChanged)
                 else:
                     widget.setText(text)
                 if spec.help:
@@ -685,6 +790,7 @@ class GmshGeometryBuildPanel(QWidget):
                                   length_expression_cell(widget, self))
             else:
                 self._form.addRow(self.tr(spec.title), widget)
+        self._distanceChanged()
 
     def values(self) -> dict:
         out = {}
@@ -694,7 +800,7 @@ class GmshGeometryBuildPanel(QWidget):
             elif isinstance(widget, QCheckBox):
                 out[name] = widget.isChecked()
             elif isinstance(widget, QComboBox):
-                out[name] = widget.currentText()
+                out[name] = widget.currentData()
             elif isinstance(widget, LengthExpressionEdit):
                 out[name] = widget.modelText()
             elif isinstance(widget, LengthListEdit):
@@ -713,7 +819,9 @@ class GmshGeometryBuildPanel(QWidget):
         elif isinstance(widget, QCheckBox):
             widget.setChecked(bool(value))
         elif isinstance(widget, QComboBox):
-            widget.setCurrentText(str(value))
+            index = widget.findData('' if value is None else str(value))
+            if index >= 0:
+                widget.setCurrentIndex(index)
         elif isinstance(widget, LengthExpressionEdit):
             widget.setModelText(str(value))
         elif isinstance(widget, LengthListEdit):
@@ -728,12 +836,18 @@ class GmshGeometryBuildPanel(QWidget):
             self._say(self.tr('There is no viewport to pick in.'))
             return
         self._target = field
+        self._pickBodies()
         if not self._entityPanel.pickFor(field.filterName()):
             self._target = None
             self._say(self._entityPanel.status())
             return
         self._say(self.tr('Pick %s in the viewport; Enter accepts.')
                   % field.spec.title.lower())
+
+    def _onPickRefused(self, reason: str) -> None:
+        if self._target is not None:
+            self._target = None
+            self._say(reason)
 
     def _onPicked(self, chosen) -> None:
         field, self._target = self._target, None
@@ -770,11 +884,15 @@ class GmshGeometryBuildPanel(QWidget):
         for row, (name, text, value) in enumerate(rows):
             for column, cell in enumerate((name, text, '%g' % value)):
                 self._ptable.setItem(row, column, QTableWidgetItem(cell))
+        self._distanceChanged()
 
     # -- running ------------------------------------------------------------ #
 
     def busy(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        # Also while the end of a step, or of a Cancel, is still to be shown.
+        return (self._preparing or self._running is not None
+                or self._ending is not None
+                or self._worker is not None)       # not delivered (DP-8588)
 
     def status(self) -> str:
         return self._status.text()
@@ -783,11 +901,39 @@ class GmshGeometryBuildPanel(QWidget):
         return [self._steps.item(i).text() for i in range(self._steps.count())]
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status.setText(text)
+
+    def forgetCase(self) -> None:
+        """DP-7933. The picks are entities of the case that closed."""
+        self._target = self._lastLoop = self._pickedOn = None
+        self._steps.clear()                                  # DP-8794
+        for field in self.findChildren(_EntityField):
+            field.set(())
+            field._typed.clear()                             # noqa: SLF001
+            field._held.clear()                              # noqa: SLF001
+        for field in (self._pname, self._pvalue, self._plabel, self._ppath,
+                      self._table):                          # DP-8150
+            field.clear()
+        # DP-8168. The box follows the kernel of a project; none is open.
+        self._kernel.blockSignals(True)
+        self._kernel.setCurrentIndex(self._kernel.findData(gb.DEFAULT_KERNEL))
+        self._kernel.blockSignals(False)
+        self._asBuilt.putBack()
+        self._fillOperations()
+        self._fillForm()
+        self._say('')
 
     def showModel(self) -> None:
         if self._entityPanel is not None:
+            self._pickBodies()
             self._entityPanel.showModel()
+
+    def _pickBodies(self) -> None:
+        """DP-8364. A step is made on the bodies, not on the outer domain."""
+        ask = getattr(self._entityPanel, 'pickBodies', None)
+        if ask is not None:
+            ask(True)
 
     def useLastLoop(self) -> None:
         if self._lastLoop is None:
@@ -802,6 +948,12 @@ class GmshGeometryBuildPanel(QWidget):
     def build(self) -> None:
         if self.busy():
             return
+        for name, field in self._fields.items():
+            # DP-8454: a text that was not taken is not left out in silence.
+            reason = isinstance(field, _EntityField) and field._fromTyped()
+            if reason:
+                self._say('%s: %s' % (self.tr(field.spec.title), reason))
+                return
         self._run((self.operationId(), self.values()))
 
     # -- the layer table and the sweep preview (Plan 48 GM6) ----------------- #
@@ -809,38 +961,68 @@ class GmshGeometryBuildPanel(QWidget):
     def makeLayerTable(self) -> None:
         """Fill the layer table from the grading preset."""
         try:
-            first = self._gradeFirst.text().strip()
+            total, first = self._totalLength(), None
+            if self._gradeFirst.text().strip():
+                first = self._typedLength(self._gradeFirst)
             rows = layer_preview.grade(
                 self._grading.currentData(),
                 int(float(self._gradeLayers.text() or 0)),
                 float(self._gradeRatio.text() or 1.0),
-                float(first) if first else None,
-                self._totalLength())
+                first, total or 1.0)
         except (layer_preview.LayerTableRefusal, ValueError) as error:
             self._say(str(error))
             return
         self._table.setText(layer_preview.table_text(rows))
 
-    def _totalLength(self) -> float:
-        """The length the first-height preset measures against: the typed
-        distance or the length of the vector, else 1."""
+    def _totalLength(self) -> float | None:
+        """The length the first-height preset measures against, in model
+        units: the typed distance or the length of the vector. ``None`` when
+        no distance is typed; heights are then parts of the whole.
+
+        DP-7327. Read as the builder reads it, in any project unit; a text it
+        cannot read is refused, not skipped.
+        """
         values = {}
-        for name in ('distance', 'thickness', 'dz', 'dx', 'dy'):
+        for name in _DISTANCES:
             widget = self._fields.get(name)
-            if widget is None:
-                continue
-            text = (widget.modelText() if isinstance(
-                widget, LengthExpressionEdit) else widget.text())
-            try:
-                values[name] = abs(float(text))
-            except (TypeError, ValueError):
-                continue
+            if widget is not None and widget.text().strip():
+                values[name] = abs(self._typedLength(widget))
         for name in ('distance', 'thickness'):
             if values.get(name):
                 return values[name]
         vector = [values.get(n, 0.0) for n in ('dx', 'dy', 'dz')]
-        length = sum(v * v for v in vector) ** 0.5
-        return length or 1.0
+        return sum(v * v for v in vector) ** 0.5 or None
+
+    def _typedLength(self, widget) -> float:
+        """The length typed in *widget*, in model units, as the builder reads
+        it; ``BuildRefusal`` in the words typed when it cannot."""
+        text = widget.modelText()
+        try:
+            return gb.evaluate(text)
+        except gb.BuildRefusal:
+            pass                        # it may name a parameter
+        try:
+            names = self._currentController().parameters().values()
+        except Exception:                               # noqa: BLE001
+            names = {}
+        try:
+            return gb.evaluate(text, names)
+        except gb.BuildRefusal as error:
+            raise gb.BuildRefusal('%s: %s' % (
+                widget.accessibleName(), str(error).replace(
+                    repr(text), repr(widget.text())))) from None
+
+    def _distanceChanged(self, *_args) -> None:
+        """DP-7328. The first height's unit and the summary follow a distance
+        (whose text also changes with the project unit)."""
+        if self.operationId() not in gb.LAYER_TABLE_OPS:
+            return
+        try:
+            part = self._totalLength() is None
+        except gb.BuildRefusal:
+            part = False                # a distance is typed, badly
+        self._gradeFirst.setPart(part)
+        self._tableChanged(self._table.text())
 
     def layerRows(self) -> list:
         return layer_preview.parse_table(self._table.text())
@@ -850,16 +1032,22 @@ class GmshGeometryBuildPanel(QWidget):
             self._tableSummary.setText('')
             return
         try:
-            info = layer_preview.summary(layer_preview.parse_table(text),
-                                         self._totalLength())
-        except layer_preview.LayerTableRefusal as error:
-            self._tableSummary.setText(str(error))
+            rows, total = layer_preview.parse_table(text), self._totalLength()
+            info = layer_preview.summary(rows, total or 1.0)
+        except (layer_preview.LayerTableRefusal, gb.BuildRefusal) as error:
+            self._tableSummary.setText(display_unit.in_text(error))
             return
-        self._tableSummary.setText(self.tr(
-            '%1 layers; first %2, last %3 (growth %4).')
-            .replace('%1', str(info['layers']))
-            .replace('%2', '%.4g' % info['first'])
-            .replace('%3', '%.4g' % info['last'])
+        said = self.tr('%1 layers; first %2, last %3 (growth %4).')
+        if total:
+            first, last = (display_unit.format_length(info[end])
+                           for end in ('first', 'last'))
+        else:
+            first, last = ('%.4g' % info[end] for end in ('first', 'last'))
+            said += ' ' + self.tr(
+                'No distance is typed, so these are parts of the whole.')
+        self._tableSummary.setText(
+            said.replace('%1', str(info['layers']))
+            .replace('%2', first).replace('%3', last)
             .replace('%4', '%.3g' % info['growth']))
 
     def previewSweep(self) -> None:
@@ -901,7 +1089,30 @@ class GmshGeometryBuildPanel(QWidget):
         except Exception as error:                      # noqa: BLE001
             self._say(str(error))
             return
+        picked = any(isinstance(field, _EntityField) and field.value
+                     for field in self._fields.values())
+
+        def prepared(reason='', cancelled=False):
+            self._preparing = False
+            if controller is not self._controller:
+                return                               # another case is open
+            if reason and (cancelled or picked):
+                self._say(reason)
+            else:                       # a solid of its own needs no import
+                self._runNow(controller, op_id, values)
+
+        self._preparing = True
+        if not when_prepared(controller, self._client, say=self._say,
+                             then=prepared, refused=prepared):
+            self._preparing = False
+            self._runNow(controller, op_id, values)
+
+    def _runNow(self, controller, op_id, values) -> None:
+        self._pickedOn = self._shapes()
         self._say(self.tr('Building…'))
+        self._running = running = (controller, gb.operation(op_id).title)
+        QTimer.singleShot(self.LONG_MS, self,
+                          partial(weak_slot(self._tookLong), running))
 
         def work():
             try:
@@ -912,6 +1123,74 @@ class GmshGeometryBuildPanel(QWidget):
         self._worker = threading.Thread(target=work, name='gmsh-build',
                                         daemon=True)
         self._worker.start()
+
+    # -- DP-8510: a step that takes long ------------------------------------ #
+
+    #: A step that has not ended by then is a run like the others, with its
+    #: Cancel; most end at once and are not worth an entry in the run list.
+    LONG_MS = 500
+    #: The step under way ``(controller, title)``, its run, and what is said
+    #: or done once the model is back.
+    _running = _handle = _ending = None
+
+    def _tookLong(self, running) -> None:
+        if self._running is not running:
+            return                               # that step has ended
+        from foammesh.view.gmsh_workflow.generate_panel import (
+            beginSessionAction)
+
+        controller, title = running
+        if self._handle is None:
+            self._handle = beginSessionAction(controller,
+                                              self.tr('Build %s') % title)
+        if getattr(controller, 'reading_geometry', False):
+            self._say(self.tr(
+                'Building… Gmsh reads the imported geometry first. This can '
+                'take minutes with millions of triangles; Cancel in the '
+                'status bar stops it.'))
+        else:                                    # it may start on it later
+            QTimer.singleShot(self.LONG_MS, self,
+                              partial(weak_slot(self._tookLong), running))
+
+    def _cancelled(self, ok: bool, message: str, after) -> bool:
+        """End the run of the step; when it was cancelled, put the model
+        back, then call *after* with what went wrong with that."""
+        running, self._running = self._running, None
+        handle, self._handle = self._handle, None
+        if handle is None or handle.finish(ok, message) != 'cancelled':
+            return False
+        from foammesh.core.facade.plan48.pa2_routes import begin_putting_back
+
+        controller = running[0]
+        self._say(self.tr('Cancelled, putting the model back…'))
+        self._ending = (after, running[1])
+        self._handle = begin_putting_back(controller)
+
+        def work():
+            problem = ''
+            try:
+                controller.recover()
+            except Exception as error:                  # noqa: BLE001
+                problem = str(error) or type(error).__name__
+            self._bridge.recovered.emit(problem)
+
+        self._worker = threading.Thread(target=work, name='gmsh-recover',
+                                        daemon=True)
+        self._worker.start()
+        return True
+
+    def _onRecovered(self, problem: str) -> None:
+        (after, title), self._ending = self._ending, None
+        handle, self._handle = self._handle, None
+        self._worker = None
+        if handle is not None:
+            handle.finish(not problem, problem)
+        after(title, problem)
+
+    def _sayCancelled(self, title: str, problem: str) -> None:
+        self._say(self.tr('%s: cancelled. %s') % (title, (
+            problem[:1].upper() + problem[1:].rstrip('.') + '.') if problem
+            else self.tr('The model is as it was.')))
 
     # -- patch roles (Plan 48 WG, DP-4215) ---------------------------------- #
 
@@ -944,7 +1223,7 @@ class GmshGeometryBuildPanel(QWidget):
                 '%1', row['name']))
             for category in gb.ROLE_CATEGORIES.get(row['default'],
                                                    (row['default'],)):
-                box.addItem(category, category)
+                box.addItem(self.tr(humanise_option(category)), category)
             box.setCurrentIndex(max(0, box.findData(row['category'])))
             box.currentIndexChanged.connect(
                 lambda _i, b=box, n=row['name']: self.setRoleCategory(
@@ -962,7 +1241,8 @@ class GmshGeometryBuildPanel(QWidget):
             return False
         self.showRoles()
         self._say(self.tr('%1 publishes as %2.').replace('%1', name)
-                  .replace('%2', category))
+                  .replace('%2', self.tr(
+                      humanise_option(category)).lower()))
         return True
 
     def refreshRoles(self) -> None:
@@ -990,8 +1270,14 @@ class GmshGeometryBuildPanel(QWidget):
 
     def _onDone(self, step) -> None:
         self._worker = None
+        if self._cancelled(True, '', lambda *_told: self._showStep(step)):
+            return                      # too late: it is built, and is shown
+        self._showStep(step)
+
+    def _showStep(self, step) -> None:
         created = self._created(step)
         self._steps.addItem(self._stepLine(step))
+        self._followModel(getattr(step, 'created', None) or ())
         if getattr(step, 'roles', None):
             self.refreshRoles()
         loop = getattr(step, 'loop', None)
@@ -1000,11 +1286,16 @@ class GmshGeometryBuildPanel(QWidget):
         # DP-7208. One wording: the status line is the list's line.
         self._say(self.tr('%s: %s.') % (step.title, created))
         self.built.emit(step)
-        if self._entityPanel is not None and step.op_id != 'parameter':
-            self._entityPanel.showModel()
+        if step.op_id != 'parameter':
+            self.showModel()
+            seen = getattr(self._entityPanel, '_intoView', None)
+            if seen is not None:
+                seen()                              # DP-8587: over a mesh
 
     def _onFailed(self, message: str) -> None:
         self._worker = None
+        if self._cancelled(False, message, self._sayCancelled):
+            return
         self._say(message)
 
 

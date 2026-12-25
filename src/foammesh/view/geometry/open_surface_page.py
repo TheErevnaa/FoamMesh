@@ -194,7 +194,7 @@ class OpenSurfacePage(QWidget):
     def _vectorRow(self, form: QFormLayout, label: str, prefix: str, unit: str,
                    minimum: float = -1e9):
         row = VectorRow(self, unit=unit, minimum=minimum, maximum=1e9,
-                        decimals=LENGTH_DECIMALS)
+                        decimals=LENGTH_DECIMALS, grows=True)
         row.setObjectName(prefix)
         for axis, box in zip('XYZ', row.boxes):
             box.setObjectName(f'{prefix}{axis}')

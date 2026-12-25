@@ -39,6 +39,27 @@ def mount(key: str, widget, owner=None) -> bool:
     return True
 
 
+def shareDrawing(settings=None, panel=None) -> bool:
+    """DP-7632. Give the entity panel the values of the Drawing tab and the
+    planes of a section, for the geometry it draws.
+
+    Without *settings* the ones the Elements group holds are given. False
+    when there is no entity panel yet (it asks here when it is made).
+    """
+    if panel is None:
+        from foammesh.view.gmsh_workflow.shared_pick import selection_service
+
+        panel = selection_service().pick_source
+    elements = getattr(getattr(_window(), 'displayControl', None),
+                       'elementDisplay', lambda: None)()
+    if settings is None:
+        settings = getattr(elements, 'drawingSettings', lambda: None)()
+    if settings is None or not hasattr(panel, 'setDrawing'):
+        return False
+    panel.setDrawing(settings, getattr(elements, 'clipPlanes', list)())
+    return True
+
+
 def unmount(key: str, widget, panel=None) -> None:
     panel = panel if panel is not None else dock_panel()
     if panel is None:

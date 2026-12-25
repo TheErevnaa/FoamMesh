@@ -4,7 +4,8 @@ from __future__ import annotations
 from PySide6.QtWidgets import QPushButton
 
 from foammesh.core.gmsh.execution import (
-    canonical_patch_names, grade_layer_selection, high_order_prism_refusal,
+    canonical_patch_names, elastic_order_refusal, grade_layer_selection,
+    high_order_prism_refusal,
     layer_selection_refusal, measured_faces, prepared_regions,
     regions_by_patch, section_refusal, sources_that_span_volumes,
 )
@@ -241,7 +242,16 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             patch_mode = self.layerModeOnFile()
         return layer_selection_refusal(
             self.preparedRevision(), enabled, tuple(patches or ()),
-            patch_mode)
+            patch_mode, self.typedSolids())
+
+    def typedSolids(self) -> set:
+        """The prepared regions that were typed solid."""
+        from foammesh.core.gmsh.execution import typed_solid_regions
+
+        try:
+            return typed_solid_regions(self._client.checkout())
+        except Exception:                        # noqa: BLE001 - advisory
+            return set()
 
     #: DP-7086. The stored mesh dimension the section pre-flight reads.
     DIMENSION_FIELD = 'gmsh.dimensionality.mode'
@@ -254,6 +264,21 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         value = values.get(self.DIMENSION_FIELD)
         return str(getattr(value, 'value', value) or '').split('.')[-1]
 
+    def dimensionTyped(self) -> str:
+        """DP-9004. The mesh dimension as it stands on its page, stored or
+        not: the next run stores it."""
+        from foammesh.app import app
+
+        steps = getattr(getattr(app, 'window', None), '_stepManager', None)
+        try:
+            typed = steps.typedSettings() if steps is not None else {}
+        except Exception:                        # noqa: BLE001 - advisory only
+            typed = {}
+        value = typed.get(self.DIMENSION_FIELD)
+        if value is None:
+            return self.dimensionOnFile()
+        return str(getattr(value, 'value', value)).split('.')[-1]
+
     def sectionRefusal(self, mode=None) -> str:
         """DP-7086. The refusal a two-dimensional or axisymmetric run on a
         solid gets, in the runner's words, or ``''``. *mode* is the dimension
@@ -262,7 +287,8 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         if str(getattr(mode, 'value', mode) or '').split('.')[-1] not in (
                 'two_d', 'axisymmetric'):
             return ''
-        return section_refusal(self.preparedRevision(), mode)
+        return section_refusal(self.preparedRevision(), mode,
+                               getattr(self._client, 'case_path', None))
 
     def runAllRefusal(self) -> str:
         """DP-123. The pre-flight, asked of the button that starts the run.
@@ -278,25 +304,33 @@ class GmshTaskPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
 
     #: DP-7217. The Generate page's Element order field.
     ELEMENT_ORDER_FIELD = 'gmsh.compute.element_order'
+    HIGH_ORDER_FIELD = 'gmsh.compute.high_order_optimize'
 
-    def highOrderRefusal(self, *, order=None, enabled=None, mode=None) -> str:
+    def highOrderRefusal(self, *, order=None, enabled=None, mode=None,
+                         smoothing=None) -> str:
         """DP-7217. An order above 2 with boundary layers on, refused.
 
         Gmsh 4.15.2 aborts raising a layer's prisms above order 2
         (:func:`~foammesh.core.gmsh.execution.high_order_prism_refusal`, the
         same sentence the job writer refuses with). Each term is read from
         storage unless the page holding its control passes what is on screen.
+
+        DP-7730. The elastic smoothing Gmsh never ends above order 2 as well.
         """
-        if order is None or enabled is None:
+        if order is None or enabled is None or smoothing is None:
             try:
                 values = self._client.field_values(
-                    (self.ELEMENT_ORDER_FIELD, self.LAYER_GATE_FIELDS[0]))
+                    (self.ELEMENT_ORDER_FIELD, self.LAYER_GATE_FIELDS[0],
+                     self.HIGH_ORDER_FIELD))
             except Exception:                    # noqa: BLE001 - advisory only
                 values = {}
             if order is None:
                 order = values.get(self.ELEMENT_ORDER_FIELD)
             if enabled is None:
                 enabled = bool(values.get(self.LAYER_GATE_FIELDS[0]))
+            if smoothing is None:
+                smoothing = values.get(self.HIGH_ORDER_FIELD)
         if mode is None:
             mode = self.dimensionOnFile()
-        return high_order_prism_refusal(order, enabled, mode)
+        return (high_order_prism_refusal(order, enabled, mode)
+                or elastic_order_refusal(order, smoothing, mode))

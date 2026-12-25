@@ -24,6 +24,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
+
 SCHEMA_VERSION = 1
 PROVENANCE = ('foammesh', 'exports', 'provenance.json')
 LIMIT = 500
@@ -55,7 +57,7 @@ def _save(case_path, document: dict) -> None:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
 
 
 def _inside(path: Path, root: Path) -> bool:

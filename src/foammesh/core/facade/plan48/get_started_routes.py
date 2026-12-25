@@ -13,13 +13,16 @@
 """
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from foammesh.core.facade.errors import ValidationFailedError
+from foammesh.core.facade.left_work import CHOICES
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.plan48.drw_routes import (
     _application_window, _schema)
-from foammesh.core.facade.plan48.pa5_routes import _guard, _p
+from foammesh.core.facade.plan48.pa5_routes import (
+    _aguard, _guard, _p)
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult, RevisionSnapshot
 
@@ -31,7 +34,9 @@ OPERATIONS = (
         'application.window.get_started', 'Get started box', 'application',
         ImpactClass.READ,
         summary='The Get started box as shown: the cases it lists (group '
-                'in_this_folder or recent, name, path, when), the project '
+                'in_this_folder, recent or untitled, name, path, when; '
+                'untitled is a case never saved to a file, left by a '
+                'FoamMesh that ended), the project '
                 'folder, what Create would make or why it cannot, the target '
                 'and mesher, and the mesh size, physics preset, mode and '
                 'cores. reading_folder says the folder is still being read. '
@@ -39,16 +44,28 @@ OPERATIONS = (
                 'open or close shows or closes it; create makes the case; '
                 'open_case opens one of cases, or any .foammesh file, by its '
                 'path; open_example '
-                'opens one of examples by its name. The case opens after the '
-                'answer; a case with unsaved changes is asked about in the '
-                'window.',
+                'opens one of examples by its name. These three are answered '
+                'when the case is open (opened true) and refused with the '
+                'reason when it is not. opened false: it is still under way, '
+                'or question or left_work names what waits in the window. '
+                'leftover answers, with open_case, for unsaved work a '
+                'stopped session left: recover puts it into the case, '
+                'discard opens the case as saved; left_work says what became '
+                'of it, or state waiting, and open_case again with leftover '
+                'answers that, for the open case with or without its path and '
+                'with the box closed; it is refused when that was answered '
+                'already. Without leftover nothing is discarded. '
+                'physics_preset of create lists the settings filled in, or '
+                'the refusal; warnings says that the file opened lacks its '
+                'last save.',
         parameters_schema=_schema(
             action={'type': 'string', 'enum': list(ACTIONS)},
             project_folder=_TEXT, path=_TEXT, example=_TEXT,
             target_solver=_TEXT, engine_id=_TEXT, size_preset=_TEXT,
             physics_preset=_TEXT,
             mode={'type': 'string', 'enum': ['auto', 'serial', 'parallel']},
-            cores={'type': 'integer', 'minimum': 0})),
+            cores={'type': 'integer', 'minimum': 0},
+            leftover={'type': 'string', 'enum': list(CHOICES)})),
     OperationDescriptor(
         'application.project_folder', 'Project folder of this run',
         'application', ImpactClass.READ,
@@ -81,8 +98,13 @@ def handlers():
     def get_started(application, command):
         parameters = _known(command)
         api = _application_window(application)
-        return _answer(command, _guard(
-            lambda: api.get_started(**parameters)))
+        value = _guard(lambda: api.get_started(**parameters))
+        if inspect.isawaitable(value):
+            return later(command, value)
+        return _answer(command, value)
+
+    async def later(command, value):
+        return _answer(command, await _aguard(value))
 
     def project_folder(application, command):
         from foammesh.core.case import project

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from collections import deque
 from typing import Protocol
+from foammesh.support import being_drawn
 from foammesh.support.tasks import spawn
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,8 @@ class DesktopPresentationRenderer:
         #: DP-6558. A Surfaces tick the last op made, still being measured:
         #: (the answer to fill in, the deviation panel).
         self._pendingDeviation = None
+        #: DP-7640. A Colour mesh by the last op chose, still being painted.
+        self._pendingColour = None
 
     def forgetCase(self) -> None:
         """DP-6556. The window's case closed: what this renderer remembers
@@ -110,17 +114,60 @@ class DesktopPresentationRenderer:
         self._lastSnapshot = None
         self._pendingDeviation = None
 
-    async def settle(self) -> None:
+    async def settle(self) -> dict | None:
         """DP-2741. Wait, without holding the event loop, for the files the
-        last op is still writing on a worker thread."""
+        last op is still writing on a worker thread.
+
+        DP-7640. Returns what the answer has to say anew, or None."""
         import asyncio
 
         writing, self._writing = getattr(self, '_writing', []), []
-        for thread in writing:
+        for thread, _path, _said in writing:
             await asyncio.to_thread(thread.join)
         await self._settleRanking()
         await self._settleSection()
         await self._settleDeviation()
+        late = await self._settleColour()
+        for thread, path, said in writing:
+            late = {**(late or {}), **self._snapshotWritten(
+                path, said, thread)}
+        return late
+
+    def _snapshotWritten(self, path, said, writer=None) -> dict:
+        """DP-8124. The answer to a snapshot once its file is there; refused,
+        and said in the window, when it could not be written."""
+        if writer is not None:
+            from foammesh.view.main_window.capture_manager import not_written
+            problem = not_written(path, writer)
+            if problem:
+                self._sayInWindow(problem)
+                self._refused(problem)
+        self._sayInWindow(said['message'])
+        self._lastSnapshot = {**said, 'path': str(path), 'at': time.time()}
+        return self._answer(path=str(path), message=said['message'])
+
+    def _sayInWindow(self, message) -> None:
+        try:
+            self.window().statusBar().showMessage(message, 10000)
+        except (AttributeError, RuntimeError):
+            pass
+
+    async def _settleColour(self) -> dict | None:
+        """DP-7640. The volume is painted after its values are read; the
+        answer says what the window says then, not what it said of the
+        colouring before."""
+        import asyncio
+
+        pending = getattr(self, '_pendingColour', None)
+        self._pendingColour = None
+        if pending is None:
+            return None
+        try:
+            await asyncio.wait_for(asyncio.shield(pending),
+                                   self.RANKING_SETTLE_SECONDS)
+        except asyncio.TimeoutError:
+            return {'pending': True}
+        return self._answer(colour_mesh_by=self._tool.colourMeshChoice())
 
     async def _settleDeviation(self) -> None:
         """DP-6558. A Surfaces tick is measured off the GUI thread; the op
@@ -205,6 +252,8 @@ class DesktopPresentationRenderer:
 
     #: DP-2851/DP-2852. The longest an op waits for a mesh still being drawn.
     MESH_SETTLE_SECONDS = 180.0
+    #: DP-8712. The longest a snapshot waits for the view to be drawn.
+    DRAWN_SECONDS = 600.0
 
     async def prepare(self, operation: str) -> None:
         """DP-2851/DP-2852. Before an op, wait for the mesh being drawn.
@@ -220,13 +269,19 @@ class DesktopPresentationRenderer:
 
         window = self.window()
         settled = getattr(window, 'meshSettled', None)
-        if not callable(settled):
+        if callable(settled):
+            try:
+                await asyncio.wait_for(settled(), self.MESH_SETTLE_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    '%s: the mesh was still being drawn after %.0f s',
+                    operation, self.MESH_SETTLE_SECONDS)
+        if operation != 'presentation.snapshot':
             return
         try:
-            await asyncio.wait_for(settled(), self.MESH_SETTLE_SECONDS)
+            await asyncio.wait_for(being_drawn.settled(), self.DRAWN_SECONDS)
         except asyncio.TimeoutError:
-            logger.warning('%s: the mesh was still being drawn after %.0f s',
-                           operation, self.MESH_SETTLE_SECONDS)
+            self._refused(being_drawn.STILL_DRAWING)
 
     def gmsh_display_panel(self):
         """Plan 48 PA1. The Gmsh route's Display panel, or ``None``."""
@@ -516,6 +571,8 @@ class DesktopPresentationRenderer:
         state.measurement = {
             'start': list(reading['start']), 'end': list(reading['end']),
             'distance': metres, 'unit': 'm',
+            **{key: float(reading[key]) for key in ('resolution',)
+               if key in reading},
             'display': {'value': float(display_unit.to_display(metres)),
                         'unit': display_unit.current(),
                         'text': length_text(metres)}}
@@ -609,6 +666,8 @@ class DesktopPresentationRenderer:
             self._invalid('the window has no such view mode', mode=mode)
         if combo.currentIndex() != index:
             combo.setCurrentIndex(index)
+        else:
+            self._tool.enterNamedView(index)                    # DP-8745
         shown = self._tool.currentViewMode()
         if shown != mode:
             self._refused(self._statusLine() or 'the window did not enter the mode',
@@ -655,6 +714,14 @@ class DesktopPresentationRenderer:
         return self._answer(inspection=name, visible=now, pressed=True,
                             pending=bool(wanted) and not now)
 
+    @staticmethod
+    def _pendingOnlyWhileMeasuring(answer, info) -> None:
+        """DP-7638. Nothing painted and nothing being measured: there is
+        nothing to wait for, and ``status_line`` says why."""
+        measuring = getattr(info, 'isMeasuring', None)
+        if answer.get('pending') and callable(measuring) and not measuring():
+            answer['pending'] = False
+
     def _deviation(self, changed):
         return self._press('deviation', changed['visible'])
 
@@ -671,6 +738,7 @@ class DesktopPresentationRenderer:
             answer = self._press('worst_cells', changed['visible'])
             reader = getattr(self._display, 'meshQualityInfo', None)
             if callable(reader):
+                self._pendingOnlyWhileMeasuring(answer, reader())
                 answer['worst_cells'] = self._worstCellsRead(reader())
             return answer
         info = self._display.meshQualityInfo()
@@ -712,7 +780,7 @@ class DesktopPresentationRenderer:
             info.setWorstChoice(index, mode, count)
         if changed.get('read'):
             answer = self._answer(inspection='worst_cells',
-                                  visible=bool(info.isHighlighting()),
+                                  visible=bool(info.isShowingWorst()),
                                   pressed=False)
         elif (changed['visible'] and asked
                 and self._tool.isInspectionActive('poorCells')):
@@ -723,11 +791,16 @@ class DesktopPresentationRenderer:
                                   pressed=False, repainted=True)
         else:
             answer = self._press('worst_cells', changed['visible'])
+            self._pendingOnlyWhileMeasuring(answer, info)
+        if info.isHighlighting() and not info.isShowingWorst():
+            info.repaint()          # DP-8835: the metric or limit may be new
         if ('beyond' in changed and not info.showBeyondLimit(changed['beyond'])
                 and changed['beyond']):
             self._refused('there are no cells beyond the limit to show: '
                           'this metric has no limit, or no mesh is measured',
                           metric=target.value)
+        if 'beyond' in changed and not info.isMeasuring():
+            answer['visible'] = bool(info.isShowingWorst())
         self._showInspector(info)
         answer['worst_cells'] = self._worstCellsRead(info)
         return answer
@@ -916,7 +989,7 @@ class DesktopPresentationRenderer:
             if asked['scale_mm'] == 0.0:
                 panel._scaleReset()
             else:
-                panel.scaleBox().setValue(asked['scale_mm'])
+                panel.scaleBox().typeMm(asked['scale_mm'])
                 panel._scaleEdited()
         for name, ticked in surfaces.items():
             panel.surfaceCheck(name).setChecked(ticked)
@@ -988,7 +1061,11 @@ class DesktopPresentationRenderer:
         if shown != key:
             self._refused(self._statusLine() or 'the window kept another colouring',
                           key=key, shown=shown)
-        return self._answer(colour_mesh_by=shown)
+        answer = self._answer(colour_mesh_by=shown)
+        task = getattr(self.window(), '_volumeColouring', None)
+        if task is not None and not task.done():
+            self._pendingColour = task
+        return answer
 
     # -- section and clip -------------------------------------------------------- #
 
@@ -1242,8 +1319,8 @@ class DesktopPresentationRenderer:
     # -- snapshot ------------------------------------------------------------- #
 
     def _snapshot(self, changed):
-        """The Snapshot popover's Save: the case's captures folder, with the
-        sidecar. Nothing is written anywhere else over the API."""
+        """The Snapshot popover's Save: into the folder of
+        ``core.capture.captures_dir``, with the sidecar. Nothing is written anywhere else over the API."""
         from foammesh.core import snapshot as snapshot_core
         asked = changed['snapshot']
         window = self.window()
@@ -1257,24 +1334,23 @@ class DesktopPresentationRenderer:
             scale=asked['scale'], includes=includes)
         from foammesh.rendering import label_pass
 
-        # DP-2741: the PNG is encoded and written on a worker thread, as the
+        # DP-2741: the picture is made and written on a worker thread, as the
         # Save button's is; the facade awaits it (`settle`) before it
         # answers, so the file named in the answer is on disk.
         with label_pass.deferred_writes() as pending:
             path = writer.snapshot(options)
-        thread = pending.start()
-        if thread is not None:
-            self.__dict__.setdefault('_writing', []).append(thread)
         message = str(getattr(writer, 'snapshotMessage', '') or '')
         if path is None:
+            pending.drop()
             self._refused(message or 'no snapshot was written')
-        try:
-            window.statusBar().showMessage(message, 10000)
-        except (AttributeError, RuntimeError):
-            pass
-        self._lastSnapshot = {'path': str(path), 'format': asked['format'],
-                              'message': message, 'at': time.time()}
-        return self._answer(path=str(path), message=message)
+        said = {'format': asked['format'], 'message': message}
+        thread = pending.start()
+        if thread is None:
+            return self._snapshotWritten(path, said)
+        self.__dict__.setdefault('_writing', []).append((thread, path, said))
+        saving = f'Saving {Path(path).name}'
+        self._sayInWindow(saving)
+        return self._answer(path=str(path), message=saving)
 
     # -- how the model is drawn ------------------------------------------------- #
 
@@ -1436,7 +1512,7 @@ class DesktopPresentationRenderer:
 
     # -- DP-2764: close the window's case ------------------------------------ #
 
-    async def close_case(self, *, save=None) -> dict:
+    async def close_case(self, *, save=None, cancel_run=False) -> dict:
         """The window's own close (File > Close): what it asks, it asks.
 
         ``save`` answers the questions as their buttons would: True is
@@ -1444,7 +1520,8 @@ class DesktopPresentationRenderer:
         untitled case?*). Left out, the person is asked, and the reply waits
         for them. A running job, or an untitled case to keep somewhere, is
         the person's to settle in the window, so a pre-answered close is
-        refused then.
+        refused then. ``cancel_run`` answers the question about the job as
+        its Yes would (DP-7756): it is stopped before the case is closed.
         """
         window = self.window()
         closer = getattr(window, '_closeProject', None)
@@ -1454,21 +1531,44 @@ class DesktopPresentationRenderer:
         project = getattr(application, 'project', None)
         if project is None:
             self._refused('no case is open in the window')
-        dirty = bool(project.isDirty)
+        # DP-7251. Values typed on a page and not saved yet are asked about too.
+        typed = getattr(getattr(window, '_stepManager', None),
+                        'hasUnsavedEdits', None)
+        # DP-7253. Judged as the window's own question judges it.
+        unsaved = getattr(window, '_unsaved', None)
+        dirty = (bool(unsaved() if callable(unsaved) else project.isDirty)
+                 or bool(callable(typed) and typed()))
+        from foammesh.core.jobs import pipeline_cancel
+
+        def running():
+            return pipeline_cancel.run_active(
+                application.jobManager, getattr(project, 'path', None))
+        if cancel_run and running() and not await window._stopRun():
+            self._refused('The run was cancelled and has not ended yet, so '
+                          'the case is still open. Close it again in a '
+                          'moment.', error='run_active')
         if save is not None:
-            if tuple(getattr(application.jobManager, 'active_job_ids', ()) or ()):
+            if running():
                 self._refused('A case operation is running. Cancel it first, '
-                              'or close without save to let the person choose.')
+                              'or close with cancel_run to stop it, or '
+                              'without save to let the person choose.',
+                              error='run_active', job_ids=list(
+                                  application.jobManager.active_job_ids))
             if save and application.isScratchCase():
                 self._refused('This case has never been saved anywhere '
                               'permanent; choosing where to keep it is done '
                               'in the window.')
+        # DP-7944. A close that saves leaves out what a locked step refuses.
+        left = getattr(getattr(window, '_stepManager', None),
+                       'lockedEdits', None)
+        left = str(left() or '') if save and callable(left) else ''
         closed = await closer(False, save)
         if not closed:
             self._refused(self._statusLine() or 'the case was kept open',
                           was_dirty=dirty)
         return {'closed': True, 'was_dirty': dirty, 'save': save,
-                'asked': dirty and save is None}
+                'asked': dirty and save is None,
+                **({'reason': left} if left else {})}
 
     def _application(self):
         if self._app is not None:
@@ -1542,7 +1642,7 @@ WINDOW_CONTROLS = {
     'foammesh.view.main_window.rendering_tool:RenderingTool': (
         'gmshDisplayPanel',
         'surfaceOpacity', 'setSurfaceOpacity', 'surfaceOpacityRoute',
-        'currentViewMode', 'isInspectionActive', 'setInspectionActive',
+        'currentViewMode', 'enterNamedView', 'isInspectionActive', 'setInspectionActive',
         'actionReason', 'colourMeshChoice', 'zoomSelectionRequested',
         'setRotationCentre', 'setRotationCentreToModel',
         '_fitCamera', '_goBack', '_goForward', '_chooseFailedCellSet',
@@ -1599,7 +1699,8 @@ WINDOW_CONTROLS = {
         'legendRows', '_legend'),
     'foammesh.view.display_control.mesh_quality_info:MeshQualityInfo': (
         'worstChoice', 'setWorstChoice', 'setLimit', 'limitFor',
-        'limitIsSet', 'highlightWorst', 'isHighlighting', 'band',
+        'limitIsSet', 'highlightWorst', 'isHighlighting', 'isShowingWorst',
+        'repaint', 'band',
         'bandLabel', 'legendTitle', 'metricOrder', 'activeIndex',
         'beyondCount', 'distribution', 'requestRanking', 'flyToFailedCells',
         'focusedElement', 'inspectElementTag', 'inspected',

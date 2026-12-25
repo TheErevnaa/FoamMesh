@@ -20,10 +20,16 @@ Nothing here imports Qt or VTK except :meth:`EntityMap.from_vtp`.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Iterable
 
 import numpy as np
+
+from foammesh.core.quantities import names_text
+from foammesh.support.utils import replace_retrying
 
 #: Selection filter -> entity dimension.  ``Cells`` is the mesh element
 #: filter of the same chip row (Plan 48 PK, DP-4503; GN13 called it
@@ -47,8 +53,40 @@ class PickRefusal(ValueError):
 def chip_text(entity: Entity, name: str = '') -> str:
     """The chip for one entity: ``S12`` or ``S12 inlet``."""
     dim, tag = entity
-    base = '%s%d' % (_PREFIX[dim], tag)
+    base = '%s%s%d' % ('-' if tag < 0 else '', _PREFIX[dim], abs(tag))
     return '%s %s' % (base, name) if name else base
+
+
+_CHIP = re.compile(r'(-?)([PCSV])([0-9]+)', re.IGNORECASE)
+_CHIP_DIM = {'P': 0, 'C': 1, 'S': 2, 'V': 3}
+
+
+def typed_entity(part: str) -> tuple[str, str]:
+    """``(dimension, tag)`` of one typed entity, as text; the dimension is
+    '' where none was given. ``S5`` and ``-C5``, as :func:`chip_text` writes
+    them, ``2:5`` and ``5`` are read; what they say is not checked here
+    (DP-8810, DP-8813)."""
+    chip = _CHIP.fullmatch(part)
+    if chip:
+        return str(_CHIP_DIM[chip[2].upper()]), chip[1] + chip[3]
+    dim, _, tag = part.rpartition(':')
+    return dim, tag
+
+
+def typed_as_stored(text: str, dim=None) -> str:
+    """DP-8813. The typed list *text* in the form that is stored and sent:
+    ``2:5, 3:1``, or ``5, 6`` in a box that takes only dimension *dim*. An
+    entry that is not an entity of the box stays as typed, for its refusal."""
+    out = []
+    for part in re.split(r'[,;\s]+', re.sub(r'\s*:\s*', ':', str(text))):
+        given, tag = typed_entity(part)
+        if dim is None and given:
+            part = f'{given}:{tag}'
+        elif dim is not None and given == str(dim):
+            part = tag
+        if part:
+            out.append(part)
+    return ', '.join(out)
 
 
 # --------------------------------------------------------------------------- #
@@ -521,8 +559,20 @@ class PhysicalGroupEditor:
     it is logged and replayed with the rest of the model.
     """
 
-    def __init__(self, session):
+    def __init__(self, session, before_change=None, own=None, changed=None,
+                 now=None):
         self._session = session
+        #: ``now(dim, tags)``: the numbers picked entities have on a model
+        #: whose boundary layers are grown (DP-8133).
+        self._now = now or (lambda dim, tags: list(tags))
+        #: Called with every group of the model after one was changed: the
+        #: names a run gives its patches follow them (DP-8064).
+        self._changed = changed or (lambda groups: None)
+        #: The :class:`OwnGroups` that keeps what is changed here.
+        self._own = own
+        #: Called with the dimension of a group before it is changed; it
+        #: raises when the group may not change (DP-7902).
+        self._before_change = before_change or (lambda dim: None)
 
     def groups(self) -> list:
         reply = self._session.call('session.physical_groups')
@@ -552,6 +602,24 @@ class PhysicalGroupEditor:
                 % ', '.join(_DIM_NAME[d] + 's' for d in sorted(dims)))
         return dims.pop(), tuple(sorted({e[1] for e in entities}))
 
+    def _own_word(self, dim: int, name: str, tag: int = -1) -> None:
+        """Refuse a name the mesh files would hold as another group's.
+
+        DP-8872. `wall top` and `wall_top` are one word there. A group of
+        curves or points beside a volume is in no such file.
+        """
+        from foammesh.core.export.poly_mesh_writer import one_word
+
+        for group in self.groups() if dim >= 2 else ():
+            if group.dim != dim or group.tag == tag or not group.name:
+                continue
+            found = one_word((group.name, name))
+            if found:
+                raise PickRefusal(
+                    f'{name!r} and the {_DIM_NAME[dim]} group '
+                    f'{group.name!r} would both be called {found[2]} in the '
+                    'OpenFOAM mesh; give it another name')
+
     def add(self, name: str, entities, tag: int = -1) -> PhysicalGroup:
         name = (name or '').strip()
         if not name:
@@ -564,9 +632,18 @@ class PhysicalGroupEditor:
                     'a %s physical group named %r already exists (tag %d); '
                     'rename it or use Set members' % (_DIM_NAME[dim], name,
                                                       group.tag))
-        made = self._session.call('model.addPhysicalGroup', dim, list(tags),
+        self._own_word(dim, name)
+        self._before_change(dim)
+        made = self._session.call('model.addPhysicalGroup', dim,
+                                  self._now(dim, tags),
                                   tag=int(tag), name=name)
-        return PhysicalGroup(dim, int(made), name, tags)
+        return self._kept(PhysicalGroup(dim, int(made), name, tags))
+
+    def _kept(self, group: PhysicalGroup) -> PhysicalGroup:
+        if self._own is not None:
+            self._own.keep(self._session, group)
+            self._changed(self.groups())
+        return group
 
     def set_members(self, dim: int, tag: int, entities) -> PhysicalGroup:
         """Replace a group's members (Gmsh re-adds a group under its tag)."""
@@ -576,7 +653,7 @@ class PhysicalGroupEditor:
             raise PickRefusal('group %d holds %ss; the pick is %ss'
                               % (tag, _DIM_NAME[dim], _DIM_NAME[new_dim]))
         self._replace(dim, tag, old.name, tags)
-        return PhysicalGroup(dim, tag, old.name, tags)
+        return self._kept(PhysicalGroup(dim, tag, old.name, tags))
 
     def rename(self, dim: int, tag: int, name: str) -> PhysicalGroup:
         name = (name or '').strip()
@@ -588,8 +665,9 @@ class PhysicalGroupEditor:
                     and group.tag != tag):
                 raise PickRefusal('a %s physical group named %r already '
                                   'exists' % (_DIM_NAME[dim], name))
+        self._own_word(dim, name, tag)
         self._replace(dim, tag, name, old.entities)
-        return PhysicalGroup(dim, tag, name, old.entities)
+        return self._kept(PhysicalGroup(dim, tag, name, old.entities))
 
     def _replace(self, dim: int, tag: int, name: str, tags) -> None:
         """Re-create a group under its own tag.
@@ -599,13 +677,171 @@ class PhysicalGroupEditor:
         ("Physical surface N already exists"), so a rename or a new member
         list is a remove followed by an add under the same tag.
         """
+        self._before_change(dim)
         self._session.call('model.removePhysicalGroups', [[dim, tag]])
-        self._session.call('model.addPhysicalGroup', dim, list(tags),
-                           tag=int(tag), name=name)
+        self._session.call('model.addPhysicalGroup', dim,
+                           self._now(dim, tags), tag=int(tag), name=name)
 
     def remove(self, dim: int, tag: int) -> None:
         self._find(dim, tag)
+        self._before_change(dim)
         self._session.call('model.removePhysicalGroups', [[dim, tag]])
+        if self._own is not None:
+            self._own.held.pop((dim, tag), None)
+            self._own.save()
+            self._changed(self.groups())
+
+
+class OwnGroups:
+    """DP-8010. The physical groups a person made or changed in the session.
+
+    They are in the session's model and nowhere else, and that model starts
+    again from the prepared geometry whenever a body, an importer option or an
+    entity control changes: the groups were gone without a word. They are made
+    again, each on the entities that lie where the picked ones lay, whatever
+    those are numbered now; one whose entities are not there is named. They
+    are kept with the project, for the next time it is opened (DP-8058).
+    """
+
+    def __init__(self, case_path=None):
+        self._path = case_path and (
+            Path(case_path) / 'foammesh' / 'gmsh' / 'own_groups.json')
+        #: ``{(dim, tag): (name, [(tag, box, how many lie there, of all)])}``
+        self.held: dict = {}
+        #: DP-8324. The same key -> what the group held before a fillet or
+        #: another step cut its entities back, the last first, for its Undo.
+        self.earlier: dict = {}
+        #: The names of those that could not be made again, not told yet.
+        self.lost: list = []
+        #: ``picked()``: the entity rows a person picks from while the model
+        #: holds others, its boundary layers grown (DP-8133); else ``None``.
+        self.picked = lambda: None
+        try:
+            for dim, tag, name, *picks in json.loads(self._path.read_text(
+                    encoding='utf-8')) if self._path else ():
+                picks = [[(of, tuple(box), alike, count)
+                          for of, box, alike, count in picked]
+                         for picked in picks]
+                self.held[(dim, tag)] = (name, picks[0])
+                self.earlier[(dim, tag)] = picks[1:]
+        except (OSError, IndexError, TypeError, ValueError):
+            self.held, self.earlier = {}, {}
+
+    def save(self) -> None:
+        if self._path is None or not (self.held or self._path.exists()):
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = self._path.with_suffix('.json.tmp')
+        scratch.write_text(json.dumps(
+            [[*key, *group, *self.earlier.get(key, ())]
+             for key, group in self.held.items()]),
+            encoding='utf-8')
+        replace_retrying(scratch, self._path)
+
+    def take(self, held) -> None:
+        self.held = dict(held)
+        self.save()
+
+    def forget(self) -> None:
+        self.lost = []
+        self.take({})
+
+    def _boxes(self, session, dim: int) -> dict:
+        return {int(row['tag']): tuple(float(v) for v in row['bbox'])
+                for row in self.picked() or entity_rows(session)
+                if int(row['dim']) == dim and row.get('bbox')}
+
+    @staticmethod
+    def _there(box, boxes: dict) -> list:
+        near = 1e-6 * max((abs(v) for v in box), default=0.) or 1e-12
+        return [tag for tag, other in boxes.items()
+                if all(abs(a - b) <= near for a, b in zip(box, other))]
+
+    def keep(self, session, group: PhysicalGroup) -> None:
+        boxes = self._boxes(session, group.dim)
+        self.held[(group.dim, group.tag)] = (group.name, [
+            (tag, boxes[tag], len(self._there(boxes[tag], boxes)), len(boxes))
+            for tag in group.entities if tag in boxes])
+        self.earlier.pop((group.dim, group.tag), None)
+        self.save()
+
+    def follow(self, session) -> None:
+        """DP-8324. A step cut entities back, or was undone: the groups hold
+        them still, as the session has them, and their boxes are other ones.
+        """
+        if not self.held:
+            return
+        now = {(group.dim, group.tag): group
+               for group in PhysicalGroupEditor(session).groups()}
+        for key, (_name, picked) in list(self.held.items()):
+            if key not in now or not now[key].entities:
+                continue
+            earlier = self.earlier.get(key, [])
+            self.keep(session, now[key])
+            places = [row[1] for row in self.held[key][1]]
+            if earlier and places == [row[1] for row in earlier[0]]:
+                earlier = earlier[1:]                   # the step was undone
+            elif places != [row[1] for row in picked]:
+                earlier = [picked, *earlier]
+            self.earlier[key] = earlier
+        self.save()
+
+    def _now(self, picked, boxes: dict):
+        """The tags of the *picked* entities now; None when one is gone or
+        cannot be told from another."""
+        found = []
+        for tag, box, alike, count in picked:
+            there = self._there(box, boxes)
+            if len(there) == alike == 1:
+                found.append(there[0])
+            elif tag in there and (len(there), len(boxes)) == (alike, count):
+                found.append(tag)
+            else:
+                return None
+        return sorted(found) or None
+
+    def make_again(self, session) -> None:
+        if not self.held:
+            return
+        held, self.held = self.held, {}
+        before, self.earlier = self.earlier, {}
+        editor = PhysicalGroupEditor(session)
+        for (dim, tag), (name, picked) in held.items():
+            try:
+                boxes = self._boxes(session, dim)
+                states = [picked, *before.get((dim, tag), ())]
+                tags = None
+                while tags is None and states:
+                    tags = self._now(states.pop(0), boxes)
+                if tags is None:
+                    raise PickRefusal('its entities are not there')
+                same = next((group for group in editor.groups()
+                             if (group.dim, group.tag) == (dim, tag)), None)
+                if same is not None and set(same.entities) == set(tags):
+                    if same.name != name:       # one of the build, renamed
+                        editor._replace(dim, tag, name, tags)
+                else:
+                    tag = editor.add(name, [(dim, t) for t in tags],
+                                     tag=-1 if same else tag).tag
+                self.keep(session, PhysicalGroup(dim, tag, name, tuple(tags)))
+                self.earlier[(dim, tag)] = states
+            except Exception:                        # noqa: BLE001
+                self.lost.append(name)
+        self.save()
+
+    def told(self) -> str:
+        """What to say of the groups that could not be made again, once."""
+        names, self.lost = self.lost, []
+        if not names:
+            return ''
+        one = len(names) == 1
+        return (('The physical group ' if one else 'The physical groups ')
+                + names_text(repr(name) for name in names)
+                + (' was' if one else ' were') + ' removed: the geometry '
+                'changed, and the entities ' + ('it' if one else 'they')
+                + ' held are no longer where they were picked. Pick them '
+                'again and add ' + ('the group' if one else 'the groups')
+                + ' again.')
 
 
 def coherence(session) -> dict:

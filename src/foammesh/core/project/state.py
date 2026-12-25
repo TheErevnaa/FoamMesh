@@ -8,7 +8,7 @@ It wraps the existing ``SimpleDB``-based configuration (``checkout`` / ``commit`
 
 * every commit is recorded as a :class:`Transaction` and published on the bus,
 * a pre-change snapshot is captured so the change can be undone/redone,
-* agent/preview changes arrive as :class:`Proposal` objects and only touch the
+* suggested changes arrive as :class:`Proposal` objects and only touch the
   state when accepted.
 
 Usage mirrors the current GUI pattern, just routed through the state object::
@@ -24,6 +24,9 @@ dictionaries are generated from this state by the openfoam writers — they are
 outputs, never edited directly.
 """
 from __future__ import annotations
+
+from contextlib import nullcontext
+from typing import Callable, NamedTuple
 
 from .events import EventBus, Event
 from .history import History
@@ -53,6 +56,9 @@ class ProjectState:
         #: DP-6676. ``follower(db)`` after a commit has landed in the db and
         #: before it is recorded (:meth:`follow_commits`).
         self._commit_followers: list = []
+        #: DP-8093. The records kept beside the settings, by name
+        #: (:meth:`keep_with_steps`).
+        self._beside: dict[str, _Kept] = {}
 
     # ----- reads / checkout ------------------------------------------------
     @property
@@ -67,19 +73,43 @@ class ProjectState:
         """Return a read-only, uncopied look at the document (Plan 50 IP11)."""
         return self._db.view(path)
 
+    def changing(self):
+        """Hold the document and its history still, or change both as one step.
+
+        DP-7232. A copy written in another thread takes the document, the
+        surfaces and the history under this, so they are of one moment. It
+        does nothing for a db that has no such lock.
+        """
+        hold = getattr(self._db, 'changing', None)
+        return hold() if callable(hold) else nullcontext()
+
     # ----- the single write path ------------------------------------------
     def commit(self, data, *, action: str, source: Source = Source.GUI,
                target: str | None = None, reason: str = '',
-               proposal_id: str | None = None) -> Transaction:
-        snapshot = self._snapshot()
-        self._db.commit(data)
-        for follower in tuple(self._commit_followers):
-            follower(self._db)
-        self.history.record(snapshot, action)
-        tx = self.log.append(Transaction(
-            action=action, source=source, target=target, reason=reason,
-            proposal_id=proposal_id, status=TxStatus.APPLIED))
-        self.bus.publish(Event.TRANSACTION_APPLIED, transaction=tx)
+               proposal_id: str | None = None,
+               step: bool = True) -> Transaction:
+        """Write *data* as one step of the history.
+
+        DP-8657. With *step* False it is written and told, and is no step:
+        what a run notes of itself. Undo and Redo stand where they stood.
+        DP-8999: nor is a step what only says where the window stands. It
+        came by itself after a Redo, and the rest of the Redo was gone."""
+        with self.changing():
+            moves = getattr(data, 'movesOnlyThePlace', None)
+            step = step and not (moves is not None and moves())
+            snapshot = self._snapshot()
+            self._db.commit(data)
+            for follower in tuple(self._commit_followers):
+                follower(self._db)
+            tx = Transaction(
+                action=action, source=source, target=target, reason=reason,
+                proposal_id=proposal_id, status=TxStatus.APPLIED)
+            if step:
+                self.log.append(tx)
+                self.history.record(snapshot, action,
+                                    transactions=(tx.tx_id,))
+        told = {} if step else {'step': False}
+        self.bus.publish(Event.TRANSACTION_APPLIED, transaction=tx, **told)
         return tx
 
     def follow_commits(self, follower):
@@ -103,18 +133,63 @@ class ProjectState:
 
         return stop
 
+    def keep_with_steps(self, name, read, put_back, *, to_save=None,
+                        opened=None, recovered=None) -> None:
+        """DP-8093. A record in the case that says whose the settings are goes
+        back and forward with them: every step keeps ``read()``, and what it
+        kept goes to ``put_back`` with its settings, before anyone hears of
+        the step.
+
+        DP-8139. A save writes ``to_save()`` (else ``read()``) under *name*
+        with the settings. ``opened`` is given what the file of a case just
+        opened holds, and ``recovered`` what stood beside the work of a
+        session that stopped, once that work is restored."""
+        self._beside[name] = _Kept(read, put_back, to_save or read, opened,
+                                   recovered)
+        self._db.readBeside = self.beside
+
+    def beside(self) -> dict | None:
+        """What the case holds beside the settings now, by name (DP-8139)."""
+        found = {name: kept.to_save() for name, kept in self._beside.items()}
+        return {name: rows for name, rows in found.items()
+                if rows is not None} or None
+
+    def opened_beside(self) -> None:
+        """The records saved with the settings of the case just opened go to
+        who keeps them, once: a project may be attached again."""
+        saved, self._db.loadedBeside = (
+            getattr(self._db, 'loadedBeside', None), None)
+        for name, kept in self._beside.items():
+            # Nothing at all is said by the file of a case just made.
+            rows = {} if saved == {} else (saved or {}).get(name)
+            if rows is not None and kept.opened is not None:
+                kept.opened(rows)
+
+    def recovered_beside(self, records) -> None:
+        """The settings of a stopped session are in; *records* stood beside
+        them, oldest first."""
+        for name, kept in self._beside.items():
+            rows = [record[name] for record in records if name in record]
+            if rows and kept.recovered is not None:
+                kept.recovered(rows)
+
     def replace_document(self, content, *, action: str,
-                         source: Source = Source.SYSTEM) -> Transaction:
+                         source: Source = Source.SYSTEM,
+                         then=None) -> Transaction:
         """Replace the whole document as one recorded, undoable change.
 
         Plan 35 CR9: restoring unsaved changes after a crash is an ordinary
-        change set, so it is undoable and itself journalled.
+        change set, so it is undoable and itself journalled. ``then()`` runs
+        once the document is in, before anyone hears of the change.
         """
-        snapshot = self._snapshot()
-        self._db.restore(content)
-        self.history.record(snapshot, action)
-        tx = self.log.append(Transaction(
-            action=action, source=source, status=TxStatus.APPLIED))
+        with self.changing():
+            snapshot = self._snapshot()
+            self._db.restore(content)
+            if then is not None:
+                then()
+            tx = self.log.append(Transaction(
+                action=action, source=source, status=TxStatus.APPLIED))
+            self.history.record(snapshot, action, transactions=(tx.tx_id,))
         self.bus.publish(Event.TRANSACTION_APPLIED, transaction=tx)
         return tx
 
@@ -127,15 +202,30 @@ class ProjectState:
         actions for each direction, so one Undo returns the previous stage and
         the settings it was made from together.
         """
-        self.history.record(self._snapshot(), label, companion)
         # Not published as TRANSACTION_APPLIED: nothing authored changed, so
         # the authored revision, the change sets and the autosave journal
         # stay as they were.
-        return self.log.append(Transaction(
+        tx = self.log.append(Transaction(
             action=label, source=source, status=TxStatus.APPLIED))
+        self.history.record(self._snapshot(), label, companion, (tx.tx_id,))
+        return tx
 
     def history_mark(self) -> int:
         return self.history.mark()
+
+    def take_back(self, mark: int) -> bool:
+        """Put the settings back as they stood at *mark* (DP-7692).
+
+        For an operation that failed half way: what it committed is taken out
+        of the document and of the history, so Undo is the last real step.
+        """
+        if self.history_mark() == mark:
+            return False
+        self.history.squash_since(
+            mark, self._snapshot(), self.history.undo_label(), None)
+        self.undo()
+        self.history.drop_undone()
+        return True
 
     def record_step(self, label: str, companion: dict, mark: int, *,
                     source: Source = Source.SYSTEM) -> Transaction:
@@ -144,9 +234,68 @@ class ProjectState:
         *mark* is :meth:`history_mark` taken before it ran; any settings the
         operation committed on the way fold into this one step (UXD7).
         """
-        self.history.squash_since(mark, self._snapshot(), label, companion)
-        return self.log.append(Transaction(
+        tx = self.log.append(Transaction(
             action=label, source=source, status=TxStatus.APPLIED))
+        self.history.squash_since(mark, self._snapshot(), label, companion,
+                                  (tx.tx_id,))
+        return tx
+
+    def fold_since(self, mark: int, label: str) -> bool:
+        """Make the steps taken since *mark* one step called *label*.
+
+        DP-7864. OK in a dialog that moves a body and renames it runs two
+        operations and is one action. Steps that moved the geometry keep what
+        puts it back; a mesh stage in between is never folded.
+        """
+        with self.changing():
+            taken = self.history.steps_since(mark)
+            moved = [entry.companion for entry in taken if entry.companion]
+            if len(taken) < 2 or any(
+                    companion.get('kind') != 'geometry' for companion in moved):
+                return False
+            companion = None if not moved else {
+                **moved[0], 'undo': moved[0]['undo'], 'redo': moved[-1]['redo']}
+            self.history.squash_since(mark, None, label, companion)
+        return True
+
+    def fold_own(self, transactions, label: str, task_id: str = '') -> tuple:
+        """Make the last steps one step called *label*, as far as they are
+        made of *transactions* or are the edit of the step *task_id*. *label*
+        may be asked for with the name the first of them has.
+
+        DP-8333. One press writes a group, then the faces of it, then that
+        its step was edited. What anybody else changed in between or since
+        ends the row, and stays a step of its own. Returns the transactions
+        of the one step, none when there was nothing to fold.
+        """
+        own = set(transactions)
+
+        def of_the_press(entry, last: bool) -> bool:
+            companion = entry.companion or {}
+            if companion and (companion.get('kind') != 'task'
+                              or companion.get('task_id') != task_id):
+                return False
+            # The edit of the step says no transaction to who asked for it.
+            return bool(entry.transactions) and (
+                own.issuperset(entry.transactions)
+                or bool(companion) and last)
+
+        with self.changing():
+            mark, taken = self.history.last_steps(of_the_press)
+            if not taken:
+                return ()
+            if callable(label):
+                label = label(taken[0].label)
+            if len(taken) == 1:
+                if taken[0].label == label:
+                    return ()
+                taken[0].label = label
+                return taken[0].transactions
+            tasks = [entry.companion for entry in taken if entry.companion]
+            companion = None if not tasks else {
+                **tasks[0], 'redo': tasks[-1]['redo']}
+            self.history.squash_since(mark, None, label, companion)
+        return tuple(tx_id for entry in taken for tx_id in entry.transactions)
 
     # ----- undo / redo -----------------------------------------------------
     def can_undo(self) -> bool:
@@ -172,12 +321,13 @@ class ProjectState:
         if self.history.undo_companion() and not stage_applied:
             raise StageStepError(self.history.undo_label())
         label = self.history.undo_label()
-        snap = self.history.undo(self._snapshot())
-        if snap is None:
-            return None
-        self._restore(snap)
-        tx = self.log.append(Transaction(
-            action=f'undo {label}'.strip(), source=Source.SYSTEM, status=TxStatus.REVERTED))
+        with self.changing():
+            snap = self.history.undo(self._snapshot())
+            if snap is None:
+                return None
+            self._restore(snap)
+            tx = self.log.append(Transaction(
+                action=f'undo {label}'.strip(), source=Source.SYSTEM, status=TxStatus.REVERTED))
         self.bus.publish(Event.UNDONE, transaction=tx)
         return tx
 
@@ -185,16 +335,17 @@ class ProjectState:
         if self.history.redo_companion() and not stage_applied:
             raise StageStepError(self.history.redo_label())
         label = self.history.redo_label()
-        snap = self.history.redo(self._snapshot())
-        if snap is None:
-            return None
-        self._restore(snap)
-        tx = self.log.append(Transaction(
-            action=f'redo {label}'.strip(), source=Source.SYSTEM, status=TxStatus.APPLIED))
+        with self.changing():
+            snap = self.history.redo(self._snapshot())
+            if snap is None:
+                return None
+            self._restore(snap)
+            tx = self.log.append(Transaction(
+                action=f'redo {label}'.strip(), source=Source.SYSTEM, status=TxStatus.APPLIED))
         self.bus.publish(Event.REDONE, transaction=tx)
         return tx
 
-    # ----- proposals (agent / preview) ------------------------------------
+    # ----- proposals (suggested changes) ----------------------------------
     def propose(self, proposal: Proposal) -> Proposal:
         self._proposals[proposal.proposal_id] = proposal
         self.bus.publish(Event.PROPOSAL_CREATED, proposal=proposal)
@@ -208,7 +359,7 @@ class ProjectState:
 
     def accept(self, proposal_id: str, apply_fn) -> list[Transaction]:
         """Apply a proposal. *apply_fn(state, proposal)* performs the real
-        commits (each tagged source=AGENT, proposal_id set) and returns them.
+        commits (each with its proposal_id set) and returns them.
         """
         proposal = self._proposals[proposal_id]
         txs = apply_fn(self, proposal) or []
@@ -234,10 +385,8 @@ class ProjectState:
 
     def load_proposals(self, items: list[dict]) -> None:
         from .proposals import Proposal
-        self._proposals = {}
-        for d in (items or []):
-            p = Proposal.from_dict(d)
-            self._proposals[p.proposal_id] = p
+        read = [Proposal.from_dict(d) for d in (items or [])]
+        self._proposals = {p.proposal_id: p for p in read}
 
     # ----- snapshot helpers ------------------------------------------------
     def _snapshot(self):
@@ -257,11 +406,23 @@ class ProjectState:
         # copied one level down; the VTK objects are shared, as ``checkout``
         # shares them, because an edit replaces a polydata and never mutates it.
         files = getattr(self._db, '_files', None)
-        if files is None:
+        if files is None and not self._beside:
             return self._db.snapshot()
         return _Snapshot(self._db.snapshot(),
+                         None if files is None else
                          {group: dict(entries)
-                          for group, entries in files.items()})
+                          for group, entries in files.items()},
+                         {name: kept.read()
+                          for name, kept in self._beside.items()})
+
+    def settings_after(self, direction: str, steps: int):
+        """DP-7980. The settings an Undo or Redo of *steps* would restore, to
+        read with ``getValue``; None with no step to take."""
+        snapshot = self.history.snapshot_after(direction, steps)
+        if snapshot is None:
+            return None
+        return _Settings(snapshot.document if isinstance(snapshot, _Snapshot)
+                         else snapshot)
 
     def _restore(self, snapshot) -> None:
         # In-session snapshots always use the current exact schema, so there
@@ -269,17 +430,46 @@ class ProjectState:
         # and copying does not change it.
         if isinstance(snapshot, _Snapshot):
             self._db.restore(snapshot.document)
-            self._db._files = {group: dict(entries)
-                               for group, entries in snapshot.files.items()}
+            if snapshot.files is not None:
+                self._db._files = {
+                    group: dict(entries)
+                    for group, entries in snapshot.files.items()}
+            for name, rows in (snapshot.beside or {}).items():
+                if rows is not None:
+                    self._beside[name].put_back(rows)
             return
         self._db.restore(snapshot)
 
 
+class _Kept(NamedTuple):
+    """How a record beside the settings is read and given back."""
+    read: Callable
+    put_back: Callable
+    to_save: Callable
+    opened: Callable | None
+    recovered: Callable | None
+
+
+class _Settings:
+    """The values of one snapshot, by path."""
+
+    def __init__(self, document):
+        self._document = document
+
+    def getValue(self, path):
+        value = self._document
+        for key in path.split('/'):
+            value = value[key]
+        return value
+
+
 class _Snapshot:
-    """An undo step's document with the geometry polydata it names (DP-6108)."""
+    """An undo step's document with the geometry polydata it names (DP-6108)
+    and the records kept beside the settings (DP-8093)."""
 
-    __slots__ = ('document', 'files')
+    __slots__ = ('document', 'files', 'beside')
 
-    def __init__(self, document, files):
+    def __init__(self, document, files, beside=None):
         self.document = document
         self.files = files
+        self.beside = beside

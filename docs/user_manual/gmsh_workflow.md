@@ -184,10 +184,11 @@ at roughly four times the cell count and higher non-orthogonality (74–82
 against 43–67 for tetrahedra). Worth it when your solver or discretisation
 prefers hexes; not worth it otherwise.
 
-Gmsh's 3D *recombination* is deliberately not offered. It produces
-tetrahedron/pyramid meshes that Gmsh reports as sound — zero inverted elements
-— and OpenFOAM rejects: negative cell volumes, open cells, and
-non-orthogonality above 145° on every geometry tried.
+**Recombine** joins the surface triangles into quadrilaterals, and pyramids
+join these to the tetrahedra of the volume. On flat-sided parts OpenFOAM takes
+such a mesh. On curved surfaces some cells can come out folded; the run then
+says why it gave no OpenFOAM mesh and keeps the Gmsh mesh. Splitting the
+quadrangles gives a tetrahedral mesh again.
 
 The **volume algorithm** defaults to Delaunay. HXT is roughly twice as fast and
 is the threaded one; Delaunay gives slightly better quality. Note that thread
@@ -210,8 +211,10 @@ Fields combine as a minimum: at any point the finest requested size wins. Add
 as many as you like.
 
 An expression is checked before a run starts, in two ways. Every name in it
-must be one Gmsh knows — `x`, `y`, `z` and the usual functions — so a typo is
-caught rather than discovered mid-mesh. And the size it produces is sampled
+must be one Gmsh knows — `x`, `y`, `z` and the usual functions — and the
+whole must be written the way Gmsh reads it, so a typo is caught rather than
+discovered mid-mesh. Gmsh takes a minus sign only at the start or after an
+opening bracket: write `2*(-x)`. And the size it produces is sampled
 across your geometry and turned into an element estimate: an expression that
 asks for tens of millions of cells, or one that goes to zero or negative
 anywhere, is refused with the number rather than attempted.
@@ -319,9 +322,10 @@ SU2 markers. When the run itself wrote `mesh.su2`, that file is the export: it
 is copied out rather than re-derived, so what you hand to the solver is the
 mesh the run reported.
 
-Both exporters represent **first-order** elements. The mesher writes order 1
-and 2, and second order is reachable with no target selected; an order-2 export
-is refused with the reason rather than quietly downgraded. See
+Both exporters represent **first-order** elements. The mesher makes every order
+Gmsh has, and an export above order 1 is refused with the reason rather than
+quietly downgraded. A mesh above order 1 is counted, and drawn from the corner
+nodes of its elements, without their curved sides. See
 [export formats](export_formats.md).
 
 ## When to use which method

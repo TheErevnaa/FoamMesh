@@ -26,6 +26,9 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from foammesh.core import display_unit
+from foammesh.core.quantities import count_text
+
 #: The modes of the segment, in order.
 PATCHES = 'patches'
 QUALITY = 'quality'
@@ -121,8 +124,11 @@ class LegendSpec:
     #: Patches: ``((name, (r, g, b)), ...)``.
     patches: tuple = ()
     scale_label: str = ''
-    #: Which unit the bar reads in ('mm' for deviation).
+    #: Which unit the bar reads in (the project's, for deviation).
     unit: str = ''
+    #: What a number of the bar is multiplied by to be read in ``unit``: a
+    #: deviation is kept, and coloured, in mm (DP-8121).
+    shown: float = 1.0
     #: The figures behind the statistics, for tests and the caption.
     figures: dict = field(default_factory=dict)
     #: DP-2738. Values run past the bar's high end (the scale is a percentile
@@ -195,7 +201,10 @@ def quality_spec(metric: str, low: float, high: float, *, unit: str = '',
                 finite > limit if worst_is_high else finite < limit))
             figures['over_limit'] = over
             line = (f'worst {_format(worst)} · {over:,} of '
-                    f'{finite.size:,} cells over {_format(limit)}'
+                    f'{finite.size:,} cells '
+                    # DP-7604. Low is bad for SICN and the like.
+                    f'{"over" if worst_is_high else "under"} '
+                    f'{_format(limit)}'
                     f' · mean {_format(mean)}')
         stats.append(line)
     return LegendSpec(
@@ -211,13 +220,20 @@ def quality_spec(metric: str, low: float, high: float, *, unit: str = '',
 
 def deviation_spec(fields, scale: float, tolerance: float, *,
                    signed: bool = True, source: str = 'live',
+                   left_out: int = 0,
                    choice: ScaleChoice = APP_STANDARD,
                    standard: ScaleChoice = APP_STANDARD) -> LegendSpec:
     """The Deviation mode: ``fields`` are the per-face distances in mm.
 
     Signed or magnitudes, both read as ``|d|`` here: the colour is the size.
-    The bar runs 0 to ``scale``.
+    The bar runs 0 to ``scale``. What it says is in the project's unit.
+    ``left_out`` patches of the mesh have no reference (DP-8559).
     """
+    per, unit = display_unit.per_mm(), display_unit.current()
+
+    def said(value):
+        return f'{_format(value * per)} {unit}'
+
     arrays = [np.asarray(v, dtype=np.float64).ravel() for v in fields]
     joined = np.concatenate(arrays) if arrays else np.zeros(0)
     missing = int(joined.size - np.count_nonzero(np.isfinite(joined)))
@@ -235,27 +251,30 @@ def deviation_spec(fields, scale: float, tolerance: float, *,
         figures.update(max_abs=maximum, mean_abs=mean, rms=rms,
                        within=within, count=int(magnitude.size),
                        within_share=share)
-        stats.append(f'max |d| {_format(maximum)} mm · mean |d| '
-                     f'{_format(mean)} mm · RMS {_format(rms)} mm')
+        stats.append(f'max |d| {said(maximum)} · mean |d| '
+                     f'{said(mean)} · RMS {said(rms)}')
         stats.append(f'{100.0 * share:.1f}% of {magnitude.size:,} faces '
-                     f'within ±{_format(tolerance)} mm')
+                     f'within ±{said(tolerance)}')
         above = int(np.count_nonzero(magnitude > scale))
         figures.update(above_scale=above)
         if above:
             stats.append(f'{above:,} faces above the scale of '
-                         f'{_format(scale)} mm (max {_format(maximum)} mm)')
+                         f'{said(scale)} (max {said(maximum)})')
     if tolerance > scale:
-        stats.append(f'tolerance ±{_format(tolerance)} mm is above the '
-                     f'scale (0 to {_format(scale)} mm)')
-    title = ('Deviation |d| (mm)' if source != 'run'
-             else 'Distance from reference |d| (mm)')
+        stats.append(f'tolerance ±{said(tolerance)} is above the '
+                     f'scale (0 to {said(scale)})')
+    if left_out:
+        figures.update(left_out=int(left_out))
+        stats.append(f'{count_text(left_out, "patch", "patches")} left out')
+    title = ('Deviation |d|' if source != 'run'
+             else 'Distance from reference |d|') + f' ({unit})'
     return LegendSpec(
         mode=DEVIATION, title=title, low=0.0, high=scale,
         ticks=ticks(0.0, scale), tolerance=tolerance,
-        tolerance_label=f'tolerance ±{_format(tolerance)} mm',
+        tolerance_label=f'tolerance ±{said(tolerance)}',
         not_measured=(f'{NOT_MEASURED} ({missing:,} faces)' if missing else ''),
         unmeasured_count=missing, statistics=tuple(stats),
-        metric='Deviation', unit='mm',
+        metric='Deviation', unit=unit, shown=per,
         scale_label=scale_label(choice, standard), figures=figures,
         over_range=bool(figures.get('above_scale')))
 

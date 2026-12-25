@@ -18,6 +18,9 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
+from foammesh.core import display_unit
+from foammesh.core.quality.inspector import shown_as
+from foammesh.core.quality.level import level_word, metric_level, with_level
 from foammesh.core.capture import captures_dir, ensure_captures_dir, new_stamp
 from foammesh.core.quantities import aligned
 
@@ -33,7 +36,7 @@ IDENTITY_ROWS = (
 METRIC_COLUMNS = (
     ('measure', 'Metric'), ('requestedMinimum', 'Limit'),
     ('achievedMinimum', 'Worst'), ('achievedMean', 'Mean'),
-    ('belowThreshold', 'Below'), ('verdict', 'Verdict'),
+    ('belowThreshold', 'Below'), ('level', 'Level'),
 )
 
 
@@ -45,21 +48,48 @@ def _text(value) -> str:
     return str(value)
 
 
+def _figure(value, factor: float, unit: str) -> str:
+    """A volume in the project's unit, with it (DP-7718); else as it is."""
+    if not unit or isinstance(value, str) or value is None:
+        return _text(value)
+    return f'{_text(float(value) * factor)} {unit}'
+
+
 def _centroid(element: dict) -> str:
     centroid = element.get('centroid') or ()
     # DP-165: a coordinate triple is one measurement, aligned to one precision.
-    return ', '.join(aligned(centroid))
+    return ', '.join(aligned([display_unit.to_display(value)
+                              for value in centroid]))
 
 
 def worst_rows(elements) -> list:
     """``[(tag, value, centroid text, zone)]`` for the elements listed."""
-    return [(_text(e.get('tag')), _text(e.get('value')), _centroid(e),
+    return [(_text(e.get('tag')),
+             _figure(e.get('value'), *shown_as(e.get('metric'))), _centroid(e),
              _text(e.get('zone'))) for e in (elements or ())]
 
 
-def metric_rows(metrics) -> list:
-    return [[_text(m.get(key)) for key, _label in METRIC_COLUMNS]
-            for m in (metrics or ())]
+def rows_with_layers(metrics) -> list:
+    """The metric rows of a table. DP-8153. The cells of the boundary layers,
+    which a limit is not held against, are the row below that limit."""
+    rows = []
+    for metric in metrics or ():
+        rows.append(metric)
+        if metric.get('layerCells'):
+            rows.append({
+                **metric['layerCells'], 'measure':
+                    f"{metric.get('measure')}, boundary layers",
+                'requestedMinimum': metric.get('requestedMinimum'),
+                'judged': False})
+    return rows
+
+
+def metric_rows(metrics, verdict: dict | None = None) -> list:
+    return [[('' if m.get('judged') is False
+              else level_word(metric_level(m, verdict))) if key == 'level'
+             else _figure(m.get(key), *shown_as(
+                 'cellVolume' if m.get('units') == 'm3' else '')) for key, _label in METRIC_COLUMNS]
+            for m in rows_with_layers(metrics)]
 
 
 def _table_html(headers, rows) -> str:
@@ -79,26 +109,33 @@ def _table_md(headers, rows) -> str:
     return '\n'.join(lines)
 
 
-def _findings(blocking, advisory) -> list:
-    return ([('Blocking', str(item)) for item in (blocking or ())]
-            + [('Advisory', str(item)) for item in (advisory or ())])
+def _findings(verdict: dict) -> list:
+    """What else is worth reading, then the check's own words (DP-7375)."""
+    said = [verdict.get('failedCheckLine'), *(verdict.get('blocking') or ()),
+            *(verdict.get('advisory') or ())]
+    return ([('Note', str(item)) for item in verdict.get('levelNotes') or ()]
+            + [('In the log', str(item)) for item in said if item])
 
 
 def build_report(*, identity: dict, verdict: dict, metric_label: str,
                  worst_title: str, worst: list, limit=None,
                  histogram_image: str = '', view_image: str = '',
-                 histogram: dict | None = None) -> tuple:
+                 histogram: dict | None = None, metric: str = '',
+                 dimension: int = 3) -> tuple:
     """``(html, markdown)`` for the data the Mesh quality tab shows."""
+    verdict = verdict if verdict.get('level') else with_level(verdict)
     identity_rows = [(label, _text(identity.get(key)))
                      for key, label in IDENTITY_ROWS if identity.get(key)]
-    metrics = metric_rows(verdict.get('metrics'))
+    metrics = metric_rows(verdict.get('metrics'), verdict)
     metric_headers = [label for _key, label in METRIC_COLUMNS]
-    found = _findings(verdict.get('blocking'), verdict.get('advisory'))
-    worst_headers = ['Element', 'Value', 'Centroid', 'Zone']
+    found = _findings(verdict)
+    worst_headers = ['Element', 'Value',
+                     f'Centroid ({display_unit.current()})', 'Zone']
     worst_table = worst_rows(worst)
-    headline = _text(verdict.get('reason') or verdict.get('verdict'))
+    headline = display_unit.in_text(_text(verdict.get('levelLine')))
     total = (histogram or {}).get('total')
-    limit_text = _text(limit) if limit is not None else 'none'
+    limit_text = ('none' if limit is None else
+                  _figure(limit, *shown_as(metric, dimension)))
 
     h = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
          '<title>Mesh quality report</title>',
@@ -159,7 +196,8 @@ def write_report(case_root, *, identity: dict, verdict: dict,
                  limit=None, histogram: dict | None = None,
                  histogram_png: bytes | None = None,
                  view_png: bytes | None = None,
-                 stamp: str | None = None) -> dict:
+                 stamp: str | None = None, metric: str = '',
+                 dimension: int = 3) -> dict:
     """Write the report beside the case's captures; returns the paths."""
     ensure_captures_dir(case_root)
     directory = captures_dir(case_root)
@@ -178,7 +216,8 @@ def write_report(case_root, *, identity: dict, verdict: dict,
         identity=identity, verdict=verdict or {}, metric_label=metric_label,
         worst_title=worst_title, worst=worst, limit=limit,
         histogram=histogram, histogram_image=names.get('histogram', ''),
-        view_image=names.get('view', ''))
+        view_image=names.get('view', ''), metric=metric,
+        dimension=dimension)
     base = directory / f'{REPORT_PREFIX}-{stamp}'
     html_path = base.with_suffix('.html')
     md_path = base.with_suffix('.md')

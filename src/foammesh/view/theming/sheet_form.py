@@ -24,12 +24,16 @@ A grid row whose widgets are all hidden takes neither height nor spacing, so
 from __future__ import annotations
 
 import re
+from functools import partial
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtWidgets import (QAbstractSpinBox, QComboBox, QFormLayout, QGridLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QComboBox, QFormLayout, QGridLayout, QLabel,
                                QGroupBox, QLayout, QStyle,
                                QStyleOptionComboBox, QStylePainter, QWidget)
 from shiboken6 import isValid
+from widgets.layout_widgets import cells, form_widgets
+
+from foammesh.support.weak_slot import weak_slot
 
 #: Mockup ``.row`` columns.
 LABEL_SHARE = 0.44
@@ -95,10 +99,7 @@ def _widgets_of(obj):
         return [obj]
     if isinstance(obj, QLayout):
         found = []
-        for index in range(obj.count()):
-            item = obj.itemAt(index)
-            if item is None:
-                continue
+        for item in cells(obj):
             if item.widget() is not None:
                 found.append(item.widget())
             elif item.layout() is not None:
@@ -290,8 +291,24 @@ class SheetForm(QGridLayout):
     def rowCount(self) -> int:
         return len(self._rows)
 
-    def itemAt(self, first, role=None):
-        """``itemAt(index)`` for the grid, ``itemAt(row, role)`` for callers."""
+    def rowMembers(self) -> list[dict]:
+        """``{role: widget or layout}`` of each row, for `form_rows`."""
+        return [{_ROLE_ENUM[role]: row.get(role)
+                 for role in (_LABEL, _FIELD, _SPAN) if _alive(row.get(role))}
+                for row in self._rows]
+
+    @property
+    def itemAt(self):
+        """``itemAt(index)`` for the grid, ``itemAt(row, role)`` for callers.
+
+        DP-7911. A property and no method: Qt calls a Python ``itemAt`` for
+        every cell each time it lays the page out, which made every cell of
+        the page known to PySide (`widgets.layout_widgets`). Read the rows
+        with `form_rows`.
+        """
+        return partial(SheetForm._itemAt, self)
+
+    def _itemAt(self, first, role=None):
         if role is None:
             return QGridLayout.itemAt(self, first)
         if not 0 <= first < len(self._rows):
@@ -492,10 +509,9 @@ class _ComboElider(QObject):
             return False
         opt.currentText = combo.fontMetrics().elidedText(
             full, Qt.TextElideMode.ElideRight, room)
-        painter = QStylePainter(combo)
-        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
-        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
-        painter.end()
+        with QStylePainter(combo) as painter:
+            painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+            painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
         return True
 
 
@@ -569,7 +585,7 @@ class CardGuard(QObject):
     def schedule(self) -> None:
         if not self._pending:
             self._pending = True
-            QTimer.singleShot(0, self.evaluate)
+            QTimer.singleShot(0, self, weak_slot(self.evaluate))
 
     def evaluate(self) -> None:
         self._pending = False
@@ -677,11 +693,7 @@ def _labels_of(form) -> list:
         return form.labelWidgets()
     labels = []
     if isinstance(form, QFormLayout):
-        for row in range(form.rowCount()):
-            item = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                labels.append(widget)
+        labels = form_widgets(form, QFormLayout.ItemRole.LabelRole)
     return labels
 
 
@@ -819,6 +831,15 @@ class _ButtonEliser(QObject):
 
     def _watchParent(self) -> None:
         parent = self._button.parentWidget()
+        # DP-8542. In a cell of a table the column gives the button its
+        # width, and all other cells are its siblings: MEASURED, 906 rows
+        # shown at once held the window 6 to 10 s, each looking at them all.
+        view = parent.parentWidget() if parent is not None else None
+        if isinstance(view, QAbstractItemView) and view.viewport() is parent:
+            if self._parent is not None:
+                self._parent.removeEventFilter(self)
+                self._parent = None
+            return
         if parent is not None and parent is not self._parent:
             self._parent = parent
             parent.installEventFilter(self)

@@ -27,7 +27,6 @@ rules are :mod:`foammesh.core.gmsh.session_display`.
 """
 from __future__ import annotations
 
-import tempfile
 import threading
 from pathlib import Path
 
@@ -40,9 +39,11 @@ from PySide6.QtWidgets import (
 )
 
 from foammesh.core import display_unit
+from foammesh.support import temp_folders
 from foammesh.view.theming.metrics import CompactDoubleSpinBox, place_unit
 from foammesh.view.theming.status_colors import apply_value_swatch
-from foammesh.view.workflow_controls.length_box import ModelLengthBox
+from foammesh.view.workflow_controls.length_box import ModelLengthBox, length_cell
+from foammesh.view.widgets.answer_label import AnswerLabel
 from foammesh.core.gmsh import session_display as sd
 from foammesh.core.gmsh.session_entities import EntityRecord
 from widgets import async_dialog
@@ -104,9 +105,8 @@ class GmshDisplayPanel(QWidget):
         self._buildVisibility()
         self._buildCamera()
         self._buildDrawing()
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshDisplayStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
     # -- helpers ------------------------------------------------------------ #
@@ -134,10 +134,26 @@ class GmshDisplayPanel(QWidget):
                 group.setLoading(False)
             except RuntimeError:
                 pass
-        self._say(text)
+        self._worker = None
+        before, self._ofBefore = self._ofBefore, False
+        if not before:                  # DP-8794
+            self._say(text)
 
     def _say(self, text: str) -> None:
-        self._status.setText(text)
+        self._status.setText(display_unit.in_text(text))
+
+    def forgetCase(self) -> None:
+        self._tagRanges.clear()         # DP-8150: tags of the closed case
+        self._physical.clear()
+        for name in sd.PLACE_OPTIONS:   # DP-8328: it moved the closed model
+            if self._drawing.get(name):
+                self.setDrawingOption(name, 0.0)
+        # DP-8794. The entities of the closed case stayed in the count, and
+        # kept those of the next one from being read.
+        self._ofBefore = self._worker is not None
+        self.setModel([])
+        self._visLabel.clear()
+        self._say('')                   # DP-7933: said of the closed case
 
     def status(self) -> str:
         return self._status.text()
@@ -151,7 +167,16 @@ class GmshDisplayPanel(QWidget):
     drawingChanged = Signal(str, object)
 
     def _loadDrawing(self) -> 'sd.GmshDisplaySettings':
-        return sd.load_saved_settings()
+        """The kept drawing options, without where the model is drawn.
+
+        DP-8328. MEASURED live: an offset of 5 m, tried once on this tab, was
+        kept like a colour. In every later project the model stood 5 m beside
+        its mesh, and nothing on screen said why.
+        """
+        kept = sd.load_saved_settings()
+        for name in sd.PLACE_OPTIONS:
+            kept.set(name, 0.0)
+        return kept
 
     def _saveDrawing(self) -> None:
         sd.save_settings(self._drawing)
@@ -160,6 +185,8 @@ class GmshDisplayPanel(QWidget):
         """Take the kept settings again (the local API may have set some)."""
         kept = self._loadDrawing()
         for name in sd.DISPLAY_BINDINGS:
+            if name in sd.PLACE_OPTIONS:
+                continue                # the window's own (DP-8328)
             if self._drawing.get(name) != kept.get(name):
                 self._drawing.set(name, kept.get(name))
                 control = self._drawingControls.get(name)
@@ -215,7 +242,8 @@ class GmshDisplayPanel(QWidget):
             label = name.split('.', 1)[1]
             control = self._drawingControl(inner, name, binding)
             self._drawingControls[name] = control
-            forms[key].addRow(label, control)
+            forms[key].addRow(label, length_cell(control, inner) if isinstance(
+                control, ModelLengthBox) else control)
         outer.addStretch(1)
         scroll.setWidget(inner)
         box.addWidget(scroll)
@@ -883,13 +911,16 @@ class GmshDisplayPanel(QWidget):
         if controller is None:
             self._say(self.tr('Open a project first.'))
             return
-        directory = tempfile.mkdtemp(prefix='foammesh-display-')
+        directory = temp_folders.make('display')
 
         def work():
             # DP-5710: the visibility table acts on the mesh, so it lists the
             # model the mesh is made on (the late stages included), not the
             # model the pickers offer
-            rows, _vtp = controller.entity_model(directory, meshed=True)
+            try:
+                rows, _vtp = controller.entity_model(directory, meshed=True)
+            finally:
+                temp_folders.remove(directory)     # only the rows are used
             return rows, controller.physical_editor().groups()
 
         self._start('model', work)
@@ -929,8 +960,14 @@ class GmshDisplayPanel(QWidget):
                                         daemon=True)
         self._worker.start()
 
+    #: DP-8794. The worker reads for a case that closed in the meantime.
+    _ofBefore = False
+
     def _onDone(self, token, result) -> None:
         self._worker = None
+        before, self._ofBefore = self._ofBefore, False
+        if before:
+            return
         if token == 'model':
             rows, groups = result
             self.setModel(rows, groups)

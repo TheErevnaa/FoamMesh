@@ -21,6 +21,8 @@ from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QStatusBar, QToolButton, QVBoxLayout, QWidget)
+from foammesh.core import display_unit
+from foammesh.view import closed_case
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
 from foammesh.view.theming.status_colors import set_bold_text
 from foammesh.view.widgets.folded_note import FoldedNote
@@ -49,9 +51,15 @@ ROW_PAD = 2
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 
 
+def _one_line(text) -> str:
+    """*text* with every run of blanks as one; ``File\u00a0→\u00a0Save`` keeps
+    the blanks that hold it together."""
+    return re.sub(r'[ \t\r\n]+', ' ', str(text or '')).strip()
+
+
 def first_sentence(text: str) -> str:
     """DP-6605. The first sentence of *text* (all of it when it is one)."""
-    flat = ' '.join(str(text or '').split())
+    flat = _one_line(text)
     parts = _SENTENCE_END.split(flat, maxsplit=1)
     return parts[0] if parts else flat
 
@@ -150,7 +158,7 @@ class NotificationLog(QObject):
         return sum(1 for entry in self._entries if not entry.seen)
 
     def post(self, text: str, target=None) -> Notification | None:
-        text = ' '.join(str(text).split())
+        text = _one_line(text)
         if not text:
             return None
         last = self._entries[-1] if self._entries else None
@@ -384,6 +392,31 @@ class StatusRunBar(QProgressBar):
         return False
 
 
+def say_outcome(bar, text: str, timeout: int) -> None:
+    """Say how a run ended; it stays until something else is worth saying.
+
+    DP-8352. "snap was cancelled." stood for under a second, and then the
+    packing of the mesh file was said over it for good.
+    """
+    bar.showMessage(text, timeout)
+    keep = getattr(bar, 'keepOutcome', None)
+    if callable(keep):
+        keep(text)
+
+
+def say_routine(bar, text: str, timeout: int = 0) -> None:
+    """Say what goes on by itself, not over how a run ended (DP-8352)."""
+    routine = getattr(bar, 'showRoutine', None)
+    (routine if callable(routine) else bar.showMessage)(text, timeout)
+
+
+def drop_outcome(bar) -> None:
+    """A new run, or the case is closed: that line is about neither."""
+    drop = getattr(bar, 'dropOutcome', None)
+    if callable(drop):
+        drop()
+
+
 class NotifyStatusBar(QStatusBar):
     """A status bar that keeps what it is told, and shows it short."""
 
@@ -391,6 +424,12 @@ class NotifyStatusBar(QStatusBar):
         super().__init__(window)
         self._window = window
         self._permanent: list = []
+        #: DP-8352. How the last run ended, while that is what stands here.
+        self._outcome = ''
+        #: DP-8663. The last message as it is shown, and the whole of it.
+        self._cut = ('', '')
+        self.messageChanged.connect(self._tipWhole)
+        self.messageChanged.connect(self._outcomeBack)
         self._targetProvider = targetProvider
         self.log = NotificationLog(self)
         self.panel = NotificationPanel(self.log, goTo, window)
@@ -442,18 +481,55 @@ class NotifyStatusBar(QStatusBar):
         self.log.markSeen()
 
     def showMessage(self, text, timeout: int = 0) -> None:  # noqa: N802
-        text = str(text)
+        if closed_case.silenced(text):                      # DP-8104
+            return
+        self._outcome = ''
+        text = display_unit.in_text(text)
         if timeout and timeout > 0:
             try:
                 target = self._targetProvider()
             except Exception:
                 target = None
             self.log.post(text, target)
-        super().showMessage(self.shortened(text), timeout)
+        line = self.shortened(text)
+        self._cut = (line, _one_line(text))
+        super().showMessage(line, timeout)
+        self._tipWhole(self.currentMessage())
+
+    def _tipWhole(self, shown: str) -> None:
+        """DP-8663. The tip has all of a message that ends in dots here."""
+        line, whole = self._cut
+        self.setToolTip(whole if shown == line != whole else '')
+
+    def keepOutcome(self, text: str) -> None:
+        """Keep *text*, which was just said, with no time of its own."""
+        line = self.shortened(display_unit.in_text(text))
+        if line and self.currentMessage() == line:
+            self._outcome = line
+            super().showMessage(line)
+
+    def showRoutine(self, text: str, timeout: int = 0) -> None:
+        if not self._outcome:
+            self.showMessage(text, timeout)
+        elif timeout > 0 and not closed_case.silenced(text):
+            self.log.post(display_unit.in_text(text), None)
+
+    def dropOutcome(self) -> None:
+        if self._outcome:
+            self.clearMessage()
+
+    def clearMessage(self) -> None:  # noqa: N802
+        self._outcome = ''
+        super().clearMessage()
+
+    def _outcomeBack(self, shown: str) -> None:
+        """The tip of a menu entry stood over it and is gone."""
+        if not shown and self._outcome:
+            super().showMessage(self._outcome)
 
     def shortened(self, text: str) -> str:
         width = int(max(self._window.width(), 600) * BAR_SHARE)
-        flat = ' '.join(text.split())
+        flat = _one_line(text)
         return QFontMetrics(self.font()).elidedText(
             flat, Qt.TextElideMode.ElideRight, width)
 

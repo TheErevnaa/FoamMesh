@@ -15,8 +15,10 @@ import math
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from foammesh.core import display_unit
 from foammesh.core.mesh.zone_guides import Guide
-from foammesh.core.quantities import aligned
+from foammesh.core.quantities import places_for
+from foammesh.rendering import label_pass
 from foammesh.rendering.pick_alone import drawing_only
 from foammesh.rendering.seed_gizmo import (
     _LAYER, _PRIORITY, _READOUT_OFFSET, _READOUT_SIZE, _dot,
@@ -45,6 +47,23 @@ def along(origin, axis, rayOrigin, rayDirection):
             - dd * _dot(axis, offset)) / denominator
 
 
+def zone_size(guide: Guide, handle) -> float:
+    """How large the zone is along *handle*, in metres; 0 when it has no size.
+
+    DP-7248. What the numbers of a pull are rounded to. A zone that is flat
+    that way (a plane without a height) is measured across instead, and slices
+    without lines of their own by how far they may travel.
+    """
+    ends = [end for segment in guide.segments for end in segment]
+    if not ends:
+        room = handle.high - handle.low
+        return room if math.isfinite(room) else 0.0
+    along_it = [_dot(end, handle.axis) for end in ends]
+    size = max(along_it) - min(along_it)
+    across = max(max(part) - min(part) for part in zip(*ends))
+    return size if size > 1e-6 * across else across
+
+
 class ZoneHandles(QObject):
     """The zone of one form. Without a viewport it still holds its numbers."""
 
@@ -67,6 +86,7 @@ class ZoneHandles(QObject):
         self._hovered = None
         self._grabbed = None                      # the Handle as it was taken
         self._start = None                        # (values, grab distance)
+        self._size = 0.0                          # of the zone, as taken
         self._pending = self._hover = None
         self._frame = QTimer(self)
         self._frame.setSingleShot(True)
@@ -266,6 +286,8 @@ class ZoneHandles(QObject):
 
     def _place(self) -> None:
         self._syncCamera()
+        if label_pass.capturing():     # DP-8366: a tile of a picture
+            return
         current = self._hovered if self._grabbed is None else self._grabbed.key
         for handle in self._guide.handles:
             actor = self._balls.get(handle.key)
@@ -328,6 +350,7 @@ class ZoneHandles(QObject):
             # It moves straight at the eye: turn the view to pull it.
             return
         self._grabbed, self._start = handle, (dict(self._values), grab)
+        self._size = zone_size(self._guide, handle)
         self._say(x, y)
         self._refresh()
 
@@ -401,7 +424,9 @@ class ZoneHandles(QObject):
             return
         moved = handle.moved(values, travel - grab)
         # What lands in the box is a number a person would have typed.
-        self._values = {name: float(f'{value:.5g}') if name in handle.rates
+        # DP-7248. Five figures of the zone, not of the coordinate: at
+        # x = 500 000 m those were steps of ten metres.
+        self._values = {name: self._rounded(value) if name in handle.rates
                         else value for name, value in moved.items()}
         self._guide = self._build_guide(self._values)
         self._draw()
@@ -409,10 +434,19 @@ class ZoneHandles(QObject):
         self.moving.emit(dict(self._values))
         self._refresh()
 
+    def _rounded(self, value: float) -> float:
+        if self._size <= 0:
+            return float(f'{value:.5g}')
+        return round(value, places_for(self._size))
+
     def _say(self, x, y) -> None:
-        names = self._grabbed.rates
-        said = ', '.join(aligned(self._values[name] for name in names))
-        self._readout.SetInput(f'{self._grabbed.label}: {said} m')
+        # DP-7249. In the project's unit, to the figures the pull lands on.
+        places = max(0, places_for(display_unit.to_display(self._size)))
+        said = ', '.join(
+            f'{display_unit.to_display(self._values[name]):z.{places}f}'
+            for name in self._grabbed.rates)
+        self._readout.SetInput(
+            f'{self._grabbed.label}: {said} {display_unit.current()}')
         self._readout.SetDisplayPosition(int(x) + _READOUT_OFFSET[0],
                                          int(y) + _READOUT_OFFSET[1])
         self._readout.VisibilityOn()

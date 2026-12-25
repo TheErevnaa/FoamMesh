@@ -42,13 +42,11 @@ is a refusal with a reason, not a silent downgrade.
 ### snappyHexMesh
 
 - **`relativeSizes` is global.** OpenFOAM Foundation 13 applies it to the whole
-  `addLayersControls` block, so every *active* layer group in a case must agree
-  on it. A case whose groups disagree is refused when the dictionary is built —
-  "Foundation 13 applies relativeSizes globally; all active layer groups must
-  use the same relativeSizes value" — rather than written out with one group's
-  choice quietly imposed on the others. Per-patch `relativeSizes` is not
-  written; it is listed as a follow-on in the
-  [capability matrix](capability_matrix.md).
+  `addLayersControls` block. In FoamMesh each layer group has its own *Relative
+  sizes*. Where the groups differ, lengths are written as typed and fractions
+  are written as lengths, each from the cell at its own wall. That cell is
+  worked out from the base grid and the refinement level of the surface, so a
+  wall that a refinement volume makes finer gets a stack for the larger cell.
 - **Patches are named literally.** FoamMesh writes one `layers` entry per patch
   under its own name (a slave side as `<name>_slave`). Regular-expression patch
   entries, which snappy itself accepts, are not authored here.

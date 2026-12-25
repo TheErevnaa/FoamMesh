@@ -13,6 +13,7 @@ from __future__ import annotations
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QInputDialog, QPushButton
 
+from foammesh.core import display_unit
 from foammesh.core.mesh.sizing import first_layer_height
 from widgets import async_dialog as dialogs
 
@@ -33,7 +34,8 @@ def prompts() -> tuple:
         (_tr('Target y+'), 1.0), (_tr('Velocity (m/s)'), 10.0),
         (_tr('Density (kg/m³)'), 1.225),
         (_tr('Dynamic viscosity (Pa·s)'), 1.81e-5),
-        (_tr('Reference length (m)'), 1.0))
+        (_tr('Reference length ({0})').format(display_unit.current()),
+         display_unit.to_display(1.0)))
 
 
 def ask_first_layer_height(parent, then=None):
@@ -66,6 +68,7 @@ def ask_first_layer_height(parent, then=None):
         if len(values) < len(prompts()):
             askNext()
         else:
+            values[-1] = display_unit.from_display(values[-1])
             finish(first_layer_height(*values))
 
     askNext()

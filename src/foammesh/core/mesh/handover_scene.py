@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .bent_faces import turn
 from .msh_scene import MshScene, MshSceneError
 
 #: The cell arrays every hand-over carries.
@@ -118,10 +119,12 @@ def read_handover_scene(path, *, surface_only: bool = False) -> MshScene:
         # A 2D mesh, or a surface pass: drawn as the surfaces it is.
         surface_only = True
 
+    from .native_mesh import patch_faces
+
     boundary = {}
     patches = {}
     keys = {}
-    for cell in surface_ids:
+    for cell in patch_faces(path, dimensions, entity):
         tag = int(physical[cell])
         key = ('p', tag) if tag else ('e', int(entity[cell]))
         keys.setdefault(key, []).append(int(cell))
@@ -137,6 +140,7 @@ def read_handover_scene(path, *, surface_only: bool = False) -> MshScene:
         from vtkmodules.vtkCommonDataModel import vtkPolyData
         surface = vtkPolyData()
         surface.ShallowCopy(geometry.GetOutput())
+        turn(surface)                                           # DP-8665
         boundary[name] = surface
         patches[name] = len(ids)
 

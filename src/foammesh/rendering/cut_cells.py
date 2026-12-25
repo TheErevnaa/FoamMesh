@@ -19,9 +19,10 @@ from vtkmodules.vtkCommonDataModel import (
 from vtkmodules.vtkFiltersCore import vtkThreshold
 from vtkmodules.vtkFiltersGeometry import vtkGeometryFilter
 
-from foammesh.core.section.cut_cells import cut_cells_mask
+from foammesh.core.mesh.bent_faces import turn
+from foammesh.core.section.cut_cells import cell_means, cut_cells_mask
 
-__all__ = ['CutCellsFilter', 'cellLayout']
+__all__ = ['CutCellsFilter', 'cellLayout', 'cells_in']
 
 #: The cell array the cut-cells mask travels in (removed from the output).
 _MASK = 'foammesh:cutCells'
@@ -56,6 +57,33 @@ def cellLayout(dataSet):
         parts.extend(ids.GetId(i) for i in range(ids.GetNumberOfIds()))
         offsets.append(len(parts))
     return np.array(offsets, np.int64), np.array(parts, np.int64)
+
+
+#: A direction no two cells of a mesh are level in.
+_ASKEW = (0.5377, 0.6180339887, 0.5735764363)
+
+
+def _marks(dataSet):
+    points = vtk_to_numpy(dataSet.GetPoints().GetData()).astype(float)
+    return cell_means(points @ np.array(_ASKEW), *cellLayout(dataSet))
+
+
+def cells_in(volume, parts) -> list:
+    """DP-8850. For each of the *parts* of *volume* (its cell zones), the
+    number each of its cells has in the volume, or None when it has cells that
+    are not the volume's. A part is a data set of its own, in an order of its
+    own; the same cell has the same points in both."""
+    marks = _marks(volume)
+    order = np.argsort(marks, kind='stable')
+    marks = marks[order]
+    found = []
+    for part in parts:
+        wanted = _marks(part)
+        at = np.searchsorted(marks, wanted)
+        known = len(wanted) and at.max() < len(marks) and np.array_equal(
+            marks[at], wanted)
+        found.append(order[at] if known else None)
+    return found
 
 
 class CutCellsFilter(VTKPythonAlgorithmBase):
@@ -121,5 +149,7 @@ class CutCellsFilter(VTKPythonAlgorithmBase):
             last = surface
         last.Update()
         output.ShallowCopy(last.GetOutput())
+        if self._polyData:
+            turn(output)                                        # DP-8665
         output.GetCellData().RemoveArray(_MASK)
         return 1

@@ -63,6 +63,10 @@ Read API for "Compare stages" (UF11)
 ``stage_mesh_path(case, stage, revision=None)``
     ``<snapshot>/constant/polyMesh`` (the folder above it opens as a case), or
     ``None`` when that stage has no snapshot.
+``supersede(case, stage)``
+    the stage ran again: its copy and those of the later stages are no input
+    any more (``superseded.json``); they stay for the history.
+    ``put-back.json`` names an older revision that was put back (DP-8935).
 ``read_manifest(case, stage, revision=None)`` / ``verify(case, stage, revision)``
     the manifest, and a re-hash of the copy against it.
 
@@ -83,13 +87,20 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
+
+from . import stage_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +118,11 @@ STAGE_TASKS = {'blockMesh': 'snappy.base_grid',
                'snap': 'snappy.snap', 'layers': 'snappy.layers'}
 #: The level fields snappy may leave beside the mesh instead of in it.
 LEVEL_FIELDS = ('cellLevel', 'pointLevel', 'level0Edge')
+#: DP-7800. The size of a level 0 cell, by which relative layer sizes count.
+#: snappyHexMesh on several cores writes it in the case root only, where no
+#: gather reads it; without it the next stage takes the shortest edge of the
+#: snapped mesh for it, and layers came out five times too thin.
+LEVEL0_EDGE = 'level0Edge'
 CHUNK_BYTES = 1024 * 1024
 
 GIB = 1024 ** 3
@@ -195,7 +211,10 @@ def _write_json(path: Path, document) -> None:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    # DP-7252. The pack of the project file looks at every file for a moment,
+    # and Windows replaces none that is open.
+    from foammesh.core.mesh.recovery import _replace_with_retry
+    _replace_with_retry(temporary, path)
 
 
 def _check(cancel) -> None:
@@ -298,11 +317,25 @@ def decomposition_state(case_path) -> dict:
                 / 'owner.gz').exists()}
 
 
+_RAM_LIMIT = re.compile(rb'(?m)^\s*maxGlobalCells\s[^;]*;')
+
+
 def settings_fingerprint(case_path, stage: str) -> str:
-    """The dictionaries the stage ran from, hashed (``''`` when absent)."""
+    """The dictionaries the stage ran from, hashed (``''`` when absent).
+
+    DP-7807. Without the cell limit: it is written from the RAM free at the
+    moment, so a run that was stopped never carried on from its castellation.
+    A limit the person changes makes the step out of date by itself.
+    """
     system = Path(case_path) / 'system'
-    names = (('blockMeshDict',) if stage == 'blockMesh'
-             else ('snappyHexMeshDict', 'meshQualityDict'))
+    names = ('blockMeshDict',)
+    if stage != 'blockMesh':
+        names = ('snappyHexMeshDict',)
+        # DP-7716. meshQualityDict belongs to the check, which may write it on
+        # a finished mesh, unless the mesher's dictionary includes it.
+        mesher = system / names[0]
+        if mesher.is_file() and b'meshQualityDict' in mesher.read_bytes():
+            names += ('meshQualityDict',)
     digest = hashlib.sha256()
     found = False
     for name in names:
@@ -310,8 +343,79 @@ def settings_fingerprint(case_path, stage: str) -> str:
         if path.is_file():
             found = True
             digest.update(name.encode('utf-8'))
-            digest.update(path.read_bytes())
+            digest.update(_RAM_LIMIT.sub(b'', path.read_bytes()))
     return digest.hexdigest() if found else ''
+
+
+def _level0_edge_file(folder: Path) -> Path | None:
+    return next((path for path in (folder / LEVEL0_EDGE,
+                                   folder / f'{LEVEL0_EDGE}.gz')
+                 if path.is_file()), None)
+
+
+def carry_level0_edge(replaced, gathered) -> bool:
+    """DP-7800. Bring ``level0Edge`` along when a gather replaces a mesh.
+
+    *replaced* is the folder that was in the case root while the stage ran
+    on several cores, *gathered* the one ``reconstructPar`` wrote.
+    """
+    replaced, gathered = Path(replaced), Path(gathered)
+    source = _level0_edge_file(replaced)
+    if (source is None or not gathered.is_dir()
+            or _level0_edge_file(gathered) is not None):
+        return False
+    shutil.copyfile(source, gathered / source.name)
+    return True
+
+
+def ensure_level0_edge(case_path) -> bool:
+    """DP-7800. Give a refined case mesh its ``level0Edge`` when it has none.
+
+    For a mesh gathered before the file was carried along. The size is the
+    shortest edge of the base grid it was made from, which is what
+    snappyHexMesh itself takes when it starts on that grid. ``True`` when the
+    file was written.
+    """
+    case = Path(case_path)
+    mesh = case / 'constant' / 'polyMesh'
+    if (_level0_edge_file(mesh) is not None
+            or not any((mesh / name).is_file()
+                       for name in ('cellLevel', 'cellLevel.gz'))):
+        return False
+    revision = (active(case) or {}).get('revision')
+    base = ((revision and stage_mesh_path(case, 'blockMesh', revision))
+            or stage_mesh_path(case, 'blockMesh'))
+    if base is None:
+        return False
+    import numpy as np
+
+    from foammesh.core.mesh.poly_mesh_boundary import (
+        PolyMeshReadError, read_poly_mesh)
+    try:
+        grid = read_poly_mesh(base, layout_expectation='any')
+    except (OSError, ValueError, PolyMeshReadError):
+        logger.warning('the base grid of %s could not be read', case,
+                       exc_info=True)
+        return False
+    points = np.asarray(grid.points, dtype=float)
+    corners = np.asarray(grid.face_vertices)
+    offsets = np.asarray(grid.face_offsets)
+    following = np.arange(1, len(corners) + 1)
+    following[offsets[1:] - 1] = offsets[:-1]
+    lengths = np.linalg.norm(points[corners[following]] - points[corners],
+                             axis=1)
+    lengths = lengths[lengths > 0]
+    if not lengths.size:
+        return False
+    (mesh / LEVEL0_EDGE).write_text(
+        'FoamFile\n{\n    version     2.0;\n    format      ascii;\n'
+        '    class       uniformDimensionedScalarField;\n'
+        '    location    "constant/polyMesh";\n'
+        f'    object      {LEVEL0_EDGE};\n}}\n\n'
+        'dimensions      [0 1 0 0 0 0 0];\n'
+        f'value           {float(lengths.min()):.12g};\n',
+        encoding='ascii', newline='\n')
+    return True
 
 
 # -- revisions ------------------------------------------------------------ #
@@ -346,12 +450,145 @@ def _stage_rank(stage: str) -> int:
     return STAGE_ORDER.index(stage) if stage in STAGE_ORDER else len(STAGE_ORDER)
 
 
+#: DP-8891. Kept steps whose step has run again since, for a case whose
+#: ``superseded.json`` could not be written (a full disk).
+_SUPERSEDED: dict[str, set] = {}
+#: DP-8935. The same for ``put-back.json``.
+_PUT_BACK: dict[str, dict] = {}
+
+
+def _superseded(case_path) -> set[tuple[str, str]]:
+    """``(revision, stage)`` of the copies that are of a run before."""
+    document = _read_json(stages_root(case_path) / 'superseded.json')
+    pairs = {(str(item[0]), str(item[1])) for item in document
+             if isinstance(item, list) and len(item) == 2} \
+        if isinstance(document, list) else set()
+    return pairs | _SUPERSEDED.get(_case_key(case_path), set())
+
+
+def _set_superseded(case_path, pairs) -> None:
+    pairs = {(revision, stage) for revision, stage in pairs
+             if (stages_root(case_path) / revision / stage).is_dir()}
+    try:
+        _write_json(stages_root(case_path) / 'superseded.json',
+                    sorted(list(pair) for pair in pairs))
+        _SUPERSEDED.pop(_case_key(case_path), None)
+    except OSError:
+        logger.warning('the replaced stage copies were not recorded',
+                       exc_info=True)
+        _SUPERSEDED[_case_key(case_path)] = pairs
+
+
+def supersede(case_path, stage: str) -> None:
+    """DP-8891. *stage* has run again: its kept copy, and those of the steps
+    after it, are no longer what the next step starts from.
+
+    Until its new copy is there nothing is. When that copy was skipped (no
+    space, a cancel, an error of the disk) the one of the run before was put
+    back for the next step, which meshed on it without a word. The old copies
+    stay for the history (:func:`restore` makes one the current one again).
+    """
+    rank = _stage_rank(stage)
+    old = {(holder, name) for name, holder in resolve(case_path).items()
+           if _stage_rank(name) >= rank}
+    if old:
+        _set_superseded(case_path, _superseded(case_path) | old)
+
+
+def _newest(case_path) -> str:
+    return next((path.name for path in reversed(_revision_dirs(case_path))
+                 if _own_stages(path)), '')
+
+
+def _put_back_revision(case_path) -> str | None:
+    """DP-8935. The older revision that was put back; ``None`` when none
+    was, or when a step has been kept since."""
+    record = _PUT_BACK.get(_case_key(case_path)) or _read_json(
+        stages_root(case_path) / 'put-back.json')
+    if (not isinstance(record, dict)
+            or record.get('newest') != _newest(case_path)):
+        return None
+    revision = str(record.get('revision') or '')
+    folder = stages_root(case_path) / revision
+    return revision if revision and folder.is_dir() else None
+
+
+def _follow(case_path, stage: str, revision: str) -> None:
+    """DP-8935. The next step starts from this copy, not from a newer one of
+    the same step: the newest was put back in its place."""
+    newest = _newest(case_path)
+    now = _put_back_revision(case_path) or newest
+    if resolve(case_path, now).get(stage) == revision:
+        return
+    if resolve(case_path, newest).get(stage) == revision:
+        revision = newest
+    _set_put_back(case_path, revision)
+
+
+#: Set while :func:`inputs_unchanged` holds; a worker thread sees it too.
+_INPUTS_STAY = ContextVar('stage_inputs_stay', default=False)
+
+
+@contextmanager
+def inputs_unchanged(case_path):
+    """DP-8935. A mesh the app itself puts back: after a stopped run the next
+    step goes on from what that run kept, not from the finished mesh."""
+    before = _put_back_revision(case_path)
+    stays = _INPUTS_STAY.set(True)
+    try:
+        yield
+    finally:
+        _INPUTS_STAY.reset(stays)
+        if _put_back_revision(case_path) != before:
+            _set_put_back(case_path, before or _newest(case_path))
+
+
+def _set_put_back(case_path, revision: str) -> None:
+    record = {'revision': revision, 'newest': _newest(case_path)}
+    try:
+        _write_json(stages_root(case_path) / 'put-back.json', record)
+        _PUT_BACK.pop(_case_key(case_path), None)
+    except OSError:
+        logger.warning('the stage put back was not recorded', exc_info=True)
+        _PUT_BACK[_case_key(case_path)] = record
+
+
+def _is_current_again(case_path, stage: str, revision: str, *,
+                      inputs_stay: bool = False) -> None:
+    """That copy is the mesh of the case: it, and what it was made from,
+    stand again (DP-8891), with what is recorded of their runs (DP-8935).
+
+    ``inputs_stay``: a run puts in place the mesh it starts from, or the app
+    takes a stopped run back. The settings, the dictionaries and the feature
+    edges of the case are then newer than that mesh, and right."""
+    _follow(case_path, stage, revision)
+    pairs = _superseded(case_path)
+    rank = _stage_rank(stage)
+    back = {(holder, name)
+            for name, holder in resolve(case_path, revision).items()
+            if _stage_rank(name) <= rank}
+    if pairs & back:
+        _set_superseded(case_path, pairs - back)
+    if not inputs_stay and not _INPUTS_STAY.get():
+        stage_inputs.put_back(case_path, stages_root(case_path), revision,
+                              stage)
+    documents = _read_json(stages_root(case_path) / revision
+                           / f'{stage}.documents.json')
+    if isinstance(documents, dict) and documents.get('records'):
+        stage_inputs.put_mesh_records_back(case_path, documents['records'])
+
+
 def resolve(case_path, revision: str | None = None) -> dict[str, str]:
-    """``{stage: revision holding it}`` for *revision* (newest by default)."""
+    """``{stage: revision holding it}`` for *revision* (newest by default).
+
+    Without *revision*: what the next step may start from, so an older one
+    that was put back (:func:`_follow`), and not a copy of a step that has
+    run again since (:func:`supersede`)."""
     folders = [path for path in _revision_dirs(case_path) if _own_stages(path)]
     if not folders:
         return {}
-    folder = (stages_root(case_path) / revision) if revision else folders[-1]
+    chosen = revision or _put_back_revision(case_path)
+    folder = (stages_root(case_path) / chosen) if chosen else folders[-1]
     if not folder.is_dir():
         return {}
     record = _revision_record(folder)
@@ -360,6 +597,10 @@ def resolve(case_path, revision: str | None = None) -> dict[str, str]:
                     / 'manifest.json').is_file()}
     for stage in _own_stages(folder):
         resolved[stage] = folder.name
+    if revision is None:
+        old = _superseded(case_path)
+        resolved = {stage: holder for stage, holder in resolved.items()
+                    if (holder, stage) not in old}
     return resolved
 
 
@@ -381,12 +622,15 @@ def _target_revision(case_path, stage: str) -> tuple[Path, bool, dict]:
     if not populated:
         return new, True, {}
     current = populated[-1]
-    resolved = resolve(case_path, current.name)
+    resolved = resolve(case_path)
     if stage == 'blockMesh':
         return new, True, {}
     rank = _stage_rank(stage)
-    occupied = stage in resolved or any(
-        _stage_rank(other) >= rank for other in resolved if other != 'blockMesh')
+    # A revision that holds a superseded copy is of the run before (DP-8891).
+    occupied = (stage in resolved
+                or resolved != resolve(case_path, current.name)
+                or any(_stage_rank(other) >= rank for other in resolved
+                       if other != 'blockMesh'))
     if not occupied:
         return current, False, {}
     inherits = {name: resolved[name] for name in _ancestors(stage)
@@ -442,6 +686,8 @@ def case_usage(case_path) -> dict:
     retained = pending = 0
     for folder in _revision_dirs(case):
         for child in folder.iterdir():
+            if child.name.endswith('.inputs'):      # links, and edges
+                continue
             size = _tree_bytes(child) if child.is_dir() else 0
             if child.name.startswith('.') and '.partial-' in child.name:
                 pending += size
@@ -499,6 +745,12 @@ def require_admission(case_path, incoming_bytes: int, *, what: str,
     return verdict
 
 
+def step_name(stage) -> str:
+    """DP-8733. *stage* as the window names it."""
+    from foammesh.core.mesh.mesh_stage import step_name as named
+    return named(stage)
+
+
 def skipped(case_path) -> list[dict]:
     document = _read_json(stages_root(case_path) / 'skipped.json')
     return list(document) if isinstance(document, list) else []
@@ -514,12 +766,14 @@ def _skip_consequence(case_path, stage: str) -> str:
     after = {'blockMesh': 'castellation', 'castellation': 'snap',
              'snap': 'layers'}.get(stage)
     if after is None:
-        return (f'the {stage} result is kept only as the live mesh; it is not '
+        return (f'the {step_name(stage)} mesh is only the current one; it is not '
                 'available to compare once a later run replaces it')
     nearest = next((name for name in _ancestors(stage)
                     if name in resolve(case_path)), None)
-    source = f'the kept {nearest} snapshot' if nearest else 'the base grid'
-    return (f're-running {after} regenerates {stage} from {source} first, '
+    source = (f'the kept {step_name(nearest)} mesh' if nearest
+              else 'the start')
+    return (f'running {step_name(after)} again first makes the '
+            f'{step_name(stage)} mesh again from {source}, '
             'which takes as long as running it did')
 
 
@@ -533,12 +787,15 @@ def recover(case_path) -> list[str]:
     never moved in, the moved-aside mesh goes back (``active.json`` was not
     written, so the next replay restores again).
     """
+    from foammesh.core.case.project_files import mesh_replacement
+    from foammesh.support.utils import replace_retrying
     removed = []
     mesh = Path(case_path) / 'constant' / 'polyMesh'
     retired = mesh.with_name('polyMesh.replay-retired')
     staging = mesh.with_name('polyMesh.replay-staging')
     if retired.is_dir() and not mesh.exists():
-        os.replace(retired, mesh)
+        with mesh_replacement(case_path):                      # DP-7264
+            replace_retrying(retired, mesh)
         removed.append('constant/polyMesh (put back)')
     for leftover in (retired, staging):
         if leftover.exists():
@@ -571,6 +828,7 @@ def capture(case_path, stage: str, *, engine_id: str = 'snappy',
             'task_id': STAGE_TASKS.get(stage), 'at': _now()}
     if not any(name.startswith('constant/polyMesh/') for name in sources):
         return dict(base, captured=False, skipped=True, reason='no_mesh')
+    supersede(case, stage)
     if not decomposition['reconstructed']:
         entry = dict(base, reason='decomposed',
                      consequence='captured when the mesh is reconstructed')
@@ -635,10 +893,11 @@ def capture(case_path, stage: str, *, engine_id: str = 'snappy',
         (staging / 'case.foam').write_bytes(b'')
         if fault:
             fault('manifest')
-        os.replace(staging, target)
+        replace_retrying(staging, target)
     except BaseException:
         _remove(staging)
         raise
+    stage_inputs.keep(case, stages_root(case), folder.name, stage)
     if fault:
         fault('published')
     _write_json(stages_root(case) / 'active.json', {
@@ -689,7 +948,8 @@ def decomposed_sources(case_path, ranks: int) -> dict[str, Path]:
     """What a parallel stage produced, as the processor cases hold it.
 
     ``{case-relative posix path: file}``: every ``processor<N>/constant/
-    polyMesh`` file and level field, and the two dictionaries a gather reads.
+    polyMesh`` file and level field, the two dictionaries a gather reads, and
+    the size of a level 0 cell, which is in the case root alone (DP-7800).
     Empty when a rank is missing its mesh.
     """
     case = Path(case_path)
@@ -712,6 +972,11 @@ def decomposed_sources(case_path, ranks: int) -> dict[str, Path]:
         path = case / name
         if path.is_file():
             sources[name] = path
+    # DP-7800. Beside the folder the gather writes; :func:`adopt_gathered`
+    # puts it in.
+    level0 = _level0_edge_file(case / 'constant' / 'polyMesh')
+    if level0 is not None:
+        sources[f'constant/{level0.name}'] = level0
     return sources
 
 
@@ -743,6 +1008,7 @@ def capture_decomposed(case_path, stage: str, *, ranks: int,
     sources = decomposed_sources(case, ranks)
     if not sources:
         return dict(base, captured=False, skipped=True, reason='no_mesh')
+    supersede(case, stage)
     cells = 0
     for rank in range(int(ranks)):
         counted = _owner_cells(case / f'processor{rank}' / 'constant'
@@ -802,10 +1068,11 @@ def capture_decomposed(case_path, stage: str, *, ranks: int,
         }
         _write_json(staging / 'manifest.json', manifest)
         (staging / 'case.foam').write_bytes(b'')
-        os.replace(staging, target)
+        replace_retrying(staging, target)
     except BaseException:
         _remove(staging)
         raise
+    stage_inputs.keep(case, stages_root(case), folder.name, stage)
     try:
         pruned = prune(case)
     except Exception:  # noqa: BLE001 - pruning never fails a capture
@@ -829,7 +1096,7 @@ def adopt_gathered(case_path, stage: str, revision: str) -> dict:
     folder = stages_root(case) / revision / stage
     manifest = read_manifest(case, stage, revision)
     if manifest is None:
-        raise SnapshotError(f'the kept {stage} snapshot is missing',
+        raise SnapshotError(f'the kept {step_name(stage)} mesh is missing',
                             code='snapshot_missing')
     if manifest.get('layout') != DECOMPOSED:
         return manifest
@@ -842,9 +1109,15 @@ def adopt_gathered(case_path, stage: str, revision: str) -> dict:
                 and int(gathered) != int(expected))):
         _remove(mesh)
         raise SnapshotError(
-            f'the gathered {stage} mesh does not hold the {expected} cells '
-            'the processor cases do', code='gather_incomplete',
+            f'the joined {step_name(stage)} mesh does not hold the '
+            f'{expected} cells of its parts', code='gather_incomplete',
             details={'gathered_cells': gathered, 'processor_cells': expected})
+    from foammesh.core.mesh.mesh_preview import cut_mesh_sentence
+    cut = cut_mesh_sentence(mesh)                              # DP-8877
+    if cut:
+        _remove(mesh)
+        raise SnapshotError(cut, code='gather_incomplete')
+    carry_level0_edge(folder / 'constant', mesh)               # DP-7800
     files = {}
     sources = {path.relative_to(folder).as_posix(): path
                for path in sorted(mesh.rglob('*')) if path.is_file()}
@@ -862,9 +1135,12 @@ def adopt_gathered(case_path, stage: str, revision: str) -> dict:
                    gathered_at=_now())
     partial = folder / 'manifest.json.partial'
     _write_json(partial, adopted)
-    os.replace(partial, folder / 'manifest.json')
+    replace_retrying(partial, folder / 'manifest.json')
     for processor in sorted(folder.glob('processor[0-9]*')):
         _remove(processor)
+    level0 = _level0_edge_file(folder / 'constant')
+    if level0 is not None:
+        _remove(level0)
     return adopted
 
 
@@ -895,8 +1171,8 @@ async def gather_if_needed(case_path, stage: str,
     gatherer = _GATHERERS.get(_case_key(case_path))
     if gatherer is None:
         raise SnapshotError(
-            f'the kept {stage} mesh is still split across processors and '
-            'cannot be gathered here', code='not_gathered',
+            f'the kept {step_name(stage)} mesh is still in parts, one for '
+            'each core, and cannot be joined here', code='not_gathered',
             details={'stage': stage, 'revision': holder})
     await gatherer(stage, holder)
     return True
@@ -949,6 +1225,10 @@ def _referenced(case_path) -> set[tuple[str, str]]:
         keep.update(MeshRecoveryService().referenced_stages(case))
     except OSError:
         logger.debug('recovery references unreadable', exc_info=True)
+    # DP-8630. The finished mesh a run is at work over.
+    earlier = _read_json(case / 'foammesh' / 'earlier-mesh.json')
+    if isinstance(earlier, dict) and earlier.get('stage'):
+        keep.add((str(earlier.get('revision')), str(earlier['stage'])))
     return keep
 
 
@@ -983,6 +1263,9 @@ def prune(case_path) -> list[str]:
                 if not (folder / stage).exists():
                     removed.append(f'{folder.name}/{stage}')
                     (folder / f'{stage}.documents.json').unlink(missing_ok=True)
+                    (folder / f'{stage}.strips.json').unlink(missing_ok=True)
+                    _remove(folder / f'{stage}.check')          # DP-7975
+                    _remove(folder / f'{stage}.inputs')         # DP-8935
         for stage in own:
             newer_holds[stage] = newer_holds.get(stage, 0) + 1
     inherited_from = {holder for holder, _stage in keep}
@@ -1066,6 +1349,91 @@ def verify(case_path, stage: str, revision: str | None = None, *,
 def active(case_path) -> dict | None:
     document = _read_json(stages_root(case_path) / 'active.json')
     return document if isinstance(document, dict) else None
+
+
+def mark_no_mesh(case_path) -> None:
+    """DP-7918. The case has no mesh; the snapshots stay, for the history."""
+    _write_json(stages_root(case_path) / 'active.json',
+                {'no_mesh': True, 'at': _now()})
+
+
+def put_back_active(case_path, record: dict | None, *,
+                    inputs_stay: bool = False) -> None:
+    """DP-7958. The mesh *record* spoke of is the case's again."""
+    path = stages_root(case_path) / 'active.json'
+    if record and (record.get('no_mesh') or read_manifest(
+            case_path, str(record.get('stage')),
+            str(record.get('revision'))) is not None):
+        _write_json(path, record)
+        if record.get('revision') and record.get('stage'):
+            _is_current_again(case_path, str(record['stage']),
+                              str(record['revision']),
+                              inputs_stay=inputs_stay)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def adopt_restored(case_path, stage: str, revision: str) -> None:
+    """DP-7958. *Restore previous mesh* has put a kept stage in the case.
+
+    The level fields beside its mesh and ``active.json`` follow, as they do
+    when :func:`restore` puts it there: the next run went on taking the case's
+    mesh for the replaced one, and its Undo came back to that.
+    """
+    case = Path(case_path)
+    manifest = read_manifest(case, stage, revision)
+    if manifest is None:
+        put_back_active(case, None)
+        return
+    _put_back_level_fields(case, stages_root(case) / revision / stage,
+                           manifest)
+    _write_json(stages_root(case) / 'active.json', {
+        'revision': revision, 'stage': stage, 'digest': manifest['digest'],
+        'mesh_identity': _live_identity(case), 'at': _now(),
+        'restored': True})
+    _is_current_again(case, stage, revision)
+
+
+def made_at(case_path, stage: str, revision: str) -> str:
+    """When the kept mesh of *stage* was made; '' when that is not known."""
+    return str((read_manifest(case_path, stage, revision) or {}).get(
+        'captured_at') or '')
+
+
+def _put_back_level_fields(case: Path, folder: Path, manifest: dict,
+                           cancel=None) -> None:
+    zero = case / '0'
+    for name in LEVEL_FIELDS:
+        for candidate in (zero / name, zero / f'{name}.gz'):
+            if candidate.is_file():
+                candidate.unlink()
+    for name in manifest['files']:
+        if name.startswith('0/'):
+            _copy_hashing(folder / name, case / name, cancel)
+
+
+def settle_active(case_path) -> None:
+    """As a run starts: is the mesh ``active.json`` names still there?
+
+    DP-7918. An unlock and a reset of the base grid delete the mesh and leave
+    the record, so the Undo of the next run brought the deleted mesh back into
+    a case whose geometry had changed. A mesh that was imported or made by
+    Gmsh since then is not the snapshot's either.
+
+    DP-7968. Once, before anything of the run has moved the mesh: asked before
+    each program of it, the gather had the mesh aside, and Undo of the stage
+    it gathered took the mesh of the case away.
+    """
+    from foammesh.core.mesh import mesh_stage, parked_mesh
+    parked_mesh.put_back(case_path)
+    record = active(case_path)
+    if not record:
+        return
+    if not _live_identity(case_path):
+        if not record.get('no_mesh'):
+            mark_no_mesh(case_path)
+    elif record.get('no_mesh') or mesh_stage.made_elsewhere(case_path):
+        (stages_root(case_path) / 'active.json').unlink(missing_ok=True)
 
 
 def base_grid_is_live(case_path) -> bool:
@@ -1156,7 +1524,7 @@ def plan_replay(case_path, stage: str, *, valid_stages=None) -> dict:
 
 def restore(case_path, stage: str, revision: str, *, cancel=None,
             policy: AdmissionPolicy | None = None,
-            disk_usage=None, fault=None) -> dict:
+            disk_usage=None, fault=None, inputs_stay: bool = False) -> dict:
     """Make the live mesh an exact copy of a kept snapshot (verified first).
 
     ``fault('retired')`` fires after the live mesh is moved aside and before
@@ -1166,16 +1534,16 @@ def restore(case_path, stage: str, revision: str, *, cancel=None,
     if is_decomposed(case, stage, revision):
         # Plan 50 IP17. Gathered first, by :func:`gather_if_needed`.
         raise SnapshotError(
-            f'the kept {stage} mesh is still split across processors; it is '
-            'gathered before it is put back', code='not_gathered',
+            f'the kept {step_name(stage)} mesh is still in parts, one for '
+            'each core; they are joined before it is put back', code='not_gathered',
             details={'stage': stage, 'revision': revision})
     checked = verify(case, stage, revision, cancel=cancel)
     if not checked['ok']:
-        raise SnapshotError(f'the kept {stage} snapshot is damaged',
+        raise SnapshotError(f'the kept {step_name(stage)} mesh is damaged',
                             code='snapshot_damaged', details=checked)
     manifest = read_manifest(case, stage, revision)
     require_admission(case, int(manifest.get('bytes') or 0),
-                      what=f'the {stage} mesh this stage starts from',
+                      what=f'the {step_name(stage)} mesh this step starts from',
                       policy=policy, disk_usage=disk_usage)
     folder = stages_root(case) / revision / stage
     mesh = case / 'constant' / 'polyMesh'
@@ -1191,22 +1559,24 @@ def restore(case_path, stage: str, revision: str, *, cancel=None,
         raise
     retired = mesh.with_name('polyMesh.replay-retired')
     _remove(retired)
-    if mesh.exists():
-        os.replace(mesh, retired)
-    if fault:
-        fault('retired')
-    os.replace(staging, mesh)
+    from foammesh.core.case.project_files import mesh_replacement
+    from foammesh.support.utils import replace_retrying
+    with mesh_replacement(case):                               # DP-7264
+        if mesh.exists():
+            replace_retrying(mesh, retired)
+        if fault:
+            fault('retired')
+        try:
+            replace_retrying(staging, mesh)
+        except OSError:
+            if retired.is_dir() and not mesh.exists():
+                replace_retrying(retired, mesh)
+            raise
     _remove(retired)
-    zero = case / '0'
-    for name in LEVEL_FIELDS:
-        for candidate in (zero / name, zero / f'{name}.gz'):
-            if candidate.is_file():
-                candidate.unlink()
-    for name in manifest['files']:
-        if name.startswith('0/'):
-            _copy_hashing(folder / name, case / name, cancel)
+    _put_back_level_fields(case, folder, manifest, cancel)
     _write_json(stages_root(case) / 'active.json', {
         'revision': revision, 'stage': stage, 'digest': manifest['digest'],
         'mesh_identity': _live_identity(case), 'at': _now(),
         'restored': True})
+    _is_current_again(case, stage, revision, inputs_stay=inputs_stay)
     return {'stage': stage, 'revision': revision, 'bytes': manifest['bytes']}

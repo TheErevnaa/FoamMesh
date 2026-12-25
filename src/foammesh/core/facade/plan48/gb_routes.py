@@ -1,7 +1,7 @@
 """Plan 48 GB: the geometry operations added after GM5, on the local API.
 
-Plain remote control of what the window's Geometry build panel does, nothing
-agent-specific. ``gmsh.geometry.build`` (GM5) already runs any operation of the
+Plain remote control of what the window's Geometry build panel does.
+``gmsh.geometry.build`` (GM5) already runs any operation of the
 catalogue by id; each operation added here also has its own route whose
 parameters are the form's fields, so a client sees the fields in the route's
 schema:

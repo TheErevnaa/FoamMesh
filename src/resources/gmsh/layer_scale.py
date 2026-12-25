@@ -10,16 +10,17 @@ was asked), so the field built here always covers the whole bounding box.
 
 The field is the smaller of two parts:
 
-- a *patch* part, the scale of the nearest sampled base node: how a call
-  that carries patches with different total thicknesses (unlike stacks that
-  touch, ``scripts/probe_gmsh_layers_unlike_stacks.py``) gives each its own;
+- a *patch* part, the scale of the nearest base node: how a call that
+  carries patches with different total thicknesses (unlike stacks that touch,
+  ``scripts/probe_gmsh_layers_unlike_stacks.py``) gives each its own. The
+  nodes are those of the walls once meshed (DP-7725);
 - a *cap* part from the places a previous attempt folded: at each spot the
   stack is cut to the thickness the wall carried there, and the cut blends
   back to the full stack over ``radius``.
 
 It is written as an octree of hexahedra (``SH`` list data) refined only where
 the field changes, so its size follows the spots and patch borders rather
-than the model. Pure Python, so it is tested without Gmsh.
+than the model. Needs numpy, but not Gmsh.
 """
 from __future__ import annotations
 
@@ -28,9 +29,13 @@ import math
 #: Refinement stops once the field changes by less than this over a cell.
 TOLERANCE = 0.02
 #: An octree never gets deeper than this.
-MAX_DEPTH = 14
+MAX_DEPTH = 20
 #: Nor holds more leaves than this; past it the field is still whole, coarser.
-MAX_LEAVES = 60000
+MAX_LEAVES = 300000
+#: How far the octree is moved off the middle of the model, in its own size.
+#: Walls lie on the middle plane of a symmetric model, and a node on the face
+#: two leaves share reads either of them.
+OFF_CENTRE = (0.0031, -0.0043, 0.0037)
 
 
 def smoothstep(value):
@@ -92,10 +97,9 @@ class ScaleField:
     they belong to; with none, the patch part is 1.
     *spots*: ``(x, y, z, scale)`` places where the stack is cut to *scale*,
     the full cut over half of *radius*, blending back to 1 by *radius*.
-    *spacing*: the grid the samples are bucketed on.
     """
 
-    def __init__(self, samples=(), spots=(), radius=0.0, spacing=None):
+    def __init__(self, samples=(), spots=(), radius=0.0):
         self.samples = [tuple(float(v) for v in item[:4]) for item in samples]
         self.spots = [tuple(float(v) for v in item[:4]) for item in spots]
         self.radius = float(radius)
@@ -103,40 +107,22 @@ class ScaleField:
         # One scale everywhere needs no lookup at all.
         self.uniform = (scales.pop() if len(scales) == 1 else
                         (1.0 if not scales else None))
-        self.spacing = float(spacing or self.radius or 1.0)
-        self._patch = (_Grid([item[:3] for item in self.samples],
-                             self.spacing)
-                       if self.uniform is None else None)
-        # Per bucket of the sample grid, the scales of the samples in it.
-        self.buckets = {}
-        if self._patch is not None:
-            for key, members in self._patch.cells.items():
-                self.buckets[key] = {round(self.samples[index][3], 12)
-                                     for index in members}
+        #: Nodes the octree could not give the scale of their own wall.
+        self.missed = 0
         self._spots = (_Grid([item[:3] for item in self.spots],
                              max(self.radius, 1e-300))
                        if self.spots else None)
-
-    def scales_in(self, keys):
-        found = set()
-        for key in keys:
-            found |= self.buckets[key]
-        return found
 
     def cap_near(self, centre, half_diagonal):
         return self._spots is not None and self._spots.any_within(
             centre, self.radius + half_diagonal)
 
-    def patch_part(self, point, reach=None):
-        """The scale of the nearest sample within *reach* (1 past it)."""
-        if self._patch is None:
+    def patch_part(self, point):
+        """The scale of the nearest base node."""
+        if self.uniform is not None:
             return self.uniform
-        best, value = None, 1.0
-        for index in self._patch.near(point, reach or self.spacing):
-            distance = _distance(point, self.samples[index])
-            if best is None or distance < best:
-                best, value = distance, self.samples[index][3]
-        return value
+        return min(self.samples,
+                   key=lambda item: _distance(point, item[:3]))[3]
 
     def cap_part(self, point):
         if self._spots is None or self.radius <= 0.0:
@@ -180,53 +166,60 @@ def octree_leaves(field, box, finest):
     in Gmsh's hexahedron order. The root is the cube around *box*, a little
     larger, so every node of the model lies inside a leaf.
 
-    A cell is split while it is coarser than *finest* and either holds base
-    nodes of more than one patch scale or lies within reach of a spot. A
-    cell that holds nodes of one scale takes that scale at all eight
-    corners, exactly, however large it is; a cell that holds none takes 1
-    (no base node is there to read it); a cell still mixed at *finest* takes
-    the nearest node's scale at each corner.
+    A cell is split until its base nodes have one scale, which it then takes
+    at all eight corners, exactly, however large it is: every node reads the
+    scale of its own wall. One that holds no node takes the scale of the node
+    nearest to it, for a wall meshed again puts its nodes a little elsewhere.
+    A cell within reach of a spot is split down to *finest*. The largest
+    cells are split first, so that a field too large for :data:`MAX_LEAVES`
+    is coarse everywhere alike; ``field.missed`` counts the nodes that then
+    read another wall's scale.
     """
+    import numpy as np
+    from collections import deque
+
     span = max(box[3] - box[0], box[4] - box[1], box[5] - box[2], 1e-12)
     span *= 1.02
-    centre = [(box[axis] + box[axis + 3]) / 2.0 for axis in range(3)]
-    root = (tuple(centre[axis] - span / 2.0 for axis in range(3)), span)
+    root = tuple((box[axis] + box[axis + 3]) / 2.0
+                 + (OFF_CENTRE[axis] - 0.5) * span for axis in range(3))
     finest = max(float(finest), span / (2 ** MAX_DEPTH))
-    grid = field._patch
-    leaves, pending = [], [(root, 0, list(field.buckets))]
+    mixing = field.uniform is None
+    samples = np.asarray(field.samples if mixing else [], float)
+    places, scales = samples.reshape(-1, 4)[:, :3], samples.reshape(-1, 4)[:, 3]
+
+    def nearest(members, point):
+        away = ((places[members] - point) ** 2).sum(axis=1)
+        return float(scales[members[int(away.argmin())]])
+    every = np.arange(len(places))
+    leaves, pending = [], deque([(root, span, 0, every, every)])
+    field.missed = 0
     while pending:
-        (low, size), depth, keys = pending.pop()
-        high = tuple(low[axis] + size for axis in range(3))
-        if grid is not None:
-            # The sample buckets that overlap this cell.
-            lo = grid.key(low)
-            hi = grid.key(high)
-            keys = [key for key in keys
-                    if all(lo[axis] <= key[axis] <= hi[axis]
-                           for axis in range(3))]
-        scales = field.scales_in(keys) if grid is not None else set()
+        low, size, depth, inside, near = pending.popleft()
         centre = tuple(low[axis] + size / 2.0 for axis in range(3))
+        held = scales[inside]
+        mixed = len(held) > 1 and held.max() - held.min() > 1e-12
         capped = field.cap_near(centre, size * math.sqrt(3.0) / 2.0)
-        if ((len(scales) > 1 or capped) and size > finest
-                and depth < MAX_DEPTH
+        if ((mixed or (capped and size > finest)) and depth < MAX_DEPTH
                 and len(leaves) + len(pending) + 8 <= MAX_LEAVES):
             half = size / 2.0
-            for corner in _corners(low, half):
-                pending.append(((corner, half), depth + 1, keys))
+            octant = ((places[inside] >= np.asarray(centre))
+                      * np.array([1, 2, 4])).sum(axis=1)
+            for number, corner in enumerate(_corners(low, half)):
+                pending.append((corner, half, depth + 1,
+                                inside[octant == number],
+                                inside if len(inside) else near))
             continue
-        corners = _corners(low, size)
-        if grid is None:
-            base = [field.uniform] * 8
-        elif len(scales) == 1:
-            base = [next(iter(scales))] * 8
-        elif not scales:
-            base = [1.0] * 8
+        if not mixing:
+            value = field.uniform
+        elif len(inside) and not mixed:
+            value = float(held[0])
         else:
-            base = [field.patch_part(point, reach=2.0 * size)
-                    for point in corners]
+            value = nearest(inside if len(inside) else near, centre)
+            field.missed += int((abs(held - value) > 1e-12).sum())
+        base = [value] * 8
         if capped:
             base = [min(value, field.cap_part(point))
-                    for value, point in zip(base, corners)]
+                    for point in _corners(low, size)]
         leaves.append((low, size, [base[index] for index in _HEX_ORDER]))
     return leaves
 
@@ -241,6 +234,64 @@ def list_data(leaves):
         data.extend(point[2] for point in points)
         data.extend(values)
     return len(leaves), data
+
+
+def direction_data(places, steps, faces, most=40000):
+    """Directions for ``extrudeBoundaryLayer`` as list data (DP-8910).
+
+    With a view of vectors Gmsh moves a node along the vector it finds there,
+    as long as it is, and leaves one that finds none where it stands. MEASURED
+    (4.15.2): tetrahedra are looked in before hexahedra, in whatever order
+    they were added. So every node has a tetrahedron of its own, much smaller
+    than the faces round it, and the boxes behind them give a node that a
+    later pass put a little elsewhere the direction of those near it.
+    *faces* are rows of positions in *places*. Yields ``(kind, count, data)``.
+    """
+    import numpy as np
+    from collections import deque
+
+    places, steps = np.asarray(places, float), np.asarray(steps, float)
+    small = np.full(len(places), np.inf)
+    for rows in faces:
+        for one in range(rows.shape[1]):
+            for other in range(one):
+                a, b = rows[:, one], rows[:, other]
+                long = np.linalg.norm(places[a] - places[b], axis=1)
+                np.minimum.at(small, a, long)
+                np.minimum.at(small, b, long)
+    span = float(max(np.ptp(places, axis=0).max(), 1e-12))
+    small[~np.isfinite(small)] = span
+    around = np.array([(-1, -1, -1), (3, -1, -1), (-1, 3, -1), (-1, -1, 3)])
+    corners = places[:, None] + 1e-3 * small[:, None, None] * around
+    yield 'VS', len(places), np.concatenate(
+        [corners.transpose(0, 2, 1).reshape(len(places), 12),
+         np.tile(steps, 4)], axis=1).ravel()
+
+    size = 1.2 * span
+    middle = (places.min(axis=0) + places.max(axis=0)) / 2.0
+    every = np.arange(len(places))
+    boxes, values = [], []
+    pending = deque([(middle - size / 2.0 + np.array(OFF_CENTRE) * size,
+                      size, 0, every, every)])
+    while pending:
+        low, size, depth, inside, near = pending.popleft()
+        spread = np.ptp(steps[inside], axis=0).max() if len(inside) else 0.0
+        if spread > 0.05 and depth < MAX_DEPTH \
+                and len(boxes) + len(pending) + 8 <= most:
+            half = size / 2.0
+            octant = ((places[inside] >= low + half)
+                      * np.array([1, 2, 4])).sum(axis=1)
+            for number, corner in enumerate(_corners(low, half)):
+                pending.append((np.array(corner), half, depth + 1,
+                                inside[octant == number], inside))
+            continue
+        near = inside if len(inside) else near
+        away = ((places[near] - (low + size / 2.0)) ** 2).sum(axis=1)
+        points = np.array(_corners(low, size))[list(_HEX_ORDER)]
+        boxes.append(points.T.ravel())
+        values.append(np.tile(steps[near[int(away.argmin())]], 8))
+    yield 'VH', len(boxes), np.concatenate(
+        [np.array(boxes), np.array(values)], axis=1).ravel()
 
 
 def merge_spots(old, new, radius):

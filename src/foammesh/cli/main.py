@@ -52,7 +52,16 @@ def _cmd_version(args) -> int:
 
 def _cmd_checkmesh(args) -> int:
     from foammesh.core.quality import parse_checkmesh, readiness_verdict
-    log = Path(args.log).read_text(encoding='utf-8', errors='ignore')
+    try:
+        log = Path(args.log).read_text(encoding='utf-8', errors='ignore')
+    except OSError as error:
+        # DP-7450: a folder or a mistyped name ended in a traceback.
+        print('error: ' + (
+            f'{args.log} is a folder; checkmesh reads the log checkMesh wrote. '
+            'Use "foammesh check" for a case.' if Path(args.log).is_dir()
+            else f'cannot read {args.log}: {error.strerror or error}'),
+            file=sys.stderr)
+        return 2
     result = parse_checkmesh(log)
     print(f'cells={result.cells} faces={result.faces} points={result.points} '
           f'patches={result.patches}')
@@ -152,8 +161,9 @@ def _cmd_check(args) -> int:
                      getattr(args, 'check', 'auto'), '')
     if not operation:
         listing = _execute(args.case, 'mesh.target_solver.get', {})
-        operation = ((listing.payload or {}).get('qa_operation')
-                     if listing is not None else None) or 'mesh.check'
+        if listing is None:
+            return 2                                    # it has said why
+        operation = (listing.payload or {}).get('qa_operation') or 'mesh.check'
     result = _execute(args.case, operation, {})
     if result is None:
         return 2
@@ -161,8 +171,9 @@ def _cmd_check(args) -> int:
         # One line: what the check concluded, not everything it said.
         payload = result.payload or {}
         report = payload.get('report') or payload.get('readiness') or {}
+        level = f"level={report['level']} " if report.get('level') else ''
         print(f"{result.status}: check={operation} "
-              f"severity={report.get('severity', 'unknown')} "
+              f"severity={report.get('severity', 'unknown')} {level}"
               f"verdict={report.get('verdict', 'unknown')}")
     else:
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True, default=str))
@@ -242,6 +253,15 @@ def _cmd_export(args) -> int:
             print(f'error: {args.format} export needs a destination', file=sys.stderr)
             return 1
         parameters = {'destination': str(args.dest)}
+    from foammesh.core.facade.file_names import ending_sentence
+    said = ending_sentence(args.dest) if args.dest else ''
+    if said:                    # DP-8937: ``resolve`` below drops the ending
+        print(f'error: {said}', file=sys.stderr)
+        return 1
+    if operation == 'case.export.fluent':
+        # DP-8188. A name typed in a shell is relative to where it stands.
+        parameters = ({'destination': str(Path(args.dest).resolve())}
+                      if args.dest else {})
     if operation == 'case.export.foammesh':
         # DP-7036. A project file is updated; only a case folder that has
         # none names the project file to make. A name typed in a shell is
@@ -370,8 +390,16 @@ def _cmd_workflow_task(args) -> int:
 
 def _cmd_stages(args) -> int:
     """Plan 37 UF5. The kept stage snapshots, and the disk policy they obey."""
+    from foammesh.cli.facade_cli import require_folder
+    from foammesh.core.facade import FacadeError
     from foammesh.core.jobs import stage_snapshots
 
+    if args.stages_action != 'policy':
+        try:
+            require_folder(args.case)
+        except FacadeError as error:
+            print(f'error [{error.code}]: {error}', file=sys.stderr)
+            return 2
     if args.stages_action == 'policy':
         policy = stage_snapshots.load_policy()
         if args.quota_gb is not None or args.reserve_gb is not None:
@@ -426,7 +454,7 @@ def _is_loopback_host(host: str) -> bool:
 
 def _cmd_serve(args) -> int:
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401
     except ImportError:
         print('The API requires the [api] extra: pip install "foammesh[api]"',
               file=sys.stderr)
@@ -439,7 +467,8 @@ def _cmd_serve(args) -> int:
         return 2
     if not args.allow_root:
         print('serve needs at least one --allow-root DIR: cases are created and '
-              'opened only inside those folders', file=sys.stderr)
+              'opened, and files written, only inside those folders',
+              file=sys.stderr)
         return 2
     # DP-6565. The API speaks plain HTTP: on any address but loopback the
     # discovery token and the session token cross the network readable. The
@@ -454,11 +483,12 @@ def _cmd_serve(args) -> int:
               f'API is plain HTTP and its tokens can be read on the network',
               file=sys.stderr)
     from foammesh.api import create_app
+    from foammesh.api.v1 import run_server
     from foammesh.support.client_trust import ClientTrust
     # The token buys only the signed handshake (client_trust).
-    uvicorn.run(create_app(token=token, allowed_case_roots=tuple(args.allow_root),
-                           client_trust=ClientTrust.erevnaa()),
-                host=args.host, port=args.port)
+    run_server(create_app(token=token, allowed_case_roots=tuple(args.allow_root),
+                          client_trust=ClientTrust.erevnaa()),
+               host=args.host, port=args.port)
     return 0
 
 
@@ -561,7 +591,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument('dest', nargs='?',
                        help='destination directory/file; left out for '
                             'foammesh when the case is a .foammesh file, '
-                            'which is updated')
+                            'which is updated, and for fluent, which then '
+                            'goes to the exports folder')
     p_exp.add_argument('--write-format', default='ascii', choices=('ascii', 'binary'))
     p_exp.add_argument('--compression', action='store_true')
     p_exp.add_argument('--commit-settings', action='store_true',
@@ -708,7 +739,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument('--token', help='bearer token every request must carry '
                          '(default: FOAMMESH_API_TOKEN)')
     p_serve.add_argument('--allow-root', action='append', default=[], metavar='DIR',
-                         help='a folder cases may be created or opened in (repeatable)')
+                         help='a folder cases may be created or opened in, and '
+                              'files written to (repeatable)')
     p_serve.set_defaults(func=_cmd_serve)
 
     # AF5: thin facade-client subcommands (field-get/set, op, snapshot, ...).

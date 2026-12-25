@@ -31,7 +31,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -319,11 +318,18 @@ def _classify(operation: str, code: int | None, document: dict | None, *,
 
 async def run_worker(operation: str, args: dict, *, cap_bytes: int = 0,
                      timeout: float | None = None, group: str = '',
-                     keep_files: bool = False) -> WorkerOutcome:
-    """Run ``operation`` in a worker process and return how it ended."""
+                     keep_files: bool = False,
+                     cancelled=None) -> WorkerOutcome:
+    """Run ``operation`` in a worker process and return how it ended.
+
+    DP-7935. *cancelled* says whether the run this belongs to was cancelled.
+    It is asked once the worker can be found by :func:`cancel_all`: a Cancel
+    while the worker was being started found none, and the worker went on.
+    """
+    from foammesh.support import temp_folders
+
     started = time.monotonic()
-    work = Path(await asyncio.to_thread(
-        tempfile.mkdtemp, prefix='foammesh-worker-'))
+    work = await asyncio.to_thread(temp_folders.make, 'worker')
     args_path, result_path, log_path = (
         work / 'args.json', work / 'result.json', work / 'worker.log')
     job = None
@@ -350,6 +356,9 @@ async def run_worker(operation: str, args: dict, *, cap_bytes: int = 0,
         entry = _Active(token, operation, group, process)
         _active[token] = entry
         job = _attach_job(process.pid, cap_bytes)
+        if cancelled is not None and cancelled():
+            entry.cancelled = True
+            await asyncio.to_thread(kill_process_tree, process.pid, 2.0)
         try:
             process.stdin.write(b'go\n')
             await process.stdin.drain()

@@ -5,7 +5,8 @@ from PySide6.QtGui import QColor
 
 
 def set_status(widget, status: str | None) -> None:
-    if status not in (None, 'success', 'warning', 'error', 'info'):
+    if status not in (None, 'success', 'warning', 'error', 'info', 'fair',
+                      'poor'):
         raise ValueError(f'unknown semantic status: {status}')
     widget.setProperty('foammeshStatus', status or '')
     style = widget.style()
@@ -511,6 +512,9 @@ def restyle_tool_tiles() -> int:
 
 def style_bare_hit_area(widget) -> None:
     """A widget that paints itself inside a larger hit area (the folded
-    edge's nub): the application sheet must not fill the area around it."""
-    widget.setStyleSheet('#%s { background: transparent; border: none; }'
+    edge's nub): the application sheet must not fill the area around it, nor
+    give it the height of a button (DP-8623: the 12 px nub was 19 or 23 px,
+    and the bottom one drew its tab below the view)."""
+    widget.setStyleSheet('#%s { background: transparent; border: none;'
+                         ' min-height: 0; padding: 0; }'
                          % widget.objectName())

@@ -91,7 +91,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import threading
 import time
@@ -100,12 +99,15 @@ from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.mesh.bent_faces import turn
 from foammesh.core.section import pieces
 from foammesh.core.section.modes import SectionMode
 from foammesh.core.section.plane_state import PlaneState
 from foammesh.core.section.section_geometry import (
     HalfSpace, SectionGeometry, region_state)
 from foammesh.core.section import section_modes
+from foammesh.support.error_words import error_words
+from foammesh.support.utils import put_back_retrying
 
 __all__ = ['SCHEMA', 'BATCH_SCHEMA', 'SectionRefused', 'run', 'run_batch',
            'DEFAULT_OUTPUT_LIMITS', 'KNOWN_ARRAYS']
@@ -288,6 +290,7 @@ def _poly_data(polygons, arrays: dict, revision: str, zone_names):
             np.ascontiguousarray(polygons.connectivity, dtype=np.int64),
             deep=True))
     data.SetPolys(cells)
+    turn(data)                                                  # DP-8665
     source = numpy_to_vtk(np.ascontiguousarray(polygons.cells, np.int64),
                           deep=True)
     source.SetName('sourceCellId')
@@ -722,8 +725,7 @@ def run(args: dict) -> dict:
         manifest['peak_rss_bytes'] = _peak_rss()
         (scratch / 'manifest.json').write_text(
             json.dumps(manifest, indent=1), encoding='utf-8')
-        shutil.rmtree(final, ignore_errors=True)
-        os.replace(scratch, final)
+        put_back_retrying(scratch, final)
     except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
         raise
@@ -785,7 +787,7 @@ def run_batch(args: dict) -> dict:
                                  'PC has free', details={})
         except Exception as error:                   # noqa: BLE001
             entry.update(ok=False, status='failed', reason='worker_error',
-                         message=f'{type(error).__name__}: {error}',
+                         message=error_words(error),
                          details={})
         entry['seconds'] = round(time.perf_counter() - started, 4)
         stages.append(entry)

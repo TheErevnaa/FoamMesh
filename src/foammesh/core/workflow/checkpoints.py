@@ -53,10 +53,12 @@ class CheckpointStore:
         if not dest.is_dir():
             return False
         target = self._source()
-        if target.exists():
-            shutil.rmtree(target)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(dest, target)
+        from foammesh.core.case.project_files import mesh_replacement
+        with mesh_replacement(target.parents[1]):              # DP-7264
+            if target.exists():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(dest, target)
         return True
 
     def has(self, stage: str) -> bool:

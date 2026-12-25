@@ -14,21 +14,28 @@ worker thread; the picking itself is the viewport's and never waits on Gmsh.
 """
 from __future__ import annotations
 
-import tempfile
 import threading
 
+import shiboken6
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QHBoxLayout,
     QHeaderView,
-    QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
+    QLineEdit, QListWidget, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.gmsh import session_entities as entities
 from foammesh.core.naming import humanise_option
-from foammesh.core.selection import mesh_on_screen as _on_screen
+from foammesh.core.selection import SelectionKind, mesh_on_screen as _on_screen
 from foammesh.core.selection.pick import pick_filters
+from foammesh.rendering import click_turn
+from foammesh.support import temp_folders
+from foammesh.view.gmsh_workflow.prepare_first import when_prepared
+from foammesh.view.label_note import LabelNote
+from foammesh.view.widgets.table_filling import filling
+from foammesh.view.widgets.answer_label import AnswerLabel
 
 
 class _Bridge(QObject):
@@ -42,18 +49,41 @@ class GmshEntityPanel(QWidget):
     groupsChanged = Signal()
     #: Plan 41 GN3. Emitted with the accepted ``((dim, tag), ...)`` pick.
     pickAccepted = Signal(object)
+    #: DP-7976. A pick asked for cannot be made; the words say why.
+    pickRefused = Signal(str)
+    #: DP-8699. The model was read and is drawn: it can be painted now.
+    modelDrawn = Signal()
 
     def __init__(self, controller_provider, view_provider=None, parent=None,
-                 store_provider=None):
+                 store_provider=None, geometry_provider=None, watch=None,
+                 client=None):
+        """*geometry_provider* answers the geometry as it is now
+        (``session_generate.geometry_of``); *watch*, a ``CaseWatch``, tells
+        when it may have changed."""
         super().__init__(parent)
+        #: DP-8343. What prepares an import that waits, and that it does.
+        self._client, self._preparing = client, False
         self._storeProvider = store_provider
+        self._geometryProvider = geometry_provider
+        #: DP-7976. What the model shown, and the one being read, is made of.
+        self._drawnFrom = self._readFrom = None
+        #: DP-8010. The geometry a saved selection was shown with.
+        self._pendingFrom = None
+        self._watch = watch
+        if watch is not None:
+            watch.geometryChanged.connect(self.dropOutdated)
+            watch.meshChanged.connect(self.dropOutdated)    # a restored case
         self._provider = controller_provider
         self._view_provider = view_provider
         self._meshHost = view_provider
         self._controller = None
         self._picker = None
         self._view = None
+        #: DP-8765. What was said last, before the note on the labels.
+        self._said, self._labelNote = '', LabelNote(self, self._sayLabels)
         self._worker = None
+        #: Where the read of the entities under way writes the geometry.
+        self._modelFolder = None
         self._groups: list = []
         #: Plan 42 SG13. Physical-group tag -> the patch_uuid it was seeded
         #: from (shared surface names); groups not listed are Gmsh's own.
@@ -77,7 +107,7 @@ class GmshEntityPanel(QWidget):
         self._show.setAccessibleDescription(self.tr(
             'Open the geometry in the Gmsh session and draw its points, '
             'curves, surfaces and volumes in the viewport.'))
-        self._show.clicked.connect(self.showModel)
+        self._show.clicked.connect(self.pressShow)
         layout.addWidget(self._show)
 
         row = QHBoxLayout()
@@ -171,6 +201,7 @@ class GmshEntityPanel(QWidget):
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.setTabKeyNavigation(False)
         # Plan 54 W2. A surface of the model is named in one place, the
         # surface table on Geometry: Rename is off on such a row.
         self._table.itemSelectionChanged.connect(self._syncRename)
@@ -186,6 +217,8 @@ class GmshEntityPanel(QWidget):
         self._labels = QCheckBox(self.tr('Entity labels'), self)
         self._labels.setObjectName('gmshEntityLabels')
         self._labels.toggled.connect(self.setLabels)
+        self._labels.clicked.connect(
+            lambda on: self._intoView() if on else None)
         tools.addWidget(self._coherence)
         tools.addWidget(self._labels)
         layout.addLayout(tools)
@@ -216,9 +249,8 @@ class GmshEntityPanel(QWidget):
         for widget in (self._selCombo, self._selShow, self._selDelete):
             recall.addWidget(widget)
         layout.addLayout(recall)
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshEntityStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
         self._syncButtons()
         self.refreshSelections()
@@ -240,10 +272,12 @@ class GmshEntityPanel(QWidget):
 
     def idle(self) -> bool:
         """True when no worker is running and none has a result to deliver."""
-        return self._worker is None
+        return self._worker is None and not self._preparing
 
     def busy(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        # DP-8588. Until the answer is delivered, not until the thread ends:
+        # a read begun in between lost its folder to the answer before it.
+        return not self.idle()
 
     def status(self) -> str:
         return self._status.text()
@@ -308,8 +342,36 @@ class GmshEntityPanel(QWidget):
         else:
             view.detach_picker()
 
+    def _sayLabels(self, _text: str) -> None:
+        self._say(self._said)
+
     def _say(self, text: str) -> None:
+        self._said = text
+        text = display_unit.in_text(' '.join(
+            part for part in (text, self._labelNote.text) if part))
         self._status.setText(text)
+
+    def forgetCase(self) -> None:
+        """DP-7933. The picks are entities of the case that closed: a group
+        made next would have taken their numbers in another model."""
+        if self._request is not None or (
+                self._picker is not None and self._picker.active):
+            self.abortPick()
+        self._forgetModel()
+        self._pending = ()
+        self._tagTarget = None
+        self._chips.clear()
+        # DP-8794. The groups and the saved selections of the closed case
+        # stayed until the model of the next one was read.
+        self._ofBefore = self._worker is not None
+        self._reseedAgain = self._showAgain = False
+        self._origins, self._coherenceRemoved = {}, {}
+        self._shared_signature, self._note = None, ''
+        self.setGroups([])
+        self._selCombo.clear()
+        self._name.clear()                     # DP-8150
+        self._selName.clear()
+        self._say('')
 
     def _refuse(self, text: str) -> None:
         """Say why a button did nothing; the local API reads the flag."""
@@ -317,6 +379,257 @@ class GmshEntityPanel(QWidget):
         self._say(text)
 
     # -- the model ---------------------------------------------------------- #
+
+    def _geometryNow(self):
+        provider = self._geometryProvider
+        try:
+            return provider() if callable(provider) else None
+        except Exception:                            # noqa: BLE001
+            return None                              # no case to compare with
+
+    def _changedSince(self, drawn) -> bool:
+        now = self._geometryNow() if drawn is not None else None
+        return now is not None and now.key != drawn.key
+
+    def _forgetModel(self) -> None:
+        """Take the model down: nothing can be picked until it is read."""
+        self._picker = self._drawnFrom = self._pendingFrom = None
+        if self._watch is not None:
+            self._watch.stop()
+        view, self._view = self._view, None
+        if view is not None:
+            view.dispose()
+
+    def pickBodies(self, wanted: bool) -> None:
+        """DP-8364. A build step picks the bodies, every other pick what the
+        outer domain left of them: the model shown is read again when it is
+        the other one."""
+        try:
+            asked = getattr(self._currentController(), 'bodies_to_pick', None)
+            if asked is not None and asked(wanted) \
+                    and self._picker is not None and not self.busy():
+                self._forgetModel()
+        except Exception:                            # noqa: BLE001
+            return                          # said when the model is read
+
+    def modelGone(self) -> None:
+        """DP-8105. The case has no model any more: the last command of Build
+        solid was removed, and there is nothing to read in its place."""
+        self._showAgain = False
+        self._goneWhileRead = self._modelFolder is not None
+        if self._picker is not None and self._picker.active:
+            self.abortPick()
+        self._forgetModel()
+        self._pending = ()
+        self._chips.clear()
+        self.setGroups([])
+        self._syncButtons()
+        self._say('')
+        self._tellWindow()
+
+    def modelChanged(self, solids: int = 0) -> None:
+        """DP-8682. The model shown was built on, or a command was taken off
+        it, by anyone: it is drawn as it is now. What the Build panel does by
+        its own buttons it draws itself, when it has ended.
+
+        DP-8587. *solids*: how many commands of Build solid were added, or
+        (negative) taken off. With nothing shown, after a clear, the model
+        is drawn for either, as the Build panel does; what was built is
+        also brought into view where a mesh has the picture."""
+        panel = self._askingPanel()
+        if panel is not None:
+            if panel.busy():
+                return
+            panel.syncSteps()
+        if self.showsBuildAlone() and not self.busy():
+            self._forgetModel()
+            self.showBuild()
+            if solids > 0:
+                self._intoView()                                  # DP-8589
+            return
+        if self._picker is None and self._modelFolder is None:
+            if not solids:
+                return
+            if self._importWaits():         # it is drawn without the import
+                self.showBuild()
+                if self._modelFolder is None:
+                    self._readModel(self._controller)     # DP-8589
+                if solids > 0:
+                    self._intoView()
+                return
+        self._endOldPick()
+        self.pressShow() if solids > 0 else self.showModel()
+
+    def _endOldPick(self) -> None:
+        if self._picker is not None and self._picker.active:
+            reason = self.tr('The pick ended: the model was changed. Pick '
+                             'again in the model as it is now.')
+            self._endDirect(reason) if self._direct else self.endPick(reason)
+
+    def followModel(self) -> None:
+        """DP-8589. After a script, a model command, or a file opened or
+        merged, also one that failed half way: what is shown is the model as
+        it is now, and nothing when it is empty, as after Clear. A model it
+        made is seen where a mesh has the picture; one put away stays away
+        when no shape was changed."""
+        try:
+            left = self._currentController().take_model_left()
+        except Exception:                            # noqa: BLE001
+            return                                   # no case, or no model
+        self._tellWindow()
+        if left == 'empty':
+            self.modelGone()
+        elif left == 'shaped' or left and not (
+                self._picker is None and self._modelFolder is None):
+            self._endOldPick()
+            if self._importWaits() and not self.busy():
+                # to prepare it would put it in the place of this model
+                self._readModel(self._controller)
+            else:
+                self.showModel()
+            if left == 'shaped':
+                self._intoView()
+
+    @staticmethod
+    def _tellWindow() -> None:
+        """DP-8781. The Geometry page says what is on the model too."""
+        from foammesh.app import app
+
+        tell = getattr(getattr(app, 'window', None), 'gmshModelFollowed',
+                       None)
+        if callable(tell):
+            tell()
+
+    def _importWaits(self) -> bool:
+        """Whether reading the model would prepare the import first."""
+        try:
+            asked = getattr(self._currentController(), 'import_waits', None)
+            return asked is not None and asked() is True
+        except Exception:                            # noqa: BLE001
+            return False                    # said when the model is read
+
+    #: The model went while it was read: what is read is not drawn.
+    _goneWhileRead = False
+
+    def _isOutdated(self) -> bool:
+        """Whether the geometry changed since the model shown was read. The
+        cells of a mesh are picked in the mesh, so such a pick goes on."""
+        if self._picker is None:
+            return bool(self._pending) and self._changedSince(
+                self._pendingFrom)
+        return (not (self._picker.active
+                     and self._picker.filter == entities.CELLS)
+                and self._changedSince(self._drawnFrom))
+
+    def _pickedFrom(self):
+        """The geometry the entities a button acts on are numbered in."""
+        return (self._drawnFrom if self._picker is not None
+                else self._pendingFrom)
+
+    def dropOutdated(self, _accepted: bool = False) -> bool:
+        """DP-7976. Take down a model the geometry has changed under.
+
+        Its numbers are of the bodies there were: a body added since cannot
+        be picked in it, and a tag picked in it may be another entity now.
+        True when it was taken down; a pick under way ends with the reason.
+        """
+        if not self._isOutdated():
+            return False
+        reason = self.tr('The geometry changed after it was drawn for '
+                         'picking. Show the model again and pick in that.')
+        picker = self._picker
+        active = picker is not None and picker.active
+        if active or _accepted or self._request is not None:
+            self._endReason = reason
+            if active:
+                picker.abort()                       # -> _afterAbort
+            else:
+                self._afterAbort()
+            self._endReason = ''
+            self.pickRefused.emit(reason)
+        self._forgetModel()
+        self._pending = ()
+        self._chips.clear()
+        self._syncButtons()
+        self._say(reason)
+        self.showBuild()
+        return True
+
+    # -- DP-8595: what Build solid made, beside an import that waits -------- #
+
+    def showBuild(self) -> None:
+        """Draw what Build solid made while the import beside it waits.
+
+        The import is in the case and in the view from the moment it is read;
+        the model that holds both is there once the geometry is prepared. Until
+        then the built solids would have left the picture. They are drawn to
+        be seen: a pick still reads the whole model (:meth:`showModel`)."""
+        if self._view_provider is None or self._view is not None \
+                or self.busy():
+            return
+        try:
+            controller = self._currentController()
+            asked = getattr(controller, 'shows_build_alone', None)
+            if asked is None or asked() is not True:
+                return
+        except Exception:                            # noqa: BLE001
+            return                                   # no case, or none to show
+        self._buildOf = controller
+        self._modelFolder = directory = temp_folders.make('entities')
+        self._start('build', lambda: controller.build_alone(directory))
+
+    _buildOf = None
+
+    def _buildStillAlone(self) -> bool:
+        """No other case was opened, and nothing prepared, meanwhile."""
+        held, self._buildOf = self._buildOf, None
+        try:
+            return self._currentController() is held \
+                and held.shows_build_alone()
+        except Exception:                            # noqa: BLE001
+            return False
+
+    def showsBuildAlone(self) -> bool:
+        return self._view is not None and self._view.alone
+
+    def _drawBuild(self, rows, vtp_path) -> None:
+        from foammesh.rendering.gmsh_entity_view import GmshEntityView
+
+        host = self._view_provider()
+        if host is None or not vtp_path:
+            return
+        bounds = getattr(host, 'getBounds', None)
+        before = bounds() if callable(bounds) else None
+        self._view = GmshEntityView(host, entities.EntityPicker(
+            entities.EntityMap.from_vtp(vtp_path, rows)))
+        self._view.alone = True
+        self._labelNote.follow(self._view)
+        self._view.show(vtp_path)
+        frame = getattr(host, 'frameNewModel', None)
+        if callable(frame):
+            frame(before)
+
+    #: Why the pick under way ends, when the person did not end it.
+    _endReason = ''
+
+    def _endWaiting(self, reason: str) -> None:
+        """The model could not be shown: a pick that waited for it ends."""
+        waiting = self._queuedPick is not False or self._queued is not None
+        self._queuedPick = self._direct = False
+        if waiting:
+            self._endReason = reason
+            self._endRequest()
+            self._endReason = ''
+            self.pickRefused.emit(reason)
+
+    def pickedOn(self, row: dict) -> dict | None:
+        """DP-7976. The mark of *row*, picked in the model shown here: a row
+        stored after the geometry changed still says what it was picked on.
+        A number typed with no model shown is of the case as it is now
+        (DP-8026)."""
+        shown = self._picker is not None or self._pending
+        drawn = (self._pickedFrom() if shown else None) or self._geometryNow()
+        return drawn.mark(row) if drawn is not None else None
 
     def _currentController(self):
         """DP-5721. The open case's session controller, asked each time:
@@ -328,10 +641,25 @@ class GmshEntityPanel(QWidget):
             self._controller = controller
             if known:
                 self._picker = None
-                self._groups = []
                 self._origins = {}
                 self._coherenceRemoved = {}
+                self.setGroups([])                           # DP-8794
         return controller
+
+    def pressShow(self) -> None:
+        """The Show button: the model is read, and is in the picture."""
+        self.showModel()
+        self._intoView()
+
+    def _intoView(self) -> None:
+        """DP-8511. A mesh has the picture: what was asked for by hand is seen
+        in the Geometry view, as an imported body is."""
+        host = self._view_provider() if self._view_provider else None
+        if getattr(host, 'gmshModelAside', False) is True:
+            from foammesh.app import app
+            from foammesh.view.display_control import view_modes
+
+            app.window.applyViewMode(view_modes.GEOMETRY)
 
     def showModel(self) -> None:
         if self.busy():
@@ -344,9 +672,38 @@ class GmshEntityPanel(QWidget):
             controller = self._currentController()
         except Exception as error:                   # noqa: BLE001
             self._refuse(str(error))
+            self._endWaiting(str(error))
             return
-        directory = tempfile.mkdtemp(prefix='foammesh-entities-')
+        self._preparing = True
+        if not when_prepared(controller, self._client, say=self._say,
+                             then=lambda: self._prepared(controller),
+                             refused=lambda *told: self._prepared(
+                                 controller, *told)):
+            self._preparing = False
+            self._readModel(controller)
+
+    def _prepared(self, controller, reason: str = '',
+                  cancelled: bool = False) -> None:
+        """DP-8343. The import is ready to be read, or *reason* says why it
+        is not."""
+        self._preparing = False
+        if controller is not self._controller:
+            return                                   # another case is open
+        if reason and not cancelled and controller.builder().steps:
+            self._note, reason = reason, ''          # what was built is shown
+        if reason:
+            self._showAgain = False
+            self._refuse(reason)
+            self._endWaiting(reason)
+            return
+        self._showAgain = False
+        self._readModel(controller)
+
+    def _readModel(self, controller) -> None:
+        # DP-7664: kept until the table has read it (`_forgetModelFolder`).
+        self._modelFolder = directory = temp_folders.make('entities')
         self._say(self.tr('Opening the geometry…'))
+        self._readFrom = self._geometryNow()
         self._start('model', lambda: controller.entity_model(directory))
 
     def setModel(self, rows, vtp_path) -> None:
@@ -357,25 +714,42 @@ class GmshEntityPanel(QWidget):
         self._picker = entities.EntityPicker(entity_map)
         self._picker.set_filter(self.filterName())
         self._picker.subscribe(self._onPickerChange)
+        self._drawnFrom, self._readFrom = self._readFrom, None
+        if self._watch is not None:
+            self._watch.stop()                       # of the case before
+            self._watch.start()
         if self._view_provider is not None:
             from foammesh.rendering.gmsh_entity_view import GmshEntityView
 
             host = self._view_provider()
+            # DP-8105. What was on screen, the model drawn before included.
+            bounds = getattr(host, 'getBounds', None)
+            before = bounds() if callable(bounds) else None
+            if self._view is not None:
+                # Also with nothing left to draw: the last solid was removed.
+                self._view.dispose()
+                self._view = None
             if host is not None and vtp_path:
-                if self._view is not None:
-                    self._view.dispose()
                 self._view = GmshEntityView(host, self._picker)
+                self._labelNote.follow(self._view)
                 if self._drawing is not None:
                     self._view.setSettings(*self._drawing)
                 self._view.show(vtp_path)
+                if self._labels.isChecked():
+                    # DP-8539. A model shown again came without them.
+                    self._view.setLabels(True)
+                frame = getattr(host, 'frameNewModel', None)
+                if callable(frame):
+                    frame(before)
         self._syncButtons()
         self._refreshChips()
+        self.modelDrawn.emit()
         if self._queued is not None:
             self._queued = None
             self.beginPick()
         elif self._queuedPick is not False:
             filter_name, self._queuedPick = self._queuedPick, False
-            self.pickFor(filter_name)
+            self._startFor(filter_name)
 
     _drawing = None
     #: DP-6161. A pick asked for before the model was shown waits for it
@@ -407,16 +781,72 @@ class GmshEntityPanel(QWidget):
     def beginPick(self) -> None:
         if self._picker is None:
             return
+        if self.filterName() != entities.CELLS and self._isOutdated():
+            self._forgetModel()                  # read again, then picked in
+            self._queuedPick = self.filterName()
+            self._takeClicks()
+            self.showModel()
+            return
+        self._takeClicks()
         self._picker.begin(self.filterName(), on_accept=self._afterAccept,
                            on_abort=self._afterAbort)
         self._syncMeshPicker()
+        self._sayPick()
+        self._syncButtons()
+
+    def _sayPick(self) -> None:
+        """What the open pick holds, or what to click (DP-8837: the line
+        still said that nothing was picked after three picks)."""
+        count = len(self._picker.selection)
+        if count:
+            self._say(self.tr('%d picked. Shift-click adds more; Enter '
+                              'accepts, Escape cancels.') % count)
+            return
         self._say(self.tr('Click %s in the viewport; shift-click adds more; '
                           'Enter accepts, Escape cancels.')
                   % self.filterName().lower())
-        self._syncButtons()
+
+    def _takeClicks(self) -> None:
+        """DP-8732. The clicks in the view are this pick's from now on, a
+        pick that waits for its model included."""
+        provider = (self._meshHost if self.filterName() == entities.CELLS
+                    else None) or self._view_provider
+        click_turn.take(provider() if provider is not None else None,
+                        self._loseClicks, self._cancelOpenPick)
+
+    def pickIsOpen(self) -> bool:
+        """A pick is open, or waits for its model (DP-8837)."""
+        return self._pickIsOpen()
+
+    def _pickIsOpen(self) -> bool:
+        return (self._picker is not None and self._picker.active
+                or self._queued is not None or self._queuedPick is not False)
+
+    def _cancelOpenPick(self) -> None:
+        """DP-8757. A pick left open kept the model over the mesh made then,
+        until Cancel was pressed."""
+        if self._pickIsOpen():
+            self._queuedPick = False
+            self.abortPick()
+
+    def _loseClicks(self) -> None:
+        """Another tool of the view was started: the pick ends, and who asked
+        for it is told."""
+        if not self._pickIsOpen():
+            return
+        reason = self.tr('The pick ended: another tool was started.')
+        self._queuedPick = False
+        if self._direct:
+            self._endDirect(reason)
+        else:
+            self.endPick(reason)
 
     def hasModel(self) -> bool:
         return self._picker is not None
+
+    def isDrawn(self) -> bool:
+        """Whether the model is in the scene, or is being read for it."""
+        return self._view is not None or self._modelFolder is not None
 
     # -- the one Pick tool (Plan 42 SG13) ------------------------------------ #
 
@@ -437,12 +867,18 @@ class GmshEntityPanel(QWidget):
             self._service.refuse(self.tr('Nothing here can be picked as %s.')
                                  % ', '.join(request.filters))
             return False
+        self._endDirect(self.tr('The pick ended: another one was started.'))
         self._request = request
         self.setFilter(name)
+        if name != entities.CELLS:
+            self.pickBodies(False)
+        if name != entities.CELLS and self._isOutdated():
+            self._forgetModel()                  # read again, then picked in
         if self._picker is None:
             self._queued = request
+            self._takeClicks()
             self.showModel()
-            return True
+            return self._request is not None
         self._queued = None
         self.beginPick()
         return True
@@ -454,6 +890,8 @@ class GmshEntityPanel(QWidget):
             return
         if service.active_pick is request:
             if accepted is None:
+                if self._endReason:
+                    service.refuse(self._endReason)
                 service.cancel_pick()
             else:
                 service.accept_pick(accepted)
@@ -464,12 +902,58 @@ class GmshEntityPanel(QWidget):
         Returns False, with the reason in the status line, when the model is
         not shown yet.  The result arrives as :attr:`pickAccepted`.
         """
+        if self._request is not None:
+            # DP-8461. The answer is for this panel only.
+            self.endPick(self.tr('The pick ended: another one was started.'))
+        self._tagTarget = None
+        self._direct = self._startFor(filter_name)
+        panel = self._askingPanel()
+        self._askerSeen = panel is not None and panel.isVisible()
+        return self._direct
+
+    #: DP-8461. A pick started by ``pickFor`` is open, and whether the panel
+    #: that asked (``asker``, a weak reference) was on screen then.
+    _direct = False
+    _askerSeen = False
+    asker = None
+
+    def _askingPanel(self):
+        panel = self.asker() if self.asker is not None else None
+        return panel if panel is not None and shiboken6.isValid(panel) else None
+
+    def endPick(self, reason: str) -> None:
+        """End the open pick for *reason*; who asked for it is told."""
+        self._endReason = reason
+        try:
+            self.abortPick()
+        finally:
+            self._endReason = ''
+        self._say(reason)
+
+    def _endDirect(self, reason: str) -> None:
+        """DP-8461. End a pick another panel started with ``pickFor``."""
+        if self._direct:
+            self._queuedPick = False
+            self.endPick(reason)
+            self.pickRefused.emit(reason)
+
+    def endPickOffItsPage(self) -> None:
+        """DP-8461. The page of the panel that asked was left."""
+        panel = self._askingPanel()
+        if self._direct and self._askerSeen and (
+                panel is None or not panel.isVisible()):
+            self._endDirect(self.tr('The pick ended: its page was left.'))
+
+    def _startFor(self, filter_name) -> bool:
+        if filter_name != entities.CELLS and self._isOutdated():
+            self._forgetModel()                  # read again, then picked in
         if self._picker is None:
             # DP-6161. Asking for a pick shows the model; the pick starts
             # when it has loaded.
             self._queuedPick = filter_name
+            self._takeClicks()
             self.showModel()
-            return True
+            return self._queuedPick is not False
         if filter_name in self._filterButtons:
             self.setFilter(filter_name)
         self.beginPick()
@@ -508,6 +992,9 @@ class GmshEntityPanel(QWidget):
     def _afterAccept(self, chosen) -> None:
         """The pick ended with *chosen*, by the Accept button or by Enter in
         the viewport (it used to reach only the button)."""
+        if (any(entity[0] != entities.ELEMENT_DIM for entity in chosen)
+                and self.dropOutdated(True)):
+            return
         self._pending = chosen
         # DP-7176 (manual lane G1): the picker tells "accept" before this
         # runs, so the chips were drawn from the previous accepted pick.
@@ -515,6 +1002,7 @@ class GmshEntityPanel(QWidget):
         self._syncMeshPicker()
         self._say(self.tr('%d picked.') % len(chosen))
         self._syncButtons()
+        self._direct = False
         self.pickAccepted.emit(tuple(chosen))
         self._endRequest(tuple(chosen))
 
@@ -528,10 +1016,14 @@ class GmshEntityPanel(QWidget):
     def _afterAbort(self) -> None:
         self._pending = ()
         self._tagTarget = None
+        direct, self._direct = self._direct, False
         self._syncMeshPicker()
         self._say(self.tr('Pick cancelled.'))
         self._syncButtons()
         self._endRequest()
+        if direct and not self._endReason:
+            # DP-8461. Else the next pick would answer the panel that asked.
+            self.pickRefused.emit(self.tr('Pick cancelled.'))
 
     _pending: tuple = ()
     _reseedAgain: bool = False
@@ -547,6 +1039,9 @@ class GmshEntityPanel(QWidget):
     def _onPickerChange(self, what: str) -> None:
         if what in ('selection', 'begin', 'accept', 'abort', 'filter'):
             self._refreshChips()
+        if (what in ('selection', 'filter') and self._picker is not None
+                and self._picker.active):
+            self._sayPick()                                  # DP-8837
         self._syncButtons()
 
     def _refreshChips(self) -> None:
@@ -578,6 +1073,9 @@ class GmshEntityPanel(QWidget):
         return None
 
     def addGroup(self) -> None:
+        if self.dropOutdated():
+            self._refuse(self.status())
+            return
         picked, name = self.pickedEntities(), self._name.text()
         self._edit(lambda editor: editor.add(name, picked))
 
@@ -602,6 +1100,9 @@ class GmshEntityPanel(QWidget):
                                 if shared else '')
 
     def setMembers(self) -> None:
+        if self.dropOutdated():
+            self._refuse(self.status())
+            return
         group, picked = self._selectedGroup(), self.pickedEntities()
         if group is None:
             self._refuse(self.tr('Select a group in the table first.'))
@@ -662,6 +1163,7 @@ class GmshEntityPanel(QWidget):
         if self.busy():
             self._reseedAgain = True
             return
+        self._shared_signature = self._sharedNames()
         try:
             controller = self._currentController()
         except Exception as error:                   # noqa: BLE001
@@ -675,23 +1177,35 @@ class GmshEntityPanel(QWidget):
 
     def _onServiceState(self, *_args) -> None:
         """A shared rename shows in the groups table without a click."""
-        service = self._service
-        if service is None or self._picker is None:
+        if self._service is None or self._picker is None:
             return
-        from foammesh.core.selection import SelectionKind
-
-        signature = tuple(sorted(
-            (e.stable_id, e.label, str(dict(e.metadata).get('solver_name')))
-            for e in service.entities(kinds=(SelectionKind.SURFACE_GROUP,))))
-        if signature == self._shared_signature:
-            return
-        first = self._shared_signature is None
-        self._shared_signature = signature
-        if not first:
+        names = self._sharedNames()
+        # DP-8629. None: a rename leaves the geometry to be prepared again,
+        # and the names come with that.
+        if names and names != self._shared_signature:
             self.reseed()
 
-    def _edit(self, change) -> None:
+    def _sharedNames(self) -> tuple:
+        """The names of the prepared surfaces, which the groups take."""
+        if self._service is None:
+            return ()
+        return tuple(sorted(
+            (e.stable_id, e.label, str(dict(e.metadata).get('solver_name')))
+            for e in self._service.entities(
+                kinds=(SelectionKind.SURFACE_GROUP,), include_invalid=False)
+            if e.owner == 'prepared-groups'))
+
+    def _stillReading(self) -> bool:
+        """DP-8560. Say that a control has to wait for the read under way:
+        it returned without a word, and nothing was done."""
         if self.busy():
+            self._refuse(self.tr('Not done: the model is still being read. '
+                                 'Try again when this has ended.'))
+            return True
+        return False
+
+    def _edit(self, change) -> None:
+        if self._stillReading():
             return
         try:
             controller = self._currentController()
@@ -708,6 +1222,7 @@ class GmshEntityPanel(QWidget):
 
     def loadGroups(self) -> None:
         if self.busy():
+            self._reseedAgain = True         # DP-8560: read after this one
             return
         controller = self._currentController()
         self._start('groups_load',
@@ -715,20 +1230,21 @@ class GmshEntityPanel(QWidget):
 
     def setGroups(self, groups) -> None:
         self._groups = list(groups)
-        self._table.setRowCount(len(self._groups))
-        for row, group in enumerate(self._groups):
-            members = ', '.join(entities.chip_text((group.dim, t))
-                                for t in group.entities)
-            origin = (self.tr('Shared') if self.isShared(group)
-                      else self.tr('Gmsh'))
-            for column, text in enumerate((
-                    humanise_option(entities._DIM_NAME[group.dim]),
-                    str(group.tag), group.name, members, origin)):
-                item = QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                if column in (2, 3):
-                    item.setToolTip(text)
-                self._table.setItem(row, column, item)
+        with filling(self._table):
+            self._table.setRowCount(len(self._groups))
+            for row, group in enumerate(self._groups):
+                members = ', '.join(entities.chip_text((group.dim, t))
+                                    for t in group.entities)
+                origin = (self.tr('Shared') if self.isShared(group)
+                          else self.tr('Gmsh'))
+                for column, text in enumerate((
+                        humanise_option(entities._DIM_NAME[group.dim]),
+                        str(group.tag), group.name, members, origin)):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    if column in (2, 3):
+                        item.setToolTip(text)
+                    self._table.setItem(row, column, item)
         self.groupsChanged.emit()
 
     # -- named selections of entities (GN23) -------------------------------- #
@@ -764,9 +1280,13 @@ class GmshEntityPanel(QWidget):
             self._say(self.tr('Selections are kept with the case; open a '
                               'project first.'))
             return False
-        name = self._selName.text().strip()
+        if self.dropOutdated():
+            return False
+        name, picked = self._selName.text().strip(), self.pickedEntities()
+        drawn = self._pickedFrom()
         try:
-            store_.save(store, name, entities=self.pickedEntities())
+            store_.save(store, name, entities=picked, picked_on=(
+                drawn.mark_of(picked) if drawn is not None else None))
         except store_.SelectionError as error:
             self._say(self.tr('Not saved: %s.') % error)
             return False
@@ -786,8 +1306,25 @@ class GmshEntityPanel(QWidget):
         if record is None or record.get('kind') != store_.ENTITY:
             self._say(self.tr('Choose a saved entity selection first.'))
             return False
+        self.dropOutdated()
+        now, mark = self._geometryNow(), record.get('picked_on')
+        if callable(self._geometryProvider) and not (
+                now is not None and isinstance(mark, dict)
+                and now.holds(record['entities'], mark)):
+            # DP-8010: Gmsh numbers its entities anew with the bodies
+            self._say((self.tr(
+                'Selection "%s" was saved with another geometry: a body was '
+                'added, moved, removed, renamed or repaired since, or is read '
+                'another way.')
+                if now is not None and mark else self.tr(
+                'It is not known which geometry selection "%s" was saved '
+                'with.')) % name + ' ' + self.tr(
+                'Its numbers may now belong to other entities. Pick its '
+                'entities again and save them.'))
+            return False
         if self._picker is not None and self._picker.active:
             self._picker.abort()
+        self._pendingFrom = now
         self._pending = tuple(tuple(e) for e in record['entities'])
         self._refreshChips()
         self._say(self.tr('Selection "%s": %d entities.')
@@ -808,7 +1345,7 @@ class GmshEntityPanel(QWidget):
     # -- coherence, labels -------------------------------------------------- #
 
     def runCoherence(self) -> None:
-        if self.busy():
+        if self._stillReading():
             return
         controller = self._currentController()
         self._say(self.tr('Removing duplicate entities…'))
@@ -838,28 +1375,63 @@ class GmshEntityPanel(QWidget):
 
     def _onDone(self, token, result) -> None:
         self._worker = None                  # the thread has delivered
+        if self._droppedOfBefore():
+            return
         again, self._reseedAgain = self._reseedAgain, False
         if token == 'model':
             rows, path = result
-            self.setModel(rows, path)
+            gone, self._goneWhileRead = self._goneWhileRead, False
+            if gone and not self._showAgain:
+                self._forgetModelFolder()
+                return
+            if self._showAgain or self._changedSince(self._readFrom):
+                # DP-7976: it changed while it was read. A pick that waits
+                # is made in the model of the geometry as it is now.
+                self._forgetModelFolder()
+                self.showModel()
+                return
+            try:
+                self.setModel(rows, path)
+            finally:
+                self._forgetModelFolder()
             self._say((self._note + ' ' if self._note else '')
                       + self.tr('%d entities.') % len(rows))
             self._note = ''
             self.reseed()
+        elif token == 'build':
+            gone, self._goneWhileRead = self._goneWhileRead, False
+            try:
+                if not (gone or self._showAgain) and self._buildStillAlone():
+                    self._drawBuild(*result)
+            finally:
+                self._forgetModelFolder()
         elif token == 'seed':
             self._origins = {int(t): u for t, u in
                              (result.get('origins') or {}).items()}
             self.setGroups(result.get('groups') or [])
+            self._sayGroupsTaken()
         elif token == 'groups_load':
             self.setGroups(result or [])
+            self._sayGroupsTaken()
         elif token == 'groups':
             self.setGroups(result or [])
             self._say(self.tr('%d physical groups.') % len(self._groups))
+            self._sayGroupsTaken()
         elif token == 'coherence':
             self._coherenceRemoved = dict(result['removed'])
             removed = sum(result['removed'].values())
-            self._note = (self.tr('Coherence removed %d duplicate entities.')
-                          % removed)
+            before, after = result['before'], result['after']
+            if any(after[kind] > before[kind] for kind in after):
+                # DP-8376. "Removed -51 duplicate entities."
+                self._note = self.tr(
+                    'Coherence cut the parts into each other where they meet: '
+                    '%d entities before, %d after.') % (
+                        sum(before.values()), sum(after.values()))
+            elif not removed:
+                self._note = self.tr('Coherence found no duplicate entities.')
+            else:
+                self._note = self.tr(
+                    'Coherence removed %d duplicate entities.') % removed
             self._say(self._note)
             self.showModel()
         if self._showAgain and not self.busy():
@@ -867,7 +1439,42 @@ class GmshEntityPanel(QWidget):
         elif again and token != 'model':
             self.reseed()
 
+    def _sayGroupsTaken(self) -> None:
+        """DP-8010. Name the groups the changed geometry left no place for."""
+        told = getattr(self._controller, 'told_of_groups', None)
+        text = told() if callable(told) else ''
+        if text:
+            self._say(text)
+
+    def _forgetModelFolder(self) -> None:
+        folder, self._modelFolder = self._modelFolder, None
+        temp_folders.remove(folder)
+
+    #: DP-8794. The worker reads for a case that closed in the meantime.
+    _ofBefore: bool = False
+
+    def _droppedOfBefore(self) -> bool:
+        """The answer is of the closed case: it is left out, and what was
+        asked for in the case open now is done."""
+        before, self._ofBefore = self._ofBefore, False
+        if before:
+            again, self._reseedAgain = self._reseedAgain, False
+            self._goneWhileRead = False
+            self._forgetModelFolder()
+            if self._showAgain:
+                self.showModel()
+            elif again:
+                self.reseed()
+        return before
+
     def _onFailed(self, message: str) -> None:
+        if self._ofBefore:
+            self._worker = None
+            self._droppedOfBefore()
+            return
+        reading = self._modelFolder is not None
+        self._forgetModelFolder()
+        self._goneWhileRead = False
         # Plan 48 PA2 (DP-4870): a failed worker never cleared ``_worker``,
         # so ``reseed`` thought it was still running and a client waiting for
         # the panel to settle never saw it do so.
@@ -876,6 +1483,10 @@ class GmshEntityPanel(QWidget):
         self._say(message)
         if self._showAgain:
             self.showModel()
+        elif reading:
+            self._endWaiting(message)
+        else:
+            self.followModel()
 
 
     # -- the local API (Plan 48 PA2) ------------------------------------------ #
@@ -899,6 +1510,7 @@ class GmshEntityPanel(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.registerApi()
+        self.refreshSelections(self._selCombo.currentText())    # DP-8794
 
     def labelsShown(self) -> bool:
         return self._labels.isChecked()
@@ -983,6 +1595,7 @@ class EntityPanelApi:
     def state(self) -> dict:
         def read():
             panel = self._panel
+            panel.dropOutdated()
             picker = panel.picker()
             return {
                 'has_model': panel.hasModel(), 'busy': not panel.idle(),
@@ -1010,14 +1623,26 @@ class EntityPanelApi:
                 for g in panel.groups()]
 
     def entities(self) -> list:
-        return self._gui(self._panel.entityRows)
+        def read():
+            self._panel.dropOutdated()
+            return self._panel.entityRows()
+        self.settle()                       # DP-8682: a build is being drawn
+        return self._gui(read)
+
+    def model_gone(self) -> None:
+        """The model was cleared: it goes from the picture too."""
+        self._gui(self._panel.modelGone)
 
     # -- the model, the filter, the picking ---------------------------------- #
+
+    def follow_model(self) -> None:
+        """The model was changed, or left half way: the view follows."""
+        self._gui(self._panel.followModel)
 
     def show_model(self) -> dict:
         def start():
             self._begin()
-            self._panel.showModel()
+            self._panel.pressShow()
         self._gui(start)
         self.settle()
         self._gui(self._check)
@@ -1033,7 +1658,10 @@ class EntityPanelApi:
         self._gui(run)
         return self.state()
 
-    def _picker(self):
+    def _picker(self, name=None):
+        if ((name or self._panel.filterName()) != entities.CELLS
+                and self._panel.dropOutdated()):
+            raise ValueError(self._panel.status())
         picker = self._panel.picker()
         if picker is None:
             raise ValueError(self._panel.tr(
@@ -1067,10 +1695,16 @@ class EntityPanelApi:
                         owner = key
                         break
             cells = picker.map.cells_of(owner)
-            if not cells:
-                raise ValueError('%s has nothing drawn to click'
+            if cells:
+                found = picker.click(cell=cells[0], shift=shift)
+            elif record is None:
+                raise ValueError('%s is not in the model'
                                  % entities.chip_text(entity))
-            found = picker.click(cell=cells[0], shift=shift)
+            else:
+                # DP-8682. It is there and has nothing drawn: its number says
+                # which one is meant, and no click is needed.
+                found = entity if picker.select_many(
+                    [entity], extend=shift) else None
         if found != entity:
             raise ValueError(
                 '%s cannot be picked with the %s filter on'
@@ -1079,11 +1713,13 @@ class EntityPanelApi:
     def pick(self, action: str, entities_=None, filter_name=None,
              extend: bool = False) -> dict:
         """Start, click, accept, abort or set a pick (``set`` = all four)."""
+        if action != 'abort':
+            self.settle()                   # DP-8560: the model may be read
         def run():
             panel = self._panel
             self._begin()
             if action == 'start':
-                self._picker()
+                self._picker(filter_name)
                 if filter_name:
                     panel.setFilter(filter_name)
                 panel.beginPick()
@@ -1118,11 +1754,11 @@ class EntityPanelApi:
         wanted = [(int(d), int(t)) for d, t in wanted]
         if not wanted:
             raise ValueError('pick at least one entity first')
-        self._picker()
         if filter_name is None:
             names = {value: name for name, value in entities.FILTERS.items()}
             names[entities.ELEMENT_DIM] = entities.CELLS
             filter_name = names[wanted[0][0]]
+        self._picker(filter_name)
         panel.setFilter(filter_name)
         panel.beginPick()
         try:
@@ -1149,6 +1785,9 @@ class EntityPanelApi:
                 panel._name.setText(str(name))
             getattr(panel, method)()
             self._check()
+        # DP-8560. The model another panel had shown was still being read
+        # (Build's Show model): the edit was dropped and answered "accepted".
+        self.settle()
         self._gui(start)
         self.settle()
         self._gui(self._check)
@@ -1170,6 +1809,7 @@ class EntityPanelApi:
         def start():
             self._begin()
             self._panel.loadGroups()
+        self.settle()                                        # DP-8560
         self._gui(start)
         self.settle()
         self._gui(self._check)
@@ -1182,6 +1822,7 @@ class EntityPanelApi:
             self._begin()
             self._panel._coherenceRemoved = {}
             self._panel.runCoherence()
+        self.settle()                                        # DP-8560
         self._gui(start)
         self.settle()
         self._gui(self._check)
@@ -1193,6 +1834,8 @@ class EntityPanelApi:
     def set_labels(self, shown: bool) -> dict:
         def run():
             self._panel._labels.setChecked(bool(shown))
+            if shown:
+                self._panel._intoView()
         self._gui(run)
         return self.state()
 
@@ -1221,6 +1864,7 @@ class EntityPanelApi:
             panel._selName.setText(str(name))
             if not panel.saveSelection():
                 raise ValueError(panel.status())
+        self.settle()                                        # DP-8560
         self._gui(run)
         return self.state()
 

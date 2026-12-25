@@ -33,6 +33,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from foammesh.core.quantities import names_text
+
 from . import option_catalogue as catalogue
 
 TET, HEX, PRISM, PYRAMID = 'tetrahedron', 'hexahedron', 'prism', 'pyramid'
@@ -146,6 +148,20 @@ _MSH = _COMMON + (
     'Mesh.SaveGroupsOfNodes', 'Mesh.SaveGroupsOfElements')
 _GROUPS = _COMMON + ('Mesh.SaveGroupsOfNodes', 'Mesh.SaveGroupsOfElements')
 
+#: DP-7492. What is said of a file that keeps the few digits Gmsh writes:
+#: the short Nastran fields asked for in the Gmsh options, or a file whose
+#: rows could not be matched to the mesh.
+_SHORT = ('the coordinates in this file are rounded to about {} digits, so '
+          'thin cells far from the origin can change shape')
+_NASTRAN_SHORT = (_SHORT.format('6') + '; set Mesh.BdfFieldFormat to 2 in '
+                  'the Gmsh options for the long fields')
+#: MEASURED (4.15.2): the mesh writers that ignore the physical groups.
+WRITES_EVERY_CELL = ('mail', 'celum')
+
+SHORT_COORDINATES = {'bdf': _NASTRAN_SHORT, 'nas': _NASTRAN_SHORT,
+                     'rad': _SHORT.format('6'), 'off': _SHORT.format('6'),
+                     'celum': _SHORT.format('6'), 'x3d': _SHORT.format('6')}
+
 WRITERS: tuple[Writer, ...] = (
     Writer('msh', 'Gmsh mesh (.msh)', '.msh', options=_MSH,
            notes='Versions 1, 2.2, 3.0, 4.0 and 4.1, ASCII or binary where '
@@ -194,7 +210,7 @@ WRITERS: tuple[Writer, ...] = (
            notes='Written above order 1 with every node, but the element '
                  'cards could not be read back, so order 1 only.'),
     Writer('celum', 'Celum (.celum_f and .celum_s)', '.celum', verify='file',
-           companions=('_f', '_s'), options=_COMMON,
+           companions=('_f', '_s'), options=_COMMON, triangles_only=True,
            notes='Gmsh writes two files, name.celum_f and name.celum_s, and '
                  'none called name.celum (measured).'),
     Writer('stl', 'STL surface (.stl)', '.stl', kind=SURFACE, verify='gmsh',
@@ -212,7 +228,9 @@ WRITERS: tuple[Writer, ...] = (
            other_order=1, options=_COMMON,
            notes='Order 2 and 3 triangles are subdivided on writing (measured).'),
     Writer('x3d', 'X3D surface (.x3d)', '.x3d', kind=SURFACE, verify='file',
-           options=_COMMON),
+           other_order=1, options=_COMMON,
+           notes='Order 2 and 3 quadrangles are written as one of their two '
+                 'triangles (measured).'),
     # Geometry
     Writer('brep', 'OpenCASCADE BREP (.brep)', '.brep', kind=GEOMETRY,
            verify='file', options=()),
@@ -349,6 +367,12 @@ class MeshFacts:
     periodic_pairs: tuple = ()
     #: ``(xmin, ymin, zmin, xmax, ymax, zmax)`` of the nodes, or ``()``.
     bounds: tuple = ()
+    #: DP-7505. ``(dimension, number, name)`` of every named physical group;
+    #: ``None`` when the caller did not say.
+    group_names: tuple | None = None
+    #: DP-7898. The named groups that lie on interior faces; ``None`` when
+    #: the caller or the model does not say.
+    interior_groups: tuple | None = None
 
     @classmethod
     def from_dict(cls, values) -> 'MeshFacts':
@@ -365,7 +389,14 @@ class MeshFacts:
             periodic=int(values.get('periodic') or 0),
             periodic_pairs=tuple(dict(item) for item in
                                  values.get('periodic_pairs') or ()),
-            bounds=tuple(float(v) for v in values.get('bounds') or ()))
+            bounds=tuple(float(v) for v in values.get('bounds') or ()),
+            group_names=(
+                None if values.get('group_names') is None else tuple(
+                    (int(dim), int(tag), str(name))
+                    for dim, tag, name in values['group_names'])),
+            interior_groups=(
+                None if values.get('interior_groups') is None else tuple(
+                    str(name) for name in values['interior_groups'])))
 
     def volume_families(self) -> tuple:
         return tuple(name for name in self.families if name in VOLUME_FAMILIES)
@@ -426,15 +457,28 @@ def refusal(writer_id: str, facts: MeshFacts, options=None,
         verdict = _matrix_verdict(item, facts, options, convert, _hint)
         if verdict is not None:
             return verdict
+    if item.triangles_only and QUAD in facts.surface_families():
+        return (f'{item.label} stores triangles only and the mesh has '
+                'quadrangle faces (Gmsh writes none of them); choose '
+                'STL, which splits them, or recombine off on the '
+                'Generate page.')
+    if item.id == 'su2' and facts.dimension == 2:
+        # DP-8892. Only x and y of the points are in the file.
+        from .manifest import su2_rules
+        reason = su2_rules().section_problem(facts.bounds)
+        if reason:
+            return reason
     if item.kind == SURFACE:
         if not facts.surface_families() and not facts.volume_families():
             return (f'{item.label} stores a surface and the mesh has no '
                     'surface elements')
-        if item.triangles_only and QUAD in facts.surface_families():
-            return (f'{item.label} stores triangles only and the mesh has '
-                    'quadrangle faces (Gmsh writes none of them); choose '
-                    'STL, which splits them, or recombine off on the '
-                    'Generate page.')
+        if (item.id == 'x3d' and QUAD in facts.surface_families()
+                and facts.order > item.limit(QUAD)):
+            # DP-7669. Half of the surface would be missing from the file.
+            return (f'{item.label} carries order {item.limit(QUAD)} for '
+                    f'quadrangles, and this mesh is order {facts.order}: '
+                    'Gmsh writes only half of each of them. Lower the order '
+                    'with Set order on the Generate page, or choose STL.')
         if facts.order > item.limit(TRI) and item.tet_order < 3:
             return (f'{item.label} carries order {item.limit(TRI)} for '
                     f'triangles, and this mesh is order {facts.order}. '
@@ -718,6 +762,30 @@ def matrix_paths() -> list:
     return found
 
 
+#: DP-7898. The table was measured on a test box: what it says names the
+#: groups of that box and counts its elements, never those of the mesh here.
+INTERIOR_DROP = ('a named group on interior faces, if the mesh has one, is '
+                 'not a boundary patch of the polyMesh')
+_BOX_INTERIOR = re.compile(r'physical group \S+ lies on interior faces and is '
+                           r'not a boundary patch of the polyMesh')
+_BOX_MARKER = re.compile(r'\d+ boundary elements in index \d+ '
+                         r'\(Marker = [^)]*\)\.?')
+
+
+def _without_the_boxes_names(document: dict) -> dict:
+    for row in (document.get('rows') or {}).values():
+        for cell in (row.get('cells') or {}).values():
+            if cell.get('drops'):
+                cell['drops'] = list(dict.fromkeys(
+                    _BOX_INTERIOR.sub(INTERIOR_DROP, str(drop))
+                    for drop in cell['drops']))
+            if cell.get('reason'):
+                cell['reason'] = _BOX_MARKER.sub(
+                    'it does not take the boundary elements.',
+                    str(cell['reason']))
+    return document
+
+
 def load_matrix(path=None, *, refresh: bool = False) -> dict:
     """The measured matrix, or ``{}`` when none is on disk."""
     key = str(path) if path else ''
@@ -727,7 +795,8 @@ def load_matrix(path=None, *, refresh: bool = False) -> dict:
     for candidate in ([Path(path)] if path else matrix_paths()):
         try:
             if candidate.is_file():
-                document = json.loads(candidate.read_text(encoding='utf-8'))
+                document = _without_the_boxes_names(
+                    json.loads(candidate.read_text(encoding='utf-8')))
                 document['_path'] = str(candidate)
                 break
         except (OSError, ValueError):
@@ -820,6 +889,60 @@ def plain_reason(reason: str) -> str:
     return '; '.join(parts)
 
 
+#: DP-7505. What the matrix says of group names, and whose names those are:
+#: of the cells, of the boundaries (dimensions of the group, from the mesh's).
+_GROUP_DROPS = {
+    'physical group names are not in the file': (0, -1, -2, -3),
+    'physical group names of the cells are not in the file': (0,),
+    'physical group names of the boundaries are not in the file': (-1, -2, -3),
+}
+
+
+def _named_drops(drops, facts: MeshFacts) -> list:
+    """The drops of a cell, with the group names of the mesh in hand."""
+    said = []
+    for drop in drops:
+        steps = _GROUP_DROPS.get(drop)
+        if steps is not None and facts.group_names is not None:
+            names = sorted({name for dim, _tag, name in facts.group_names
+                            if dim - facts.dimension in steps})
+            if not names:
+                continue
+            more = len(names) - 12
+            shown = ', '.join(names[:12]) + (
+                f' and {more} more' if more > 0 else '')
+            drop = f'physical group names ({shown}) are not in the file'
+        if drop == INTERIOR_DROP and facts.interior_groups is not None:
+            continue                         # `_interior_drops` names them
+        said.append(drop)
+    return said
+
+
+def _interior_drops(item: Writer, facts: MeshFacts) -> list:
+    """DP-7898. The groups of this mesh a polyMesh has no patch for: a patch
+    is made of the faces with one cell, whatever the kind of mesh."""
+    names = facts.interior_groups if item.kind in (FOAM, FLUENT) else None
+    if not names:
+        return []
+    more = len(names) - 12
+    shown = ', '.join(names[:12]) + (f' and {more} more' if more > 0 else '')
+    lie = 'lies on interior faces and is' if len(names) == 1 else \
+        'lie on interior faces and are'
+    return [f'{shown} {lie} not in the boundary of the polyMesh']
+
+
+def _shared_number_drops(facts: MeshFacts) -> list:
+    """DP-7505. A UNV file holds one name per group number: a boundary with
+    the number of a volume comes back under the name of the volume."""
+    held = {tag: name for dim, tag, name in facts.group_names or ()
+            if dim == facts.dimension}
+    lost = sorted({f'{name} (number {tag}, as {held[tag]})'
+                   for dim, tag, name in facts.group_names or ()
+                   if dim < facts.dimension and tag in held})
+    return ['physical group names that share their number with a group of '
+            'cells are not in the file: ' + names_text(lost)] if lost else []
+
+
 def cell_for(item: Writer, facts: MeshFacts, options=None) -> Cell | None:
     """The measured cell for this writer and this mesh, or ``None``."""
     cell_class = mesh_class(facts)
@@ -828,12 +951,19 @@ def cell_for(item: Writer, facts: MeshFacts, options=None) -> Cell | None:
     row = (load_matrix().get('rows') or {}).get(row_id(item, options))
     if not row:
         return None
-    raw = (row.get('cells') or {}).get(cell_key(cell_class))
+    cells = row.get('cells') or {}
+    raw = None
+    if (cell_class['family'] == 'mixed' and cell_class['dimension'] == 3
+            and PYRAMID not in facts.families):
+        # DP-7507. "mixed" was measured on meshes with pyramids, the one cell
+        # UNV cannot hold; layers on tetrahedra have none and come back whole.
+        raw = cells.get(cell_key({**cell_class, 'family': 'mixed-no-pyramid'}))
+    raw = raw or cells.get(cell_key(cell_class))
     if not raw or measuring_failed(str(raw.get('reason') or '')):
         return None
     return Cell(state=str(raw.get('state') or ''),
                 reason=plain_reason(str(raw.get('reason') or '')),
-                drops=tuple(raw.get('drops') or ()),
+                drops=tuple(_named_drops(raw.get('drops') or (), facts)),
                 conversions=tuple(raw.get('conversions') or ()),
                 evidence=str(raw.get('evidence') or ''))
 
@@ -860,6 +990,8 @@ def measured_refusal(item: Writer, facts: MeshFacts, reason: str) -> str:
         return f'{item.label} cannot carry this mesh'
     cell_class = mesh_class(facts) or {}
     kind = _KIND_WORDS.get(str(cell_class.get('family') or ''), 'of this kind')
+    if cell_class.get('family') == 'mixed' and PYRAMID in facts.families:
+        kind = 'with more than one element family, pyramids among them'
     dimension = cell_class.get('dimension')
     shape = f'{dimension}D ' if dimension in (2, 3) else ''
     # The measured reason stays its own sentence, as the matrix wrote it:
@@ -941,6 +1073,9 @@ def stated_drops(item: Writer, facts: MeshFacts, options=None) -> list:
         drops.insert(0, MID_EDGE_DROP)
     if item.id == 'msh':
         drops += msh_choice_drops(options)
+    if item.id == 'unv':
+        drops += _shared_number_drops(facts)
+    drops += _interior_drops(item, facts)
     return drops
 
 
@@ -968,12 +1103,22 @@ def option_values(writer_id: str, raw: dict | None) -> dict:
     return values
 
 
-def output_paths(writer_id: str, path) -> tuple:
+def output_paths(writer_id: str, path, options=None,
+                 partitions: int = 0) -> tuple:
     """Every file one write creates, given the name the user chose."""
     from pathlib import Path
 
     item = writer(writer_id)
     base = str(path)
+    if (item.id == 'msh' and partitions
+            and float((options or {}).get('Mesh.PartitionSplitMeshFiles')
+                      or 0)):
+        # DP-7816. MEASURED (4.15.2): <name>_1.msh to <name>_N.msh, and no
+        # file of the chosen name.
+        chosen = Path(base)
+        return tuple(str(chosen.with_name(f'{chosen.stem}_{part}'
+                                          f'{chosen.suffix}'))
+                     for part in range(1, int(partitions) + 1))
     if item.id == 'celum':
         return tuple(base + suffix for suffix in item.companions)
     if item.id == 'geo_unrolled':

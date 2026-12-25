@@ -39,6 +39,20 @@ def held_off():
             apply_rule(window)
 
 
+def lift(widget) -> None:
+    """Raise *widget* over its siblings, in Windows' own order as well.
+
+    DP-8790. ``QWidget.raise_`` does nothing for the child Qt lists last, but
+    a sibling whose native window is made anew (the dock splitter, by View >
+    Standard layout) lies over it in Windows: the settings panel was shown,
+    and could not be seen.
+    """
+    widget.raise_()
+    native = widget.windowHandle()
+    if native is not None and not widget.isWindow():
+        native.raise_()
+
+
 def apply_rule(window) -> None:
     """Force native children under every parent of a native widget in *window*.
 

@@ -11,10 +11,12 @@ from PySide6.QtCore import Qt, Signal, QObject, QCoreApplication, QSize
 from foammesh.app import app
 from foammesh.core.geometry.patches.ops import (
     BOUNDARY_CATEGORIES, boundary_category_for_name)
+from foammesh.db import surface_intent
 from foammesh.db.configurations_schema import CFDType, GeometryType
 from foammesh.view.theming.metrics import MARGIN_TIGHT
 from foammesh.view.theming.icons import apply_tinted_icon
 from foammesh.view.theming.status_colors import apply_color_swatch
+from foammesh.view.widgets.table_filling import filling
 from widgets.themed_icon import load_themed_icon
 from widgets import async_dialog as dialogs
 
@@ -64,6 +66,8 @@ def _surfaceRole(geometry):
 #: DP-6497. Set while `GeometryList.load` builds every row from one read of
 #: the case, so a row does not copy the whole case again to learn it.
 _loadingDefaultCategory = None
+#: DP-8249. And the Hex6 the base grid is made of, '' where there is none.
+_loadingBoundingHex6 = None
 
 
 def defaultBoundaryCategory(db=None):
@@ -84,6 +88,30 @@ def defaultBoundaryCategory(db=None):
     return text if text in BOUNDARY_CATEGORIES else 'wall'
 
 
+def _drawnAsIs(geometry) -> bool:
+    """DP-8249. Whether it is a drawn shape's surface that is no boundary."""
+    row = {}
+    for field in ('gType', 'shape', 'surfaceRole', 'cfdType', 'volume',
+                  'intentOrigin'):
+        try:
+            value = geometry.value(field)
+        except (LookupError, TypeError):
+            continue
+        row[field] = getattr(value, 'value', value)
+    if not surface_intent.drawn_as_is(row):
+        return False
+    if not surface_intent.drawn_as_is(row, row.get('volume')):
+        # A face of a Hex6: it is one while that is the box of the base grid.
+        try:
+            return surface_intent.drawn_as_is(
+                row, app.facadeClient.checkout().getValue(
+                    'baseGrid/boundingHex6') if _loadingBoundingHex6 is None
+                else _loadingBoundingHex6)
+        except Exception:                                    # noqa: BLE001
+            return False
+    return True
+
+
 def typeColumnText(geometry):
     """Type-column text, including the boundary category for a boundary.
 
@@ -100,7 +128,12 @@ def typeColumnText(geometry):
     role and, for an external boundary, its stored purpose -- not by the
     legacy type and not by a purpose read again from the name, which a
     rename would change while the stored purpose stays.
+
+    DP-8249. Every surface starts as a boundary, that of a drawn box too, and
+    the mesh gets no wall of that one.
     """
+    if _drawnAsIs(geometry):
+        return QCoreApplication.translate('GeometryPage', 'Not a boundary')
     role = _surfaceRole(geometry)
     if role:
         text = QCoreApplication.translate('GeometryPage', ROLE_COLUMN_TEXT.get(role, role))
@@ -279,6 +312,8 @@ class GeometryList(QObject):
         self._items = None
         self._swatches = {}
         self._eyes = {}
+        #: DP-8505. The actor each swatch listens to, and the colour on it.
+        self._swatchOf = {}
         #: DP-6497. Each body's surface ids, read from the case once and
         #: kept until the rows change; ``None`` means read it again.
         self._bodies = None
@@ -390,11 +425,16 @@ class GeometryList(QObject):
         swatch.clicked.connect(lambda key=gId: self._pickColour(key))
         row.addWidget(swatch)
         self._swatches[gId] = swatch
+        self._followActor(gId)
+
+    def _followActor(self, gId):
+        """The swatch of a row shows the actor there is for it now."""
         actorInfo = self._actorInfo(gId)
         if actorInfo is not None:
             actorInfo.colorChanged.connect(
                 lambda key=gId: self._repaintSwatch(key))
         self._repaintSwatch(gId)
+        self._swatchOf[gId] = actorInfo
 
     def _repaintSwatch(self, gId):
         swatch = self._swatches.get(str(gId))
@@ -415,7 +455,7 @@ class GeometryList(QObject):
         def chosen(colour):
             if colour is None or not colour.isValid():
                 return
-            actorInfo.setColor(colour)
+            actorInfo.pickColor(colour)
             self._repaintSwatch(gId)
 
         # Plan 50 IP19: no nested event loop.
@@ -447,10 +487,7 @@ class GeometryList(QObject):
         displayToggle.setCheckable(True)
         displayToggle.setAutoRaise(True)
         displayToggle.setIconSize(EYE_ICON)
-        name = self._items_name(gId, item)
-        displayToggle.setToolTip(QCoreApplication.translate(
-            'GeometryPage', 'Show or hide {0}').format(name))
-        displayToggle.setAccessibleName(displayToggle.toolTip())
+        self._nameEye(gId, displayToggle, item)
         self._eyes[gId] = displayToggle
         displayToggle.setChecked(self._bodyShown(gId))
         displayToggle.toggled.connect(
@@ -458,6 +495,12 @@ class GeometryList(QObject):
         self._paintEye(gId)
         self._watchVisibility()
         return displayToggle
+
+    def _nameEye(self, gId, eye, item=None):
+        name = self._items_name(gId, item)
+        eye.setToolTip(QCoreApplication.translate(
+            'GeometryPage', 'Show or hide {0}').format(name))
+        eye.setAccessibleName(eye.toolTip())
 
     def _items_name(self, gId, item=None):
         # DP-6497. The row's own record first: a checkout copies the whole
@@ -555,10 +598,85 @@ class GeometryList(QObject):
         """The colour swatch of one row, keyed by geometry id and not by row."""
         return self._swatches.get(str(gId))
 
+    def _holdsRowsOf(self, geometries) -> bool:
+        """DP-8505. Whether the tree has a row for each of these, of the same
+        kind, in the order and under the body a new list would have it."""
+        items = self._items
+        if not items or len(items) != len(geometries):
+            return False
+        tops, under, seen = [], {}, set()
+
+        def place(gId, geometry):
+            volume = geometry.value('volume') or None
+            seen.add(gId)
+            (under.setdefault(volume, []) if volume in seen
+             else tops).append(gId)
+
+        try:
+            for gId, geometry in sorted(geometries.items(),
+                                        key=lambda item: int(item[0])):
+                item = items.get(gId)
+                if item is None or item.isVolume() != (
+                        geometry.value('gType') == GeometryType.VOLUME.value):
+                    return False
+                if gId in seen:
+                    continue
+                volume = geometry.value('volume')
+                if volume in geometries and volume not in seen:
+                    place(volume, geometries[volume])
+                place(gId, geometry)
+            shown = [item for item in
+                     (self._tree.topLevelItem(row)
+                      for row in range(self._tree.topLevelItemCount()))
+                     if not isFarfield(item)]
+            return [item.gId() for item in shown] == tops and all(
+                [item.child(row).gId() for row in range(item.childCount())]
+                == under.get(item.gId(), []) for item in shown)
+        except (KeyError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def _refreshRows(self, geometries):
+        """DP-8505. The same rows, told again what the case holds. What is
+        on a row already is not written: 906 rows made anew at each step
+        forth or back held the window for 0.5 s."""
+        for gId, geometry in geometries.items():
+            item = self._items[gId]
+            renamed = item.text(Column.NAME_COLUMN) != geometry.value('name')
+            item.setGeometry(geometry)
+            if renamed and gId in self._eyes:
+                self._nameEye(gId, self._eyes[gId])
+            if gId in self._swatches and self._swatchOf.get(
+                    gId) is not self._actorInfo(gId):
+                self._followActor(gId)
+        self.syncEyes()
+        # A new list has no row selected but what the scene has.
+        try:
+            chosen = set(app.selectionService.snapshot().selected_ids)
+        except (AttributeError, RuntimeError):
+            chosen = set()
+        if not set(self.selectedIDs()) <= chosen:
+            self.clearSelection()
+
     def load(self):
+        db = app.facadeClient.checkout()
+        geometries = db.getElements('geometry')
+        self._bodies = None
+        if self._holdsRowsOf(geometries):
+            global _loadingDefaultCategory, _loadingBoundingHex6
+            self._bodyIndex(geometries)
+            self._baseBox = self._storedBaseBox(db)
+            _loadingDefaultCategory = defaultBoundaryCategory(db)
+            _loadingBoundingHex6 = self._baseBox
+            try:
+                self._refreshRows(geometries)
+            finally:
+                _loadingDefaultCategory = _loadingBoundingHex6 = None
+            self._showFarfield(readFarfield(db))
+            return
         self._tree.clear()
         self._items = {}
         self._swatches = {}
+        self._swatchOf = {}
         self._eyes = {}
 
         # R171. In the order the case made them, not alphabetical. Sorting by
@@ -571,11 +689,10 @@ class GeometryList(QObject):
         # either; it is also the order the split produced, which is the order
         # the user watched appear.
         self._farfield = None
-        db = app.facadeClient.checkout()
-        geometries = db.getElements('geometry')
         self._bodyIndex(geometries)
-        global _loadingDefaultCategory
+        self._baseBox = self._storedBaseBox(db)
         _loadingDefaultCategory = defaultBoundaryCategory(db)
+        _loadingBoundingHex6 = self._baseBox
         # DP-6504. One scroll and one repaint for the whole load: each row's
         # own scrollToBottom laid the whole tree out again, and a 500-body
         # import held the GUI thread 34.4 s (watchdog, `surfaces500`).
@@ -592,7 +709,9 @@ class GeometryList(QObject):
                                         key=lambda item: int(item[0])):
                 if gId not in self._items:
                     volume = geometry.value('volume')
-                    if volume and volume not in self._items:
+                    # DP-7278. A surface whose volume is gone is listed on
+                    # its own (`add`), not a reason to show no list at all.
+                    if volume in geometries and volume not in self._items:
                         self.add(volume, geometries[volume])
                     self.add(gId, geometry)
                     added = True
@@ -605,13 +724,55 @@ class GeometryList(QObject):
                     item.setExpanded(True)
                 self._mountSwatch(gId, item)
         finally:
-            _loadingDefaultCategory = None
+            _loadingDefaultCategory = _loadingBoundingHex6 = None
             self._bulk = False
             self._pending = None
             self._tree.setUpdatesEnabled(True)
         if added:
             self._tree.scrollToBottom()
         self._showFarfield(readFarfield(db))
+
+    @staticmethod
+    def _storedBaseBox(db) -> str:
+        try:
+            return str(db.getValue('baseGrid/boundingHex6') or '')
+        except Exception:                                    # noqa: BLE001
+            return ''
+
+    def followBaseBox(self) -> None:
+        """DP-8322. The faces of a Hex6 are boundaries while it is the box
+        of the base grid, which is chosen on another page: the rows were
+        written before that choice was stored and kept "Not a boundary"."""
+        global _loadingDefaultCategory, _loadingBoundingHex6
+        if not self._items:
+            return
+        chosen = self._storedBaseBox(app.facadeClient.view())
+        if chosen == getattr(self, '_baseBox', ''):
+            return
+        self._baseBox = chosen
+        _loadingDefaultCategory = defaultBoundaryCategory()
+        _loadingBoundingHex6 = chosen
+        try:
+            for item in self._items.values():
+                item.retranslate()
+        finally:
+            _loadingDefaultCategory = _loadingBoundingHex6 = None
+
+    def followRoles(self) -> None:
+        """DP-8793. A connected program gave surfaces another role: their
+        rows, the other side of an interface included, say it at once."""
+        def shown(row):
+            return [getattr(value, 'value', value) for value in (
+                row.value(field) for field in (
+                    'surfaceRole', 'boundaryCategory', 'cfdType'))]
+
+        stored = app.facadeClient.view().getElements('geometry')
+        changed = {gId for gId, item in self._items.items()
+                   if gId in stored and item.isSurface()
+                   and shown(stored[gId]) != shown(item.geometry())}
+        if changed:
+            self.updateAll(app.facadeClient.checkout().getElements(
+                'geometry', lambda i, e: i in changed))
 
     # -- the farfield row -------------------------------------------------- #
 
@@ -650,8 +811,9 @@ class GeometryList(QObject):
                 members.append(str(gId))
 
         pending = getattr(self, '_pending', None)
-        if geometry.value('volume'):
-            self._items[geometry.value('volume')].addChild(item)
+        parent = self._items.get(geometry.value('volume') or None)
+        if parent is not None:
+            parent.addChild(item)
         elif pending is None:
             self._tree.addTopLevelItem(item)
             item.setExpanded(True)
@@ -672,6 +834,12 @@ class GeometryList(QObject):
     def update(self, gId, geometry):
         self._bodies = None
         self._items[gId].setGeometry(geometry)
+
+    def updateAll(self, geometries: dict):
+        """The rows of many bodies and surfaces at once (DP-7596)."""
+        with filling(self._tree):
+            for gId, geometry in geometries.items():
+                self.update(gId, geometry)
 
     def remove(self, gId):
         index = -1
@@ -699,6 +867,7 @@ class GeometryList(QObject):
         self._bodies = None
         self._items = {}
         self._swatches = {}
+        self._swatchOf = {}
         self._eyes = {}
         self._farfield = None
 

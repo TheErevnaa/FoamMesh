@@ -79,6 +79,9 @@ class MeshPreviewLoader(QObject):
         self.notice: dict | None = None
         #: What was drawn: 'surface', 'volume', 'outline' or ''.
         self.shown = ''
+        #: DP-7380. True while only the worker is at work: the window's own
+        #: thread is not needed until it answers.
+        self.elsewhere = False
         disposal.track(self, 'MeshPreviewLoader')
 
     def dispose(self):
@@ -157,6 +160,7 @@ class MeshPreviewLoader(QObject):
         device, gpu_bytes = await asyncio.to_thread(
             _drawing_need, operation, counts)
         self.progress.emit(self.tr('Waiting for the mesh worker…'))
+        self.elsewhere = True
         try:
             grant = await budget.controller().admit(
                 operation, estimate, priority=budget.PRIORITY_PREVIEW,
@@ -168,32 +172,40 @@ class MeshPreviewLoader(QObject):
                 'over_budget',
                 self.tr('Preview not built: {0}.').format(refusal.plain()),
                 refusal=True)
+        finally:
+            self.elsewhere = False
         from foammesh.core.jobs import local_worker
 
-        # The volume has no fixed cell or byte cap: its memory was admitted
-        # above, and its files are checked against the free RAM before they
-        # are opened (`_refuseFiles`).
-        # The surface keeps as many triangles as the device that draws it
-        # can hold (a discrete card's memory, else the free RAM), its bytes
-        # held to what the window can open with the RAM free (gpu_profile).
-        # Those decimate; only the RAM free refuses (DP-5715).
-        max_triangles, preview_bytes = await asyncio.to_thread(
-            gpu_profile.preview_budget)
-        room = None if volume else await asyncio.to_thread(
-            gpu_profile.window_room)
-        max_bytes = None if volume else preview_bytes
-        args = {'case': str(self._caseDir), 'time': time,
-                'region_seeds': self._regionSeeds,
-                'out_dir': str(mesh_preview.cache_dir(self._caseDir)),
-                'max_triangles': max_triangles}
-        if max_bytes is not None:
-            args['max_bytes'] = max_bytes
-            args['refuse_bytes'] = room if room is not None else 0
-        self.progress.emit(self.tr('Building the mesh preview…'))
+        # DP-8126. Everything after the permit is under it: a Cancel while the
+        # room was measured lost it, and the next load waited for it for ever.
         async with grant:
-            outcome = await local_worker.run_worker(
-                operation, args, cap_bytes=grant.cap_bytes,
-                group=str(self._caseDir))
+            # The volume has no fixed cell or byte cap: its memory was admitted
+            # above, and its files are checked against the free RAM before they
+            # are opened (`_refuseFiles`).
+            # The surface keeps as many triangles as the device that draws it
+            # can hold (a discrete card's memory, else the free RAM), its bytes
+            # held to what the window can open with the RAM free (gpu_profile).
+            # Those decimate; only the RAM free refuses (DP-5715).
+            max_triangles, preview_bytes = await asyncio.to_thread(
+                gpu_profile.preview_budget)
+            room = None if volume else await asyncio.to_thread(
+                gpu_profile.window_room)
+            max_bytes = None if volume else preview_bytes
+            args = {'case': str(self._caseDir), 'time': time,
+                    'region_seeds': self._regionSeeds,
+                    'out_dir': str(mesh_preview.cache_dir(self._caseDir)),
+                    'max_triangles': max_triangles}
+            if max_bytes is not None:
+                args['max_bytes'] = max_bytes
+                args['refuse_bytes'] = room if room is not None else 0
+            self.progress.emit(self.tr('Building the mesh preview…'))
+            self.elsewhere = True
+            try:
+                outcome = await local_worker.run_worker(
+                    operation, args, cap_bytes=grant.cap_bytes,
+                    group=str(self._caseDir))
+            finally:
+                self.elsewhere = False
         if not outcome.ok:
             logger.info('mesh preview %s: %s (%s)', outcome.status,
                         outcome.reason, outcome.message)

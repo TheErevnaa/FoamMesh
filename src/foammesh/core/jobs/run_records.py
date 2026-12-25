@@ -483,6 +483,15 @@ def discard_decomposition(case_path) -> dict:
             # One wait for Windows to let go is enough: the rest of a set a
             # killed run still holds is not waited on folder by folder.
             rename_seconds = 0
+    from foammesh.core.mesh.mesh_preview import (
+        LEFT_OVER_PIECES, mark_pieces_left_over)
+    if held:
+        mark_pieces_left_over(case)                             # DP-8737
+    else:
+        try:
+            case.joinpath(*LEFT_OVER_PIECES).unlink(missing_ok=True)
+        except OSError:
+            pass                # it names pieces that are gone
     return {'removed': removed, 'held': held}
 
 
@@ -647,8 +656,13 @@ class RecoveryGate:
             # at `restoring` and the next gate tries again.
         elif record.get('recovery_id'):
             notes.append('its recovery snapshot is gone; nothing was restored')
-        else:
+        elif not record.get('mesh_aside'):
             notes.append('there was no earlier mesh to restore')
+        if record.get('mesh_aside'):
+            # DP-7968. A gather: the mesh of the case waited beside its place.
+            from foammesh.core.mesh import parked_mesh
+            if parked_mesh.put_back(self.case_path, instead=True):
+                notes.append('the previous mesh was put back')
         if record.get('staging'):
             # Plan 37 UF17: the run wrote into a staging copy, not
             # into the case. The live processor cases are the source it was
@@ -665,6 +679,10 @@ class RecoveryGate:
                 notes.append(
                     'still in use, removed by the next run or unlock: '
                     + ', '.join(outcome['held']))
+        elif record.get('writes_pieces'):
+            # DP-8737. FoamMesh ended while they were being written.
+            from foammesh.core.mesh.mesh_preview import mark_pieces_left_over
+            mark_pieces_left_over(self.case_path)
         self.store.transition(run_id, 'closed', resolution='restored', notes=notes)
         return 'closed'
 
@@ -673,4 +691,19 @@ def sweep_case(case_path, *, active_run_ids=()) -> GateVerdict:
     """The app-start sweep for one case (runs off the GUI thread)."""
     if not run_directory(case_path).is_dir():
         return GateVerdict()
-    return RecoveryGate(case_path).resolve(active_run_ids=active_run_ids)
+    verdict = RecoveryGate(case_path).resolve(active_run_ids=active_run_ids)
+    if not verdict.blocked:
+        put_back_parked_mesh(case_path)
+    return verdict
+
+
+def put_back_parked_mesh(case_path) -> bool:
+    """DP-7968. FoamMesh ended in the middle of a gather and left the mesh of
+    the case beside its place. Not while a run may still have it there."""
+    from foammesh.core.mesh import parked_mesh
+    from . import pipeline_cancel
+    if (not parked_mesh.is_aside(case_path)
+            or pipeline_cancel.current(case_path) is not None
+            or RecoveryGate(case_path).check().blocked):
+        return False
+    return parked_mesh.put_back(case_path)

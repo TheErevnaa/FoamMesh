@@ -288,6 +288,11 @@ def stacks_to_text(rows) -> str:
     return json.dumps(rows, separators=(',', ':'), sort_keys=True) if rows else ''
 
 
+#: DP-8903. What a row of the layer stacks holds.
+STACK_KEYS = ('patch', 'enabled', 'mode', 'layerCount', 'firstHeight',
+              'ratio', 'totalThickness', 'elementsPerLayer', 'quads')
+
+
 def _derive_stacks(value, inherited: dict, warnings: list,
                    target_size) -> tuple[dict, ...]:
     """One stack per named patch; what a row leaves out is the global's."""
@@ -299,6 +304,10 @@ def _derive_stacks(value, inherited: dict, warnings: list,
             raise LayerError(
                 f'layer stack {index}: name the patch it grows on')
         owner = f'the layer stack on {patch!r}'
+        for name in row:
+            if name not in STACK_KEYS:
+                raise LayerError(f'{owner} has no setting {name!r}; the '
+                                 'settings are ' + ', '.join(STACK_KEYS))
         if not bool(row.get('enabled', True)):
             continue
         key = ''.join(c for c in patch.lower() if c.isalnum())
@@ -414,7 +423,7 @@ def _median(spread) -> float:
         return 0.0
 
 
-def achieved_coverage(statistics: dict) -> dict:
+def achieved_coverage(statistics: dict, layers_intent=None) -> dict:
     """What one Gmsh run grew, per patch, in the shape snappy already writes.
 
     Plan 32 check 5. The runner has measured this since CP-08: it walks every
@@ -445,6 +454,9 @@ def achieved_coverage(statistics: dict) -> dict:
     * partial area coverage is a warning of its own, because a full-thickness
       stack over half a wall reads as a complete layer in the numbers above
       and is worse for the solver than no layer at all.
+
+    *layers_intent* is the job's ``intent.layers``, read for the patches that
+    have a stack of their own.
 
     Returns ``{}`` when the run measured no layers, which is what a run that
     was never asked for any looks like.
@@ -507,24 +519,43 @@ def achieved_coverage(statistics: dict) -> dict:
     # Plan 50 IP28. A wall that was asked for and left bare while the rest
     # grew (``notGrownByPatch``) is a ``not grown`` row with its request and
     # its reason, never a row that reads as a wall nobody asked for.
+    # DP-7885. "All eligible walls" does not ask for a layer where none can
+    # stand (``_NO_LAYER_THERE``): such a wall is a note, not a shortfall.
     left = record.get('notGrownByPatch')
     if isinstance(left, dict):
+        by_hand = ({_plain(row.get('patch')) for row in
+                    (layers_intent or {}).get('stacks') or ()
+                    if isinstance(row, dict)}
+                   if record.get('scope') == SCOPE_WALLS else None)
+        reasons = {name: str((left[name] if isinstance(left[name], dict)
+                              else {}).get('reason') or '') for name in left}
+        unasked = {name for name, reason in reasons.items()
+                   if by_hand is not None and reason in _NO_LAYER_THERE
+                   and _plain(name) not in by_hand}
+        rows = [row for row in rows if row.patch not in unasked]
+        notes += [f'{name}: no boundary layer. {_REMEDIES[reasons[name]]}'
+                  for name in sorted(unasked)]
         held = {row.patch: index for index, row in enumerate(rows)}
-        for name in sorted(left):
+        for name in sorted(set(left) - unasked):
             entry = left[name] if isinstance(left[name], dict) else {}
             row = PatchLayerCoverage(
                 patch=str(name),
                 faces=rows[held[name]].faces if name in held else 0,
                 layers=0.0, thickness=0.0, coverage_pct=0.0,
                 requested_layers=(_layer_count(entry.get('requestedLayers'))
-                                  or requested_layers or None))
+                                  or requested_layers or None),
+                remedy=_REMEDIES.get(reasons[name], ''),
+                left_out=(by_hand is not None
+                          and reasons[name] in _VOLUME_LEFT_OUT
+                          and _plain(name) not in by_hand))
             if name in held:
                 rows[held[name]] = row
             else:
                 rows.append(row)
-            sentence = _DROP_REASONS.get(str(entry.get('reason') or '')) or (
-                'the boundary layer that was requested was not grown')
-            warnings.append(f'{name}: {sentence}.')
+            if not row.remedy:          # else said once, with the remedy
+                sentence = _DROP_REASONS.get(reasons[name]) or (
+                    'the boundary layer that was requested was not grown')
+                warnings.append(f'{name}: {sentence}.')
 
     report = LayerReport(rows)
     document = report.to_dict()
@@ -549,6 +580,12 @@ _DROP_REASONS = {
     'geometry_build_one_cell_thick': (
         'the boundary layer was not grown: the geometry build made the mesh '
         'one cell thick and no ticked wall meets those faces'),
+    'extruded_along_the_normals': (                              # DP-8513
+        'the boundary layer was not grown: Gmsh cannot do it in a model with '
+        'a body made by extruding a curved surface along its normals'),
+    'pointed_tip': (                                             # DP-8514
+        'the boundary layer was not grown: Gmsh cannot mesh the pointed tip '
+        'of this wall with layers on it'),
     'no_layer_cells': (
         'the boundary layer was requested but the mesh holds no layer cells'),
     # Plan 50 IP28 (DP-6439, DP-6437): one wall left bare, the others grown.
@@ -556,14 +593,76 @@ _DROP_REASONS = {
         'the boundary layer was not grown: it would end on a patch that '
         'grows none and is not flat, and the opening a layer leaves can only '
         'be closed with a flat face'),
-    'shared_by_two_layered_volumes': (
-        'the boundary layer was not grown: this wall lies between two '
-        'volumes that both grow layers, and Gmsh cannot grow a layer on a '
-        'wall two layered volumes share'),
-    'interface_side_unknown': (
-        'the boundary layer was not grown: this wall lies between two '
-        'volumes and no other ticked wall says which side it is for'),
+    'ends_on_curved_patch_left_bare': (                          # DP-8558
+        'the boundary layer was not grown: it would end on a curved patch '
+        'that was chosen as well and could not be given one, and the opening '
+        'a layer leaves can only be closed with a flat face'),
 }
+
+#: DP-7888. For the walls a run left bare for a reason it records: that
+#: reason and what gets a layer there. The thickness is not the cause, so the
+#: general advice (``NOT_GROWN_REMEDY``) is not given for them.
+_REMEDIES = {
+    'shared_by_two_layered_volumes': (
+        'This wall lies between two volumes that both grow layers, and Gmsh '
+        'cannot grow a layer on a wall two layered volumes share. To get one '
+        'there, choose the walls of one of the two volumes only.'),
+    'interface_side_unknown': (
+        'This wall lies between two volumes, and no other chosen wall says '
+        'which side its layer is for. Choose a wall that bounds only that '
+        'volume as well.'),
+    'solid_needs_no_layer': (
+        'This wall bounds a solid only, and a solid needs no boundary '
+        'layer.'),
+    'beside_layered_interface': (
+        'This wall bounds a volume that shares a wall with a layered volume, '
+        'and Gmsh can grow the layer of that wall into one of the two only. '
+        'To get layers here, choose the walls of this volume alone, the '
+        'shared wall included.'),
+    'touches_two_layered_volumes': (
+        'This wall bounds a volume that touches two layered volumes, which '
+        'touch each other as well, and Gmsh can grow layers on both sides of '
+        'a shared wall for two touching volumes only. To get layers here, '
+        'choose the walls of this volume and leave those of one of the other '
+        'two out.'),
+    'ends_on_curved_patch': (
+        'The layer would end on a patch that grows none and is not flat, '
+        'and the opening a layer leaves can only be closed with a flat '
+        'face. Choose that patch for layers too.'),
+    'ends_on_curved_patch_left_bare': (                          # DP-8558
+        'The layer would end on a curved patch that is chosen for layers but '
+        'cannot have them, and the opening a layer leaves can only be closed '
+        'with a flat face. What gets that patch its layers gets them here '
+        'too.'),
+    'geometry_build_replaced_patches': (
+        'The geometry build replaced the walls the layers were asked for.'),
+    'geometry_build_one_cell_thick': (
+        'The geometry build made the mesh one cell thick, and layers grow '
+        'there only from a wall that meets its front or back face.'),
+    'extruded_along_the_normals': (                              # DP-8513
+        'Gmsh cannot grow layers in a model with a body made by extruding a '
+        'curved surface along its normals. Make that body in another way to '
+        'get layers.'),
+    'pointed_tip': (                                             # DP-8514
+        'Gmsh cannot mesh the pointed tip of this wall with layers on it. To '
+        'get layers, make the tip a small flat end instead, or the cone '
+        'wider.'),
+}
+
+#: DP-7885. Where no layer can stand, or none is wanted, whatever the numbers.
+_NO_LAYER_THERE = ('shared_by_two_layered_volumes', 'interface_side_unknown',
+                   'solid_needs_no_layer', 'extruded_along_the_normals',
+                   'pointed_tip')
+
+#: DP-8370. The volumes FoamMesh itself leaves without layers where every
+#: eligible wall is chosen, because the ones they touch have them. No number
+#: changes it, so their walls are "not possible", not "not grown".
+_VOLUME_LEFT_OUT = ('touches_two_layered_volumes', 'beside_layered_interface')
+
+
+def _plain(name) -> str:
+    """A patch name as the stacks are matched (:func:`_derive_stacks`)."""
+    return ''.join(c for c in str(name or '').lower() if c.isalnum())
 
 
 def _layer_count(value) -> int:
@@ -597,7 +696,7 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
 
     statistics = statistics if isinstance(statistics, dict) else {}
     intent = layers_intent if isinstance(layers_intent, dict) else {}
-    measured = achieved_coverage(statistics)
+    measured = achieved_coverage(statistics, intent)
     if measured.get('patches'):
         return measured
 
@@ -647,6 +746,7 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
     default = (_layer_count(source.get('requestedLayers'))
                or _layer_count(record.get('requestedLayers'))
                or _layer_count(intent.get('layerCount')))
+    reasons = source.get('reasonByPatch') or {}                  # DP-8514
     rows = []
     for name in names:
         asked = by_patch.get(name) if isinstance(by_patch, dict) else None
@@ -654,15 +754,18 @@ def run_coverage(statistics: dict, layers_intent: dict | None = None) -> dict:
                  if isinstance(asked, dict) else 0) or default
         rows.append(PatchLayerCoverage(
             patch=name, faces=0, layers=0.0, thickness=0.0,
-            coverage_pct=0.0, requested_layers=count or None))
+            coverage_pct=0.0, requested_layers=count or None,
+            remedy=_REMEDIES.get(reasons.get(name, reason), '')))
 
     report = LayerReport(rows)
     document = report.to_dict()
-    sentence = _DROP_REASONS.get(reason) or (
+    sentences = {name: _DROP_REASONS.get(reasons.get(name, reason)) or (
         'the boundary layer that was requested was not grown')
+        for name in names}
     note = str(source.get('note') or '').strip()
     document['grown'] = False
     document['reason'] = reason
     document['warnings'] = [
-        f'{name}: {sentence}.' for name in names] + ([note] if note else [])
+        f'{name}: {sentences[name]}.'
+        for name in names] + ([note] if note else [])
     return document

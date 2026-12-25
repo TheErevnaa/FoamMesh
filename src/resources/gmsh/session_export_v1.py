@@ -15,7 +15,7 @@ class SessionExportMixin:
     __slots__ = ()
 
     def export_converted(self, path, options=None, kind='mesh', outputs=None,
-                         convert=None, **_):
+                         convert=None, metres_per_unit=1.0, **_):
         """Write the mesh through an explicit conversion (GM4, §4.9.1).
 
         ``convert='first_order_copy'`` writes a corner-node copy of the mesh
@@ -25,7 +25,8 @@ class SessionExportMixin:
         """
         import export_session_v1 as exporter
         return exporter.export(self.raw, path, options=options, kind=kind,
-                               outputs=outputs, convert=convert)
+                               outputs=outputs, convert=convert,
+                               metres_per_unit=metres_per_unit)
 
     def export_periodic(self, **_):
         """How many entities of the model are the slave side of a periodic pair."""

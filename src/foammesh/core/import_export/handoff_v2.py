@@ -293,7 +293,7 @@ def _dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
 
-def _export_block(patches, volume) -> dict:
+def _export_block(patches, volume, flat: bool = False) -> dict:
     """3D, 2D or wedge, read from the patch types and their geometry.
 
     * ``empty`` patches make the mesh 2D. Its thickness is the volume over
@@ -301,6 +301,8 @@ def _export_block(patches, volume) -> dict:
       section.
     * Two ``wedge`` patches make it an axisymmetric wedge. The axis is the
       line the two planes meet in, and the angle is the one between them.
+    * *flat* (DP-7390): the mesh itself is 2D, an SU2 file with ``NDIME= 2``.
+      It has no front and back, so no thickness.
     """
     def with_type(name):
         return [patch for patch in patches if patch['type'] == name
@@ -344,8 +346,9 @@ def _export_block(patches, volume) -> dict:
                               if volume and area > 0.0 else None),
                 'normal': normal, 'axis': None, 'angleDegrees': None,
                 'patches': refs(empties)}
-    return {'dimensionality': '3D', 'thickness': None, 'normal': None,
-            'axis': None, 'angleDegrees': None, 'patches': []}
+    return {'dimensionality': '2D' if flat else '3D',
+            'thickness': None, 'normal': None, 'axis': None,
+            'angleDegrees': None, 'patches': []}
 
 
 def _line_point(n1, c1, n2, c2, direction):
@@ -651,6 +654,22 @@ def _setup_material(setup, name: str, count: int):
     return value or None
 
 
+def _written_regions(value, words):
+    """DP-7743. *value*, a set-up block, naming each region as the exported
+    mesh names it: the block was filled with the names the project shows."""
+    if not words:
+        return value
+    if isinstance(value, dict):
+        return {key: (words.get(item, item)
+                      if key in ('region', 'regionName')
+                      and isinstance(item, str)
+                      else _written_regions(item, words))
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_written_regions(item, words) for item in value]
+    return value
+
+
 def point_zones(case_root) -> list[dict]:
     """The point zones of every region of the exported case."""
     found = []
@@ -834,13 +853,14 @@ def body_region_names(db, source_case=None) -> dict:
 
         document = v1.project_document(db) or {}
         geometry = document.get('geometry') or {}
+        words = v1.written_words(v1._region_records(db))       # DP-7743
         found = {}
         for key, name in body_regions(document, source_case).items():
             row = geometry.get(str(key))
             uuid = str(row.get('regionUuid') or '') if isinstance(
                 row, dict) else ''
             if uuid and name:
-                found[uuid] = str(name)
+                found[uuid] = words.get(str(name), str(name))
         return found
     except Exception:  # noqa: BLE001 - the part then names no region
         return {}
@@ -915,6 +935,9 @@ def extra_check_warnings(check_mesh) -> list[str]:
             + (f': {detail}' if detail else '')
             + '. Plain checkMesh does not run this check, and meshOk does '
               'not count it.')
+    # DP-8911. checkMesh ended before it could judge the mesh.
+    lines.extend(f'checkMesh: {line}'
+                 for line in (check_mesh or {}).get('stopped') or ())
     return lines
 
 
@@ -938,6 +961,7 @@ def upgrade(document: dict, *, details: dict | None = None,
     result = copy.deepcopy(document)
     result['schemaVersion'] = SCHEMA_VERSION
     result['mesh']['root'] = root
+    setup = _written_regions(setup, v1.written_words(regions))
     failures = result.get('validation', {}).get('failures') or []
 
     for region in result['regions']:
@@ -1043,7 +1067,9 @@ def upgrade(document: dict, *, details: dict | None = None,
         [region.get('name') for region in result['regions']], body_regions)
     _resolve_jump_surfaces(result['setup'], result['relations'])
     result['couplings'] = [dict(item) for item in couplings or ()]
-    result['export'] = _export_block(result['patches'], volume)
+    result['export'] = _export_block(
+        result['patches'], volume,
+        flat=any(item.get('dimensions') == 2 for item in details.values()))
     # DP-6668 (R14, R15). Last, because it reads all of the above.
     setup_export.zone_purposes(result, body_zones)
     setup_export.finish(result, details=details, bodies=body_regions)
@@ -1057,7 +1083,8 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                             layers: dict | None = None,
                             cell_level: str = 'auto',
                             free_bytes: int | None = None,
-                            mesh_layout: dict | None = None) -> dict:
+                            mesh_layout: dict | None = None,
+                            extrusion=()) -> dict:
     """The version 2 manifest of the exported OpenFOAM case at *case_root*.
 
     The version 1 document of the same case (:func:`handoff
@@ -1069,7 +1096,7 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     case_root = Path(case_root)
     document = v1.build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
-        route=route, mesh_layout=mesh_layout)
+        route=route, mesh_layout=mesh_layout, extrusion=extrusion)
     matrix = _mesh_frame(source_case)
     if setup is None and db is not None:
         setup = setup_from_project(db, matrix)

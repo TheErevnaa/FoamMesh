@@ -1,12 +1,15 @@
 """Staged, per-body CAD healing orchestration with a lazy OCCT backend."""
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 from foammesh.core.quantities import agreeing
+
+_LOG = logging.getLogger(__name__)
 
 
 CAD_ACTION_ORDER = (
@@ -138,7 +141,7 @@ _NATIVE_TOLERANCE = 1e-6
 class OcctHealingBackend:
     """Real pythonocc adapter. Imports remain lazy so non-CAD installs stay usable."""
 
-    def __init__(self, unit_factor: float = 1.0):
+    def __init__(self, unit_factor: float = 1.0, wanted: dict | None = None):
         #: DP-530. Metres per unit of the shape's coordinates -- 0.001 for a
         #: STEP or IGES read, which comes back in millimetres. A plan's
         #: ``tolerance`` is in metres, the unit the Repair page labels it in
@@ -148,6 +151,13 @@ class OcctHealingBackend:
         #: metres too.
         self.unit_factor = float(unit_factor or 1.0)
         self._history_steps = []
+        #: DP-8060. ``{name: faces of the shape as it came}`` of the
+        #: boundaries no repair may take away whole.
+        self.wanted = {str(name): set(faces)
+                       for name, faces in (wanted or {}).items() if faces}
+        self._root = None
+        self._places_in_root = None
+        self._gone: set[int] = set()
 
     def applied_tolerance(self, params: dict) -> float:
         """The OCCT tolerance, in the shape's units, for a rung's *params*.
@@ -170,6 +180,7 @@ class OcctHealingBackend:
         from .availability import require
         require()
         self._history_steps = []
+        self._root, self._places_in_root, self._gone = shape, None, set()
         # Shapes are loaded afresh from the immutable revision for every
         # preview.  OCCT healing algorithms produce replacement shapes; using
         # the loaded handle as the lineage root preserves their history maps
@@ -238,7 +249,8 @@ class OcctHealingBackend:
             fixer.SetMaxTolerance(tolerance * 10)
             fixer.Perform()
             output = fixer.Shape()
-            self._history_steps.append(('reshape', fixer.Context()))
+            self._history_steps.append(
+                ('reshape', fixer.Context(), body, output))
             return output, self._delta(body, output, tolerance, {'precision': stated})
         if action == 'cad.sew':
             from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_Sewing
@@ -268,7 +280,7 @@ class OcctHealingBackend:
             delta['escalation_attempted'] = bool(
                 params.get('allow_escalation') and after_free_edges > 0)
             delta['escalated'] = escalated
-            self._history_steps.append(('sewing', sewing))
+            self._history_steps.append(('sewing', sewing, body, output))
             return output, delta
         if action == 'cad.fix_wireframe':
             from OCC.Core.ShapeFix import ShapeFix_Wireframe
@@ -277,17 +289,20 @@ class OcctHealingBackend:
             small = bool(fixer.FixSmallEdges())
             gaps = bool(fixer.FixWireGaps())
             output = fixer.Shape()
-            self._history_steps.append(('reshape', fixer.Context()))
+            self._history_steps.append(
+                ('reshape', fixer.Context(), body, output))
             return output, self._delta(body, output, tolerance, {
                 'small_edges_fixed': small, 'wire_gaps_fixed': gaps})
         if action == 'cad.remove_small_faces':
-            from OCC.Core.ShapeFix import ShapeFix_FixSmallFace
-            fixer = ShapeFix_FixSmallFace()
-            fixer.Init(body)
-            fixer.SetPrecision(tolerance)
-            fixer.Perform()
-            output = fixer.FixShape()
-            self._history_steps.append(('reshape', fixer.Context()))
+            output, step = self._without_small_faces(body, tolerance)
+            # DP-8060. The size is said with what it did, and a removal that
+            # would cost a part or a wanted boundary is not made.
+            kept = ({} if output is not None and output.IsSame(body) else
+                    self._too_much(body, output, step, tolerance))
+            if kept:
+                return body, self._delta(body, body, tolerance, {
+                    'tolerance': stated, **kept})
+            self._history_steps.append(step)
             return output, self._delta(body, output, tolerance, {'tolerance': stated})
         if action == 'cad.unify_same_domain':
             from OCC.Core.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
@@ -296,7 +311,8 @@ class OcctHealingBackend:
                 bool(params.get('unify_faces', True)), False)
             unify.Build()
             output = unify.Shape()
-            self._history_steps.append(('history', unify.History()))
+            self._history_steps.append(
+                ('history', unify.History(), body, output))
             return output, self._delta(body, output, tolerance, {'unified': True})
         if action == 'cad.orient_and_solidify':
             from OCC.Core.BRepClass3d import BRepClass3d_SolidClassifier
@@ -314,6 +330,7 @@ class OcctHealingBackend:
                 classifier.PerformInfinitePoint(tolerance)
                 if classifier.State() == TopAbs_IN:
                     current, reversed_body = current.Reversed(), True
+            self._history_steps.append(('kept', None, body, current))
             return current, self._delta(body, current, tolerance, {
                 'solidified': solidified, 'reversed': reversed_body,
                 'open_shell': current.ShapeType() != TopAbs_SOLID})
@@ -325,22 +342,179 @@ class OcctHealingBackend:
                           'entities_touched': 0}
         raise ValueError(f'unsupported CAD healing action: {action}')
 
+    def _too_much(self, body, output, step, tolerance: float) -> dict:
+        """Why the small faces of *body* have to stay, or ``{}``.
+
+        ``not_whole`` when the part would no longer be the part it was: a plate
+        thinner than the tolerance is left with its two sides and no edge
+        between them. ``wanted`` names the boundaries that would go whole,
+        ``others`` counts the small faces that stay with them, and ``smaller``
+        how many of those a smaller tolerance can take away.
+        """
+        if not _still_the_part(body, output):
+            return {'not_whole': True}
+        if not self.wanted:
+            return {}
+        gone = self._gone_from_root(body, output, step, tolerance)
+        missed = self._missed(gone)
+        if missed:
+            # DP-8115. What else would have gone, and what a smaller
+            # tolerance takes away without the wanted ones.
+            others = gone.difference(*(self.wanted[name] for name in missed))
+            return {'wanted': missed, 'others': len(others), 'smaller': len(
+                others & self._gone_at_less(body, tolerance)) if others else 0}
+        self._gone |= gone
+        return {}
+
+    @staticmethod
+    def _without_small_faces(body, tolerance: float) -> tuple:
+        """*body* after OCCT took its small faces away, and the repair step."""
+        from OCC.Core.ShapeFix import ShapeFix_FixSmallFace
+        fixer = ShapeFix_FixSmallFace()
+        fixer.Init(body)
+        fixer.SetPrecision(tolerance)
+        fixer.Perform()
+        output = fixer.FixShape()
+        return output, ('reshape', fixer.Context(), body, output)
+
+    def _missed(self, gone: set) -> list[str]:
+        """The wanted boundaries that would be gone whole with *gone*."""
+        return sorted(name for name, numbers in self.wanted.items()
+                      if numbers & gone and numbers <= self._gone | gone)
+
+    def _gone_at_less(self, body, tolerance: float) -> set:
+        """The faces the largest smaller tolerance that costs no wanted
+        boundary takes away; empty when there is none (DP-8115).
+
+        Eight halvings of four decades find it to within four per cent.
+        """
+        low, high, best = tolerance * 1e-4, tolerance, set()
+        for _ in range(8):
+            trial = (low * high) ** .5
+            output, step = self._without_small_faces(body, trial)
+            if output is not None and output.IsSame(body):
+                low = trial
+                continue
+            gone = (self._gone_from_root(body, output, step, trial)
+                    if _still_the_part(body, output) else None)
+            if gone is None or self._missed(gone):
+                high = trial
+            else:
+                low, best = trial, gone
+        return best
+
+    def _gone_from_root(self, body, output, step, tolerance: float) -> set:
+        """The faces of the shape as it came that *step* takes away."""
+        steps, root = [step], body
+        for earlier in reversed(self._history_steps):
+            _kind, _history, before, after = earlier
+            if not after.IsSame(root):
+                break
+            steps.insert(0, earlier)
+            root = before
+        if self._places_in_root is None:
+            self._places_in_root = _Places(_faces(self._root))
+        faces = _faces(root)
+        return {place for index, made in _faces_followed(
+            root, output, steps, tolerance).items() if not made
+            for place in self._places_in_root.of(faces[index])}
+
+    def small_faces_gone(self, shape, tolerance: float) -> dict:
+        """What ``cad.remove_small_faces`` would do to *shape*, tried out.
+
+        DP-8065. ``parts``: for each part that loses faces, their numbers in
+        *shape*; ``not_whole``: how many parts keep theirs because they would
+        not stay whole. *tolerance* is in metres.
+        """
+        places = _Places(_faces(shape))
+        parts, whole = [], 0
+        for body in self.split_bodies(shape):
+            trial = OcctHealingBackend(self.unit_factor)
+            trial.clone(body)
+            output, told = trial.run(
+                body, 'cad.remove_small_faces', {'tolerance': tolerance})
+            whole += bool(told.get('not_whole'))
+            if not trial._history_steps:
+                continue
+            faces = _faces(body)
+            gone = sorted({place for index, made in _faces_followed(
+                body, output, trial._history_steps,
+                tolerance / self.unit_factor).items() if not made
+                for place in places.of(faces[index])})
+            if gone:
+                parts.append(gone)
+        return {'parts': parts, 'not_whole': whole}
+
     def patch_map(self, before_shape, after_shape, patches: list[dict],
                   working_tolerance: float) -> dict:
         steps = getattr(self, '_history_steps', ())
-        mapped = (history_patch_map(before_shape, after_shape, patches, steps)
-                  if steps else
-                  carried_patch_map(before_shape, after_shape, patches))
         # DP-530. The working tolerance is in metres; the shapes are not.
+        tolerance = float(working_tolerance) / self.unit_factor
+        mapped = (history_patch_map(before_shape, after_shape, patches, steps,
+                                    tolerance)
+                  if any(kind != 'kept' for kind, *_rest in steps) else
+                  carried_patch_map(before_shape, after_shape, patches))
         mapped = mapped or geometric_patch_map(
-            before_shape, after_shape, patches,
-            float(working_tolerance) / self.unit_factor)
-        from .cad_importer import gmsh_numbers
+            before_shape, after_shape, patches, tolerance)
+        from .cad_importer import entity_counts, gmsh_numbers, same_entities
         # DP-6994. Where Gmsh counts the healed solid's faces.
         numbers = gmsh_numbers(after_shape)
-        return {**mapped, **({'gmsh_faces': {
+        # DP-7733. Whether a number picked before still means what it did.
+        try:
+            entities = {'counts': list(entity_counts(after_shape)),
+                        'kept': same_entities(
+                            before_shape, after_shape, tolerance)}
+        except Exception:  # noqa: BLE001 - OCCT raises many kinds
+            _LOG.warning('The entities of the repaired solid could not be '
+                         'compared', exc_info=True)
+            entities = {'counts': None, 'kept': [False] * 4}
+        return {**mapped, 'entities': entities, **({'gmsh_faces': {
             str(face): list(where) for face, where in numbers.items()}}
             if numbers else {})}
+
+
+#: DP-8060. The share of its size a part may change by when its small faces go.
+_SAME_PART = .01
+
+
+def _still_the_part(before, after) -> bool:
+    """Whether *after* is *before* without some small faces of it.
+
+    As many solids, as valid and as closed as they were, and as large.
+    """
+    from OCC.Core.BRepCheck import BRepCheck_Analyzer
+    from OCC.Core.BRepGProp import brepgprop
+    from OCC.Core.GProp import GProp_GProps
+    from OCC.Core.TopAbs import TopAbs_SOLID
+    if after is None or after.IsNull() or not _faces(after):
+        return False
+    solids = _count(before, TopAbs_SOLID)
+    if _count(after, TopAbs_SOLID) != solids:
+        return False
+    if BRepCheck_Analyzer(before).IsValid() and not BRepCheck_Analyzer(
+            after).IsValid():
+        return False
+    if solids and _open_edges(after) > _open_edges(before):
+        return False
+
+    def size(shape) -> float:
+        props = GProp_GProps()
+        (brepgprop.VolumeProperties if solids else
+         brepgprop.SurfaceProperties)(shape, props)
+        return abs(float(props.Mass()))
+
+    was = size(before)
+    return abs(size(after) - was) <= _SAME_PART * was
+
+
+def _open_edges(shape) -> int:
+    from OCC.Core.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCC.Core.TopExp import topexp
+    from OCC.Core.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    faces = TopTools_IndexedDataMapOfShapeListOfShape()
+    topexp.MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, faces)
+    return sum(faces.FindFromIndex(index).Size() == 1
+               for index in range(1, faces.Size() + 1))
 
 
 def _solid_again(before, sewn, tolerance: float):
@@ -406,7 +580,8 @@ def _count(shape, kind) -> int:
     return count
 
 
-def _analyze(shape, tolerance: float, unit_factor: float = 1.0) -> dict:
+def _analyze(shape, tolerance: float, unit_factor: float = 1.0,
+             bounds=None) -> dict:
     """Native validity, free-wire, tolerance and small-entity census.
 
     *tolerance* is in the shape's units, as OCCT takes it. *unit_factor* is
@@ -414,11 +589,16 @@ def _analyze(shape, tolerance: float, unit_factor: float = 1.0) -> dict:
     the census reports are converted by it, so a STEP read in millimetres
     reports metres like everything else -- its 1 mm edge had been reported as
     an edge of ``1.0`` under a finding that says it speaks in metres.
+
+    DP-8065. With the *bounds* of the part, in metres, its small faces and
+    edges are counted at the tolerance a repair of it works at.
     """
     factor = float(unit_factor or 1.0)
+    from OCC.Core.BRep import BRep_Tool
     from OCC.Core.BRepCheck import BRepCheck_Analyzer
     from OCC.Core.BRepGProp import brepgprop
     from OCC.Core.GProp import GProp_GProps
+    from OCC.Core.TopoDS import topods
     from OCC.Core.ShapeAnalysis import ShapeAnalysis_FreeBounds, ShapeAnalysis_ShapeTolerance
     from OCC.Core.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHAPE, TopAbs_WIRE
     from OCC.Core.TopExp import TopExp_Explorer
@@ -427,15 +607,33 @@ def _analyze(shape, tolerance: float, unit_factor: float = 1.0) -> dict:
     free = ShapeAnalysis_FreeBounds(shape, tolerance, False, False)
     census = ShapeAnalysis_ShapeTolerance()
     census.Tolerance(shape, TopAbs_SHAPE)
-    face_areas, edge_lengths = [], []
+    average = float(census.GlobalTolerance(0)) * factor
+    small = tolerance
+    if bounds:
+        from ..repair_plan import working_tolerance
+        small = working_tolerance({'avg': average}, bounds) / factor
+    face_areas, edge_lengths, small_faces = [], [], 0
     for kind, values, measure in (
             (TopAbs_FACE, face_areas, brepgprop.SurfaceProperties),
             (TopAbs_EDGE, edge_lengths, brepgprop.LinearProperties)):
         explorer = TopExp_Explorer(shape, kind)
         while explorer.More():
+            # DP-7720. The point at each pole of a sphere or a cone is stored
+            # as an edge with no length: it is no small edge of the part.
+            if (kind == TopAbs_EDGE and BRep_Tool.Degenerated(
+                    topods.Edge(explorer.Current()))):
+                explorer.Next()
+                continue
             props = GProp_GProps()
             measure(explorer.Current(), props)
             values.append(float(props.Mass()))
+            if kind == TopAbs_FACE:
+                # DP-8065. A long strip is small too: twice its area over the
+                # length of its edges is how wide it is.
+                rim = GProp_GProps()
+                brepgprop.LinearProperties(explorer.Current(), rim)
+                small_faces += (values[-1] < (4 * small) ** 2
+                                or 2 * values[-1] < small * rim.Mass())
             explorer.Next()
     edge_faces = TopTools_IndexedDataMapOfShapeListOfShape()
     topexp.MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edge_faces)
@@ -451,11 +649,12 @@ def _analyze(shape, tolerance: float, unit_factor: float = 1.0) -> dict:
         'nonmanifold_edges': nonmanifold_edges,
         'tolerance_census': {
             'min': float(census.GlobalTolerance(-1)) * factor,
-            'avg': float(census.GlobalTolerance(0)) * factor,
+            'avg': average,
             'max': float(census.GlobalTolerance(1)) * factor},
         'faces': len(face_areas), 'edges': len(edge_lengths),
-        'small_faces': sum(area < (4 * tolerance) ** 2 for area in face_areas),
-        'small_edges': sum(length < 2 * tolerance for length in edge_lengths),
+        'small_faces': small_faces,
+        'small_edges': sum(length < 2 * small for length in edge_lengths),
+        'small_size': small * factor,
         'face_area_min': (min(face_areas) * factor * factor
                           if face_areas else None),
         'edge_length_min': (min(edge_lengths) * factor
@@ -484,7 +683,13 @@ def geometric_patch_map(before_shape, after_shape, patches: list[dict],
     type, normal/plane, total area and area-weighted centroid all agree.  Any
     ambiguity remains lost/created instead of silently changing patch identity.
     """
-    before, after = _face_signatures(before_shape), _face_signatures(after_shape)
+    return _match_signatures(
+        _face_signatures(before_shape), _face_signatures(after_shape),
+        patches, working_tolerance)
+
+
+def _match_signatures(before: list[dict], after: list[dict],
+                      patches: list[dict], working_tolerance: float) -> dict:
     tolerance = max(4 * float(working_tolerance), 1e-12)
     unused_old, unused_new = set(range(len(before))), set(range(len(after)))
     preserved, split, merged = [], [], []
@@ -556,14 +761,15 @@ def carried_patch_map(before_shape, after_shape,
     not found, for the geometric match to answer.
     """
     final_faces = _faces(after_shape)
-    free = list(range(len(final_faces)))
+    places = _Places(final_faces)
+    free = dict.fromkeys(range(len(final_faces)))
     preserved = []
     for old_id, face in enumerate(_faces(before_shape)):
-        new_id = next((index for index in free
-                       if final_faces[index].IsSame(face)), None)
+        new_id = next((index for index in places.of(face)
+                       if index in free), None)
         if new_id is None:
             return None
-        free.remove(new_id)
+        del free[new_id]
         patch_uuid = _patch_uuid(patches, old_id)
         if patch_uuid:
             preserved.append({'patch_uuid': patch_uuid,
@@ -575,54 +781,211 @@ def carried_patch_map(before_shape, after_shape,
             'unmapped_triangles': 0, 'method': 'topology_preserved'}
 
 
+class _Places:
+    """Where each shape stands in a list, by OCCT's ``IsSame``."""
+
+    def __init__(self, faces):
+        self._faces: list = []
+        self._table: dict = {}
+        for face in faces:
+            self.add(face)
+
+    def add(self, face) -> None:
+        self._table.setdefault(self._key(face), []).append(len(self._faces))
+        self._faces.append(face)
+
+    @staticmethod
+    def _key(face):
+        from OCC.Core.TopoDS import TopoDS_Shape
+        # The hash and ``IsSame`` both leave the orientation out.
+        return hash(face) if isinstance(face, TopoDS_Shape) else None
+
+    def of(self, face) -> list[int]:
+        return [index for index in self._table.get(self._key(face), ())
+                if self._faces[index].IsSame(face)]
+
+
+def _is_face(shape) -> bool:
+    from OCC.Core.TopAbs import TopAbs_FACE
+    from OCC.Core.TopoDS import TopoDS_Shape
+    return not isinstance(shape, TopoDS_Shape) or (
+        shape.ShapeType() == TopAbs_FACE)
+
+
+def _made_of(kind: str, history, face) -> list | None:
+    """What one repair made of *face*: faces, or ``None`` when it took it away.
+
+    OCCT answers a face that is gone with a null shape, and Python gets a null
+    shape as ``None``.
+    """
+    if kind == 'reshape' and history is not None:
+        # DP-8047. `Apply` follows every replacement to its end. `Value` gives
+        # the first one only, which a later part of the same repair replaced
+        # again, and it was in no list of the repaired faces.
+        values = [history.Apply(face)]
+    elif kind == 'sewing' and history.IsModifiedSubShape(face):
+        values = [history.ModifiedSubShape(face)]
+    elif kind == 'make_shape':
+        values = list(history.Modified(face)) or [
+            history.ModifiedShape(face)]
+    elif kind == 'history' and history is not None:
+        if history.IsRemoved(face):
+            return None
+        values = [*history.Modified(face), *history.Generated(face)] or [face]
+    else:
+        return [face]
+    made = [piece for value in values
+            if value is not None and not value.IsNull()
+            for piece in (_faces(value) or [value]) if _is_face(piece)]
+    return made or None
+
+
+def _in_the_repaired_body(made: dict, after, tolerance) -> dict:
+    """*made* (``{listing: faces}``) with every face as *after* holds it.
+
+    OCCT makes a second copy of a face whose edges a repair changed when it is
+    asked for that face alone, so the answer is the same face and not the same
+    object. What is not in *after* itself takes the free face that lies where
+    it does; one that has none stays as it was, for the end to judge.
+    """
+    held = _faces(after)
+    places = _Places(held)
+    taken, copies = set(), []
+    for listing, faces in made.items():
+        for place, face in enumerate(faces):
+            found = places.of(face)
+            taken.update(found)
+            if not found:
+                copies.append((listing, place, face))
+    if not copies:
+        return made
+    free = [index for index in range(len(held)) if index not in taken]
+    if not free:
+        return made
+    asked = _signatures([face for _listing, _place, face in copies])
+    offered = _signatures([held[index] for index in free])
+    near = sorted(
+        (math.dist(one['centroid'], other['centroid'])
+         + math.sqrt(abs(one['area'] - other['area'])), left, right)
+        for left, one in enumerate(asked)
+        for right, other in enumerate(offered)
+        if _same_face(one, other, max(4 * float(tolerance), 1e-7)))
+    out = {listing: list(faces) for listing, faces in made.items()}
+    done, used = set(), set()
+    for _distance, left, right in near:
+        if left in done or right in used:
+            continue
+        done.add(left)
+        used.add(right)
+        listing, place, _face = copies[left]
+        out[listing][place] = held[free[right]]
+    return out
+
+
+def _bodies_in(shape) -> list:
+    """*shape* and what stands directly in it."""
+    from OCC.Core.TopoDS import TopoDS_Iterator, TopoDS_Shape
+    if not isinstance(shape, TopoDS_Shape):
+        return [shape]
+    bodies, iterator = [shape], TopoDS_Iterator(shape)
+    while iterator.More():
+        bodies.append(iterator.Value())
+        iterator.Next()
+    return bodies
+
+
+def _faces_followed(before_shape, after_shape, history_steps,
+                    tolerance) -> dict:
+    """``{old listing: faces, or None for a face a repair took away}``.
+
+    DP-8047. Each body is repaired on its own, and a face two bodies share is
+    listed once in each, so a listing goes only through the repairs of its own
+    body. A body whose repair failed or was stopped is in the result as it was
+    before that repair, and its faces are taken from there.
+    """
+    original = _faces(before_shape)
+    places = _Places(original)
+    owned: set[int] = set()
+    chains: list[list[tuple]] = []      # [(body, {listing: faces})] by body
+    # Every body a repair gave out, and the chain it belongs to.
+    given, giver = _Places([]), []
+
+    def chain_of(body):
+        if body is None:
+            if chains:
+                return chains[0]
+        else:
+            for place in reversed(given.of(body)):
+                if giver[place][-1][0].IsSame(body):
+                    return giver[place]
+        listings = []
+        for face in ([] if body is None else _faces(body)):
+            free = [index for index in places.of(face) if index not in owned]
+            if free:
+                owned.add(free[0])
+                listings.append(free[0])
+        if body is None:
+            listings = list(range(len(original)))
+        chains.append([(body, {index: [original[index]]
+                               for index in listings})])
+        return chains[-1]
+
+    for kind, history, *around in history_steps:
+        body, output = around or (None, None)
+        chain = chain_of(body)
+        made = {}
+        for listing, faces in chain[-1][1].items():
+            following = None
+            for face in faces or ():
+                try:
+                    pieces = _made_of(kind, history, face)
+                except RuntimeError:
+                    # OCCT's own refusal. The face is looked for where it lay.
+                    _LOG.warning('OCCT could not say what a repair (%s) made '
+                                 'of face %d', kind, listing, exc_info=True)
+                    pieces = [face]
+                if pieces:
+                    following = [*(following or ()), *pieces]
+            made[listing] = following
+        if output is not None:
+            kept = {key: faces for key, faces in made.items() if faces}
+            made.update(_in_the_repaired_body(kept, output, tolerance))
+        chain.append((output, made))
+        if output is not None:
+            given.add(output)
+            giver.append(chain)
+
+    result = {index: [face] for index, face in enumerate(original)}
+    present = _Places(_bodies_in(after_shape))
+    for chain in chains:
+        states = [state for body, state in chain if body is not None
+                  and present.of(body)]
+        result.update(states[-1] if states else chain[-1][1])
+    return result
+
+
 def history_patch_map(before_shape, after_shape, patches: list[dict],
-                      history_steps) -> dict | None:
-    """Compose OCCT reshape/sewing/history relations across healing rungs."""
+                      history_steps, tolerance: float = 0.0) -> dict | None:
+    """Compose OCCT reshape/sewing/history relations across healing rungs.
+
+    A face the relations do not lead to is matched by its geometry with what
+    they left over; it used to make every face go that way, and the faces two
+    touching parts share cannot be told apart by geometry (DP-8047). ``None``
+    when the relations lead to no face at all.
+    """
     if not history_steps:
         return None
-    original_faces = _faces(before_shape)
     final_faces = _faces(after_shape)
-    relations = {}
-    for old_id, old_face in enumerate(original_faces):
-        current = [old_face]
-        removed = False
-        for kind, history in history_steps:
-            following = []
-            for shape in current:
-                try:
-                    if kind == 'reshape' and history is not None and history.IsRecorded(shape):
-                        value = history.Value(shape)
-                        if value.IsNull():
-                            removed = True
-                        else:
-                            following.extend(_faces(value) or [value])
-                    elif kind == 'sewing' and history.IsModifiedSubShape(shape):
-                        value = history.ModifiedSubShape(shape)
-                        following.extend(_faces(value) or [value])
-                    elif kind == 'make_shape':
-                        values = list(history.Modified(shape))
-                        if not values:
-                            value = history.ModifiedShape(shape)
-                            values = [] if value.IsNull() else [value]
-                        following.extend(values or [shape])
-                    elif kind == 'history' and history is not None:
-                        if history.IsRemoved(shape):
-                            removed = True
-                            continue
-                        values = list(history.Modified(shape)) + list(history.Generated(shape))
-                        following.extend(value for value in values if not value.IsNull())
-                        if not values:
-                            following.append(shape)
-                    else:
-                        following.append(shape)
-                except Exception:
-                    return None
-            current = following
-        final_ids = sorted({index for index, final in enumerate(final_faces)
-                            for value in current if value.IsSame(final)})
-        if not final_ids and not removed:
-            return None  # incomplete history: use the strict geometric fallback
-        relations[old_id] = final_ids
+    places = _Places(final_faces)
+    followed = _faces_followed(before_shape, after_shape, history_steps,
+                               tolerance)
+    relations = {old_id: sorted({index for face in faces or ()
+                                 for index in places.of(face)})
+                 for old_id, faces in followed.items()}
+    adrift = [old_id for old_id, faces in followed.items()
+              if faces and not relations[old_id]]
+    if len(adrift) == len(followed):
+        return None  # no history to go by: use the strict geometric match
 
     by_final = {}
     for old_id, final_ids in relations.items():
@@ -669,8 +1032,26 @@ def history_patch_map(before_shape, after_shape, patches: list[dict],
         elif len(final_ids) > 1:
             split.append({'patch_uuid': patch_uuid, 'new_face_ids': final_ids})
             consumed_new.update(final_ids)
-        else:
+        elif old_id not in adrift:
             lost.append({'patch_uuid': patch_uuid, 'reason': 'removed by OCCT history'})
+    if adrift:
+        free = sorted(set(range(len(final_faces))) - consumed_new)
+        rest = _match_signatures(
+            _signatures([followed[old_id][0] for old_id in adrift]),
+            _signatures([final_faces[index] for index in free]),
+            [{'patch_uuid': _patch_uuid(patches, old_id)}
+             for old_id in adrift], tolerance)
+        for item in (*rest['preserved'], *rest['split']):
+            item['new_face_ids'] = [free[index]
+                                    for index in item['new_face_ids']]
+            consumed_new.update(item['new_face_ids'])
+        for item in rest['merged']:
+            item['new_face_id'] = free[item['new_face_id']]
+            consumed_new.add(item['new_face_id'])
+        preserved += rest['preserved']
+        split += rest['split']
+        merged += rest['merged']
+        lost += rest['lost']
     created = [{'new_face_id': final_id,
                 'assigned_patch': f'repair_fill_{number + 1}'}
                for number, final_id in enumerate(
@@ -727,14 +1108,15 @@ def _same_aggregate(parts: list[dict], whole: dict, tolerance: float) -> bool:
 
 
 def _face_signatures(shape):
+    return _signatures(_faces(shape))
+
+
+def _signatures(faces):
     from OCC.Core.BRepAdaptor import BRepAdaptor_Surface
     from OCC.Core.BRepGProp import brepgprop
     from OCC.Core.GProp import GProp_GProps
-    from OCC.Core.TopAbs import TopAbs_FACE
-    from OCC.Core.TopExp import TopExp_Explorer
-    signatures, explorer = [], TopExp_Explorer(shape, TopAbs_FACE)
-    while explorer.More():
-        face = explorer.Current()
+    signatures = []
+    for face in faces:
         props = GProp_GProps()
         brepgprop.SurfaceProperties(face, props)
         center = props.CentreOfMass()
@@ -755,13 +1137,12 @@ def _face_signatures(shape):
                 if values[dominant] < 0:
                     values = [-value for value in values]
                 normal = tuple(values)
-        except Exception:
-            pass
+        except RuntimeError:
+            _LOG.debug('OCCT gave no normal for a face', exc_info=True)
         centroid = (center.X(), center.Y(), center.Z())
         signatures.append({'area': float(props.Mass()), 'centroid': centroid,
                            'surface_type': int(adaptor.GetType()), 'normal': normal,
                            'plane_offset': (sum(a * b for a, b in zip(normal, centroid))
                                             if normal is not None and int(adaptor.GetType()) == 0
                                             else None)})
-        explorer.Next()
     return signatures

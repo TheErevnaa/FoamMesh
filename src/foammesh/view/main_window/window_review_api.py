@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from foammesh.view.main_window.get_started_api import GetStartedMixin
 from foammesh.view.main_window.resource_meters import ResourceMetersMixin
+from foammesh.view.main_window.show_steps import ShowStepsMixin
 
 #: The attribute of the facade's application session the window sets.
 APPLICATION_ATTRIBUTE = 'desktop_window'
@@ -59,7 +60,7 @@ class WindowReviewMixin:
         return state
 
 
-class ApplicationWindowApi(GetStartedMixin, ResourceMetersMixin):
+class ApplicationWindowApi(GetStartedMixin, ResourceMetersMixin, ShowStepsMixin):
     """The window's controls that stand with no case open."""
 
     def __init__(self, window):

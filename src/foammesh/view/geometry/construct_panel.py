@@ -9,7 +9,8 @@ Gmsh both mesh a constructed part.
   *Object* and *Tool* columns are what the next operation acts on.
 * **Kind** (Boolean, Primitive, Transform) and **Operation** choose the step;
   the fields below are made from the Plan 41 catalogue, so a number may be an
-  expression over the parameters of the Gmsh route.
+  expression over the parameters of the Gmsh route.  A length is typed in the
+  project's unit, which stands beside it; the kernel is given metres.
 * **Apply** runs the step; **Add to the case** writes the STEP and imports it.
 
 The work runs on a worker thread; the panel only shows what it reports.  A
@@ -18,20 +19,37 @@ mesh (STL) cannot be combined and is listed as such.
 from __future__ import annotations
 
 import threading
+import weakref
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QLabel,
     QLineEdit, QListWidget, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.geometry import construct as core
 from foammesh.core.gmsh import geometry_build as gb
+from foammesh.view.widgets.table_filling import filling
+from foammesh.view.workflow_controls.length_box import (
+    LengthExpressionEdit, length_expression_cell, model_text)
 
 KINDS = (('a', 'Boolean'), ('b', 'Primitive'), ('c', 'Transform'))
 _OBJECT, _TOOL = 1, 2
+
+
+def _metres(widget) -> str:
+    """The length typed in *widget* in metres: a number stays a number."""
+    model = widget.modelText()
+    if not model.startswith('('):
+        return model
+    try:
+        float(widget.text())
+    except ValueError:
+        return model                    # an expression
+    return model_text(widget.text())
 
 
 class _Bridge(QObject):
@@ -61,6 +79,8 @@ class ConstructPanel(QWidget):
         self._fields: dict = {}
         self._exports = 0
         self._adding = False
+        #: DP-8656. Why the case would not take the result now, or ''.
+        self.whyNotAdded = lambda: ''
         self._bridge = _Bridge(self)
         self._bridge.done.connect(self._onDone)
         self._bridge.failed.connect(self._onFailed)
@@ -173,26 +193,27 @@ class ConstructPanel(QWidget):
         rows = ([(n, True) for n in self._sources if n not in self._loaded
                  ] + [(n, True) for n in made]
                 + [(n, False) for n in self._meshes])
-        self._table.setRowCount(len(rows))
-        for row, (name, usable) in enumerate(rows):
-            item = QTableWidgetItem(name if usable else
-                                    self.tr('%s (a mesh: cannot be combined)')
-                                    % name)
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            item.setData(Qt.ItemDataRole.UserRole, name)
-            item.setData(Qt.ItemDataRole.UserRole + 1, usable)
-            self._table.setItem(row, 0, item)
-            for column in (_OBJECT, _TOOL):
-                cell = QTableWidgetItem()
-                flags = Qt.ItemFlag.ItemIsEnabled
-                if usable:
-                    flags |= Qt.ItemFlag.ItemIsUserCheckable
-                cell.setFlags(flags)
-                cell.setCheckState(
-                    Qt.CheckState.Checked
-                    if (name, column) in ticked and usable
-                    else Qt.CheckState.Unchecked)
-                self._table.setItem(row, column, cell)
+        with filling(self._table):
+            self._table.setRowCount(len(rows))
+            for row, (name, usable) in enumerate(rows):
+                item = QTableWidgetItem(name if usable else
+                                        self.tr('%s (a mesh: cannot be combined)')
+                                        % name)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setData(Qt.ItemDataRole.UserRole, name)
+                item.setData(Qt.ItemDataRole.UserRole + 1, usable)
+                self._table.setItem(row, 0, item)
+                for column in (_OBJECT, _TOOL):
+                    cell = QTableWidgetItem()
+                    flags = Qt.ItemFlag.ItemIsEnabled
+                    if usable:
+                        flags |= Qt.ItemFlag.ItemIsUserCheckable
+                    cell.setFlags(flags)
+                    cell.setCheckState(
+                        Qt.CheckState.Checked
+                        if (name, column) in ticked and usable
+                        else Qt.CheckState.Unchecked)
+                    self._table.setItem(row, column, cell)
         self._fitTable()
         risky = core.names_at_risk(self._sources.values())
         self._warning.setText(
@@ -286,15 +307,25 @@ class ConstructPanel(QWidget):
                 widget = QCheckBox(self)
                 widget.setChecked(bool(spec.default))
             else:
-                widget = QLineEdit(self)
+                # DP-7962. A length is in the project's unit, its unit beside
+                # it, as in the Gmsh builder; 200 in a millimetre project
+                # made a solid of 200 m.
+                widget = (LengthExpressionEdit(self) if spec.length
+                          else QLineEdit(self))
                 default = spec.default
-                widget.setText('' if default in (None, '') else (
+                text = '' if default in (None, '') else (
                     ('%g' % default) if isinstance(default, float)
-                    else str(default)))
+                    else str(default))
+                if spec.length:
+                    widget.setModelText(text)
+                else:
+                    widget.setText(text)
             widget.setObjectName('constructField_' + spec.name)
             widget.setAccessibleName(spec.title)
             self._fields[spec.name] = widget
-            self._form.addRow(self.tr(spec.title), widget)
+            self._form.addRow(self.tr(spec.title),
+                              length_expression_cell(widget, self)
+                              if spec.length else widget)
         phase = core.operation_phase(op_id)
         if phase in ('a', 'c'):
             text = (self.tr('Keep the tools') if phase == 'a'
@@ -307,18 +338,26 @@ class ConstructPanel(QWidget):
             self._form.addRow(box)
 
     def values(self) -> dict:
+        """The form as the kernel takes it: every length in metres."""
         out = {}
         for name, widget in self._fields.items():
             if name == '_keep':
                 continue
-            out[name] = (widget.isChecked() if isinstance(widget, QCheckBox)
-                         else widget.text())
+            if isinstance(widget, QCheckBox):
+                out[name] = widget.isChecked()
+            elif isinstance(widget, LengthExpressionEdit):
+                out[name] = _metres(widget)
+            else:
+                out[name] = widget.text()
         return out
 
     def setValue(self, name: str, value) -> None:
+        """Fill one field; a length is given in metres."""
         widget = self._fields[name]
         if isinstance(widget, QCheckBox):
             widget.setChecked(bool(value))
+        elif isinstance(widget, LengthExpressionEdit):
+            widget.setModelText(str(value))
         else:
             widget.setText(str(value))
 
@@ -365,6 +404,7 @@ class ConstructPanel(QWidget):
         return [self._steps.item(i).text() for i in range(self._steps.count())]
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status.setText(text)
 
     def _construct(self):
@@ -452,6 +492,10 @@ class ConstructPanel(QWidget):
         if construction is None or not construction.labels():
             self._say(self.tr('Nothing has been constructed yet.'))
             return
+        locked = self.whyNotAdded()
+        if locked:                       # before the STEP file is written
+            self._say(locked)
+            return
         self._exports += 1
         path = Path(self._workDir()) / ('constructed_%d.step' % self._exports)
         self._say(self.tr('Writing the STEP file…'))
@@ -507,10 +551,31 @@ class ConstructDialog(QDialog):
         self.layout().addWidget(section)
         section.setVisible(True)
 
+    def keyPressEvent(self, event) -> None:
+        """DP-8363. Enter in a field takes what was typed; it pressed Apply,
+        so a box was made before its other lengths were given."""
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        """DP-8072. "Build geometry" unfolded makes the open window as tall
+        as its contents: past the screen, with Build and Remove last command
+        below it. A window is fitted to the screen as it is shown, so it is
+        asked again when its contents, not the person, made it taller."""
+        super().resizeEvent(event)
+        if (self.isVisible() and self.height() > event.oldSize().height()
+                and self.height() <= self.minimumHeight()):
+            from foammesh.view.theming.fit_screen import fit
+
+            one = weakref.ref(self)
+            QTimer.singleShot(0, self, lambda: one() and fit(one()))
+
     def gmshBuilderSection(self):
         """The Gmsh session builder section shown here, or ``None``."""
         from foammesh.view.gmsh_workflow import geometry_sections as sections
 
         section = sections.section(sections.BUILD)
         return section if (section is not None
-                           and section.parent() is self) else None
+                           and self.isAncestorOf(section)) else None

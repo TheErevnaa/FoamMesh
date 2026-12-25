@@ -118,8 +118,7 @@ class Appearance:
             return reader() if callable(reader) else default
 
         return cls.from_values(read('getScale', 1.0), read('getDensity', None),
-                               read('getUiFont', None), read('getHiDpiPolicy', None),
-                               read('getMotion', None), read('getBaseSize', None))
+                               read('getUiFont', None), read('getHiDpiPolicy', None))
 
 
 _current = Appearance()

@@ -24,6 +24,7 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (QAbstractButton, QHBoxLayout, QPushButton,
                                QRadioButton, QSizePolicy, QWidget)
 
+from foammesh.core.facade.field_help import SettingHelp
 from foammesh.view.theming.metrics import FRAME_WIDTH
 
 SEGMENT_ROLE = 'segment'
@@ -150,6 +151,15 @@ class SegmentedControl(QWidget):
 
     def count(self) -> int:
         return len(self._segments)
+
+    def help_descriptor(self):
+        """What the Help pane says: every choice of the row (DP-8174)."""
+        words = [segment.toolTip() or segment.accessibleDescription()
+                 for segment in self._segments]
+        words = '\n'.join(word for word in words if word)
+        name = self.accessibleName()
+        return SettingHelp(self.objectName(), name,
+                           words) if name and words else None
 
     def segments(self) -> list:
         return list(self._segments)

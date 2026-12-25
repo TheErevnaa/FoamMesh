@@ -15,6 +15,9 @@ import os
 import secrets
 from pathlib import Path
 
+from foammesh.support.utils import (
+    WINDOW_RETRY_SECONDS, replace_retrying)
+
 #: Part of the server name, so a later change of what is sent gets a new name.
 PROTOCOL = 'foammesh-import-v1'
 #: The file in the user's settings folder that keeps the random value.
@@ -60,7 +63,7 @@ def _user_salt(directory: Path) -> str:
         try:
             scratch = target.with_name(f'{NAME_FILE}.{os.getpid()}.tmp')
             scratch.write_text(text, encoding='utf-8')
-            os.replace(scratch, target)
+            replace_retrying(scratch, target, seconds=WINDOW_RETRY_SECONDS)
         except OSError:
             return ''
         return fresh

@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QHBoxLayout, QMainWindow, QMenuBar, QSizePolicy,
     QWidget)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.host_tab import hosted_in_tab
 from foammesh.view.theming.metrics import GAP_SECTION
 
@@ -182,11 +183,11 @@ class _ElidedTitle(QWidget):
         return QSize(0, 0)
 
     def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setPen(self.palette().color(self.foregroundRole()))
-        painter.setFont(self.font())
-        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                         self.elidedText())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.setFont(self.font())
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             self.elidedText())
 
 
 class _Icon(QWidget):
@@ -208,9 +209,9 @@ class _Icon(QWidget):
         pixmap = icon.pixmap(QSize(ICON_SIZE, ICON_SIZE), ratio)
         target = QRect(0, 0, ICON_SIZE, ICON_SIZE)
         target.moveCenter(self.rect().center())
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.drawPixmap(target, pixmap)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(target, pixmap)
 
 
 class _WindowButton(QAbstractButton):
@@ -325,51 +326,51 @@ class _WindowButton(QAbstractButton):
     # -- drawing ---------------------------------------------------------------- #
 
     def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        background = self.background()
-        if background is not None:
-            painter.fillRect(self.rect(), background)
-        ratio = self.devicePixelRatioF() or 1.0
-        # Draw in device pixels so every line lands on whole pixels.
-        painter.scale(1.0 / ratio, 1.0 / ratio)
-        line = max(1, round(ratio))
-        size = round(GLYPH_SIZE * ratio)
-        size += (size - line) % 2  # same parity as the line, so it centres
-        width = round(self.width() * ratio)
-        height = round(self.height() * ratio)
-        left = (width - size) // 2
-        top = (height - size) // 2
-        pen = QPen(self.glyph())
-        pen.setWidth(line)
-        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        half = line / 2.0
-        if self.kind == 'minimize':
-            y = top + size // 2
-            painter.fillRect(QRect(left, y - line // 2, size, line), self.glyph())
-        elif self.kind == 'maximize' and not self._restore:
-            painter.drawRect(QRectF(left + half, top + half, size - line, size - line))
-        elif self.kind == 'maximize':
-            offset = max(2 * line, round(2 * ratio))
-            front = size - offset
-            painter.drawRect(QRectF(left + half, top + offset + half,
-                                    front - line, front - line))
-            # The window behind: its top and right edges only.
-            right = left + size - half
-            painter.drawLine(QPointF(left + offset + half, top + half),
-                             QPointF(right, top + half))
-            painter.drawLine(QPointF(right, top + half),
-                             QPointF(right, top + front - half))
-        else:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+        with QPainter(self) as painter:
+            background = self.background()
+            if background is not None:
+                painter.fillRect(self.rect(), background)
+            ratio = self.devicePixelRatioF() or 1.0
+            # Draw in device pixels so every line lands on whole pixels.
+            painter.scale(1.0 / ratio, 1.0 / ratio)
+            line = max(1, round(ratio))
+            size = round(GLYPH_SIZE * ratio)
+            size += (size - line) % 2  # same parity as the line, so it centres
+            width = round(self.width() * ratio)
+            height = round(self.height() * ratio)
+            left = (width - size) // 2
+            top = (height - size) // 2
+            pen = QPen(self.glyph())
+            pen.setWidth(line)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
             painter.setPen(pen)
-            a, b = left + half, left + size - half
-            c, d = top + half, top + size - half
-            painter.drawLine(QPointF(a, c), QPointF(b, d))
-            painter.drawLine(QPointF(b, c), QPointF(a, d))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            half = line / 2.0
+            if self.kind == 'minimize':
+                y = top + size // 2
+                painter.fillRect(QRect(left, y - line // 2, size, line), self.glyph())
+            elif self.kind == 'maximize' and not self._restore:
+                painter.drawRect(QRectF(left + half, top + half, size - line, size - line))
+            elif self.kind == 'maximize':
+                offset = max(2 * line, round(2 * ratio))
+                front = size - offset
+                painter.drawRect(QRectF(left + half, top + offset + half,
+                                        front - line, front - line))
+                # The window behind: its top and right edges only.
+                right = left + size - half
+                painter.drawLine(QPointF(left + offset + half, top + half),
+                                 QPointF(right, top + half))
+                painter.drawLine(QPointF(right, top + half),
+                                 QPointF(right, top + front - half))
+            else:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+                painter.setPen(pen)
+                a, b = left + half, left + size - half
+                c, d = top + half, top + size - half
+                painter.drawLine(QPointF(a, c), QPointF(b, d))
+                painter.drawLine(QPointF(b, c), QPointF(a, d))
 
 
 class TitleBar(QWidget):
@@ -657,7 +658,7 @@ class TitleBar(QWidget):
                 QEvent.Type.StyleChange, QEvent.Type.LanguageChange,
                 QEvent.Type.Polish):
             # Queued: the menu bar recomputes its own hint after the event.
-            QTimer.singleShot(0, self, self._fit_menubar)
+            QTimer.singleShot(0, self, weak_slot(self._fit_menubar))
         return False
 
     def changeEvent(self, event) -> None:

@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from foammesh.core.project import Source
-from foammesh.db.configurations_schema import MeshEngine
+from foammesh.db.configurations_schema import MeshEngine, TargetSolver
 
 from .registry import (
     configured_engine_id, configured_target_solver, engine_incompatibility,
@@ -17,6 +17,7 @@ from .registry import (
 
 
 _KNOWN = (MeshEngine.SNAPPY.value, MeshEngine.GMSH.value)
+_TARGETS = (TargetSolver.OPENFOAM.value, TargetSolver.SU2.value)
 _SHARED_STATE = (
     'geometry', 'geometryPreparation', 'region',
 )
@@ -59,6 +60,18 @@ class EngineSwitchPreview:
     # about this machine: an incompatible engine would be just as wrong on
     # a machine where its runtime is present.
     incompatible_reason: str = ''
+    # DP-7795. The solver the mesh is for, changed in the same step when the
+    # change names one. ``changed`` is true when either changes.
+    current_target: str = ''
+    requested_target: str = ''
+
+    @property
+    def engine_changed(self) -> bool:
+        return self.requested_engine != self.current_engine
+
+    @property
+    def target_changed(self) -> bool:
+        return self.requested_target != self.current_target
 
     @property
     def selectable(self) -> bool:
@@ -80,6 +93,10 @@ class EngineSwitchPreview:
             'unavailable_reason': self.unavailable_reason,
             'confirmation_required': self.confirmation_required,
             'incompatible_reason': self.incompatible_reason,
+            'engine_changed': self.engine_changed,
+            'current_target': self.current_target,
+            'requested_target': self.requested_target,
+            'target_changed': self.target_changed,
             'selectable': self.selectable,
         }
 
@@ -89,10 +106,15 @@ class EngineSelectionService:
         return _KNOWN
 
     def preview(self, db, requested_engine: str, *, probe=None,
-                retained_artifacts=()) -> EngineSwitchPreview:
+                retained_artifacts=(),
+                target_solver=None) -> EngineSwitchPreview:
+        """*target_solver* is the target the change writes with the mesher;
+        left out, the case keeps the one it has."""
         requested = self._normalize(requested_engine)
         current = configured_engine_id(db)
         changed = requested != current
+        held_target = configured_target_solver(db)
+        target = self._normalize_target(target_solver) or held_target
         missing = ()
         available = True
         reason = ''
@@ -105,7 +127,7 @@ class EngineSelectionService:
         return EngineSwitchPreview(
             current_engine=current,
             requested_engine=requested,
-            changed=changed,
+            changed=changed or target != held_target,
             retained_shared_state=_SHARED_STATE,
             inactive_native_state=_NATIVE_STATE.get(current, ()) if changed else (),
             activated_native_state=_NATIVE_STATE.get(requested, ()) if changed else (),
@@ -115,16 +137,18 @@ class EngineSelectionService:
             runtime_available=available,
             unavailable_reason=reason,
             confirmation_required=changed and bool(artifacts),
-            incompatible_reason=engine_incompatibility(
-                requested, configured_target_solver(db)),
+            incompatible_reason=engine_incompatibility(requested, target),
+            current_target=held_target,
+            requested_target=target,
         )
 
     def apply(self, state, requested_engine: str, *, probe=None,
               retained_artifacts=(), source: Source = Source.GUI,
-              reason: str = 'meshing method selected'):
+              reason: str = 'meshing method selected', target_solver=None):
         preview = self.preview(
             state.db, requested_engine, probe=probe,
-            retained_artifacts=retained_artifacts)
+            retained_artifacts=retained_artifacts,
+            target_solver=target_solver)
         # The page hides an incompatible engine; this is what a CLI call or a
         # restored session meets, so it has to refuse in its own right.
         if preview.incompatible_reason:
@@ -139,10 +163,15 @@ class EngineSelectionService:
             return preview, None
         editable = state.checkout()
         self.stage(editable, preview.requested_engine)
+        if preview.target_changed:
+            editable.setValue('mesh/targetSolver',
+                              TargetSolver(preview.requested_target))
         transaction = state.commit(
             editable,
-            action='select meshing engine', source=source,
-            target='mesh/engine', reason=reason)
+            action=('select meshing engine' if preview.engine_changed
+                    else 'select target solver'), source=source,
+            target=('mesh/engine' if preview.engine_changed
+                    else 'mesh/targetSolver'), reason=reason)
         return preview, transaction
 
     def stage(self, editable, requested_engine: str) -> bool:
@@ -166,4 +195,15 @@ class EngineSelectionService:
         if token not in _KNOWN:
             raise ValueError(
                 f'unknown meshing engine {engine_id!r}; supported: {", ".join(_KNOWN)}')
+        return token
+
+    @staticmethod
+    def _normalize_target(target_solver) -> str:
+        """The target's id, or '' for none given."""
+        token = str(getattr(target_solver, 'value', target_solver)
+                    or '').strip().lower()
+        if token and token not in _TARGETS:
+            raise ValueError(
+                f'unknown target solver {target_solver!r}; supported: '
+                f'{", ".join(_TARGETS)}')
         return token

@@ -15,6 +15,11 @@ from vtkmodules.vtkFiltersVerdict import vtkCellSizeFilter
 from vtkmodules.vtkIOGeometry import vtkSTLReader, vtkOBJReader
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
+from foammesh.core.geometry.importers.base import refuse_unreadable
+from foammesh.core.geometry.importers.stl_importer import (
+    readable_stl, written_names)
+from foammesh.core.mesh.bent_faces import filled_right
+
 
 class StringIndex:
     def __init__(self):
@@ -127,7 +132,7 @@ class StlImporter:
         grouped under (the source's stem rather than the artifact's
         ``rev2``) and ``volumeName`` names the volume they close, if they do.
 
-        ``geometryId`` and ``uuids`` (patch name -> patch uuid) stamp each
+        ``geometryId`` and ``uuids`` (solid name -> patch uuid) stamp each
         piece with the record it stands for, so the database row written from
         it can be traced back to the manifest by identity rather than by the
         name, which the two stores are allowed to spell differently (DP-383).
@@ -144,7 +149,7 @@ class StlImporter:
             sIndex = self._addArray(surface.polyData, 'sIndex', name, count)
             piece = StlSurface(surface.polyData, fName, name, sIndex)
             piece.geometryId = geometryId
-            piece.patchUuid = (uuids or {}).get(name)
+            piece.patchUuid = (uuids or {}).get(surface.sName)
             if volumeName:
                 piece.volumeName = volumeName
             pieces.append(piece)
@@ -300,6 +305,7 @@ class StlImporter:
         reader = vtkOBJReader()
         reader.SetFileName(str(path))
         reader.Update()
+        refuse_unreadable(reader.GetOutput(), path.name)       # DP-8864
 
         cleanFilter = vtkCleanPolyData()
         cleanFilter.SetInputData(reader.GetOutput())
@@ -321,7 +327,7 @@ class StlImporter:
         geometry.SetInputData(threshold.GetOutput())
         geometry.Update()
 
-        surf: vtkPolyData = geometry.GetOutput()
+        surf: vtkPolyData = filled_right(geometry.GetOutput())   # DP-8665
         numCells = surf.GetNumberOfCells()
 
         fName = sanitizeName(path.stem)
@@ -346,9 +352,14 @@ class StlImporter:
             return self._loadOBJFile(path, sanitizeName)
 
         reader: vtkSTLReader = vtkSTLReader()
-        reader.SetFileName(str(path))
         reader.ScalarTagsOn()
-        reader.Update()
+        # DP-7431. The names come from the file itself: VTK hands back a
+        # header it cannot decode as bytes.
+        names = written_names(path)
+        with readable_stl(path) as readable:
+            reader.SetFileName(str(readable))
+            reader.Update()
+        refuse_unreadable(reader.GetOutput(), Path(path).name)  # DP-8864
 
         cleanFilter = vtkCleanPolyData()
         cleanFilter.SetInputData(reader.GetOutput())
@@ -381,19 +392,22 @@ class StlImporter:
         fName = sanitizeName(path.stem)
         self._addArray(stl, 'fIndex', fName, numCells)
 
-        if reader.GetBinaryHeader() is not None:  # BINARY STL
+        if not numCells:
+            raise ValueError(f'{Path(path).name} holds no surface')
+
+        if not names:  # BINARY STL
             sName = ''
             sIndex = self._addArray(stl, 'sIndex', sName, numCells)
 
             return [StlSurface(stl, fName, sName, sIndex)]
 
         # ASCII STL
-        names = list(map(str.strip, reader.GetHeader().splitlines()))
         names = [sanitizeName(n) for n in names]  # collapse multiple whitespaces into underscore
 
         minSolid, maxSolid = stl.GetCellData().GetScalars('STLSolidLabeling').GetRange()
         if minSolid == maxSolid:
-            sName = names[0] if names else ''
+            sName = (names[int(minSolid)] if int(minSolid) < len(names)
+                     else '')
             sIndex = self._addArray(stl, 'sIndex', sName, numCells)
 
             return [StlSurface(stl, fName, sName, sIndex)]
@@ -416,6 +430,8 @@ class StlImporter:
             geometryFilter.Update()
 
             solid = geometryFilter.GetOutput()
+            if solid.GetNumberOfCells() == 0:  # DP-7429
+                continue
 
             sName = names[sId] if sId < len(names) and names[sId] else ''
             sIndex = self._addArray(solid, 'sIndex', sName, solid.GetNumberOfCells())

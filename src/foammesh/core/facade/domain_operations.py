@@ -16,29 +16,46 @@ from __future__ import annotations
 import copy
 import asyncio
 import contextvars
+import dataclasses
+import functools
 import inspect
+import itertools
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import uuid
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections import Counter
+from collections.abc import Callable, Mapping
+from contextlib import (
+    asynccontextmanager, contextmanager, nullcontext, suppress)
 from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
 
-from foammesh.core.jobs import ExpectedArtifact, OperationContext, OperationSpec
+from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
+from foammesh.core.case.project_files import mesh_replacement
+from foammesh.core.jobs import (
+    ExpectedArtifact, JobStatus, OperationContext, OperationSpec)
 from foammesh.openfoam.decomposition import DecompositionSettings
 from foammesh.core.project import Event
-from foammesh.core.mesh import detection_record  # RP13 #3
-from foammesh.core.quantities import agreeing, aligned, count_text
+from foammesh.core.mesh import mesh_preview
+from foammesh.core.mesh import (
+    detection_record, mesh_stage, parked_mesh)  # RP13 #3
+from foammesh.core.naming import humanise_option
+from foammesh.core.quantities import (
+    agreeing, aligned, count_text, names_text)
+from foammesh.support.utils import (
+    MeshInUseError, put_back_retrying, replace_retrying)
 
 from .commands import Actor, ActorKind, Command, CommandSource
 from .errors import (CapabilityUnavailableError, CheckOverBudgetError,
                      CheckUnavailableError, FacadeError,
                      PreconditionFailedError, ValidationFailedError,
                      unavailable_utility_text)
-from . import stage_history
+from . import earlier_mesh, interface_takeback, stage_history
 from .probe_cache import ProbeCache
 from .results import OperationResult
 from .session import CaseSession
@@ -67,7 +84,8 @@ def _to_payload(value) -> dict:
 #: Plan 50 IP2 (SN-1, DP-6230). The default time limit of a mesher run --
 #: blockMesh, surfaceFeatures, every snappyHexMesh phase, decomposePar,
 #: reconstructPar, checkMesh, refineMesh and the Gmsh run -- when the caller
-#: sends no ``timeout_seconds``: none. A fixed hour was a hidden cell cap; the
+#: sends no ``timeout_seconds``: none. A fixed hour was a hidden cell cap (and
+#: so were the 5 to 15 minutes of a move, a join or an export, DP-8878); the
 #: 30-minute silence prompt and the WSL heartbeat still watch a live run.
 MESHER_STAGE_TIMEOUT = None
 
@@ -121,6 +139,36 @@ def _runner_log_tail(layout, limit: int = 400) -> str:
     return ' '.join(text.replace('\x00', '').split())[-limit:]
 
 
+def _runner_log_finding(layout) -> str:
+    """DP-8167. What the runner said of the faces too small for a mesh.
+
+    It says it before the mesh is made: on such a face Gmsh may never end, and
+    a run stopped at its time limit has no result file to say it in.
+    """
+    said = ''
+    for line in _runner_log_text(layout).splitlines():
+        if line.startswith('FOAMMESH_PROGRESS ') and '"thinFaces"' in line:
+            try:
+                said = json.loads(line.partition(' ')[2])['details']['said']
+            except (ValueError, LookupError, TypeError):
+                continue
+    return str(said)
+
+
+def _time_limit_reason(layout, job) -> str:
+    """Why a run stopped at its time limit has no mesh, or ``''``.
+
+    DP-8167. The limit and the face that kept Gmsh from ending; before, the
+    last lines of the log, which are the runner's own progress records.
+    """
+    job = job or {}
+    if str(job.get('status') or '') != 'timed_out' or layout.result.is_file():
+        return ''
+    limit = str(job.get('error') or 'the run was stopped at its time limit')
+    said = _runner_log_finding(layout)
+    return f"{limit.rstrip('. ')}." + (f' {said}' if said else '')
+
+
 def high_order_crash_reason(log_text) -> str:
     """DP-7209 (:func:`foammesh.core.gmsh.execution.high_order_crash_reason`)."""
     from foammesh.core.gmsh.execution import high_order_crash_reason as reason
@@ -130,8 +178,8 @@ def high_order_crash_reason(log_text) -> str:
 def native_census_refusal(census) -> str:
     """Why a run that published no polyMesh has no mesh, or ``''``.
 
-    DP-7220. Volume elements above order 2 are a volume mesh this application
-    does not read, not a surface mesh: MEASURED live (1.1.16, ERE-1, lane GA)
+    DP-7220. Volume elements above order 2 are a volume mesh, not a surface
+    mesh: MEASURED live (1.1.16, ERE-1, lane GA)
     an order-3 sphere with 650 tetrahedra that passed the quality gate was
     failed here as "the mesh has no volume elements of any order; Gmsh
     produced a surface mesh", and the viewport line read "candidate, refused
@@ -139,7 +187,7 @@ def native_census_refusal(census) -> str:
     """
     if census.read_error:
         return census.read_error
-    if census.has_cells or census.unread_volume_count:
+    if census.has_cells:
         return ''
     return ('the mesh has no volume elements of any order; Gmsh produced a '
             'surface mesh, which usually means the CAD imported without '
@@ -153,7 +201,10 @@ def gmsh_run_crash_reason(layout, returncode, *, threads: int = 0) -> str:
     generic signal message (:func:`runner_crash_reason`) and its thread
     advice, which does not apply to it.
     """
-    return (high_order_crash_reason(_runner_log_text(layout))
+    from foammesh.core.run_result import packing_crash
+    text = _runner_log_text(layout)
+    return (high_order_crash_reason(text)
+            or packing_crash(text, returncode)                  # DP-8916
             or runner_crash_reason(returncode, threads=threads))
 
 
@@ -187,6 +238,28 @@ class RedistributeRefusedError(FacadeError):
 #: (``authored.NO_MESH_TO_EXPORT``; spelled here so the facade module does
 #: not import the export service to name it).
 NO_MESH_TO_EXPORT = 'no_mesh_to_export'
+
+
+def _has_mesh_file(poly_mesh, name: str) -> bool:
+    """DP-7426. OpenFOAM reads and writes ``name`` or ``name.gz``."""
+    return ((Path(poly_mesh) / name).is_file()
+            or (Path(poly_mesh) / f'{name}.gz').is_file())
+
+
+def _holds_a_mesh(poly_mesh) -> bool:
+    return (_has_mesh_file(poly_mesh, 'points')
+            or _has_mesh_file(poly_mesh, 'faces'))
+
+
+def holds_a_mesh(case_path) -> bool:
+    """Whether the case has the ``constant/polyMesh`` a mesh check reads."""
+    return _holds_a_mesh(Path(case_path) / 'constant' / 'polyMesh')
+
+
+#: DP-7580. Said of the case's mesh when a run that published none took it out.
+EARLIER_MESH_SET_ASIDE = (
+    'The mesh the case held before this run was set aside; Mesh → Restore '
+    'previous mesh brings it back.')
 
 #: Signals worth naming when a runner dies of one. Anything else is reported
 #: by number: the point is to say "the process was killed", not to teach the
@@ -265,6 +338,13 @@ def runner_crash_reason(returncode, *, threads: int = 0) -> str:
                 'memory. If it is killed again at a size that should fit, the '
                 'geometry is worth checking too: a surface that does not '
                 'close can consume memory without meshing anything.')
+    from foammesh.core.run_result import SIGNAL_NAMES
+    if number in (1, 2, 3, 15):
+        # DP-7730. SIGHUP, SIGINT, SIGQUIT and SIGTERM are how a person or the
+        # system ends a program: Gmsh did nothing wrong.
+        return ('The mesher was stopped from outside this application '
+                f'({SIGNAL_NAMES.get(number, named)}) part-way through, so it '
+                'wrote no mesh. Run it again when you want the mesh.')
     opening = (f'Gmsh itself crashed ({named}) part-way through, so it wrote '
                'no mesh and no reason. This is a defect in Gmsh rather than a '
                'refusal of your geometry, so re-running unchanged will crash '
@@ -331,6 +411,11 @@ def retry_at_one_thread(layout, job, payload, *, attempt: int = 0) -> str:
     if high_order_crash_reason(_runner_log_text(layout)):
         # DP-7209. Measured: the same abort at one thread; no retry helps.
         return ''
+    from foammesh.core.run_result import packing_crash
+    if packing_crash(_runner_log_text(layout),
+                     (payload.get('job') or {}).get('returncode')):
+        # DP-8916. Measured: the same crash at one thread; no retry helps.
+        return ''
     parallel = dict(intent.get('parallel') or {})
     try:
         threads = int(parallel.get('threads', 1) or 1)
@@ -376,6 +461,10 @@ def _read_runner_result(layout) -> dict:
         high_order = high_order_crash_reason(_runner_log_text(layout))
         if high_order:
             return {'status': 'failed', 'error': high_order}
+        thin = _runner_log_finding(layout)
+        if thin:
+            return {'status': 'failed', 'error': (
+                f'Gmsh ended without a mesh. {thin}')}
         said = _runner_log_tail(layout)
         return {'status': 'failed',
                 'error': (f'the Gmsh runner produced no result file. The '
@@ -555,6 +644,15 @@ def _job_edge_categories(record) -> dict:
             for name in names}
 
 
+def _job_grows_layers(record) -> bool:
+    """Whether this run was asked for boundary layers; yes when unknown."""
+    try:
+        job = json.loads(record.layout.job.read_text(encoding='utf-8'))
+        return bool(job['intent']['layers']['enabled'])
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return True
+
+
 def _job_is_planar(record) -> bool:
     """Whether this run meshed a 2D or axisymmetric section, from its job.
 
@@ -566,6 +664,50 @@ def _job_is_planar(record) -> bool:
         return False
     intent = job.get('intent') if isinstance(job, dict) else None
     return bool(((intent or {}).get('dimensionality') or {}).get('planar'))
+
+
+def _is_partly_structured(record) -> bool:
+    """Whether automatic structuring left a volume of this run unstructured.
+
+    DP-7583. As the runner measured it, volume by volume. OpenFOAM can take
+    the mesh of a box and not the one of a box with a hole.
+    """
+    try:
+        result = json.loads(record.layout.result.read_text(encoding='utf-8'))
+        measured = result['statistics']['automaticStructuring']
+        return bool(measured['unstructuredVolumes'])
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def _kept_mesh_words(record) -> str:
+    """Why this run's mesh is kept where OpenFOAM's is refused, or ''.
+
+    DP-7583, DP-7675. A mesh from automatic structuring or with quadrilateral
+    surfaces was made as asked, and its own file is of use where OpenFOAM's
+    is not. A person who asked for neither is told the run failed.
+    """
+    from foammesh.core.gmsh.plan_derivation import QUAD_SURFACE_ALGORITHMS
+
+    kept = 'The Gmsh mesh itself is kept and can be exported.'
+    if _is_partly_structured(record):
+        return ('Automatic structured meshing did not structure every part '
+                f'of this model. {kept}')
+    try:
+        chosen = json.loads(record.layout.job.read_text(encoding='utf-8'))[
+            'intent']['algorithms']
+        surface = chosen['surface']
+        quads = chosen['recombine'] and not chosen['splitQuadrangles']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+    if surface in QUAD_SURFACE_ALGORITHMS:
+        return ('The chosen surface algorithm makes quadrilaterals; one that '
+                f'makes triangles is easier on the volume mesh. {kept}')
+    if quads:
+        return ('The surfaces were recombined into quadrilaterals; splitting '
+                'the quadrangles back into triangles is easier on the volume '
+                f'mesh. {kept}')
+    return ''
 
 
 #: Plan 40 UXA4 (F6f, #N6). Sentences the quality gate writes that tell the
@@ -586,7 +728,19 @@ def _real_verdict_warnings(warnings) -> tuple:
             note in text for note in _VERDICT_INFORMATION_NOTES))
 
 
-def _job_configured_tasks(record) -> frozenset:
+def _tasks_of_a_run(engine, case_path) -> tuple:
+    """The steps a whole run of this case did (DP-8012): Layers is not one
+    of them when the person left it out. The checks that follow a run record
+    it once more, and named Layers as done."""
+    skipped = getattr(engine, 'layers_skipped', None)
+    left = bool(skipped and (skipped(case_path) or 'layers' not in (
+        mesh_stage.read(case_path) or {'steps': ('layers',)})['steps']))
+    out = 'snappy.layers' if left else ''       # DP-7974: as the mesh has it
+    return tuple(task for task in getattr(engine, 'ATOMIC_RUN_TASKS', ())
+                 if task != out)
+
+
+def _job_configured_tasks(record) -> frozenset | None:
     """The optional tasks whose configuration this run actually consumed.
 
     DP-228. Read back from the immutable job for the same reason the export
@@ -601,7 +755,7 @@ def _job_configured_tasks(record) -> frozenset:
     try:
         job = json.loads(record.layout.job.read_text(encoding='utf-8'))
     except (OSError, ValueError, AttributeError):
-        return frozenset()
+        return None                         # DP-8012: not known, not "none"
     return configured_tasks(job.get('intent') if isinstance(job, dict) else None)
 
 
@@ -644,6 +798,14 @@ def _prepared_bbox(prepared):
             if value is not None:
                 return value
     from foammesh.core.geometry.bbox import BBox
+    from foammesh.core.gmsh.execution import built_bounds, stands_for_build
+
+    # DP-8044. The bounds of a model made with Build solid are those of what
+    # was built, as it is now.
+    case_path = stands_for_build(prepared)
+    built = built_bounds(case_path) if case_path is not None else None
+    if built:
+        return BBox.from_bounds(built)
 
     boxes = []
     manifest = getattr(prepared, 'manifest', None) or {}
@@ -655,6 +817,21 @@ def _prepared_bbox(prepared):
         except (TypeError, ValueError):
             continue
     return BBox.union(boxes)
+
+
+def _job_built_categories(record) -> dict:
+    """DP-8143. Patch name -> category of the built surfaces that are no wall.
+
+    The prepared geometry has none of them, so a surface the page and the
+    layers of the run took for an outlet was published as a wall.
+    """
+    try:
+        job = json.loads(record.layout.job.read_text(encoding='utf-8'))
+    except (OSError, ValueError, AttributeError):
+        return {}
+    built = job.get('builtCategories') if isinstance(job, dict) else None
+    return {str(name): str(category)
+            for name, category in (built or {}).items() if category != 'wall'}
 
 
 def _gmsh_patch_categories(prepared) -> dict:
@@ -908,8 +1085,12 @@ def _mpi_launch_options(registry, ranks: int, *, host=None):
     refused at launch. A count the user typed above the physical cores
     is theirs to ask for -- there is no fixed limit, only RAM -- so the launch
     passes ``--oversubscribe`` and the run says the ranks share cores, rather
-    than failing at launch. The host is the cached reading; nothing is probed
-    here. ``warning`` is ``''`` when no flag was needed.
+    than failing at launch. The host is the cached reading. ``warning`` is
+    ``''`` when no flag was needed.
+
+    DP-8216. Asked in a worker, like the command line of a launch: a runtime
+    probed anew since the run began has forgotten its answers, and asking the
+    distribution again held the window for 4 to 11 s.
     """
     options = tuple(registry.mpi_options()) if (
         ranks > 1 and hasattr(registry, 'mpi_options')) else ()
@@ -1029,6 +1210,14 @@ def _merge_surfaces(surfaces: list) -> tuple:
 #: Plan 49 SR7. The surface-intent digest a Gmsh run was written from.
 _BUILT_INTENT_FILE = 'surface-intent-digest.txt'
 
+#: DP-7832. The layer record of the mesh a run replaced, kept with the run.
+_REPLACED_LAYERS_FILE = 'replaced-layer-coverage.json'
+
+#: DP-7834. The settings a run was started with, kept with the run.
+_RUN_SETTINGS_FILE = 'settings.yaml'
+#: DP-7958. The step states with that mesh, for the restore of it.
+_RUN_STEPS_FILE = 'steps.json'
+
 
 def _run_intent_digest(record) -> str:
     try:
@@ -1124,19 +1313,143 @@ def _prepared_display_names(db) -> dict:
     ``PreparedGeometryStore.materialize``). A row with no ``patchUuid`` is
     left out, and its patch keeps the manifest's name.
     """
-    from foammesh.db.surface_intent import _is_surface, _text
     try:
         geometry = (db.data() or {}).get('geometry') or {}
     except Exception:  # noqa: BLE001 - a db with no document has no rows
         return {}
+    return _names_by_patch(geometry)
+
+
+def _names_by_patch(geometry: Mapping) -> dict:
+    """``{patch uuid: name}`` of the geometry rows that carry a uuid."""
+    from foammesh.db.surface_intent import _is_surface, _text
     names = {}
     for row in geometry.values():
+        # A row of the frozen view is a mapping and no dict.
+        row = dict(row) if isinstance(row, Mapping) else row
         if not _is_surface(row):
             continue
         token, name = _text(row.get('patchUuid')), _text(row.get('name'))
         if token and name:
             names.setdefault(token, name)
     return names
+
+
+def _names_in_the_mesh(session) -> dict:
+    """``{patch uuid: (name shown, name the mesh will carry)}``.
+
+    DP-7620. What the next preparation will write, made by the code that
+    writes it. Empty where it cannot be read: a note must not stop the page
+    or the edit it is for.
+    """
+    from foammesh.core.geometry import PreparedGeometryStore
+
+    try:
+        groups = PreparedGeometryStore._groups(                # noqa: SLF001
+            PreparedGeometryStore(session.case_path).source.entries(), {},
+            None, _names_by_patch(_document_view(session).get('geometry')
+                                  or {}))
+    except Exception:                                        # noqa: BLE001
+        logger.debug('the written boundary names were not read', exc_info=True)
+        return {}
+    return {group.patch_uuid: (group.display_name, group.solver_name)
+            for group in groups}
+
+
+def _names_to_follow(session) -> dict:
+    """:func:`_names_in_the_mesh`, and the drawn shapes that are a wall."""
+    from foammesh.core.engine.snappy import drawn_patches
+
+    names = _names_in_the_mesh(session)
+    try:
+        names |= {f'drawn {key}': (patch, patch) for key, patch
+                  in drawn_patches(session.state.db).items()}
+    except Exception:                                        # noqa: BLE001
+        logger.debug('the drawn walls were not read', exc_info=True)
+    return names
+
+
+def _follow_new_names(session, before: dict, *, layers: bool = True) -> None:
+    """DP-8377. What names a surface by its name in the mesh goes with a
+    rename: the walls ticked for Gmsh layers, their own stacks, and the saved
+    surfaces of a model that was built on; DP-8522: the names in the pattern
+    of a snappy layer group, and the patches kept whole in parallel. *before*
+    is :func:`_names_to_follow` as it was. Undo brings the settings back
+    itself (*layers* is off then)."""
+    from foammesh.core.gmsh.geometry_build import follow_imported_names
+    from foammesh.core.gmsh.layers import stacks_from_text, stacks_to_text
+    from foammesh.core.layer_patterns import renamed_list, renamed_pattern
+    from foammesh.core.meshing.layers_default import LAYERS, WRITTEN
+    from foammesh.core.project import Source
+
+    after = _names_to_follow(session)
+    moved = [(names, after[token]) for token, names in before.items()
+             if token in after and after[token] != names]
+    names = {old[1]: new[1] for old, new in moved if old[1] != new[1]}
+    try:
+        if names:
+            follow_imported_names(session.case_path, names)
+        if not moved:
+            return
+        # A layer may also be set on the name the tree shows (DP-6472).
+        meant = {name for _shown, name in before.values()}
+        names.update({old[0]: new[0] for old, new in moved
+                      if old[0] not in meant})
+        # The far side of a baffle or a cut interface has a name of its own.
+        names.update({f'{old}_slave': f'{new}_slave'
+                      for old, new in tuple(names.items())
+                      if f'{old}_slave' not in meant})
+        follow = getattr(session, 'surfaces_renamed', None)
+        if follow is not None:
+            follow(names)           # what is ticked and not stored yet
+        if not layers:
+            return
+        data = session.state.checkout()
+        path = 'gmsh/boundaryLayers/'
+        stacks = stacks_from_text(data.getValue(path + 'stacks'))
+        changes = {}
+
+        def put(where, held, value) -> None:
+            if value != str(held or ''):
+                changes[where] = value
+
+        held = data.getValue(path + 'patches')
+        put(path + 'patches', held, renamed_list(held, names))
+        whole = 'mesh/execution/preservePatches'
+        held = data.getValue(whole)
+        put(whole, held, renamed_list(held, names, ', \t\n'))
+        # The group FoamMesh made has followed the walls by itself (DP-7411).
+        own = str(data.getValue(WRITTEN) or '')
+        for key in data.getKeys(LAYERS):
+            where = f'{LAYERS}/{key}/patchPattern'
+            held = str(data.getValue(where) or '')
+            if held != own:
+                put(where, held, renamed_pattern(held, names))
+        if {row.get('patch') for row in stacks} & set(names):
+            changes[path + 'stacks'] = stacks_to_text([
+                {**row, 'patch': names.get(row.get('patch'),
+                                           row.get('patch'))}
+                for row in stacks])
+        if changes:
+            for where, value in changes.items():
+                data.setValue(where, value)
+            session.state.commit(
+                data, action='rename layer walls', source=Source.SYSTEM,
+                target=next(iter(changes)).rsplit('/', 1)[0],
+                reason='surface renamed')
+    except Exception:                                        # noqa: BLE001
+        logger.warning('what names a renamed surface did not follow it',
+                       exc_info=True)
+
+
+def _note_of_new_names(session, before: dict) -> str:
+    """The sentence on the written names an edit has changed; *before* is
+    :func:`_names_in_the_mesh` as it was."""
+    from foammesh.core.geometry.prepared import written_names_note
+
+    return written_names_note(
+        names for token, names in _names_in_the_mesh(session).items()
+        if before.get(token) != names)
 
 
 #: How long a runtime verdict stays believable. Long enough that opening a
@@ -1228,6 +1541,43 @@ def _meshes_a_section(db) -> bool:
     return bool(asks(db)) if callable(asks) else False
 
 
+def _surface_bytes(store) -> int:
+    """DP-8484. How much there is to read of the geometry of the case."""
+    total = 0
+    for entry in store.entries():
+        try:
+            total += os.path.getsize(entry['artifact'])
+        except (KeyError, OSError, TypeError):
+            continue
+    return total
+
+
+def _refuse_two_rows_on_one_face(session, store) -> None:
+    """DP-7990. A case saved when two parts with equal face names were mixed up.
+
+    The rows of both parts say they are the faces of the last one. What was
+    set on a row may be about either face, so nothing is guessed.
+    """
+    from foammesh.db.surface_intent import _surfaces_by_uuid
+    repeated = []
+    for entry in store.source.entries():
+        names = [str(patch.get('name')) for patch in entry.get('patches') or ()]
+        if len(set(names)) < len(names):
+            repeated.append(entry)
+    if not repeated:
+        return
+    rows = _surfaces_by_uuid(session.state.db.data().get('geometry') or {})
+    for entry in repeated:
+        if any(len(rows.get(str(patch.get('patch_uuid')), ())) > 1
+               for patch in entry.get('patches') or ()):
+            name = str(entry.get('name') or 'the CAD file')
+            raise ValidationFailedError(
+                f'Two surfaces of "{name}" stand for one face of the file, so '
+                f'what was set on one could go to another. Remove "{name}" '
+                'and import the file again.',
+                details={'geometry_id': entry.get('geometry_id')})
+
+
 def _ensure_prepared_geometry(session, *, producer: str,
                               require_domain: bool = False):
     """The prepared geometry, prepared with defaults if there is none.
@@ -1250,10 +1600,13 @@ def _ensure_prepared_geometry(session, *, producer: str,
     )
 
     store = PreparedGeometryStore(session.case_path)
+    _refuse_two_rows_on_one_face(session, store)
     # DP-860. The engine is named so a surface only snappy can mesh (regions
     # sharing a face in one STL) is refused on the Gmsh route before the job.
     from foammesh.core.engine import configured_engine_id
     engine_id = configured_engine_id(session.state.db)
+    from foammesh.core.gmsh.execution import stand_for_build
+    stand_for_build(session.case_path, engine_id)
     readiness = prepare_readiness(store, engine_id=engine_id)
     if not readiness['can_prepare']:
         return None
@@ -1272,8 +1625,12 @@ def _ensure_prepared_geometry(session, *, producer: str,
                 'domain to mesh'),
             details={'geometry_topology': readiness.get('topology'),
                      'producer': producer})
+    from foammesh.core.engine.interface_intent import meshes_the_solids
+    if require_domain and meshes_the_solids(engine_id):
+        _refuse_walls_apart(session, store.source.entries(), readiness,
+                            producer)
     if readiness['prepared']:
-        return store.current()
+        return _with_current_intent(session, store, store.current())
     # Only a case that is about to be prepared pays for reading the project
     # state the preparation needs.
     entries = store.source.entries()
@@ -1285,6 +1642,82 @@ def _ensure_prepared_geometry(session, *, producer: str,
         surface_intent=_prepared_surface_intent(session.state.db, entries),
         sheets=sheets,
         display_names=_prepared_display_names(session.state.db))
+
+
+def _refuse_walls_apart(session, entries, readiness, producer) -> None:
+    """Refuse bodies that touch and that Gmsh cannot join, before the job.
+
+    DP-8230. With a non-conformal pair in the project the bodies are meant
+    to stay apart; which walls the pairs cover is asked by the runner.
+    """
+    from foammesh.core.geometry import domain_topology
+    from foammesh.core.gmsh.execution import interface_pair_rows
+    from foammesh.core.gmsh.surface_roles import relation_interface_pairs
+
+    apart = domain_topology.walls_apart_refusal(
+        entries, readiness.get('topology') or {})
+    if not apart:
+        return
+    db = session.state.db
+    pairs = relation_interface_pairs(
+        _prepared_surface_intent(db, entries), interface_pair_rows(db))
+    if any(pair.get('coupling') == 'non_conformal' for pair in pairs):
+        return
+    raise ValidationFailedError(
+        apart, details={'geometry_topology': readiness.get('topology'),
+                        'producer': producer})
+
+
+def _case_files_of_older_geometry(session) -> bool:
+    """Whether the snappy case files were written for the surfaces as they
+    were before a later import, rename, merge, split or repair (DP-7412)."""
+    from foammesh.core.geometry import PreparedGeometryStore
+
+    try:
+        staged = json.loads((
+            session.case_path / 'constant' / 'triSurface'
+            / '.foammesh-surfaces.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    revision = (staged.get('prepared_revision_id')
+                if isinstance(staged, dict) else None)
+    store = PreparedGeometryStore(session.case_path)
+    if not revision or not store.current_path.is_file() \
+            or not store.source.entries():
+        return False
+    try:
+        current = store.current()
+    except ValueError:
+        return False
+    return current is None or current.reference.revision_id != revision
+
+
+def _with_current_intent(session, store, current):
+    """*current*, prepared again where a surface was given another purpose.
+
+    DP-7412. What a surface is for is on the prepared groups, and both
+    meshers read it there: a wall made an inlet after the geometry was
+    prepared grew layers and was published as a wall. The files, the regions
+    and the decisions of the preparation are kept; a revision that carries no
+    purposes is left alone.
+    """
+    groups = current.group_manifest.get('groups') or ()
+    entries, db = store.source.entries(), session.state.db
+    now = _prepared_surface_intent(db, entries)
+
+    def said(value):
+        return json.dumps(value, sort_keys=True, default=str)
+
+    if not any(group.get('intent') for group in groups) or all(
+            said(group.get('intent')) == said(now.get(group['patch_uuid']))
+            for group in groups):
+        return current
+    made = current.manifest
+    return store.materialize(
+        preparation=made.get('preparation'),
+        fluid_seed=made.get('fluid_seed'), transform=made.get('transform'),
+        boundary_categories=_prepared_boundary_categories(db, entries),
+        surface_intent=now, display_names=_prepared_display_names(db))
 
 
 def _reads_role_sheets_itself(engine_id) -> bool:
@@ -1331,6 +1764,34 @@ DECOMPOSITION_RECORD = 'foammesh/decomposition.json'
 #: goes on without it.
 _GATE_SPACES_LABELLED = contextvars.ContextVar(
     'foammesh_gate_spaces_labelled', default=False)
+
+
+class _Misplaced(NamedTuple):
+    """The region the program added itself, to be placed again (DP-7993)."""
+    key: str
+    point: list
+    #: The point can be meshed from where it is.
+    fits: bool
+    #: Whether another point is in the body this one was placed in.
+    like: Callable | None = None
+    #: Where the point is now, as a sentence says it.
+    inside: str = ''
+    #: The space it was placed in is in parts, and another one is larger.
+    divided: bool = False
+    #: Whether another point is in the wrong space this one is in (DP-8076).
+    stuck: Callable | None = None
+
+
+def _body_named(around) -> str:
+    """The innermost body round a point, as a sentence names it."""
+    kind = 'body' if len(around[0]['ids']) == 1 else 'bodies'
+    return f'{kind} "{around[0]["name"]}"'
+
+
+def _place_named(around) -> str:
+    """Where a point with these bodies round it is, for a sentence."""
+    return (f'inside {_body_named(around)}' if around
+            else 'outside every body')
 
 
 class DomainOperations:
@@ -1405,14 +1866,38 @@ class DomainOperations:
         'case.export.med', 'case.export.unv', 'case.export.fluent',
     })
 
+    #: DP-7620. Operations a person names boundaries with.
+    _NAMING_OPERATIONS = frozenset({
+        'geometry.rename', 'geometry.patches.rename', 'geometry.patches.merge',
+        'geometry.patches.split'})
+
+    @staticmethod
+    def _saying_written_names(handler):
+        """Say, with the answer of a rename, the names the mesh will carry
+        for the boundaries whose written name this edit changed."""
+        @functools.wraps(handler)
+        def told(session, command, *args, **kwargs):
+            before = _names_to_follow(session)
+            result = handler(session, command, *args, **kwargs)
+            _follow_new_names(session, before)
+            result = dataclasses.replace(result, revisions=session.revisions)
+            note = _note_of_new_names(session, before)
+            return dataclasses.replace(
+                result, warnings=(*result.warnings, note)) if note else result
+        return told
+
     def register_all(self, register) -> None:
         for operation, handler in self.handlers().items():
+            if operation == interface_takeback.EDIT:
+                handler = interface_takeback.taking_back(self, handler)
             if operation in self._GEOMETRY_REWRITES:
                 handler = self._refusing_on_locked_geometry(operation, handler)
             if operation in self._EXPORTS_WITH_FOAMMESH_FILE:
                 handler = self._writing_foammesh_file_too(operation, handler)
             if operation in self._PROVENANCE_EXPORTS:
                 handler = self._recording_export_provenance(operation, handler)
+            if operation in self._NAMING_OPERATIONS:
+                handler = self._saying_written_names(handler)
             if operation in stage_history.GEOMETRY_STEPS:
                 handler = self._recording_geometry_step(operation, handler)
             register(operation, handler)
@@ -1440,20 +1925,39 @@ class DomainOperations:
                     stage_history.manifest_text(session.case_path), mark)
             return result
 
+        def failed(session, started):
+            # DP-7692. A pairing that stopped half way left one body cut and
+            # its row standing for nothing, and Undo took the last import.
+            mark, before = started
+            stage_history.put_back(session, before, mark)
+
         if inspect.iscoroutinefunction(handler):
             @wraps(handler)
             async def kept(session, command, *args, **kwargs):
                 started = begin(session)
-                return end(session, await handler(
-                    session, command, *args, **kwargs), started)
+                try:
+                    result = await handler(session, command, *args, **kwargs)
+                except BaseException:
+                    failed(session, started)
+                    raise
+                return end(session, result, started)
         else:
             @wraps(handler)
             def kept(session, command, *args, **kwargs):
                 started = begin(session)
-                result = handler(session, command, *args, **kwargs)
+                try:
+                    result = handler(session, command, *args, **kwargs)
+                except BaseException:
+                    failed(session, started)
+                    raise
                 if inspect.isawaitable(result):
                     async def later():
-                        return end(session, await result, started)
+                        try:
+                            answer = await result
+                        except BaseException:
+                            failed(session, started)
+                            raise
+                        return end(session, answer, started)
                     return later()
                 return end(session, result, started)
         return kept
@@ -1463,30 +1967,66 @@ class DomainOperations:
         FoamMesh file (``case.export.foammesh``) into the case's project
         file. The export the person asked for stands whatever happens here:
         when the FoamMesh file cannot be written, the answer's
-        ``foammesh_file`` says why (``written: false`` and ``reason``)."""
+        ``foammesh_file`` says why (``written: false`` and ``reason``).
+
+        DP-7935. A Cancel is one for the whole press: until the project file
+        is written it undoes the export too, and the answer is the refusal
+        ``export_cancelled``."""
         from dataclasses import is_dataclass, replace
         from functools import wraps
 
-        @wraps(handler)
-        async def exported(session, command, *args, **kwargs):
+        from foammesh.core.import_export.export_press import ExportPress
+
+        async def export(press, session, command, *args, **kwargs):
+            press.token.check()
+            await asyncio.to_thread(
+                press.look, (command.parameters or {}).get('destination'),
+                su2=operation == 'case.export.su2')
             result = handler(session, command, *args, **kwargs)
             if inspect.isawaitable(result):
                 result = await result
             if getattr(result, 'status', '') != 'accepted':
+                press.token.check()
+                await asyncio.to_thread(press.failed)
                 return result
+            press.written = True
             written = await self._foammesh_file_after_export(
-                session, command, operation)
+                session, command, operation, result)
+            press.commit()
+            try:
+                await asyncio.to_thread(press.settle)
+            except (OSError, ValueError) as error:
+                raise ValidationFailedError(str(error)) from error
             payload = dict(getattr(result, 'payload', None) or {})
             payload['foammesh_file'] = written
+            if press.said:                                   # DP-7503
+                payload['notes'] = [*(payload.get('notes') or ()),
+                                    *press.said]
             if is_dataclass(result):
                 return replace(result, payload=payload)
             result.payload = payload
             return result
+
+        @wraps(handler)
+        async def exported(session, command, *args, **kwargs):
+            press = ExportPress(session.case_path)
+            try:
+                return await export(press, session, command, *args, **kwargs)
+            except BaseException as error:
+                await asyncio.shield(asyncio.to_thread(
+                    press.undo if press.token.cancelled else press.failed))
+                if (not press.token.cancelled
+                        or not isinstance(error, Exception)):
+                    raise
+                raise _export_cancelled() from error
+            finally:
+                press.finish()
         return exported
 
     async def _foammesh_file_after_export(self, session: CaseSession,
                                           command: Command,
-                                          operation: str) -> dict:
+                                          operation: str,
+                                          exported=None) -> dict:
         from dataclasses import replace
         from foammesh.core.case import project_files
         held = project_files.session_for(session.case_path)
@@ -1517,7 +2057,16 @@ class DomainOperations:
                               'and setup'}
         progress = parameters.get('on_progress')
         if callable(progress):
-            progress('Writing the FoamMesh file')
+            # DP-9001. Of 677 thousand cells this takes over a minute, with
+            # the exported file whole all that time.
+            answer = getattr(exported, 'payload', None) or {}
+            name = Path(str(given.get('destination') or answer.get(
+                'destination') or answer.get('output') or '')).name
+            lead = (f'{name or "The export"} is written. Now updating the '
+                    f'project file {Path(str(held.path)).name}')
+            progress(lead + '.')
+            parameters['on_progress'] = (
+                lambda message: progress(f'{lead}: {message}'))
         try:
             answer = await self._export_foammesh(session, replace(
                 command, operation='case.export.foammesh',
@@ -1604,7 +2153,10 @@ class DomainOperations:
 
         def refuse(session, command) -> None:
             if not (command.parameters or {}).get('preview'):
-                from .facade import refuse_locked_items
+                from .facade import prepares_again, refuse_locked_items
+                if (operation == 'geometry.prepared.create'
+                        and prepares_again(session, command.parameters)):
+                    return                                      # DP-8653
                 refuse_locked_items(session, 'geometry', operation=operation)
 
         if inspect.iscoroutinefunction(handler):
@@ -1618,6 +2170,38 @@ class DomainOperations:
                 refuse(session, command)
                 return handler(session, command, *args, **kwargs)
         return guarded
+
+    @staticmethod
+    def _keeping_the_pack_off(handler):
+        """DP-7264. *handler* replaces the case mesh on the event loop: the
+        project file's pack is waited for before it, off the loop."""
+        from functools import wraps
+
+        @wraps(handler)
+        async def replacing(session, command, *args, **kwargs):
+            async with mesh_replacement(session.case_path):
+                value = handler(session, command, *args, **kwargs)
+                return await value if inspect.isawaitable(value) else value
+        return replacing
+
+    def _reading_the_mesh_first(self, handler):
+        """DP-7427. The mesh to import is read whole before anything in the
+        case changes, off the loop: on a large mesh the read takes long."""
+        from functools import wraps
+
+        @wraps(handler)
+        async def checked(session, command):
+            from foammesh.core.import_export.native_mesh import (
+                refuse_damaged_mesh)
+            session.require_writable()
+            source = self._source(command)
+            try:
+                await asyncio.to_thread(refuse_damaged_mesh, source)
+            except ValueError as error:
+                raise ValidationFailedError(str(error), details={
+                    'source': str(source)}) from error
+            return await handler(session, command, source_read=True)
+        return checked
 
     def handlers(self) -> dict:
         import functools
@@ -1649,7 +2233,7 @@ class DomainOperations:
             'geometry.fluid_regions.seeds': self._geometry_fluid_regions_seeds,
             'quality.tolerance.get': self._quality_tolerance_get,
             'quality.tolerance.set': self._quality_tolerance_set,
-            'geometry.preparation.decide': self._geometry_preparation_decide,
+            'geometry.preparation.decide': self._geometry_preparation_decided,
             'geometry.classify': self._geometry_classify,
             'geometry.split': self._geometry_split,
             'geometry.combine': self._geometry_combine,
@@ -1712,7 +2296,8 @@ class DomainOperations:
             'mesh.redistribute': self._mesh_redistribute,
             'workflow.status': self._workflow_status,
             'workflow.start_authored': self._workflow_start_authored,
-            'workflow.return_to_external': self._workflow_return_to_external,
+            'workflow.return_to_external': self._keeping_the_pack_off(
+                self._workflow_return_to_external),
             'workflow.generate_dictionaries': self._workflow_generate_dictionaries,
             'workflow.effective_dictionaries':
                 self._workflow_effective_dictionaries,
@@ -1772,8 +2357,10 @@ class DomainOperations:
             'mesh.transform.scale': self._mesh_scale,
             'mesh.extrude': self._mesh_extrude,
             # Slice 6: import / export / conversion
-            'mesh.import.native': self._import_native,
-            'mesh.import.foammesh': self._import_foammesh_handoff,
+            'mesh.import.native': self._reading_the_mesh_first(
+                self._keeping_the_pack_off(self._import_native)),
+            'mesh.import.foammesh': self._keeping_the_pack_off(
+                self._import_foammesh_handoff),
             'mesh.import.converter': self._import_converter,
             'case.export.entries': self._export_entries,
             'case.export.native': self._export_native,
@@ -1796,8 +2383,127 @@ class DomainOperations:
                 raise RuntimeError(
                     f'{operation} is already a facade operation')
             table[operation] = handler
+        for operation in KEPT_MESH_READERS:
+            handler = table[operation]
+            if operation.startswith('case.'):
+                handler = self._naming_steps_not_run(handler)
+            table[operation] = self._with_kept_mesh(handler)
+        for operation in KEPT_MESH_QUERIES:
+            table[operation] = self._refusing_kept_mesh(table[operation])
         _assert_worker_isolation(table)
         return table
+
+    def _with_kept_mesh(self, handler):
+        """DP-7263. *handler* reads the case mesh: a stage a stopped parallel
+        run kept in pieces is put in place before it does, and so is a stage
+        whose gather is still pending (DP-7354)."""
+        @functools.wraps(handler)
+        def read(session, command):
+            if not self._to_gather(session, command):
+                return handler(session, command)
+            self._refuse_read_only_gather(session, command)
+
+            async def gathered_first():
+                await self._ensure_reconstructed(session, command)
+                value = handler(session, command)
+                return await value if inspect.isawaitable(value) else value
+            return gathered_first()
+        return read
+
+    def _naming_steps_not_run(self, handler):
+        """DP-7807. An export of a mesh that is not finished says so, and
+        (DP-8021) one of a mesh changed after its last check. DP-8974: one
+        of a mesh that is out of date is refused."""
+        from . import check_of_mesh, stage_history
+
+        @functools.wraps(handler)
+        async def export(session, command):
+            if not command.parameters.get('check_only'):
+                stage_history.refuse_an_old_mesh(session)
+            result = handler(session, command)
+            result = await result if inspect.isawaitable(result) else result
+            payload = getattr(result, 'payload', None)
+            if not isinstance(payload, dict):
+                return result
+            said = (*result.warnings, *(payload.get('notes') or ()),
+                    *(payload.get('warnings') or ()))
+            notes = [note for note in (
+                mesh_stage.export_note(session.case_path, session.state.db),
+                await asyncio.to_thread(
+                    check_of_mesh.export_note, session, self))
+                if note and note not in said]
+            if not notes:
+                return result
+            return dataclasses.replace(
+                result, warnings=(*result.warnings, *notes), payload={
+                    **payload,
+                    'warnings': [*(payload.get('warnings') or ()), *notes]})
+        return export
+
+    def _refusing_kept_mesh(self, handler):
+        """DP-7263. *handler* reads the case mesh beside the write queue,
+        where nothing may replace it: refused until a queued reader has."""
+        @functools.wraps(handler)
+        def read(session, command):
+            behind = self._mesh_behind(session, command)
+            if behind is None:
+                return handler(session, command)
+            self._refuse_read_only_gather(session, command)
+            if behind.get('none'):                              # DP-8596
+                raise PreconditionFailedError(
+                    'the case mesh is what a run that did not finish left, '
+                    'and the case had none before the run. Run the step '
+                    'again, then try again',
+                    details={'error': 'earlier_mesh_not_put_back',
+                             'stage': behind['stage'],
+                             'actions': ['workflow.run_stage',
+                                         'mesh.reconstruct']})
+            if behind.get('earlier'):                           # DP-8630
+                raise PreconditionFailedError(
+                    'the case mesh is what a run that did not finish left. '
+                    'Run Check mesh, which puts the finished mesh from before '
+                    'the run back, then try again',
+                    details={'error': 'earlier_mesh_not_put_back',
+                             'stage': behind['stage'],
+                             'actions': ['mesh.check', 'mesh.reconstruct']})
+            name = humanise_option(behind['stage'])
+            raise PreconditionFailedError(
+                f'the case mesh is from before {name}: the run was stopped '
+                f'and its {name} mesh is kept in pieces. Run Check mesh, '
+                'which puts it together, then try again',
+                details={'error': 'kept_mesh_not_gathered',
+                         'stage': behind['stage'],
+                         'actions': ['mesh.check', 'mesh.reconstruct']})
+        return read
+
+    def _to_gather(self, session, command) -> dict | None:
+        """``{stage}`` of the mesh still in pieces, or ``None``. The stage is
+        ``None`` when the record of it cannot be read."""
+        if not self._gather_pending(session.case_path):
+            return self._mesh_behind(session, command)
+        try:
+            pending = json.loads((Path(session.case_path) /
+                                  self.PENDING_GATHER).read_text(
+                                      encoding='utf-8'))
+            return {'stage': pending.get('stage')}
+        except (OSError, ValueError, AttributeError):
+            return {'stage': None}
+
+    def _refuse_read_only_gather(self, session, command) -> None:
+        """DP-7354. Gathering writes the mesh into the case, which another
+        window holds when it is open read-only here."""
+        if not getattr(session, 'read_only', False):
+            return
+        pieces = self._to_gather(session, command)
+        if pieces is None:
+            return
+        raise PreconditionFailedError(
+            'the mesh of this case is still in pieces and must be put '
+            'together in the window that holds the case, for example with '
+            'Check mesh',
+            details={'error': 'kept_mesh_not_gathered',
+                     'reason': 'read_only_session',
+                     'stage': pieces['stage']})
 
     # -- shared helpers ---------------------------------------------------- #
 
@@ -1826,14 +2532,128 @@ class DomainOperations:
             'cancel_requested': token is not None,
             'state': ('finishing_current_sub_step' if token is not None else 'idle')})
 
+    #: DP-7973. Work on the surfaces shorter than this is not announced.
+    _SURFACE_WORK_SHOWN_AFTER = 1.0
+    #: DP-8484. Files of this size are announced at once. The window drawing
+    #: the same part can hold its loop until the work is over, and the sign
+    #: with its Cancel then came and went in the same moment.
+    _LARGE_SURFACES = 1_000_000
+
+    @asynccontextmanager
+    async def _shown_work(self, session: CaseSession, name: str,
+                          message: str, after: float = 0.0):
+        """Work in this process as a job of the status bar, with its Cancel.
+
+        The sign an import has. Yields the job: its ``cancelled`` is set by
+        that Cancel, and its ``say`` tells what is worked on now. Work that
+        ends within *after* seconds is not shown.
+        """
+        from foammesh.core.geometry.surface_work import SurfaceWorkStopped
+        from foammesh.core.geometry.diagnostics import budget as budget_module
+        job = SimpleNamespace(cancelled=False, shown=False, message=message)
+        named = {'job_id': f'geometry-work-{uuid.uuid4().hex[:12]}',
+                 'name': name}
+
+        def say(message):
+            job.message = message
+            if job.shown:
+                session.state.bus.publish(
+                    Event.JOB_PROGRESS, **named, stage='surfaces',
+                    fraction=None, message=message)
+
+        def show():
+            job.shown = True
+            session.state.bus.publish(
+                Event.JOB_STARTED, **named, argv=[],
+                cwd=str(session.case_path), mutation=True,
+                environment_fingerprint='in-process', message=job.message)
+            say(job.message)
+
+        def ended(event, **said):
+            timer.cancel()
+            if job.shown and not session.is_closed:
+                session.state.bus.publish(event, **named, **said)
+
+        job.say = say
+        budget_module.register(named['job_id'], job)
+        timer = asyncio.get_running_loop().call_later(after or 3600.0, show)
+        try:
+            if not after:
+                show()
+            yield job
+        except SurfaceWorkStopped:
+            ended(Event.JOB_CANCELLED)
+            raise
+        except BaseException as error:
+            if job.cancelled:
+                ended(Event.JOB_CANCELLED)
+            else:
+                job.cancelled = True            # its worker ends as well
+                ended(Event.JOB_FAILED, error=str(error))
+            raise
+        else:
+            ended(Event.JOB_FINISHED, returncode=0)
+        finally:
+            timer.cancel()
+            budget_module.unregister(named['job_id'])
+
+    @asynccontextmanager
+    async def _surface_work(self, session: CaseSession, command: Command,
+                            message: str, at_once: bool = False):
+        """Long work on the case's surfaces, in a worker (DP-7973).
+
+        Yields ``run``: ``await run(function)`` is that function's answer.
+        Work that takes longer than a moment is shown in the status bar with
+        its Cancel. A cancelled one, and one whose case was closed meanwhile,
+        ends here and changes nothing; with ``last`` the function has made
+        its change when it returns, and a later Cancel does not undo it.
+        *at_once* shows the sign from the start.
+        """
+        from foammesh.core.geometry.surface_work import (
+            SurfaceWorkStopped, at_work)
+        job = None
+
+        async def run(function, last=False):
+            def work():
+                with at_work(session.case_path, lambda: job.cancelled):
+                    return function()
+            if at_once:                 # DP-8484: the Cancel is drawn first
+                await asyncio.sleep(0.05)
+            value = await asyncio.to_thread(work)
+            if at_once:                 # and a press on it meanwhile is heard
+                await asyncio.sleep(0.05)
+            if session.is_closed:
+                raise SurfaceWorkStopped(
+                    'the case was closed before it was done')
+            if job.cancelled and not last:
+                raise SurfaceWorkStopped(
+                    'the work was cancelled before it was done')
+            return value
+
+        try:
+            async with self._shown_work(
+                    session, command.operation, message,
+                    after=0.0 if at_once
+                    else self._SURFACE_WORK_SHOWN_AFTER) as job:
+                run.job = job
+                yield run
+        except SurfaceWorkStopped as error:
+            if job.cancelled:                                   # DP-8113
+                raise PreconditionFailedError(
+                    'The work was cancelled. The case is as it was before '
+                    'it.', details={'outcome': 'cancelled'}) from error
+            raise PreconditionFailedError(str(error)) from error
+
     async def _geometry_prepared_create(self, session: CaseSession,
                                   command: Command) -> OperationResult:
         session.require_writable()
         from foammesh.core.geometry import PreparedGeometryError, PreparedGeometryStore
         from foammesh.core.geometry.prepared import (
-            prepare_readiness, preparation_with_topology,
+            prepare_readiness, preparation_with_topology, written_names_note,
         )
+        await asyncio.to_thread(self._stand_for_build(session))
         store = PreparedGeometryStore(session.case_path)
+        _refuse_two_rows_on_one_face(session, store)
         categories = command.parameters.get('boundary_categories')
         if categories is None:
             categories = _prepared_boundary_categories(
@@ -1849,36 +2669,57 @@ class DomainOperations:
             # refuse nothing on an unknown count. Inside the `try`, because
             # reading the store to count is as able to fail as writing to it.
             from foammesh.core.engine import configured_engine_id
-            answered = prepare_readiness(store)
-            sheets = _snappy_role_sheets(
-                session, configured_engine_id(session.state.db), answered)
-            if sheets:
-                answered = prepare_readiness(store, sheets=sheets)
-            preparation = preparation_with_topology(
-                answered, command.parameters.get('preparation'))
-            # UXB10 (F6e): materializing and building the validation
-            # reference ran 139-3,349 ms on the loop; they run in a worker.
-            def build():
-                return store.materialize(
-                    preparation=preparation,
-                    boundary_categories=categories,
-                    fluid_seed=command.parameters.get('fluid_seed'),
-                    transform=command.parameters.get('transform'),
-                    surface_intent=intent,
-                    display_names=_prepared_display_names(session.state.db))
+            engine_id = configured_engine_id(session.state.db)
+            async with self._surface_work(
+                    session, command, 'preparing the surfaces',
+                    at_once=_surface_bytes(store.source)
+                    >= self._LARGE_SURFACES) as run:
+                # DP-7973. Counting the volumes reads every triangle: 57.5 s
+                # on the window's thread for two million of them.
+                answered = await run(lambda: prepare_readiness(store))
+                sheets = _snappy_role_sheets(session, engine_id, answered)
+                if sheets:
+                    answered = await run(
+                        lambda: prepare_readiness(store, sheets=sheets))
+                preparation = preparation_with_topology(
+                    answered, command.parameters.get('preparation'))
 
-            result = await asyncio.to_thread(build)
+                # UXB10 (F6e): materializing and building the validation
+                # reference ran 139-3,349 ms on the loop; they run in a worker.
+                def build():
+                    result = store.materialize(
+                        preparation=preparation,
+                        boundary_categories=categories,
+                        fluid_seed=command.parameters.get('fluid_seed'),
+                        transform=command.parameters.get('transform'),
+                        surface_intent=intent,
+                        display_names=_prepared_display_names(session.state.db))
+                    payload = result.to_dict()
+                    payload['geometry_reference'] = (
+                        self._materialize_geometry_reference(
+                            session, result, tolerance=command.parameters.get(
+                                'fidelity_tolerance_m')))
+                    # Its files are checksummed once, here: the pages that
+                    # read it next find the answer kept.
+                    store.current()
+                    return payload
+
+                payload = await run(build, last=True)
+                if run.job.cancelled:
+                    # DP-8484. Too late for this: whoever wanted to go on
+                    # with it (a build step, a pick) does not.
+                    payload['cancelled_too_late'] = True
         except (PreparedGeometryError, TypeError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
-        payload = result.to_dict()
-        payload['geometry_reference'] = await asyncio.to_thread(
-            self._materialize_geometry_reference, session, result,
-            tolerance=command.parameters.get('fidelity_tolerance_m'))
         _publish_prepared_catalogue(session)
-        return self._artifact_result(
+        note = written_names_note(
+            (group.get('display_name'), group.get('solver_name'))
+            for group in (payload.get('group_manifest') or {}).get('groups', ()))
+        return dataclasses.replace(self._artifact_result(
             session, command, payload,
             invalidates=('engine_plan', 'mesh', 'quality', 'exports'),
-            event=Event.ARTIFACT_GEOMETRY_CHANGED)
+            event=Event.ARTIFACT_GEOMETRY_CHANGED),
+            warnings=(note,) if note else ())
 
     @staticmethod
     def _materialize_geometry_reference(session: CaseSession, prepared,
@@ -2594,6 +3435,75 @@ class DomainOperations:
         })
         return self._read_result(session, command, document)
 
+    def _base_grid_estimate(self, session: CaseSession):
+        """The base grid the settings ask for, counted; ``None`` if unknown."""
+        from foammesh.core.mesh import background_estimate
+        box = _prepared_bbox(self._current_prepared(session))
+        if box is None:
+            return None
+        return background_estimate.estimate(
+            session.state.db, getattr(box, 'to_tuple', lambda: box)())
+
+    def _refuse_uncountable_base_grid(self, session: CaseSession) -> None:
+        """Refuse a base grid with more cells than OpenFOAM can number.
+
+        DP-7665. Not a limit on size: what fits the memory is the user's to
+        try, and is only warned of (user rule 2026-10-01). Above this count
+        the cell numbers overflow, and blockMesh ended in a segmentation
+        fault with no word about the size.
+        """
+        from foammesh.core.mesh import background_estimate
+        try:
+            found = self._base_grid_estimate(session)
+        except Exception:                                   # noqa: BLE001
+            return              # no estimate: nothing is claimed
+        reason = background_estimate.uncountable(found)
+        if reason:
+            raise ValidationFailedError(reason, details={
+                'error': 'base_grid_uncountable',
+                'cells': found.block_cells, 'cell_size': found.cell})
+
+    @staticmethod
+    def _with_zone_note(session: CaseSession, failure: dict) -> dict:
+        """*failure* with the body whose zone point the mesh does not hold.
+
+        DP-8129. snappyHexMesh ends with "Point (...) is not inside the
+        mesh" and names neither the body nor what to do about it.
+        """
+        from foammesh.core.quality import asked_zones
+        text = f"{failure.get('details') or ''} {failure.get('cause') or ''}"
+        if 'is not inside the mesh' not in text:
+            return failure
+        try:
+            name = asked_zones.at_point(
+                text, session.state.db.data(), session.case_path)
+        except Exception:                                   # noqa: BLE001
+            return failure      # the program's own line stands
+        if not name:
+            return failure
+        cause = (f'{name} is to be a cell zone and does not lie in the space '
+                 f'that is meshed. On the Geometry page move {name} into that '
+                 'space or delete it, or on the Regions page put the region '
+                 'point in the space around it')
+        stage = str(failure.get('reason') or '').partition(' failed')[0]
+        return dict(failure, cause=cause, reason=f'{stage} failed: {cause}')
+
+    def _with_memory_note(self, session: CaseSession, failure: dict) -> dict:
+        """*failure* with what the page warned of, when memory may be why.
+
+        DP-7665. Only for a program that was killed or crashed without an
+        error of its own: a FOAM FATAL ERROR names its cause.
+        """
+        if (failure.get('exit_kind') not in {
+                'segfault', 'oom', 'fpe', 'abort', 'signal', 'transport'}
+                or 'FOAM FATAL' in str(failure.get('details') or '')):
+            return failure
+        note = self._mesh_memory_warning(session)
+        if not note:
+            return failure
+        return dict(failure, memory_warning=note, reason='{0}. {1}'.format(
+            str(failure.get('reason') or '').rstrip('. '), note))
+
     def _mesh_memory_warning(self, session: CaseSession) -> str:
         """Why the snappy mesh this case asks for may not fit, or ''.
 
@@ -2607,11 +3517,7 @@ class DomainOperations:
             if not str(configured_engine_id(
                     session.state.db)).startswith('snappy'):
                 return ''
-            box = _prepared_bbox(self._current_prepared(session))
-            if box is None:
-                return ''
-            found = background_estimate.estimate(
-                session.state.db, getattr(box, 'to_tuple', lambda: box)())
+            found = self._base_grid_estimate(session)
             warning = background_estimate.memory_warning(found)
         except Exception:                                   # noqa: BLE001
             return ''           # no estimate: nothing is claimed
@@ -2694,7 +3600,19 @@ class DomainOperations:
     def _stage_strips(session: CaseSession, engine_id: str) -> dict:
         from foammesh.core.mesh import stage_strip
 
-        return stage_strip.load(session.case_path, engine_id)
+        strips = stage_strip.load(session.case_path, engine_id)
+        if not strips:
+            return strips
+        # DP-7974. A step left out made no mesh; the counts an earlier run
+        # left on it are not those of the mesh in the case.
+        from foammesh.core.engine.registry import ENGINE_REGISTRY
+        from foammesh.core.workflow.task_state_store import EngineTaskStateStore
+
+        states = EngineTaskStateStore(
+            session.case_path, ENGINE_REGISTRY.get(
+                engine_id).workflow_descriptor()).load().to_dict()['tasks']
+        return {task: strip for task, strip in strips.items()
+                if states.get(task) != 'skipped'}
 
     def _check_status(self, session: CaseSession) -> dict:
         checks = self._checks_for(session)
@@ -2770,12 +3688,16 @@ class DomainOperations:
         """
         warnings = self._derivation_warnings(session, engine_id)
         for source in (self._boundary_coverage_warnings(session),
+                       self._written_name_warnings(session),
                        self._run_warnings(session, engine_id),
                        self._coupling_export_notes(session, engine_id),
                        self._coverage_export_notes(session),
                        self._zone_export_notes(session),
+                       self._missing_boundary_notes(session),
+                       self._unfinished_export_notes(session),
                        self._jump_export_notes(session),
-                       self._unlinked_refinement_notes(session)):
+                       self._unlinked_refinement_notes(session),
+                       self._layer_name_notes(session)):
             for task_id, texts in source.items():
                 warnings[task_id] = (list(warnings.get(task_id) or ())
                                      + list(texts))
@@ -2810,17 +3732,21 @@ class DomainOperations:
                     for item in geometry.values() if isinstance(item, Mapping)
                     for field in ('layerGroup', 'slaveLayerGroup')
                     if item.get(field) not in (None, '')}
+            # DP-8522. A group by names is bound to no surface and has walls.
             loose_layers = [str(row.get('groupName') or key) for key, row in
                             ((configuration.get('addLayers') or {})
                              .get('layers') or {}).items()
-                            if str(key) not in held and isinstance(row, Mapping)]
+                            if str(key) not in held and isinstance(row, Mapping)
+                            and str(getattr(row.get('patchSelector'), 'value',
+                                            row.get('patchSelector')))
+                            != 'pattern']
         except Exception:                                    # noqa: BLE001
             return {}
         notes = {}
         if loose:
             notes['snappy.castellation'] = [
                 agreeing(len(loose), 'Refinement row') + ' '
-                + ', '.join(sorted(loose)) + ' '
+                + names_text(sorted(loose)) + ' '
                 + agreeing(len(loose), 'is', 'are') + ' '
                 'bound to no surface, so '
                 + agreeing(len(loose), 'it', 'they') + ' can refine nothing. Set the '
@@ -2829,13 +3755,47 @@ class DomainOperations:
         if loose_layers:
             notes['snappy.layers'] = [
                 agreeing(len(loose_layers), 'Layer group') + ' '
-                + ', '.join(sorted(loose_layers)) + ' '
+                + names_text(sorted(loose_layers)) + ' '
                 + agreeing(len(loose_layers), 'is', 'are') + ' '
                 'bound to no surface, so '
                 + agreeing(len(loose_layers), 'it', 'they') + ' can grow no layers. Set the '
                 'Layer group of a surface (layer_group) to the row.']
         return notes
 
+
+    @staticmethod
+    def _layer_name_notes(session: CaseSession) -> dict:
+        """DP-8522. The layer groups asked for on a name no boundary has."""
+        from foammesh.core.engine.snappy import layer_pattern_notes
+        from foammesh.core.meshing.layers_default import WRITTEN
+
+        from .default_layers import surface_groups
+        try:
+            document = _document_view(session)
+            own = str(document.get(WRITTEN) or '')
+            if not any(str(getattr(row.get('patchSelector'), 'value',
+                                   row.get('patchSelector'))) == 'pattern'
+                       and str(row.get('patchPattern') or '') not in ('', own)
+                       for row in ((document.get('addLayers') or {}).get(
+                           'layers') or {}).values()):
+                return {}
+            key = (session.authored_revision, session.artifact_sequence)
+            held = getattr(session, 'layer_name_notes', None)
+            if held is None or held[0] != key:
+                db = session.state.db
+                held = session.layer_name_notes = (key, layer_pattern_notes(
+                    db, surface_groups(session.case_path, db)))
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the names of the layer groups were not read',
+                         exc_info=True)
+            return {}
+        return {'snappy.layers': list(held[1])} if held[1] else {}
+
+    @staticmethod
+    def _unfinished_export_notes(session: CaseSession) -> dict:
+        """DP-7807. The steps that have not run on the mesh to export."""
+        note = mesh_stage.export_note(session.case_path, session.state.db)
+        return {'common.export': [note]} if note else {}
 
     @staticmethod
     def _zone_export_notes(session: CaseSession) -> dict:
@@ -2851,6 +3811,7 @@ class DomainOperations:
         try:
             from foammesh.core.engine.registry import (
                 configured_target_solver)
+            from foammesh.core.engine.interface_intent import joined_bodies
             from foammesh.core.import_export import zone_split
             from foammesh.core.import_export.export_regions import (
                 export_regions)
@@ -2869,11 +3830,39 @@ class DomainOperations:
                 regions = 1
             notes = zone_split.export_notes(
                 document, session.case_path, region_count=max(regions, 1),
-                target=str(configured_target_solver(db) or ''))
+                target=str(configured_target_solver(db) or ''),
+                joined=joined_bodies(db) if regions > 1 else ())
+            notes = DomainOperations._missing_zone_notes(session) + notes
         except Exception:                                    # noqa: BLE001
             # The note must never break the page it is shown on.
             return {}
         return {'common.export': notes} if notes else {}
+
+    @staticmethod
+    def _missing_boundary_notes(session: CaseSession) -> dict:
+        """DP-8190. The boundaries asked for that a Gmsh mesh has no face
+        of; no format can hold them."""
+        from foammesh.core.import_export.handoff import gmsh_lost_boundaries
+
+        lost = gmsh_lost_boundaries(session.case_path)
+        return {'common.export': [
+            f'Not in the mesh, so not in any export: {", ".join(lost)}. '
+            f'{"They were" if len(lost) > 1 else "It was"} asked for as a '
+            'boundary and got no face.']} if lost else {}
+
+    @staticmethod
+    def _missing_zone_notes(session: CaseSession) -> list:
+        """DP-8034. The bodies whose cell zone the mesh to export lacks."""
+        from foammesh.core.engine.registry import configured_target_solver
+        from foammesh.core.import_export.handoff import imported_mesh
+        from foammesh.core.quality import asked_zones
+
+        db = session.state.db
+        if (str(configured_target_solver(db) or '').lower() == 'su2'
+                or imported_mesh(session.case_path)):
+            return []               # SU2 holds no cell zones; said already
+        return asked_zones.export_notes(
+            db.data(), session.case_path, measure=False)
 
     @staticmethod
     def _jump_export_notes(session: CaseSession) -> dict:
@@ -2929,7 +3918,8 @@ class DomainOperations:
             if _COVERAGE_NOTES_READ.get('key') != key:
                 document = json.loads(path.read_text(encoding='utf-8'))
                 _COVERAGE_NOTES_READ.update(key=key, notes=list(
-                    export_record(document.get('entries') or ()).get('notes')
+                    export_record(document.get('entries') or (),
+                                  project_file=True).get('notes')
                     or ()))
             notes = _COVERAGE_NOTES_READ.get('notes') or []
         except Exception:                                    # noqa: BLE001
@@ -3034,7 +4024,30 @@ class DomainOperations:
         return {'common.reference_readiness': (
             f'The whole prepared surface is one boundary ({name}), so no '
             'inlet or outlet can be applied to it. Split the geometry or '
-            'rename its sub-surfaces on the Prepare page before meshing.',)}
+            'rename its sub-surfaces on the Preparation page before meshing.',)}
+
+    @staticmethod
+    def _written_name_warnings(session: CaseSession) -> dict:
+        """DP-7620: the names the mesh will carry, said before it is made."""
+        from foammesh.core.geometry.prepared import written_names_note
+
+        found = {}
+        note = written_names_note(_names_in_the_mesh(session).values())
+        if note:
+            found['common.reference_readiness'] = (note,)
+        try:
+            # DP-7810. The faces of the background block are boundaries too.
+            from foammesh.openfoam.background_mesh import (
+                typed_names, written_names)
+            note = written_names_note(written_names(
+                typed_names(_document_view(session))).items())
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the names of the background boundaries were not '
+                         'read', exc_info=True)
+            note = ''
+        if note:
+            found['snappy.base_grid'] = (note,)
+        return found
 
     def _derivation_warnings(self, session: CaseSession, engine_id: str) -> dict:
         """``{task_id: [text, ...]}`` for the engine's current configuration.
@@ -3055,7 +4068,8 @@ class DomainOperations:
             # DP-614: the prepared bounds, so an unset ("Auto") target size
             # is derived here as it is for the run, and the page shows it.
             bbox = _prepared_bbox(self._current_prepared(session))
-            return dict(reader(session.state.db, bbox=bbox) or {})
+            return dict(reader(session.state.db, bbox=bbox,
+                               case_path=session.case_path) or {})
         except Exception:                                    # noqa: BLE001
             # A warning channel that can break the page it warns on would be
             # worse than the silence it replaces.
@@ -3119,6 +4133,7 @@ class DomainOperations:
             # DP-1027. One job per check and mesh: a second request joins
             # the one in flight rather than measuring the mesh again.
             job = self._check_job(session, task_id, operation, result, title)
+            job.pop('after_run', None)      # DP-8969: it is asked for now
             outcome = await asyncio.shield(job['future'])
             self._assert_job_current(session, job)
             return self._record_check(task_id, operation, outcome, store)
@@ -3141,17 +4156,17 @@ class DomainOperations:
             blocking = graph.blocking_prerequisites(task_id)
         except Exception:                                   # noqa: BLE001
             return                  # the recorder still refuses, by name
-        names = ', '.join(self._check_title(store, parent)
-                          for parent in blocking)
+        from foammesh.core.workflow.step_tabs import blocker_names
+        names = blocker_names(store.descriptor, task_id, blocking)
         if names:
             text = ('{0} was not checked and could not advance: it is locked '
                     'by prerequisites until {1} is done. Finish {1} on its '
                     'step (press Proceed there), {2}').format(
-                        title, names, _CHECK_AGAIN)
+                        title, names, _check_again(task_id))
         else:
             text = ('{0} was not checked and could not advance: it is locked '
                     'by prerequisites. Finish the steps above it, {1}').format(
-                        title, _CHECK_AGAIN)
+                        title, _check_again(task_id))
         raise ValidationFailedError(text, details={
             'task_id': task_id, 'reason': 'locked', 'actionable': True,
             'waiting_on': list(blocking), 'retryable': True})
@@ -3190,13 +4205,15 @@ class DomainOperations:
             except asyncio.CancelledError:
                 raise self._stopped_error(job) from None
             except FacadeError as error:
-                raise _actionable_check_error(title, operation, error) from None
+                raise _actionable_check_error(
+                    title, operation, error, task_id) from None
             if _mesh_revision(job['case_path']) != job['revision']:
                 raise self._stale_error(job)
             return outcome
 
         future = asyncio.ensure_future(runner())
         job['future'] = future
+        self._announce_check(session, job)
         jobs[task_id] = job
         checks['checking'][task_id] = operation
         checks['failures'].pop(task_id, None)
@@ -3209,19 +4226,116 @@ class DomainOperations:
             checks['checking'].pop(task_id, None)
             if done.cancelled():
                 error = self._stopped_error(job)
-            if isinstance(error, FacadeError):
+            if self._made_way(job, error):
+                checks['failures'].pop(task_id, None)
+            elif isinstance(error, FacadeError):
                 checks['failures'][task_id] = _check_failure(operation, error)
             elif error is not None:
                 checks['failures'][task_id] = {
                     'operation': operation, 'code': 'check_unavailable',
                     'reason': 'worker_error', 'retryable': True,
-                    'message': '{0} could not run ({1}). {2}'.format(
-                        title, error, _CHECK_AGAIN_SENTENCE)}
+                    'message': '{0} could not run: {1}. {2}'.format(
+                        title, str(error).strip().rstrip('.'),
+                        _check_again_sentence(task_id))}
             else:
                 checks['failures'].pop(task_id, None)
 
         future.add_done_callback(finished)
         return job
+
+    @staticmethod
+    def _made_way(job: dict, error) -> bool:
+        """DP-8984. Nobody asked for the check, and what replaced the mesh
+        ended it: the page says nothing of it."""
+        return bool(job.get('after_run')) and (
+            job.get('stop') == 'superseded'
+            or (getattr(error, 'details', None) or {}).get('reason')
+            == 'stale_result')
+
+    def _stop_checks_after_run(self, session: CaseSession) -> list:
+        """DP-8984. Stop the checks a finished run started by itself, and
+        let none of them begin or be recorded any more. One a person asked
+        for goes on. Returns what is still ending."""
+        ending = []
+        for turn in list(self._checks_for(session).get('turns') or ()):
+            turn['aside'] = True
+            for job in turn['own']:
+                if job.get('after_run') and not job['future'].done():
+                    self._stop_job(job, 'superseded')
+                    ending.append(job['future'])
+        return ending
+
+    async def checks_make_way(self, session: CaseSession) -> None:
+        """The same, and wait until nothing reads the mesh for them."""
+        ending = self._stop_checks_after_run(session)
+        if ending:
+            await asyncio.wait(ending)
+
+    def leave_checks(self, session: CaseSession) -> None:
+        """DP-8984. The case is closed: every check of it ends now, and what
+        the window shows of it. The next one opened there begins anew."""
+        checks = self.__dict__.get('_gate_checks', {}).pop(
+            str(getattr(session, 'case_path', '') or ''), None)
+        if checks is None:
+            return
+        for turn in checks.get('turns') or ():
+            turn['aside'] = True
+        for job in list(checks['jobs'].values()):
+            try:
+                self._stop_job(job, 'superseded' if job.get('after_run')
+                               else 'cancelled')
+            except RuntimeError:            # its event loop has ended
+                pass
+            job['say_ended']()
+        for task in list(checks['tasks']):
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
+    def _announce_check(self, session: CaseSession, job: dict) -> None:
+        """DP-8754. Show the check as the job it is, with its Cancel.
+
+        checkMesh is a job of the job manager, the checks after it are not:
+        the window was silent for as long as they took.
+        """
+        from foammesh.core.geometry.diagnostics import budget as budget_module
+
+        bus = getattr(getattr(session, 'state', None), 'bus', None)
+        named = {'job_id': f'{_CHECK_JOB}{uuid.uuid4().hex[:12]}',
+                 'name': job['operation']}
+
+        shown = [bus is not None and not getattr(session, 'is_closed', False)]
+
+        def say(event, **more):
+            if shown[0]:
+                bus.publish(event, **named, **more)
+
+        def end(event, **more):
+            # DP-8984. Once, and also of a case that was closed: the window
+            # is the same one, and its busy line ran on for good.
+            say(event, **more)
+            shown[0] = False
+
+        def ended(done):
+            budget_module.unregister(named['job_id'])
+            error = None if done.cancelled() else done.exception()
+            if done.cancelled() or job['stop'] or (
+                    getattr(error, 'details', None) or {}
+                    ).get('outcome') == 'cancelled':
+                end(Event.JOB_CANCELLED)
+            elif error is not None:
+                end(Event.JOB_FAILED, error=str(error))
+            else:
+                end(Event.JOB_FINISHED, returncode=0)
+
+        job['say_ended'] = lambda: end(Event.JOB_CANCELLED)
+        budget_module.register(named['job_id'], _CheckCancel(
+            lambda: self._stop_job(job, 'cancelled')))
+        say(Event.JOB_STARTED, argv=[], cwd=str(job['case_path']),
+            mutation=False, environment_fingerprint='worker',
+            message=job['title'])
+        job['future'].add_done_callback(ended)
 
     @staticmethod
     def _stop_job(job: dict, reason: str) -> None:
@@ -3230,25 +4344,32 @@ class DomainOperations:
 
     @staticmethod
     def _stopped_error(job: dict) -> FacadeError:
+        from foammesh.core.workflow.step_tabs import checked_by
+
+        tab, button = checked_by(job.get('task_id') or '')
         reason = job.get('stop') or 'cancelled'
         if reason == 'superseded':
             text = ('{0} was stopped because a new mesh arrived while it was '
                     'checking the old one; the old result was discarded. '
-                    'Press Check & Proceed to check the current mesh.')
+                    'Press {2} to check the current mesh.')
         else:
-            text = ('{0} was cancelled before it finished, so Quality was not '
-                    'marked done. The mesh is unchanged; press Check & Proceed '
+            text = ('{0} was cancelled before it finished, so {1} was not '
+                    'marked done. The mesh is unchanged; press {2} '
                     'to run it again.')
-        return CheckUnavailableError(text.format(job['title']), details={
+        return CheckUnavailableError(text.format(
+            job['title'], tab, button), details={
             'reason': reason, 'outcome': 'cancelled', 'retryable': True,
             'operation': job['operation'], 'actionable': True})
 
     @staticmethod
     def _stale_error(job: dict) -> FacadeError:
+        from foammesh.core.workflow.step_tabs import checked_by
+
         return CheckUnavailableError(
             'The mesh changed while {0} was checking it, so that result was '
-            'discarded. Press Check & Proceed to check the current mesh.'
-            .format(job['title']), details={
+            'discarded. Press {1} to check the current mesh.'
+            .format(job['title'], checked_by(job.get('task_id') or '')[1]),
+            details={
                 'reason': 'stale_result', 'outcome': 'stale',
                 'retryable': True, 'operation': job['operation'],
                 'actionable': True})
@@ -3259,7 +4380,9 @@ class DomainOperations:
             return
         error = self._stale_error(job)
         checks = self._checks_for(session)
-        if checks.setdefault('jobs', {}).get(job['task_id']) in (None, job):
+        if (not self._made_way(job, error)
+                and checks.setdefault('jobs', {}).get(job['task_id'])
+                in (None, job)):
             checks['failures'][job['task_id']] = _check_failure(
                 job['operation'], error)
         raise error
@@ -3303,7 +4426,8 @@ class DomainOperations:
             raise ValidationFailedError(
                 '{0} produced no report fingerprint, so there is no evidence '
                 'to record; the check did not run. The mesh is unchanged; '
-                '{1}'.format(self._check_title(store, task_id), _CHECK_AGAIN))
+                '{1}'.format(self._check_title(store, task_id),
+                             _check_again(task_id)))
         recorded = store.record_check_result(
             task_id,
             evidence={'operation': operation, 'verdict': verdict,
@@ -3330,7 +4454,7 @@ class DomainOperations:
                 '{3}'.format(
                     self._check_title(store, task_id),
                     blocked.get('reason') or 'refused',
-                    blocked.get('state') or 'unknown', _CHECK_AGAIN),
+                    blocked.get('state') or 'unknown', _check_again(task_id)),
                 details={'task_id': task_id, 'actionable': True,
                          'reason': 'not_advanced', 'retryable': True})
         return dict(recorded, check={'operation': operation,
@@ -3428,8 +4552,8 @@ class DomainOperations:
                 f'{operation} was not started: {refusal}',
                 details=dict(refusal.to_dict(), outcome='refused',
                              operation=operation, retryable=True)) from None
-        args = await asyncio.to_thread(self._worker_args, session, command)
-        async with grant:
+        async with grant:                       # DP-8126: on every way out
+            args = await asyncio.to_thread(self._worker_args, session, command)
             outcome = await local_worker.run_worker(
                 operation, args, cap_bytes=grant.cap_bytes,
                 group=str(session.case_path))
@@ -3539,10 +4663,11 @@ class DomainOperations:
                     return 'accepted', store.snapshot()
                 # DP-7085. Say whether a mesh was made from it, or only
                 # Proceed finished it.
+                from .facade import locked_reason
                 return 'locked', (
-                    store.descriptor.task(task_id).title,
-                    'mesh' if task_id in store.published_locked_tasks()
-                    else 'finished')
+                    store.tab_title(task_id),
+                    locked_reason([task_id], store.published_locked_tasks(),
+                                  session.case_path))
             try:
                 return 'applied', store.apply(task_id, transition)
             except (TaskStateError, ValueError, KeyError) as error:
@@ -3578,8 +4703,10 @@ class DomainOperations:
                     'workflow_reset_notice': value.get('workflow_reset_notice')})
             if outcome == 'locked':
                 title, reason = value
-                why = ('it was finished with Proceed' if reason == 'finished'
-                       else 'the mesh on disk was made from its settings')
+                why = {'finished': 'it was finished with Proceed',
+                       'no_mesh': 'a run used its settings, and there is no '
+                                  'mesh any more'}.get(
+                    reason, 'the mesh on disk was made from its settings')
                 raise TaskLockedError(
                     f'{title} is locked: {why}. Unlock it (discarding the '
                     'results after it) before changing it.',
@@ -3629,14 +4756,44 @@ class DomainOperations:
         return self._read_result(session, command, dict(
             preview, engine_id=engine_id))
 
+    @staticmethod
+    def _keep_records(session: CaseSession) -> None:
+        """DP-8258. The project file holds the steps as they are before the
+        unlock; one that cannot be written does not stop the unlock."""
+        from foammesh.core.case import project_files
+        held = project_files.session_for(session.case_path)
+        if held is None:
+            return
+        try:
+            held.keep_records()
+        except (OSError, project_files.pf.ProjectFileError):
+            logger.warning('the steps were not written into the project file '
+                           'before the unlock', exc_info=True)
+
+    @staticmethod
+    def _mesh_for_history(session: CaseSession, store) -> dict | None:
+        """DP-8596. The mesh an unlock, or its undo, is about to replace.
+        ``None`` for an engine whose stages are not kept one by one."""
+        from foammesh.core.jobs.stage_snapshots import STAGE_TASKS
+        tasks = {task.task_id for task in store.descriptor.ordered_tasks()}
+        if tasks.isdisjoint(STAGE_TASKS.values()):
+            return None
+        try:
+            return stage_history.before_mesh_goes(session, store)
+        except (LookupError, OSError, ValueError):
+            logger.warning('the mesh was not noted for the history',
+                           exc_info=True)
+            return None
+
     def _mesh_workflow_unlock(self, session: CaseSession, command: Command):
         """Unlock a task: it and its dependants reopen; one undo is kept.
 
-        The copy the undo needs is written off the owner loop. The mesh on
-        disk is not touched: it stays as the previous result, and the
-        outline says its step is no longer published.
+        The copy the undo needs is written off the owner loop, then the mesh
+        and the quality results are deleted. DP-7261: ``held`` names what a
+        file in use kept; it is deleted before the next run.
         """
         from foammesh.core.jobs import unlock_transaction
+        from . import region_places
         session.require_writable()
         engine_id, store = self._task_state_store(session, command)
         task_id = str(command.parameters.get('task_id') or '').strip()
@@ -3649,10 +4806,14 @@ class DomainOperations:
         expected = command.parameters.get('expected_revision')
         settings_text = session.state.db.toYaml()
         surfaces = self._surface_snapshot(session)
+        places = region_places.to_save(session)
 
         async def run():
             gather = None
-            if self._gather_pending(session.case_path):
+            history = {}
+            await asyncio.to_thread(self._keep_records, session)   # DP-8258
+            if (not unlock_transaction.keeps_results(store, task_id)
+                    and self._gather_pending(session.case_path)):
                 # DP-1203. A parallel stage left its result in the processor
                 # cases; the case root still held the mesh before it, and
                 # that is what the undo copy kept -- an undo then put back a
@@ -3668,15 +4829,18 @@ class DomainOperations:
                     self._pending_result_complete, session.case_path)
                 if not complete:
                     gather = {'gathered': False, 'reason': 'incomplete',
-                              'message': 'the processor folders are not the '
-                                         'complete result of a finished '
-                                         'stage; they are discarded, not '
-                                         'gathered'}
+                              'message': 'the parts of the parallel mesh are '
+                                         'not the complete result of a '
+                                         'finished step, so they are not '
+                                         'used'}
                 else:
                     try:
                         await self._ensure_reconstructed(session, command)
                         gather = {'gathered': True}
                     except PreconditionFailedError as error:
+                        if _is_run_cancelled(error):
+                            # DP-8457. Nothing has been unlocked yet.
+                            raise
                         # The unlock still goes ahead and, as for any unlock
                         # now, takes the decomposition out of the case (Plan
                         # 50 CX2): left, the next reader gathered it back over
@@ -3688,23 +4852,44 @@ class DomainOperations:
                         gather = {'gathered': False, 'reason': 'gather_failed',
                                   'message': str(error)}
             try:
-                result = await asyncio.to_thread(
-                    unlock_transaction.unlock, session.case_path, store, task_id,
-                    settings_text=settings_text,
-                    expected_revision=(None if expected is None else int(expected)),
-                    capture_surfaces=lambda directory: self._write_surfaces(
-                        surfaces, directory),
-                    keep_decomposition=bool(
-                        gather and gather.get('reason') == 'gather_failed'))
+                # DP-8162. A picture of the mesh is still being made: the
+                # mesh is deleted when that has read it.
+                async with self._readers_quiet(session):
+                    history['before'] = await asyncio.to_thread(  # DP-8596
+                        self._mesh_for_history, session, store)
+                    result = await asyncio.to_thread(
+                        unlock_transaction.unlock, session.case_path, store,
+                        task_id, settings_text=settings_text,
+                        expected_revision=(
+                            None if expected is None else int(expected)),
+                        capture_surfaces=lambda directory:
+                            self._write_surfaces(surfaces, directory),
+                        keep_decomposition=bool(
+                            gather
+                            and gather.get('reason') == 'gather_failed'),
+                        region_places=places)
             except unlock_transaction.UnlockError as error:
                 raise self._unlock_refused(error) from None
+            # DP-7630. The mesh went with it, and whoever shows one is told.
+            # DP-7999: not of an unlocked Export, which leaves the mesh.
+            if not result.get('results_kept'):
+                stage_history.record_unlock(
+                    session, store, history.get('before'),
+                    store.tab_title(result.get('task_id') or task_id))
+                session.state.bus.publish(
+                    Event.ARTIFACT_MESH_CHANGED, operation=command.operation,
+                    removed=True)
             session.state.bus.publish(
                 Event.ARTIFACT_QUALITY_CHANGED, operation=command.operation,
                 job_id=None, artifacts=[], quality=task_id)
             if gather is not None:
                 result = dict(result, gather=gather)
-            return self._read_result(session, command, dict(
-                result, engine_id=engine_id, state=store.snapshot()))
+            return OperationResult(
+                'accepted', command.operation, session.revisions,
+                warnings=((unlock_transaction.RESULTS_HELD,)
+                          if result['held'] else ()),
+                payload=dict(result, engine_id=engine_id,
+                             state=store.snapshot()))
 
         return run()
 
@@ -3909,12 +5094,14 @@ class DomainOperations:
             relative = stage.relative_to(session.case_path).as_posix()
             np = int(manifest['np'])
             # DP-1263. --oversubscribe when np exceeds the physical cores.
-            mpi, crowded = _mpi_launch_options(registry, np)
+            mpi, crowded = await asyncio.to_thread(
+                _mpi_launch_options, registry, np)
             await asyncio.to_thread(
                 transaction.mark, session.case_path, transaction_id,
                 transaction.LAUNCHED)
-            launch = registry.command(
-                'mpirun', (*mpi, '-np', str(np), 'redistributePar', '-parallel'),
+            launch = await asyncio.to_thread(
+                registry.command, 'mpirun',
+                (*mpi, '-np', str(np), 'redistributePar', '-parallel'),
                 cwd=stage)
             execution = await self._context(session).executor.execute(
                 session, OperationSpec(
@@ -3929,16 +5116,19 @@ class DomainOperations:
             if not execution.succeeded:
                 job = execution.job
                 raise refused('launch_failed', (
-                    'redistributePar did not finish; the processor cases are '
-                    'unchanged'), job=job.to_dict(), error=job.error or '')
+                    'the change of cores did not finish; the parts of the '
+                    'mesh are unchanged'), job=job.to_dict(),
+                    error=job.error or '')
             try:
                 validated = await asyncio.to_thread(
                     transaction.validate, session.case_path, transaction_id)
             except transaction.RedistributeError as error:
                 raise self._redistribute_refused(error) from None
-            check_mpi, check_crowded = _mpi_launch_options(registry, target)
-            check_launch = registry.command(
-                'mpirun', (*check_mpi, '-np', str(target), 'checkMesh',
+            check_mpi, check_crowded = await asyncio.to_thread(
+                _mpi_launch_options, registry, target)
+            check_launch = await asyncio.to_thread(
+                registry.command, 'mpirun',
+                (*check_mpi, '-np', str(target), 'checkMesh',
                            '-parallel'),
                 cwd=stage)
             check = await self._context(session).executor.execute(
@@ -4008,6 +5198,7 @@ class DomainOperations:
     def _mesh_workflow_undo_unlock(self, session: CaseSession, command: Command):
         """Restore previous mesh and settings: undo the last unlock whole."""
         from foammesh.core.jobs import unlock_transaction
+        from . import region_places
         session.require_writable()
         engine_id, store = self._task_state_store(session, command)
         record = unlock_transaction.undo_available(session.case_path)
@@ -4021,8 +5212,26 @@ class DomainOperations:
             import yaml
             db = session.state.db
             document = db.validateData(yaml.full_load(text), fillWithDefault=True)
+            rows = unlock_transaction.proposals_at_unlock(session.case_path)
+            places = unlock_transaction.region_places_at_unlock(
+                session.case_path)
+
+            def whose():                                    # DP-8093
+                if surfaces:
+                    # DP-8847. Here, so that Undo has those before them.
+                    self._assign_surfaces(session, surfaces.pop())
+                if places is not None:                      # DP-8240
+                    region_places.hand_back(
+                        session, region_places.of_here(session, places))
+                if rows is not None:
+                    session.sizing_fills.hand_back(rows)
+                    session.sizing_fills.after_restore()
+
             session.state.replace_document(
-                document, action='restore previous mesh and settings')
+                document, action='restore previous mesh and settings',
+                then=whose)
+
+        surfaces: list[dict] = []
 
         def restore_settings(text):
             # Called from the worker thread; the project state belongs to
@@ -4030,23 +5239,61 @@ class DomainOperations:
             asyncio.run_coroutine_threadsafe(
                 replace_settings(text), loop).result()
 
-        async def put_surfaces(surfaces):
-            self._assign_surfaces(session, surfaces)
-
-        def restore_surfaces(directory):
-            surfaces = self._read_surfaces(directory)       # parsed off the loop
-            asyncio.run_coroutine_threadsafe(
-                put_surfaces(surfaces), loop).result()
+        def restore_surfaces(directory):                    # off the loop
+            surfaces[:] = [self._read_surfaces(directory)]
 
         async def run():
+            # DP-7830. A mesh loaded since the unlock is replaced: it is kept,
+            # and the case is one of its own steps again.
+            from foammesh.core.case.model import (
+                leave_external_mesh, record_generated_mesh)
+            from foammesh.core.mesh.recovery import MeshRecoveryService
+            service = MeshRecoveryService()
+            loaded = await asyncio.to_thread(
+                service.set_loaded_mesh_aside, session.case_path,
+                operation='undo')
+            result = {}
+            before, mark = None, session.state.history_mark()
+            found, geometry = None, {}
             try:
-                result = await asyncio.to_thread(
-                    unlock_transaction.undo, session.case_path, store,
-                    restore_settings=restore_settings,
-                    restore_surfaces=restore_surfaces)
+                async with self._readers_quiet(session):     # DP-8162
+                    before = await asyncio.to_thread(           # DP-8596
+                        self._mesh_for_history, session, store)
+                    found = await asyncio.to_thread(            # DP-8847
+                        stage_history.before_undone_unlock, session, store)
+                    result = await asyncio.to_thread(
+                        unlock_transaction.undo, session.case_path, store,
+                        restore_settings=restore_settings,
+                        restore_surfaces=restore_surfaces)
             except unlock_transaction.UnlockError as error:
                 raise self._unlock_refused(error) from None
-            if result.get('restored_mesh'):
+            finally:
+                if loaded is not None and not result.get('restored_mesh'):
+                    service.discard(loaded)
+                if found is not None:
+                    geometry = await asyncio.to_thread(
+                        stage_history.keep_undone_geometry, session, found,
+                        restored=bool(result))
+            if loaded is not None and result.get('restored_mesh'):
+                await asyncio.to_thread(service.mark_available, loaded)
+                leave_external_mesh(session.case_path)
+                await asyncio.to_thread(
+                    record_generated_mesh, session.case_path)
+            elif result.get('restored_mesh') and result.get('made'):
+                # DP-8596. A step stopped since the unlock said that its own
+                # mesh was the case's.
+                await asyncio.to_thread(
+                    record_generated_mesh, session.case_path,
+                    provenance=result['made'])
+            stage_history.record_undone_unlock(
+                session, store, before, mark, steps=found['steps'],
+                geometry=geometry,
+                restored_mesh=bool(result.get('restored_mesh')))
+            session.state.history.restored = True               # DP-8999
+            # DP-7630. An SU2 case has its mesh in the run, not in polyMesh.
+            from .mesh_presence import native_mesh_artifact
+            if result.get('restored_mesh') or await asyncio.to_thread(
+                    native_mesh_artifact, session.case_path):
                 session.state.bus.publish(
                     Event.ARTIFACT_MESH_CHANGED, operation=command.operation,
                     run_id=result['operation_id'])
@@ -4118,6 +5365,9 @@ class DomainOperations:
             if key not in surfaces:
                 current[key] = None
         current.update(surfaces)
+        issued = getattr(session.state.db, '_surfaceKeys', None)
+        if issued is not None:
+            issued.passOver(surfaces)
 
     async def _mesh_gmsh_run(self, session: CaseSession,
                              command: Command) -> OperationResult:
@@ -4154,6 +5404,7 @@ class DomainOperations:
         session.require_writable()
         token = pipeline_cancel.start(session.case_path)
         try:
+            token.check()                                   # DP-7520
             return await self._run_gmsh_pipeline_steps(session, command, token)
         except pipeline_cancel.PipelineCancelled:
             return self._gmsh_run_cancelled(session, command, None, {})
@@ -4200,7 +5451,8 @@ class DomainOperations:
             REPORT_TASK_ID as _GMSH_GATE_TASK_ID, assess, derive_thresholds,
             refusal_words,
         )
-        from foammesh.core.run_result import RunResultHandle, failure_payload
+        from foammesh.core.run_result import (
+            RunResultHandle, failure_payload, outside_failure)
 
         profile = ENGINE_REGISTRY.get('gmsh').resolve_profile()
         if profile is None:
@@ -4212,6 +5464,8 @@ class DomainOperations:
         # geometry for the user with defaults and Gmsh refused to start until
         # they had done it by hand, so the same imported case was ready in
         # one engine and blocked in the other.
+        from foammesh.core.gmsh.left_out import said_of_a_run
+        left_out = said_of_a_run(session.case_path)
         prepared = await asyncio.to_thread(
             _ensure_prepared_geometry, session, producer='mesh.gmsh.run',
             # DP-673. A 2D or axisymmetric section bounds no volume by
@@ -4224,8 +5478,8 @@ class DomainOperations:
             # solid, and the runner clears the seed before the build is
             # replayed (job['builder_seed']).
             from foammesh.core.gmsh.execution import (
-                geometry_build_steps, seed_builder_only_case)
-            if not geometry_build_steps(session.case_path):
+                has_built_model, seed_builder_only_case)
+            if not has_built_model(session.case_path):
                 raise PreconditionFailedError(
                     'nothing to mesh: import geometry, or build a model with '
                     'Build solid… on the Geometry step, before running Gmsh.')
@@ -4238,6 +5492,7 @@ class DomainOperations:
                 raise PreconditionFailedError(
                     'the built-in seed solid could not be prepared; import '
                     'any solid and build on it instead')
+        await self._accept_the_prepared_geometry(session, command)
         token.check()
 
         # Plan 33 W-G1 (FIELD-06, CURVE-04). Every enabled control that names
@@ -4248,6 +5503,7 @@ class DomainOperations:
         # at all: the run published a mesh with the refinement silently
         # missing.
         _refuse_unresolved_scopes(session, prepared)
+        await self.checks_make_way(session)                     # DP-8984
 
         run_id = str(command.parameters.get('run_id')
                      or f'gmsh-{uuid.uuid4().hex[:16]}')
@@ -4276,7 +5532,9 @@ class DomainOperations:
         try:
             (layout.root / _BUILT_INTENT_FILE).write_text(
                 self._intent_digest_now(session), encoding='utf-8')
-        except OSError:
+            (layout.root / _RUN_SETTINGS_FILE).write_text(
+                session.state.db.toYaml(fast=True), encoding='utf-8')
+        except (AttributeError, OSError):
             pass
         record = RunManifest.read(layout.root)
         launch = profile.runner_argv(
@@ -4304,8 +5562,9 @@ class DomainOperations:
         # one thread, so `retry_at_one_thread` refuses to arm again.
         from foammesh.core.jobs.retry import attempt_of
         attempt = attempt_of(command.parameters)
-        retry = retry_at_one_thread(layout, written['job'],
-                                    execution.to_payload(), attempt=attempt)
+        # DP-7730. A Cancel that came as Gmsh crashed is still a Cancel.
+        retry = '' if token.cancelled else retry_at_one_thread(
+            layout, written['job'], execution.to_payload(), attempt=attempt)
         if retry:
             record.document['job_sha256'] = sha256_of(layout.job)
             record.document.setdefault('warnings', []).append(retry)
@@ -4315,6 +5574,12 @@ class DomainOperations:
 
         result = _read_runner_result(layout)
         payload = execution.to_payload()
+        # DP-7667. A WSL that is gone and a program that never started wrote
+        # no result file either; the job says which it was.
+        outside = (outside_failure(payload.get('job'))
+                   or _time_limit_reason(layout, payload.get('job')))
+        if outside and not layout.result.is_file():
+            result['error'] = outside
         # DP-2857. The job that produced the result (the retry's, when there
         # was one) is the run's job; `record_result` below writes it.
         RunBuilder.record_job(record, payload)
@@ -4341,6 +5606,7 @@ class DomainOperations:
                 record, 'the run was cancelled before it finished')
         payload.update({'run_id': run_id, 'run_manifest': record.document,
                         'job_warnings': list(written.get('warnings') or ()),
+                        'left_out': left_out,                  # DP-8428
                         # F-37. Named here, before the quality gate below can
                         # return: a refused run never publishes, so its mesh
                         # is the one in its own directory and `constant/
@@ -4370,7 +5636,7 @@ class DomainOperations:
             payload.update(failure_payload(
                 task='gmsh.compute',
                 reason=('the run was cancelled before it finished' if cancelled
-                        else crashed
+                        else outside or crashed
                         or result.get('error') or 'the Gmsh run failed'),
                 log=str(layout.log)))
             payload['cancelled'] = cancelled
@@ -4489,9 +5755,13 @@ class DomainOperations:
         rather than passed, which is what draws the outline's ``waived`` glyph
         instead of a plain tick.
         """
-        from foammesh.core.gmsh.manifest import RunBuilder
+        from foammesh.core.gmsh.manifest import (
+            _MESH_FILES, RunBuilder, published_mesh_is)
         from foammesh.core.run_result import failure_payload
 
+        # DP-7643. A run whose mesh an unlock took away is the case's again.
+        if record.document.pop('discarded', None):
+            record.write()
         # Plan 30 WP-07 (F-36), reopened and rescoped by Plan 31 CP-01
         # (C31-01). The mesh Gmsh wrote is the run's result. Everything below
         # is about what is *additionally* made from it, and none of it may
@@ -4510,6 +5780,7 @@ class DomainOperations:
         # Check 5. What the run grew, written before anything is made from the
         # mesh, so a publication that fails still leaves the layer measurement
         # the run took.
+        self._keep_replaced_layers(session, record)
         coverage = self._record_gmsh_layer_coverage(session, record)
         if coverage:
             payload['layer_coverage'] = coverage
@@ -4517,8 +5788,10 @@ class DomainOperations:
         export_settings = _job_export_settings(record)
         target = str(export_settings.get('targetSolver') or 'unselected')
         if export_settings.get('writesSu2'):
-            payload['su2_export'] = self._su2_export_receipt(record)
+            payload['su2_export'] = await asyncio.to_thread(
+                self._su2_export_receipt, record)
         published = False
+        earlier = RunBuilder.earlier_publication(record)
         if export_settings.get('publishesPolyMesh', True):
             try:
                 publication = self._publish_gmsh_result(
@@ -4527,7 +5800,8 @@ class DomainOperations:
                     publication = await publication
                 payload['publication'] = publication
             except ValidationFailedError as error:
-                if target != 'unselected':
+                kept = _kept_mesh_words(record)
+                if target != 'unselected' and not kept:
                     # DP-7196. A refusal to publish is this run's end, said
                     # in the one shape a failed run reports: raised, the
                     # command failed with no run id and no reason, and the
@@ -4543,14 +5817,18 @@ class DomainOperations:
                         log=str(record.layout.log), built=True))
                     return OperationResult('failed', command.operation,
                                            session.revisions, payload=payload)
+                why = str(error).rstrip('.')
                 payload['publication'] = {
                     'status': 'failed', 'artifact': str(record.layout.mesh),
                     'reason': (
-                        f'{error} No target solver is selected, so nothing '
+                        f'{why}. {kept}' if kept else
+                        f'{why}. No target solver is selected, so nothing '
                         'asked for a polyMesh; the Gmsh mesh itself is in the '
                         'run directory and can be inspected and saved.')}
             else:
                 published = True
+        #: DP-7580. What is said of the earlier mesh this run set aside.
+        set_aside = ''
         if published:
             try:
                 couples = await self._couple_gmsh_non_conformal_pairs(
@@ -4564,10 +5842,17 @@ class DomainOperations:
                                        session.revisions, payload=payload)
             if couples:
                 payload['interface_couples'] = couples
+                await asyncio.to_thread(
+                    RunBuilder.record_published_mesh_rewritten,
+                    record, session.case_path)
             check = await self._check_published_gmsh_mesh(session, command)
             payload['check_mesh'] = check
+            if not check.get('ran'):
+                await self._say_what_the_gmsh_run_lacks(
+                    session, record, check)
         else:
-            census = self._census_native_gmsh_mesh(record)
+            census = await asyncio.to_thread(
+                self._census_native_gmsh_mesh, record)
             if _job_is_planar(record):
                 # DP-674. A planar section's cells are its faces.
                 from dataclasses import replace as _replace
@@ -4581,22 +5866,63 @@ class DomainOperations:
                     built=True))
                 return OperationResult('failed', command.operation,
                                        session.revisions, payload=payload)
-            if payload.get('publication', {}).get('status') == 'failed':
-                RunBuilder.record_publication_failure(
-                    record, payload['publication']['reason'])
+            refused = payload.get('publication', {}).get('status') == 'failed'
+            if refused and earlier and await asyncio.to_thread(
+                    published_mesh_is, {'publication': earlier},
+                    session.case_path, names=_MESH_FILES):
+                # DP-7366. This run's own mesh is still the mesh of the case.
+                await asyncio.to_thread(
+                    RunBuilder.record_publication_refused, record,
+                    payload['publication']['reason'], earlier,
+                    session.case_path)
             else:
-                reason = self._no_publication_reason(export_settings)
+                # DP-7580. The run's mesh is the file Gmsh wrote. An OpenFOAM
+                # mesh left in the case is an earlier one, and everything
+                # that opens the case mesh -- the viewport, Check mesh, the
+                # exports -- took it for the mesh of this run.
+                try:
+                    set_aside = await self._set_earlier_mesh_aside(
+                        session, record)
+                except (OSError, ValueError) as error:
+                    reason = (
+                        'the run published no OpenFOAM mesh, and the mesh of '
+                        'an earlier run could not be taken out of '
+                        'constant/polyMesh: '
+                        f'{getattr(error, "strerror", None) or error}. '
+                        'Close any program that has it open and run again.')
+                    RunBuilder.record_publication_failure(record, reason)
+                    payload.update(failure_payload(
+                        task='gmsh.publish', reason=reason,
+                        log=str(record.layout.log), built=True))
+                    return OperationResult('failed', command.operation,
+                                           session.revisions, payload=payload)
+                reason = (payload['publication']['reason'] if refused else
+                          self._no_publication_reason(export_settings))
+                told = {'set_aside': set_aside} if set_aside else {}
+                if refused or target == 'openfoam':
+                    told['openfoam_wanted'] = True
+                    if set_aside:
+                        reason = f'{reason.rstrip(".")}. {set_aside}'
                 RunBuilder.record_publication(record, {
-                    'status': 'skipped', 'reason': reason,
+                    'status': 'skipped', 'reason': reason, **told,
+                    'no_case_mesh': True,       # none is left beside it
                     'element_census': census.to_dict()})
                 payload['publication'] = {
-                    'status': 'skipped', 'reason': reason,
+                    'status': 'failed' if refused else 'skipped',
+                    'reason': reason, **told,
                     'artifact': str(census.path),
                     'summary': census.summary}
             check = {'ran': False, 'status': 'skipped',
                      'reason': 'checkMesh reads a polyMesh, and this run '
                                'published none'}
             payload['check_mesh'] = check
+            await self._say_what_the_gmsh_run_lacks(session, record, check)
+            # DP-7455. A mesh all the same, and no publication announces it:
+            # it is packed into the project file when the command ends.
+            from foammesh.core.case import project_files
+            held = project_files.session_for(session.case_path)
+            if held is not None:
+                held.mesh_changed()
         # Plan 49 SR7. What this mesh was built from, for the export gate.
         self._record_built_intent(
             session, 'gmsh', 'su2' if export_settings.get('writesSu2') else
@@ -4612,10 +5938,29 @@ class DomainOperations:
         # Both used to be one flag over every task the run covered.
         warning_for = {'gmsh.compute'} if warning else set()
         reasons = []
-        if check.get('ran') and check.get('status') != 'accepted':
+        stopped = str(check.get('stopped') or '')
+        if stopped:
+            pass            # DP-8911: the step stays open, below
+        elif check.get('ran') and check.get('status') != 'accepted':
             warning_for.add('gmsh.qa')
             reasons.append('checkMesh did not accept the mesh: {0}'.format(
-                check.get('status') or 'no verdict'))
+                check.get('level_line') or check.get('status')
+                or 'no verdict'))
+        elif check.get('ran') and check.get('level') == 'poor':
+            # DP-7375. Accepted, and worth improving: the same mark the
+            # snappy route gives the same mesh.
+            warning_for.add('gmsh.qa')
+            reasons.append('checkMesh: {0}'.format(
+                check.get('level_line') or ''))
+        elif check.get('ran') and check.get('severity') == 'incomplete':
+            # DP-8050. No verdict is nothing to tick the step for.
+            warning_for.add('gmsh.qa')
+            reasons.append('checkMesh gave no verdict on the mesh')
+        unpublished = payload.get('publication') or {}
+        if unpublished.get('openfoam_wanted'):
+            # DP-7580. The step read done, as if OpenFOAM had a mesh.
+            warning_for.add('gmsh.publish')
+            reasons.append(unpublished['reason'])
         warning = bool(warning_for)
         # R119/R158. The compute task is recorded as *waived*, not passed, when
         # its own gate refused and a human overrode it. The run used to record
@@ -4623,19 +5968,34 @@ class DomainOperations:
         # over a recorded override and the `⚑` WAIVED glyph the app already
         # defines was never drawn for the one case it exists for.
         waived = () if accepted else ('gmsh.compute',)
+        mesh_counts = await self._count_finished_gmsh_mesh(session)
         payload['task_state'] = self._record_engine_run_success(
             session, command, warning=warning, waived=waived, seconds=seconds,
             warning_for=tuple(sorted(warning_for)), reasons=tuple(reasons),
             configured=_job_configured_tasks(record),
-            exclude=() if check.get('ran') else ('gmsh.qa',),
+            mesh_counts=mesh_counts, record=record,
+            exclude=() if check.get('ran') and not stopped
+            else ('gmsh.qa',),
             # Plan 40 UXA6 (#1). checkMesh did not rate this mesh (the SU2
-            # readiness check judged it, or checkMesh gave no verdict): the
-            # outline says evidenced, not done.
-            evidenced=('gmsh.qa',) if check.get('ran') and (
-                check.get('check') == 'quality.su2_readiness'
-                or check.get('severity') == 'incomplete') else ())
-        return self._artifact_result(session, command, payload,
-                                     invalidates=('quality', 'exports'))
+            # readiness check judged it): the outline says evidenced, not
+            # done. DP-8050: a warning stays a warning.
+            evidenced=('gmsh.qa',) if check.get('ran') and not stopped
+            and 'gmsh.qa' not in warning_for
+            and check.get('check') == 'quality.su2_readiness' else ())
+        result = self._artifact_result(session, command, payload,
+                                       invalidates=('quality', 'exports'))
+        if unpublished.get('openfoam_wanted'):
+            # DP-7681. Accepted without a mesh for OpenFOAM, and said so.
+            result = dataclasses.replace(
+                result, warnings=(unpublished['reason'],))
+        if stopped:
+            result = dataclasses.replace(
+                result, warnings=(*result.warnings, stopped))
+        # DP-8969. The checks that open Export, as after a snappy run. Last:
+        # the case is as this run leaves it.
+        return dataclasses.replace(result, payload=dict(
+            result.payload, task_state=self._advance_pipeline_gates(
+                session, command, payload['task_state'])))
 
     async def _couple_gmsh_non_conformal_pairs(
             self, session: CaseSession, command: Command, record,
@@ -4732,12 +6092,11 @@ class DomainOperations:
             if reasons:
                 return reasons[0]
         if order > 2:
-            # DP-7220. Not "second order", and not counted or drawn.
+            # DP-7220. Not "second order".
             return (f'the mesh is order {order} and constant/polyMesh is a '
                     'first-order format, so the run kept its native MSH '
                     'instead, in its run folder (foammesh/runs/<run>/'
-                    'mesh.msh); FoamMesh does not draw or count an order '
-                    f'{order} mesh, but it is saved with the run')
+                    'mesh.msh); it is counted, inspectable and saveable')
         if order > 1:
             return ('the mesh is second order and constant/polyMesh is a '
                     'first-order format, so the run kept its native MSH '
@@ -4858,9 +6217,39 @@ class DomainOperations:
                 session, record, None, engine_id='gmsh',
                 task_id=_GATE_TASK_ID, report=report,
                 reason=str(command.parameters.get('accept_reason') or ''))
-        return await self._finish_gmsh_run(
+        result = await self._finish_gmsh_run(
             session, command, record, self._prepared_for_run(session, report),
             payload, accepted=accepted)
+        if accepted and result.status == 'accepted':
+            self._accept_checked_gmsh_mesh(
+                session, command, result.payload, report)
+        return result
+
+    def _accept_checked_gmsh_mesh(self, session: CaseSession,
+                                  command: Command, payload: dict,
+                                  report: dict) -> None:
+        """Record the decision to keep a mesh the element gate passed and the
+        mesh check did not, such as one with no face of an inlet (DP-8190).
+
+        Accept anyway on it named this run, whose own verdict is a pass, so
+        nothing was recorded and the export still refused the mesh. The
+        *report* of the run names the geometry and the policy, which the
+        check for SU2 does not.
+        """
+        from foammesh.core.engine.base import qa_task_id
+        from foammesh.core.quality.waiver import BOUND_EVIDENCE
+
+        task = qa_task_id('gmsh')
+        found = self._current_report(session, task) or {}
+        if (not str(command.parameters.get('accept_reason') or '').strip()
+                or found.get('stale') or found.get('verdict') != 'fail'
+                or not found.get('overridable')):
+            return
+        payload['quality_override'] = self._record_quality_override(
+            session, None, None, engine_id='gmsh', task_id=task,
+            report={**{key: report.get(key) for key in BOUND_EVIDENCE},
+                    **{key: value for key, value in found.items() if value}},
+            reason=str(command.parameters['accept_reason']))
 
     async def _gmsh_publish_stage(self, session: CaseSession,
                                   command: Command,
@@ -4870,11 +6259,23 @@ class DomainOperations:
         DP-6134. The run is not meshed again: its mesh.msh is read, the
         polyMesh written, coupled and checked -- the tail every Gmsh run ends
         with (:meth:`_finish_gmsh_run`).
+
+        DP-7269. Newest by the time the run recorded: run ids are random.
+        DP-7270. The quality gate's answer stands: a refused run is published
+        only when its own manifest holds the Accept decision about it, and an
+        ``invalid`` one (an inverted cell) never is. A run the gate never
+        judged -- stopped, or failed -- is not a candidate.
         """
+        from types import SimpleNamespace
+
         from foammesh.core.gmsh.manifest import (
             ManifestError, RunBuilder, RunManifest, list_runs,
         )
+        from foammesh.core.gmsh.quality import (
+            REPORT_TASK_ID as _GATE_TASK_ID, refusal_words,
+        )
         from foammesh.core.quality import binding
+        from foammesh.core.run_result import failure_payload
 
         session.require_writable()
         # A run row with no engine recorded is this engine's: only it ever
@@ -4886,26 +6287,55 @@ class DomainOperations:
                       if row.get('run_id')
                       and str(row.get('engine_id') or own) == own]
         record = None
+        # DP-7832. After a restore the case's run is the newest one kept.
+        candidates.sort(key=lambda row: not row.get('discarded'))
         for row in reversed(candidates):
             try:
                 found = RunManifest.read(
                     RunBuilder(session.case_path).root(str(row['run_id'])))
             except (ManifestError, OSError, ValueError):
                 continue
-            if found.layout.mesh.is_file():
+            if (found.layout.mesh.is_file()
+                    and found.document.get('quality_verdict')):
                 record = found
                 break
         if record is None:
             raise PreconditionFailedError(
-                'no Gmsh run has built a mesh yet, so there is nothing to '
+                'no Gmsh run has finished a mesh yet, so there is nothing to '
                 'publish; generate the mesh first')
         report = binding.run_report(session.case_path, record.run_id) or {}
         stored = dict(record.document.get('quality_verdict') or {})
         payload = {'run_id': record.run_id, 'engine_id': 'gmsh',
                    'quality_verdict': stored, 'republished': True}
+        accepted = bool(stored.get('accepted'))
+        if not accepted:
+            override = dict(record.document.get('quality_override') or {})
+            covered = bool(override) and (
+                str(override.get('report_fingerprint') or '')
+                == str(report.get('report_fingerprint') or ''))
+            if covered and stored.get('overridable'):
+                payload['quality_override'] = override
+            else:
+                said = refusal_words(SimpleNamespace(
+                    reason=stored.get('reason'),
+                    warnings=tuple(stored.get('warnings') or ())))
+                if stored.get('overridable'):
+                    said += (' The newest mesh was refused by the quality '
+                             'check, so it was not published. Accept it '
+                             'first, or generate the mesh again.')
+                else:
+                    said += (f' This verdict is '
+                             f'{stored.get("verdict") or "invalid"}, which '
+                             'cannot be accepted; re-mesh instead.')
+                    payload['override_refused'] = True
+                payload.update(failure_payload(
+                    task=_GATE_TASK_ID, reason=said.strip(),
+                    log=str(record.layout.log), built=True))
+                return OperationResult('failed', command.operation,
+                                       session.revisions, payload=payload)
         return await self._finish_gmsh_run(
             session, command, record, self._prepared_for_run(session, report),
-            payload, accepted=bool(stored.get('accepted', True)))
+            payload, accepted=accepted)
 
     def _prepared_for_run(self, session: CaseSession, report: dict):
         """The prepared revision *this run* was meshed from.
@@ -4947,10 +6377,15 @@ class DomainOperations:
         """
         from dataclasses import replace as _replace
 
+        from foammesh.core.engine.base import qa_task_id
+
         # Plan 28 WP4. Which check, per the target solver: a Gmsh user meshing
         # for SU2 usually has no OpenFOAM at all, and running checkMesh at
         # them left `gmsh.qa` unrun on a mesh that was in fact fine.
         operation = self._qa_operation(session)
+        failures = self._checks_for(session)['failures']
+        task_id = qa_task_id(self._engine_id(session))
+        failures.pop(task_id, None)
         inner = _replace(command, operation=operation, parameters={
             key: value for key, value in dict(command.parameters).items()
             if key in ('on_line', 'timeout_seconds')})
@@ -4968,6 +6403,14 @@ class DomainOperations:
                     'check': operation,
                     'details': dict(getattr(error, 'details', None) or {})}
         payload = result.payload or {}
+        if _check_was_cancelled(payload):
+            # DP-7930. A Cancel that came as the run was finishing.
+            error = self._stopped_error(
+                {'title': 'checkMesh', 'operation': operation})
+            failures[task_id] = _check_failure(operation, error)
+            return {'ran': False, 'status': 'cancelled', 'reason': str(error),
+                    'check': operation, 'job_id': payload.get('job_id'),
+                    'details': dict(error.details)}
         report = payload.get('parsed') if isinstance(
             payload.get('parsed'), dict) else {}
         verdict = report.get('result') if isinstance(
@@ -4978,6 +6421,15 @@ class DomainOperations:
                 'job_id': payload.get('job_id'),
                 'mesh_ok': verdict.get('mesh_ok'),
                 'severity': verdict.get('severity'),
+                # DP-7375. How good the mesh is, beside the check's own word.
+                'level': verdict.get('level'),
+                'level_line': verdict.get('level_line'),
+                **({'stopped': payload['check_stopped']}         # DP-8911
+                   if payload.get('check_stopped') else {}),
+                # DP-8181. What was asked for and is not in the mesh.
+                **({'asked_for': verdict['asked_for']}
+                   if verdict.get('asked_for')
+                   and not verdict.get('incomplete') else {}),
                 'warnings': list(result.warnings or ())}
 
     @staticmethod
@@ -5005,6 +6457,33 @@ class DomainOperations:
                 labels[f'surface_{geometry_id}'] = name
         return labels
 
+    @staticmethod
+    def _edges_of_removed_parts(case_path, names) -> set[str]:
+        """DP-8147. The *names* that stand for a surface the case has no more.
+
+        ``surface_<geometry id>`` is the program's own name of a staged
+        surface. Its edges file outlives the part, and with no part to take a
+        name from the table showed the id. A name that is not the program's,
+        and every name in a case with no geometry of its own, stays.
+        """
+        from foammesh.core.geometry import GeometryArtifactStore
+
+        store = GeometryArtifactStore(case_path)
+        try:
+            if not store.manifest_path.is_file():
+                return set()
+            here = {str(entry.get('geometry_id') or '')
+                    for entry in store.entries()}
+        except (OSError, ValueError):
+            return set()
+        gone = set()
+        for name in names:
+            own = re.fullmatch(
+                r'surface_([0-9a-f]{32})(?:_features_\d+)?', name)
+            if own and own.group(1) not in here:
+                gone.add(name)
+        return gone
+
     def _mesh_feature_edges(self, session: CaseSession,
                             command: Command) -> OperationResult:
         """List what ``surfaceFeatures`` extracted, and optionally its geometry.
@@ -5017,6 +6496,9 @@ class DomainOperations:
         from foammesh.core.mesh.emesh_reader import discover_feature_edges
 
         found = discover_feature_edges(session.case_path)
+        gone = self._edges_of_removed_parts(
+            session.case_path, [item.name for item in found])
+        found = [item for item in found if item.name not in gone]
         labels = self._staged_surface_labels(session.case_path)
         include = bool(command.parameters.get('include_segments'))
         # Plan 37 #2(a). A surface whose solids take different feature levels
@@ -5126,8 +6608,8 @@ class DomainOperations:
                                  for name, values in fields.items()}
         return self._read_result(session, command, payload)
 
-    def _quality_mesh_report(self, session: CaseSession,
-                             command: Command) -> OperationResult:
+    async def _quality_mesh_report(self, session: CaseSession,
+                                   command: Command) -> OperationResult:
         """Compose one self-contained HTML report from what already exists.
 
         Every figure is read from the artefact that measured it. Nothing here
@@ -5142,8 +6624,16 @@ class DomainOperations:
         )
 
         case = Path(session.case_path)
+        # DP-7969. The working copy of a project file is removed at Close, so
+        # the report goes to the project's exports folder.
+        from foammesh.core.case import project as projects
+        from foammesh.core.case.project_files import case_name
+        exports = projects.exports_folder(case)
+        from foammesh.core.facade.file_names import named_to_write
+        named_to_write(command.parameters.get('destination'), 'destination')
         destination = Path(command.parameters.get('destination')
-                           or case / DEFAULT_REPORT_PATH)
+                           or (case / DEFAULT_REPORT_PATH if exports is None
+                               else exports / Path(DEFAULT_REPORT_PATH).name))
         if destination.suffix.lower() not in ('.html', '.htm'):
             raise ValidationFailedError(
                 'the mesh report is an HTML document; use quality.report.export '
@@ -5160,9 +6650,10 @@ class DomainOperations:
         verdict = worst_verdict(
             summary.get('disposition') or summary.get('verdict'),
             checkmesh.get('verdict'), mesh_quality.get('gate_verdict'))
+        judged = self._report_level(session, mesh_quality, layers)
         report = compose(
             header={
-                'case': case.name,
+                'case': case_name(case),
                 'generated': datetime.datetime.now(
                     datetime.timezone.utc).isoformat(timespec='seconds'),
                 'engine': engine_id,
@@ -5173,17 +6664,19 @@ class DomainOperations:
             geometry=self._report_geometry(session),
             repair_history=self._report_repair_history(session),
             settings=self._report_settings(mesh_quality, manifest),
-            result=self._report_result(session, checkmesh),
-            quality=self._report_quality(checkmesh, mesh_quality),
+            result=await asyncio.to_thread(         # DP-8716: may read a mesh
+                self._report_result, session, checkmesh),
+            quality=self._report_quality(judged, checkmesh, mesh_quality),
             layers=layers,
             warnings=list(manifest.get('warnings') or ())
                      + list(mesh_quality.get('warnings') or ()),
-            verdict=verdict,
-            reason=(mesh_quality.get('reason')
-                    or summary.get('reason') or ''))
+            verdict=verdict, level=str(judged.get('level') or 'unchecked'),
+            reason=str(judged.get('levelLine') or ''),
+            notes=judged.get('levelNotes') or ())
         path = report.write(destination)
         return self._artifact_result(session, command, {
             'path': str(path), 'verdict': verdict,
+            'level': judged.get('level'), 'level_line': judged.get('levelLine'),
             'bytes': path.stat().st_size})
 
     @staticmethod
@@ -5244,7 +6737,32 @@ class DomainOperations:
             settings['OpenFOAM target'] = manifest['target']
         return settings
 
+    @staticmethod
+    def _report_file_mesh(path) -> dict:
+        """DP-7504. The counts of a mesh that is one file (SU2, MSH)."""
+        from foammesh.core.mesh.census import element_census
+
+        census = element_census(path)
+        if census.read_error or not census.has_cells:
+            return {}
+        families = (census.volume_by_family if census.volume_count
+                    else census.surface_by_family)
+        return {'cells': int(sum(families.values())),
+                'points': int(census.point_count),
+                'cells_by_type': {name: int(count) for name, count
+                                  in families.items() if count}}
+
     def _report_result(self, session: CaseSession, checkmesh: dict) -> dict:
+        # DP-7504. A run for SU2 publishes no polyMesh and has no checkMesh
+        # report: its mesh is the SU2 file, and a polyMesh beside it is an
+        # earlier mesh. The report said "No mesh has been produced.".
+        from foammesh.core.facade.mesh_presence import native_mesh_artifact
+        from foammesh.core.import_export.case_mesh import (
+            su2_mesh_beside_an_earlier_one)
+
+        if su2_mesh_beside_an_earlier_one(session.case_path):
+            return self._report_file_mesh(
+                native_mesh_artifact(session.case_path))
         result = {name: checkmesh.get(name)
                   for name in ('cells', 'faces', 'points')
                   if checkmesh.get(name) is not None}
@@ -5257,21 +6775,68 @@ class DomainOperations:
 
             mesh = read_poly_mesh(session.case_path, layout_expectation='any')
         except Exception:                                    # noqa: BLE001
-            return {}
+            path = native_mesh_artifact(session.case_path)
+            return self._report_file_mesh(path) if path else {}
         return {'cells': mesh.cell_count, 'faces': mesh.face_count,
                 'points': int(mesh.points.shape[0])}
 
+    def _report_level(self, session: CaseSession, mesh_quality: dict,
+                      layers: dict) -> dict:
+        """The verdict the strip shows for this mesh (DP-7375, DP-137)."""
+        from foammesh.core.quality.verdict import case_verdict
+        from foammesh.core.quality import waiver as waiver_module
+
+        try:
+            report = self._current_quality_report(session)
+        except (OSError, ValueError):
+            report = None
+        return case_verdict(report, mesh_quality,
+                            self._binding_waivers(session, waiver_module),
+                            layers)
+
     @staticmethod
-    def _report_quality(checkmesh: dict, mesh_quality: dict) -> dict:
+    def _report_quality(judged: dict, checkmesh: dict,
+                        mesh_quality: dict) -> dict:
+        from foammesh.core.quality.level import metric_level
+
         checks = [dict(item) for item in (checkmesh.get('checks') or ())]
+        if judged.get('source'):
+            for metric in judged.get('metrics') or ():
+                if metric.get('achievedMinimum') is None:
+                    continue
+                units = str(metric.get('units') or '')
+                checks.append({
+                    'name': (str(metric.get('measure') or '')
+                             + (f' ({units})' if units else '')),
+                    'value': metric.get('achievedMinimum'),
+                    'verdict': metric.get('verdict'),
+                    'level': metric_level(metric, judged),
+                    'detail': '',
+                })
         for metric in mesh_quality.get('metrics') or ():
             checks.append({
                 'name': f'element {metric.get("measure")}',
                 'value': metric.get('achievedMinimum'),
                 'verdict': metric.get('verdict'),
+                'level': metric_level(metric),
                 'detail': metric.get('reason') or '',
             })
-        return {'checks': checks, 'sets': checkmesh.get('sets') or ()}
+        return {'checks': checks, 'sets': checkmesh.get('sets') or (),
+                'log': judged.get('failedCheckLine') or '',
+                'findings': [str(item) for item in
+                             (*(judged.get('blocking') or ()),
+                              *(judged.get('advisory') or ()))]}
+
+    @staticmethod
+    def _write_json_whole(path: Path, document: dict) -> None:
+        import json as _json
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix('.json.tmp')
+        temporary.write_text(
+            _json.dumps(document, indent=2, sort_keys=True) + '\n',
+            encoding='utf-8')
+        replace_retrying(temporary, path)
 
     def _write_quality_report(self, session: CaseSession, record, verdict,
                               thresholds, *, prepared_revision: str) -> dict:
@@ -5284,7 +6849,6 @@ class DomainOperations:
         that would defeat the property the waiver exists for, which is that a
         decision stops covering a mesh once the mesh changes.
         """
-        import json as _json
         from foammesh.core.gmsh.manifest import RunBuilder
         from foammesh.core.gmsh.quality import REPORT_PATH, build_report
 
@@ -5299,18 +6863,41 @@ class DomainOperations:
         # measured, so nothing reading it back -- an acceptance above all --
         # could tell which candidate it belonged to.
         document['run_id'] = str(record.document.get('run_id') or '')
-        path = Path(session.case_path) / REPORT_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix('.json.tmp')
-        temporary.write_text(
-            _json.dumps(document, indent=2, sort_keys=True) + '\n',
-            encoding='utf-8')
-        os.replace(temporary, path)
+        self._write_json_whole(Path(session.case_path) / REPORT_PATH, document)
         # CP-05 item 2. The same document on the run that was judged, so a
         # later run rewriting the case-level file cannot take this candidate's
         # evidence -- or the decision somebody recorded against it -- with it.
         RunBuilder.record_quality_report(record, document)
         return document
+
+    async def _say_what_the_gmsh_run_lacks(self, session: CaseSession,
+                                           record, check: dict) -> None:
+        """DP-8374. No check has said it yet: a lost inlet read Good until
+        the mesh check of the Quality step was run."""
+        from foammesh.core.gmsh.manifest import RunBuilder
+        from foammesh.core.gmsh.quality import REPORT_PATH
+        from foammesh.core.quality import asked_for
+
+        asked = await asyncio.to_thread(
+            asked_for.of_gmsh_run, session.case_path, record.document)
+        if not asked:
+            return
+        check['asked_for'] = asked
+        document = record.document.get('quality_report')
+        if isinstance(document, dict):
+            document = {**document, 'asked_for': asked}
+            self._write_json_whole(
+                Path(session.case_path) / REPORT_PATH, document)
+            RunBuilder.record_quality_report(record, document)
+
+    @staticmethod
+    def _decision_to_be_saved(session: CaseSession) -> None:
+        """DP-8987. A decision about a mesh is a record beside the settings,
+        and no setting changes with it: the case is unsaved by itself. Only
+        the step of the window, committed before it, used to mark it."""
+        from . import region_places
+
+        region_places.to_be_saved(session)
 
     def _record_quality_override(self, session: CaseSession, record,
                                  verdict, *, reason: str = '',
@@ -5382,6 +6969,7 @@ class DomainOperations:
             raise ValidationFailedError(
                 f'the mesh could not be accepted: {error}') from error
         path = waiver_module.write(session.case_path, waiver)
+        self._decision_to_be_saved(session)
         document = dict(waiver.to_dict(),
                         waiver_fingerprint=waiver.fingerprint, path=str(path))
         if record is not None:
@@ -5411,11 +6999,13 @@ class DomainOperations:
     def _record_engine_run_success(self, session: CaseSession, command: Command,
                                    *, warning: bool = False,
                                    exclude: tuple = (),
-                                   configured=(),
+                                   configured=None,
                                    waived: tuple = (),
                                    warning_for=None,
                                    reasons=(), evidenced: tuple = (),
-                                   seconds=None) -> dict | None:
+                                   seconds=None,
+                                   mesh_counts=None,
+                                   record=None) -> dict | None:
         """Advance the tasks this engine's atomic run actually performed.
 
         Bounded by what the engine declares it does, not by which tasks happen
@@ -5443,7 +7033,9 @@ class DomainOperations:
                 attribution['warning_for'] = tuple(warning_for)
             if reasons:
                 attribution['reasons'] = tuple(reasons)
-            staled = self._stale_checks_for_rerun(session, store, covered)
+            staled = self._stale_checks_for_rerun(
+                session, store, covered,
+                **({'not_run': exclude} if exclude else {}))    # DP-7580
             recorded = self._with_staled(
                 staled, store.record_atomic_run_success(
                     covered, warning=warning, **attribution,
@@ -5451,7 +7043,8 @@ class DomainOperations:
                     # carried settings for. The graph answers the same
                     # question from a page save that may have been refused,
                     # so it is not asked.
-                    configured=tuple(configured),
+                    **({} if configured is None
+                       else {'configured': tuple(configured)}),
                     # R119/R158. Only tasks this run actually covered: a
                     # waiver names a gate the run reached, never one it
                     # skipped.
@@ -5478,9 +7071,16 @@ class DomainOperations:
                        .ordered_tasks()
                        if task.task_id in covered and task.engine_stage
                        not in (None, '', 'checkMesh', 'surfaceFeatures')]
+            self._read_earlier_strips(session, command, engine_id,
+                                      writers[:-1])
             if writers:
                 self._record_stage_strip(session, command, writers[-1],
-                                         seconds=seconds)
+                                         seconds=seconds,
+                                         mesh_counts=mesh_counts)
+            if record is not None and isinstance(recorded, dict):
+                self._keep_steps_of_gmsh_run(
+                    session, store, record.layout.root)
+                recorded = dict(recorded, gmsh_run_id=str(record.run_id))
             return recorded
         except (FacadeError, TaskStateError, LookupError, OSError, ValueError):
             # A workflow that cannot be advanced must not invalidate a mesh
@@ -5522,15 +7122,41 @@ class DomainOperations:
                                  from_snapshot=from_snapshot)
         return recorded
 
+    def _read_earlier_strips(self, session: CaseSession, command: Command,
+                             engine_id: str, task_ids) -> None:
+        """DP-7974. The steps before a whole run's last one do not keep the
+        counts of the run before it: those of the stage this run kept, or
+        none. Nonessential, as the strips themselves are."""
+        try:
+            from foammesh.core.jobs import stage_snapshots as snapshots
+            from foammesh.core.mesh import stage_strip
+
+            for stage, task_id in snapshots.STAGE_TASKS.items():
+                if (task_id not in task_ids or task_id not in
+                        stage_strip.load(session.case_path, engine_id)):
+                    continue
+                stage_strip.forget(session.case_path, engine_id, task_id)
+                if snapshots.stage_mesh_path(session.case_path, stage):
+                    self._record_stage_strip(session, command, task_id,
+                                             from_snapshot=True)
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the earlier result strips were not read',
+                         exc_info=True)
+
     def _record_stage_strip(self, session: CaseSession, command: Command,
                             task_id: str, *, seconds=None,
-                            from_snapshot: bool = False) -> None:
+                            from_snapshot: bool = False,
+                            mesh_counts=None) -> None:
         """Keep the counts of the mesh a step wrote (Plan 40 UXA5).
 
         Read from the mesh itself, never a second tally. A step of a run to
         end is read from the copy kept for its stage, because the case root
         holds only the last stage's mesh by then; a single run is read from
         the case root. Nonessential: whatever goes wrong, no strip is kept.
+
+        *mesh_counts* are counts a worker already took of the finished mesh
+        (:meth:`_count_finished_gmsh_mesh`); ``{}`` says it was asked and has
+        none to keep, ``None`` that nobody asked.
         """
         try:
             from foammesh.core.jobs import stage_snapshots as snapshots
@@ -5572,6 +7198,11 @@ class DomainOperations:
                     return
             if folder is None:
                 folder = Path(session.case_path) / 'constant' / 'polyMesh'
+            if mesh_counts is not None:
+                if mesh_counts:
+                    stage_strip.record(session.case_path, engine_id, task_id,
+                                       mesh_counts, seconds)
+                return
             counts = stage_strip.mesh_counts(folder)
             if getattr(ENGINE_REGISTRY.get(engine_id),
                        'publishes_native_mesh_file', False):
@@ -5582,6 +7213,68 @@ class DomainOperations:
                                    counts, seconds)
         except Exception:                                    # noqa: BLE001
             logger.debug('no result strip kept for %s', task_id, exc_info=True)
+
+    async def _recount_gmsh_strip(self, session: CaseSession,
+                                  command: Command) -> None:
+        """DP-7872. The Generate step went on giving the cells of the run a
+        restored mesh was put over. Gmsh's steps leave one mesh between them.
+        """
+        from foammesh.core.engine.registry import ENGINE_REGISTRY
+        from foammesh.core.mesh import stage_strip
+
+        try:
+            engine_id, _store = self._task_state_store(session, command)
+            if not getattr(ENGINE_REGISTRY.get(engine_id),
+                           'publishes_native_mesh_file', False):
+                return
+            counts = await asyncio.to_thread(
+                stage_strip.mesh_counts,
+                Path(session.case_path) / 'constant' / 'polyMesh')
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the restored mesh was not counted', exc_info=True)
+            return
+        for task_id in stage_strip.load(session.case_path, engine_id):
+            if counts:
+                stage_strip.record(session.case_path, engine_id, task_id,
+                                   counts)
+            else:
+                stage_strip.forget(session.case_path, engine_id, task_id)
+
+    async def _count_finished_gmsh_mesh(self, session: CaseSession) -> dict:
+        """The finished Gmsh mesh's counts, read on a worker (DP-7660).
+
+        Counting a mesh with no counts in its header, or a native mesh file,
+        reads all of it. The answer belongs to the mesh that was there when
+        the worker began: when the case was closed or its mesh was written
+        again meanwhile, there is nothing to keep and ``{}`` is returned.
+        """
+        from foammesh.core.mesh import stage_strip
+
+        case_path = Path(session.case_path)
+        folder = case_path / 'constant' / 'polyMesh'
+
+        def stamp():
+            try:
+                found = (folder / 'owner').stat()
+            except OSError:
+                return None
+            return found.st_size, found.st_mtime_ns
+
+        def count():
+            before = stamp()
+            counts = self._gmsh_native_strip(
+                case_path, folder, stage_strip.mesh_counts(folder),
+                stage_strip)
+            return counts, before
+
+        try:
+            counts, before = await asyncio.to_thread(count)
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the finished mesh was not counted', exc_info=True)
+            return {}
+        if getattr(session, '_closed', False) or stamp() != before:
+            return {}
+        return counts or {}
 
     @staticmethod
     def _gmsh_native_strip(case_path, folder, counts, stage_strip):
@@ -5630,7 +7323,7 @@ class DomainOperations:
             return None
 
     def _stale_checks_for_rerun(self, session: CaseSession, store,
-                                performed) -> list:
+                                performed, *, not_run=()) -> list:
         """A new mesh makes every verdict on the old one stale (DP-1038).
 
         Plan 37 UF3. The checks below what this run performed are marked
@@ -5640,7 +7333,9 @@ class DomainOperations:
         rather than left to finish and be discarded (UF4's job record).
         """
         stale_below = getattr(store, 'stale_checks_below', None)
-        staled = list(stale_below(tuple(performed))) if stale_below else []
+        staled = (list(stale_below(
+            tuple(performed), **({'not_run': tuple(not_run)} if not_run else {})))
+            if stale_below else [])
         jobs = self._checks_for(session).setdefault('jobs', {})
         revision = _mesh_revision(getattr(session, 'case_path', ''))
         for job in list(jobs.values()):
@@ -5664,7 +7359,8 @@ class DomainOperations:
             exit_.get('kind') or '') == 'recovery_pending'
 
     def _record_stage_run_failure(self, session: CaseSession, command: Command,
-                                  task_id: str | None) -> dict | None:
+                                  task_id: str | None,
+                                  transition: str = 'fail') -> dict | None:
         """Record that the stage this task stands for has just failed (R92).
 
         The `fail` transition also invalidates the task's descendants, which
@@ -5680,17 +7376,29 @@ class DomainOperations:
 
         try:
             _engine_id, store = self._task_state_store(session, command)
-            return store.apply(task_id, 'fail')
+            return store.apply(task_id, transition)
         except (TaskStateError, LookupError, OSError, ValueError):
             return None
 
     @staticmethod
-    def _mesh_written_at(case_path) -> float | None:
+    def _job_began(job) -> float | None:
+        from datetime import datetime
+
         try:
-            return (Path(case_path) / 'constant' / 'polyMesh' / 'owner'
-                    ).stat().st_mtime
-        except OSError:
+            return datetime.fromisoformat(
+                str(job.started_at).replace('Z', '+00:00')).timestamp()
+        except (AttributeError, ValueError):
             return None
+
+    @staticmethod
+    def _mesh_written_at(case_path) -> float | None:
+        owner = Path(case_path) / 'constant' / 'polyMesh' / 'owner'
+        for path in (owner, owner.with_name('owner.gz')):     # DP-7426
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                continue
+        return None
 
     def _collect_check_artifacts(self, session: CaseSession, argv, report, *,
                                  started_at=None, wanted=None) -> dict | None:
@@ -5738,9 +7446,28 @@ class DomainOperations:
         return report
 
     @staticmethod
-    def _publish_pipeline_check(session: CaseSession, execution) -> None:
+    def _file_stopped_check(session: CaseSession, job) -> dict:
+        """File a checkMesh that did not end well as the check of this mesh.
+
+        DP-8911. Off the loop, like the report of one that did.
+        """
+        from foammesh.core.quality import MeshCheckService, parse_checkmesh
+        from foammesh.core.quality.check_stopped import log_of, settle_job
+
+        result = parse_checkmesh(log_of(job))
+        settle_job(result, job)
+        _, report = MeshCheckService.persist_result(
+            session.case_path, result, command=tuple(job.argv or ()),
+            log_path=job.log_path or session.case_path / 'foammesh' / 'logs'
+            / 'checkMesh.log')
+        return report.to_dict()
+
+    @staticmethod
+    def _publish_pipeline_check(
+            session: CaseSession, execution,
+            operation: str = 'workflow.run_pipeline') -> None:
         session.state.bus.publish(
-            Event.ARTIFACT_QUALITY_CHANGED, operation='workflow.run_pipeline',
+            Event.ARTIFACT_QUALITY_CHANGED, operation=operation,
             job_id=getattr(execution.job, 'job_id', None), artifacts=[],
             quality='checkMesh')
 
@@ -5778,12 +7505,14 @@ class DomainOperations:
         except (OSError, ValueError) as error:
             logger.warning('pipeline checkMesh output was not stored: %s', error)
             return None
-        # Plan 37 UF18. The pipeline's checkMesh keeps its outputs too. The
-        # job carries no start time; a file older than the mesh it checked
-        # cannot be this check's, so the mesh's own write time bounds it.
+        # Plan 37 UF18. The pipeline's checkMesh keeps its outputs too: the
+        # files not older than its own start. DP-8929. The mesh's write time
+        # bounded them, and a parallel run gathers the mesh after the check.
+        # It still does for a job without a start time.
         self._collect_check_artifacts(
             session, tuple(getattr(job, 'argv', ()) or ()), report,
-            started_at=self._mesh_written_at(session.case_path))
+            started_at=self._job_began(job)
+            or self._mesh_written_at(session.case_path))
         if publish:
             self._publish_pipeline_check(session, execution)
         return report.to_dict()
@@ -5805,6 +7534,11 @@ class DomainOperations:
         arrive later as task-state transitions and an
         ``ARTIFACT_QUALITY_CHANGED`` event. A check that cannot run is left
         unrun and retryable, and the mesh stays published and usable.
+
+        DP-8969. The checks that finish Quality once checkMesh has judged the
+        mesh are started the same way (`_quality_checks`): a run to end left
+        them for Check & Proceed, and Export stayed locked over a mesh the
+        run had made, checked and called good.
         """
         if not recorded:
             return recorded
@@ -5826,13 +7560,15 @@ class DomainOperations:
         """The check tasks ``recorded`` is blocked behind that may run now."""
         from foammesh.core.workflow.task_state_store import TaskStateError
 
-        blocked = recorded.get('blocked') if isinstance(recorded, dict) else None
-        if not blocked:
+        if not isinstance(recorded, dict):
             return []
+        blocked = recorded.get('blocked')
         accepted = ('passed', 'warning', 'skipped', 'completed', 'waived')
         try:
-            _engine_id, store = self._task_state_store(session, command)
+            engine_id, store = self._task_state_store(session, command)
             graph = store.load_result().graph
+            if not blocked:
+                return self._quality_checks(engine_id, graph, accepted)
             task = store.descriptor.task(str(blocked.get('task_id') or ''))
             return [
                 parent for parent in task.depends_on
@@ -5842,6 +7578,25 @@ class DomainOperations:
         except (TaskStateError, LookupError, OSError, ValueError,
                 AttributeError):
             return []
+
+    @staticmethod
+    def _quality_checks(engine_id: str, graph, accepted) -> list:
+        """DP-8969. What Check & Proceed on Quality would run next.
+
+        Only behind a mesh check that was recorded: one that was stopped or
+        could not run leaves the row, and Export, as they are.
+        """
+        from foammesh.core.workflow.step_tabs import ROW_TASKS
+
+        head, *checks = next(
+            (row for row in (ROW_TASKS.get(engine_id) or {}).values()
+             if 'common.summary' in row), (None,))
+        if head is None or graph.state(head).value not in accepted:
+            return []
+        return [task for task in checks
+                if task in CHECK_TASK_OPERATIONS
+                and graph.state(task).value not in accepted
+                and graph.is_runnable(task)]
 
     async def _gates_in_background(self, session: CaseSession,
                                    command: Command, recorded: dict) -> dict:
@@ -5855,16 +7610,34 @@ class DomainOperations:
         from foammesh.core.workflow.task_state_store import TaskStateError
 
         checks = self._checks_for(session)
+        # DP-8969. Nobody asked for these checks: what replaces the mesh (an
+        # unlock, an undo, the next run) does not wait for them and is not
+        # refused over them. One a person joined is theirs.
+        turn = {'own': [], 'aside': False}
+        checks.setdefault('turns', []).append(turn)
+
+        reading = getattr(getattr(session, 'jobs', None),
+                          'add_read_barrier', None)
+        leave = reading(functools.partial(
+            self.checks_make_way, session)) if callable(reading) else None
+        settled = False
         try:
             for _attempt in range(8):
                 blocked = recorded.get('blocked')
                 gates = self._runnable_gates(session, command, recorded)
-                if not blocked or not gates:
+                if not gates:
                     await self._settle_pipeline_gates(session, recorded)
                     return recorded
+                if not blocked and not settled:
+                    # The run's own steps are all recorded; what follows is
+                    # Quality's, and may fail without undoing them.
+                    settled = True
+                    await self._settle_pipeline_gates(session, recorded)
                 results = {}
                 jobs_run = {}
                 for gate in gates:
+                    if turn['aside']:
+                        return recorded
                     operation, inner = self._check_command(command, gate)
                     title = self._gate_title(session, command, gate)
                     try:
@@ -5872,35 +7645,53 @@ class DomainOperations:
                         if inspect.isawaitable(outcome):
                             # Plan 37 UF4 DP-1027: the same job a
                             # foreground Check & Proceed joins.
+                            asked = (checks.get('jobs') or {}).get(gate)
                             job = self._check_job(
                                 session, gate, operation, outcome, title)
                             jobs_run[gate] = job
+                            if job is not asked:
+                                job['after_run'] = True
+                                turn['own'].append(job)
                             outcome = await asyncio.shield(job['future'])
                         results[gate] = (operation, outcome)
                     except FacadeError as error:
+                        job = jobs_run.get(gate) or {}
+                        if (turn['aside'] or job.get('stop')
+                                or self._made_way(job, error)):
+                            # DP-8969. Cancelled, or making way for another
+                            # mesh: the checks after it are not started.
+                            return recorded
                         if gate not in jobs_run:
                             error = _actionable_check_error(
-                                title, operation, error)
+                                title, operation, error, gate)
                             checks['failures'][gate] = _check_failure(
                                 operation, error)
                         logger.warning('check %s did not run: %s', gate, error)
                     finally:
                         if gate not in jobs_run:
                             checks['checking'].pop(gate, None)
-                if len(results) != len(gates):
+                if turn['aside'] or len(results) != len(gates):
                     return recorded
                 previous = recorded
 
                 async def record(results=results, previous=previous,
                                  jobs_run=jobs_run):
+                    if turn['aside']:
+                        # DP-8984. It ended, and waited here behind the
+                        # unlock that replaced its mesh.
+                        return None
                     engine_id, store = self._task_state_store(session, command)
                     for gate, (operation, outcome) in results.items():
                         if gate in jobs_run:
                             # A result for a mesh replaced since is dropped.
                             self._assert_job_current(session, jobs_run[gate])
                         self._record_check(gate, operation, outcome, store)
-                    covered = getattr(
-                        ENGINE_REGISTRY.get(engine_id), 'ATOMIC_RUN_TASKS', ())
+                    if not previous.get('blocked'):
+                        # DP-8969. The run's steps are recorded already.
+                        return {'tasks': store.snapshot()['tasks'],
+                                'blocked': None}
+                    covered = _tasks_of_a_run(
+                        ENGINE_REGISTRY.get(engine_id), session.case_path)
                     attribution = {}
                     if (previous.get('warning')
                             and previous.get('warning_for') is not None):
@@ -5922,6 +7713,8 @@ class DomainOperations:
                 except (TaskStateError, LookupError, OSError, ValueError,
                         FacadeError) as error:
                     for gate, (operation, _outcome) in results.items():
+                        if self._made_way(jobs_run.get(gate) or {}, error):
+                            continue
                         if (isinstance(error, FacadeError)
                                 and (error.details or {}).get('actionable')):
                             checks['failures'][gate] = _check_failure(
@@ -5929,7 +7722,14 @@ class DomainOperations:
                             continue
                         checks['failures'][gate] = {
                             'operation': operation, 'reason': 'not_recorded',
-                            'message': str(error), 'retryable': True}
+                            'message': '{0} ran, but its result was not '
+                            'recorded: {1}. {2}'.format(
+                                self._gate_title(session, command, gate),
+                                str(error).strip().rstrip('.'),
+                                _check_again_sentence(gate)),
+                            'retryable': True}
+                    return recorded
+                if progressed is None or turn['aside']:
                     return recorded
                 progressed['advanced'] = list(
                     recorded.get('advanced', ())) + list(
@@ -5938,10 +7738,11 @@ class DomainOperations:
                     recorded.get('gates_run', ())) + list(gates)
                 progressed['warning'] = recorded.get('warning')
                 for key in ('warning_for', 'warning_reasons',
-                            'pipeline_run_id'):
+                            'pipeline_run_id', 'kept_stage',
+                            'gmsh_run_id'):
                     if key in recorded:
                         progressed[key] = recorded[key]
-                if progressed.get('blocked') == blocked:
+                if blocked and progressed.get('blocked') == blocked:
                     await self._settle_pipeline_gates(session, progressed)
                     return progressed
                 recorded = progressed
@@ -5954,6 +7755,10 @@ class DomainOperations:
             logger.exception('the pipeline check gates could not run')
             return recorded
         finally:
+            if leave is not None:
+                leave()
+            checks['turns'][:] = [other for other in checks['turns']
+                                  if other is not turn]
             # Plan 37 UF4 DP-1027. Only the flags this run set and no live
             # job owns: popping every entry cleared the "checking" flag of a
             # check the user had started from the page, while it still ran.
@@ -5962,10 +7767,11 @@ class DomainOperations:
                 if gate not in live:
                     checks['checking'].pop(gate, None)
             try:
-                session.state.bus.publish(
-                    Event.ARTIFACT_QUALITY_CHANGED,
-                    operation='workflow.run_pipeline', job_id=None,
-                    artifacts=[], quality='checks')
+                if not getattr(session, 'is_closed', False):
+                    session.state.bus.publish(
+                        Event.ARTIFACT_QUALITY_CHANGED,
+                        operation='workflow.run_pipeline', job_id=None,
+                        artifacts=[], quality='checks')
             except Exception:                               # noqa: BLE001
                 logger.debug('check completion was not announced',
                              exc_info=True)
@@ -5993,6 +7799,24 @@ class DomainOperations:
     def check_tasks_in_flight(self, session: CaseSession) -> list:
         """The background gate tasks of ``session`` (tests and shutdown)."""
         return list(self._checks_for(session)['tasks'])
+
+    def settle_ended_pipeline(self, session: CaseSession) -> bool:
+        """DP-7807. Keep what a Run to end finished before the program ended.
+
+        Asked once the step it was in has been cleaned up. True when the
+        case's mesh and steps are to be read again.
+        """
+        record = self._read_pipeline_resume(session.case_path)
+        if not record or not record.get('running'):
+            return False
+        command = Command(
+            'workflow.run_pipeline', session.case_id, {'engine_id': 'snappy'},
+            Actor('foammesh-recovery', ActorKind.SYSTEM), CommandSource.SYSTEM)
+        if self._settle_ended_pipeline(session, command):
+            return False
+        session.state.bus.publish(
+            Event.ARTIFACT_MESH_CHANGED, operation=command.operation)
+        return True
 
     async def resume_pipeline_gates(self, session: CaseSession) -> dict | None:
         """Finish the check gates a Run to end left unrun (DP-2815).
@@ -6030,8 +7854,8 @@ class DomainOperations:
 
         async def start():
             engine_id, store = self._task_state_store(session, command)
-            covered = getattr(
-                ENGINE_REGISTRY.get(engine_id), 'ATOMIC_RUN_TASKS', ())
+            covered = _tasks_of_a_run(
+                ENGINE_REGISTRY.get(engine_id), session.case_path)
             if not covered or not self._waits_on_a_gate(store, covered):
                 await asyncio.to_thread(
                     _settle_pipeline_run, session.case_path, found['run_id'])
@@ -6077,10 +7901,30 @@ class DomainOperations:
                 for parent in task.depends_on)
         return False
 
-    @staticmethod
-    async def _settle_pipeline_gates(session: CaseSession,
+    @classmethod
+    async def _settle_pipeline_gates(cls, session: CaseSession,
                                      recorded: dict | None) -> None:
         """Note that the run ``recorded`` came from has had its gates run."""
+        kept = (recorded or {}).get('kept_stage')
+        if kept:
+            # DP-7833. Redo comes back to the run with its checks passed.
+            from . import stage_history
+            try:
+                stage_history.refresh_run_documents(
+                    session, stage_history.task_store(session, 'snappy'),
+                    *kept)
+            except Exception:  # noqa: BLE001 - history is a convenience
+                logger.warning('the step states of the run were not kept',
+                               exc_info=True)
+        made = str((recorded or {}).get('gmsh_run_id') or '')
+        if made:
+            # DP-7958. So does a restore, for a Gmsh mesh.
+            from foammesh.core.gmsh.manifest import RunBuilder
+
+            from . import stage_history
+            cls._keep_steps_of_gmsh_run(
+                session, stage_history.task_store(session, 'gmsh'),
+                RunBuilder(session.case_path).root(made))
         run_id = str((recorded or {}).get('pipeline_run_id') or '')
         if not run_id:
             return
@@ -6104,11 +7948,24 @@ class DomainOperations:
                  if item.get('type') and item.get('included', True)}
         if not types:
             return {}
-        chosen = region_display_names(db)
         for source in (prepared, getattr(prepared, 'reference', None)):
             found = volume_types(source, types, {
-                **chosen, **cell_zone_region_names(db, source)},
+                **region_display_names(db, source),
+                **cell_zone_region_names(db, source)},
             ) if source else {}
+            if found:
+                return found
+        return {}
+
+    @staticmethod
+    def _gmsh_body_zones(session: CaseSession, prepared) -> dict:
+        """The word of the zone of each body typed Cell zone, by the name
+        its volume is published under."""
+        from foammesh.core.gmsh.execution import body_zone_words
+
+        db = getattr(getattr(session, 'state', None), 'db', None)
+        for source in (prepared, getattr(prepared, 'reference', None)):
+            found = body_zone_words(db, source) if source else {}
             if found:
                 return found
         return {}
@@ -6128,16 +7985,28 @@ class DomainOperations:
         from foammesh.core.gmsh.publish import PublishError, publish
 
         staged = record.layout.root / 'publication' / 'polyMesh'
+        # DP-7366. A refusal keeps this while its mesh is still in the case.
+        earlier = RunBuilder.earlier_publication(record)
         region_metadata = self._gmsh_volume_types(session, prepared)
+        for name, word in self._gmsh_body_zones(session, prepared).items():
+            region_metadata[name] = {                       # DP-8944
+                **region_metadata.get(name, {}), 'cell_zone': word}
         # Plan 48 WG (DP-445, DP-4215): the patches a build declared as the
         # front/back (empty) or wedge pair publish with that type, checked.
         from foammesh.core.gmsh import geometry_build as _gb
         roles = _gb.publish_roles(session.case_path)
+        # DP-7271. What a publication of this run left when it was refused or
+        # stopped after writing: the writer never writes over a mesh.
+        for leftover in (staged, staged.with_name(staged.name + '.tmp')):
+            if leftover.exists():
+                await asyncio.to_thread(
+                    shutil.rmtree, leftover, ignore_errors=True)
         try:
             report = await asyncio.to_thread(
                 publish,
                 record.layout.mesh, staged,
-                categories={**_gmsh_patch_categories(prepared),
+                categories={**_job_built_categories(record),
+                            **_gmsh_patch_categories(prepared),
                             **roles['categories'],
                             **_job_edge_categories(record)},
                 declared=roles['declared'] or None,
@@ -6147,11 +8016,18 @@ class DomainOperations:
                 non_conformal_pairs=_kept_apart_pairs(record),
                 extrusion=_job_extrusion(record),
                 surface_roles=_job_surface_roles(record) or None,
+                layers=_job_grows_layers(record),
                 source_fingerprint=record.document.get('job_digest', ''))
         except PublishError as error:
-            RunBuilder.record_publication_failure(record, str(error))
+            reason = await asyncio.to_thread(
+                RunBuilder.record_publication_refused, record, str(error),
+                earlier, session.case_path)
             raise ValidationFailedError(
-                f'the Gmsh mesh could not be published: {error}') from error
+                f'the Gmsh mesh could not be published: {reason}') from error
+        except OSError as error:
+            raise ValidationFailedError(await asyncio.to_thread(
+                self._gmsh_mesh_not_written, session, record, staged,
+                error, earlier)) from error
 
         # CP-05 item 3, the third of its three preconditions. Generation is
         # judged before this method is reached and structural validity is the
@@ -6164,9 +8040,11 @@ class DomainOperations:
         # a publisher that raised.
         gap = published_boundary_gap(report.to_dict())
         if gap:
-            RunBuilder.record_publication_failure(record, gap)
+            reason = await asyncio.to_thread(
+                RunBuilder.record_publication_refused, record, gap,
+                earlier, session.case_path)
             raise ValidationFailedError(
-                f'the Gmsh mesh could not be published: {gap}')
+                f'the Gmsh mesh could not be published: {reason}')
 
         # Plan 31 CP-05 item 7. Every publication record is written after the
         # mesh has already moved, so a process that died between the swap and
@@ -6185,13 +8063,29 @@ class DomainOperations:
         await asyncio.to_thread(
             RunBuilder.record_publication_started,
             record, session.case_path / 'constant' / 'polyMesh')
-        activation = await asyncio.to_thread(
-            self._swap_in_published_mesh, session, staged, record,
-            announce=False)
+        try:
+            activation = await asyncio.to_thread(
+                self._swap_in_published_mesh, session, staged, record,
+                announce=False)
+        except OSError as error:
+            raise ValidationFailedError(await asyncio.to_thread(
+                self._gmsh_mesh_not_written, session, record, staged,
+                error, earlier)) from error
+        except ValueError as error:
+            # DP-7271. Unrecorded, the run read `publishing` for good.
+            reason = ('the Gmsh mesh could not be put in constant/polyMesh: '
+                      f'{getattr(error, "strerror", None) or error}.')
+            reason = await asyncio.to_thread(
+                RunBuilder.record_publication_refused, record, reason,
+                earlier, session.case_path)
+            raise ValidationFailedError(reason) from error
         session.state.bus.publish(
             Event.ARTIFACT_MESH_CHANGED, operation='mesh.publish',
             run_id=record.run_id)
         document = {**report.to_dict(), **activation}
+        if activation.get('incomplete_mesh'):
+            document['warnings'] = [*(document.get('warnings') or ()),
+                                    activation['incomplete_mesh']]
         # Plan 49 SR5 (DP-5762). The non-conformal region interfaces, with
         # the regions they join, for the export to couple after the split;
         # a publication without any clears the last one's record.
@@ -6204,6 +8098,9 @@ class DomainOperations:
         document['patch_identity'] = await asyncio.to_thread(
             self._write_patch_identity,
             session, 'gmsh', report.patch_records, prepared)
+        # DP-7660. The evidence names the mesh by its digest, which reads the
+        # whole mesh once: read on a worker, and kept for the call below.
+        await asyncio.to_thread(self._read_mesh_digest, session.case_path)
         document['evidence'] = self._bind_evidence(
             session, checkpoint_fingerprint=str(
                 record.document.get('job_digest') or ''),
@@ -6211,6 +8108,70 @@ class DomainOperations:
         await asyncio.to_thread(RunBuilder.record_publication, record,
                                 document)
         return document
+
+    @staticmethod
+    def _gmsh_mesh_not_written(session: CaseSession, record, staged,
+                               error: OSError, earlier: dict) -> str:
+        """Record and word a finished Gmsh mesh the disk did not take.
+
+        DP-7666. A full disk was reported as "[Errno 28] No space left on
+        device" under "Gmsh did not run": it had run, and the mesh it wrote
+        is still in the run's folder.
+        """
+        import errno
+
+        from foammesh.core.gmsh.manifest import RunBuilder, poly_mesh_file
+        from foammesh.support.resource_budget import format_bytes
+
+        full = (getattr(error, 'errno', None) == errno.ENOSPC
+                or getattr(error, 'winerror', None) in (39, 112))
+        folder = Path(record.layout.root)
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            free = None
+        # The half-written copy is of no use, and takes room.
+        for leftover in (staged, staged.with_name(staged.name + '.tmp')):
+            shutil.rmtree(leftover, ignore_errors=True)
+        drive = folder.anchor.rstrip('\\/') or str(folder)
+        if full:
+            why = f'drive {drive} is full' + (
+                f' ({format_bytes(free)} free)' if free is not None else '')
+            then = ('Free some space on it, then press Publish again; the '
+                    'mesh does not have to be made a second time.')
+        else:
+            named = getattr(error, 'filename', None)
+            why = (getattr(error, 'strerror', None) or str(error)) + (
+                f' ({named})' if named else '')
+            then = ('Close the program that holds the file, then press '
+                    'Publish again.')
+        reason = (f'Gmsh made the mesh, but it could not be written to the '
+                  f'case: {why}.')
+        if not earlier and poly_mesh_file(
+                Path(session.case_path) / 'constant' / 'polyMesh', 'owner'):
+            reason += ' The mesh the case had before is kept.'
+        try:
+            reason = RunBuilder.record_publication_refused(
+                record, reason, earlier, session.case_path)
+        except OSError:
+            # The same full disk; the message still has to reach the person.
+            logger.warning('the refused publication could not be recorded',
+                           exc_info=True)
+        return f'{reason} {then}'
+
+    @staticmethod
+    def _read_mesh_digest(case_path) -> None:
+        """Hash the case's mesh now, so that asking for its digest is quick.
+
+        ``fingerprint_poly_mesh`` keeps the answer against the files' sizes
+        and times. A mesh it cannot read is the caller's to report.
+        """
+        from foammesh.core.case.model import fingerprint_poly_mesh
+
+        try:
+            fingerprint_poly_mesh(Path(case_path) / 'constant' / 'polyMesh')
+        except Exception:                                    # noqa: BLE001
+            logger.debug('the mesh was not hashed ahead', exc_info=True)
 
     def _bind_evidence(self, session: CaseSession, *,
                        checkpoint_fingerprint: str = '',
@@ -6268,7 +8229,7 @@ class DomainOperations:
             marker.parent.mkdir(parents=True, exist_ok=True)
             staging.write_text(json.dumps(document, indent=2, sort_keys=True),
                                encoding='utf-8')
-            os.replace(staging, marker)
+            replace_retrying(staging, marker)
         except OSError as error:
             staging.unlink(missing_ok=True)
             return {'bound': False, 'reason': str(error)}
@@ -6287,7 +8248,8 @@ class DomainOperations:
 
     @staticmethod
     def _surface_intent_gate(session: CaseSession, route: str, target,
-                             *, stage: str, **options) -> list:
+                             *, stage: str, forget: bool = True,
+                             **options) -> list:
         """Plan 49 SR7. The one surface-intent check before a run or export.
 
         The logic is ``core/engine/surface_capabilities.gate``; this maps its
@@ -6304,15 +8266,22 @@ class DomainOperations:
         except surface_capabilities.SurfaceIntentRefused as refusal:
             raise ValidationFailedError(
                 str(refusal), details=refusal.details()) from refusal
-        if stage == 'run':
+        if stage == 'run' and forget:
             surface_capabilities.forget_built_record(session.case_path)
         return issues
 
-    def _snappy_intent_gate(self, session: CaseSession) -> list:
+    def _snappy_intent_gate(self, session: CaseSession, **options) -> list:
         from foammesh.core.engine.registry import configured_target_solver
         return self._surface_intent_gate(
             session, 'snappy', configured_target_solver(session.state.db),
-            stage='run')
+            stage='run', **options)
+
+    def _say_why_not_written(self, session: CaseSession, name: str) -> None:
+        """DP-8157. A snappyHexMeshDict left unwritten for a setting of the
+        Refinement page is refused with that, not as one never asked for."""
+        if name == 'snappyHexMeshDict' and (
+                session.case_path / 'system' / 'blockMeshDict').is_file():
+            self._snappy_intent_gate(session, forget=False)
 
     @staticmethod
     def _intent_digest_now(session: CaseSession) -> str:
@@ -6448,6 +8417,8 @@ class DomainOperations:
     #: The minimum an OpenFOAM utility needs to open a case. A Gmsh case is
     #: configured entirely through the Gmsh job, so nothing else writes
     #: ``system/``, and ``checkMesh`` on a published mesh has nowhere to run.
+    #: DP-7493. It names every digit: a tool that rewrites the mesh (scale,
+    #: extrude) prints the points with this many.
     _MINIMAL_CONTROL_DICT = """\
 FoamFile
 {
@@ -6466,7 +8437,7 @@ deltaT          1;
 writeControl    timeStep;
 writeInterval   1;
 writeFormat     ascii;
-writePrecision  6;
+writePrecision  16;
 timeFormat      general;
 runTimeModifiable true;
 """
@@ -6479,6 +8450,9 @@ runTimeModifiable true;
         enumerated QA step -- checkMesh on the published mesh -- had nothing to
         run against. Written only when absent, so an authored case is never
         overwritten.
+
+        DP-7425. A case that only received a mesh has none either, so every
+        OpenFOAM tool run on the case mesh asks for this first.
         """
         system = session.case_path / 'system'
         control = system / 'controlDict'
@@ -6489,6 +8463,127 @@ runTimeModifiable true;
             created.append('system/controlDict')
         return {'created': created, 'system': str(system)}
 
+    #: What the case mesh is renamed to, beside the staged one, while a new
+    #: mesh takes its place.
+    _REPLACED_MESH = 'previous-active-polyMesh'
+
+    #: DP-7509. The name a folder without a whole mesh is kept under.
+    _INCOMPLETE_MESH = 'incomplete-polyMesh'
+
+    @staticmethod
+    def _recovery_of_case_mesh(service, case_path, record=None):
+        """A recovery point of the mesh about to be replaced, if it is one.
+
+        DP-7509. A constant/polyMesh with a file missing can be neither
+        fingerprinted nor restored, and asking for its recovery point ended a
+        good run with "could not be put in constant/polyMesh". It is replaced
+        without one, and its files stay in the run's folder.
+
+        *record* is the run whose mesh takes its place: the layers of the
+        replaced mesh were kept with it (:meth:`_keep_replaced_layers`).
+        """
+        from foammesh.core.case.model import is_whole_poly_mesh
+
+        if not is_whole_poly_mesh(case_path / 'constant' / 'polyMesh'):
+            return None
+        if record is None:
+            return service.snapshot(case_path, operation='mesh.publish')
+
+        from foammesh.core.quality.layer_report import layer_record_text
+
+        def layers(_case):
+            try:
+                return (record.layout.root / _REPLACED_LAYERS_FILE).read_text(
+                    encoding='utf-8') or None
+            except OSError:
+                return layer_record_text(case_path)
+        return service.snapshot(case_path, operation='mesh.publish',
+                                layers=layers)
+
+    @staticmethod
+    def _keep_replaced_layers(session: CaseSession, record) -> None:
+        """DP-7832. The layers of the mesh a run is about to replace.
+
+        The run writes its own before it publishes, and the recovery point is
+        made as it publishes: without this the replaced mesh came back with
+        the layers of the run that had replaced it.
+        """
+        from foammesh.core.quality.layer_report import layer_record_text
+
+        try:
+            (record.layout.root / _REPLACED_LAYERS_FILE).write_text(
+                layer_record_text(session.case_path) or '', encoding='utf-8')
+        except (AttributeError, OSError):
+            logger.warning('the layers of the replaced mesh were not kept',
+                           exc_info=True)
+
+    @classmethod
+    def _keep_incomplete_mesh(cls, moved) -> str:
+        """Keep a replaced folder that was no whole mesh; what to say of it.
+
+        Under its own name, which :meth:`_clear_replaced_meshes` leaves
+        alone; ``''`` when the folder was empty. """
+        moved = Path(moved)
+        try:
+            if not any(moved.iterdir()):
+                moved.rmdir()
+                return ''
+            kept = moved.with_name(moved.name.replace(
+                cls._REPLACED_MESH, cls._INCOMPLETE_MESH))
+            replace_retrying(moved, kept)
+        except OSError:
+            kept = moved
+        return ('constant/polyMesh held an incomplete OpenFOAM mesh, which '
+                'cannot be restored; its files were moved to '
+                f'{"/".join(kept.parts[-5:])} in the case.')
+
+    @classmethod
+    def _move_mesh_in(cls, staged, active) -> Path | None:
+        """Rename *staged* to *active*; where the mesh it replaced is now.
+
+        DP-7271. The replaced mesh had one fixed name in the run's folder and
+        stayed there, so the second publication of a run was refused with
+        "Access is denied": Windows never renames a folder over another.
+        Each replacement has its own name.
+        """
+        staged, active = Path(staged), Path(active)
+        active.parent.mkdir(parents=True, exist_ok=True)
+        previous = None
+        if active.exists():
+            previous = staged.with_name(
+                f'{cls._REPLACED_MESH}-{uuid.uuid4().hex[:8]}')
+            replace_retrying(active, previous)
+        try:
+            replace_retrying(staged, active)
+        except OSError:
+            if previous is not None:
+                replace_retrying(previous, active)
+            raise
+        return previous
+
+    @classmethod
+    def _clear_replaced_meshes(cls, case_path, service, recovery) -> None:
+        """Remove the meshes earlier publications replaced (DP-7271).
+
+        Called once *recovery* holds the mesh just replaced. That recovery
+        point is what *Restore previous mesh* reads; the renamed folders are
+        second copies nothing reads, and every publication left one. Older
+        recovery points go by the rule a snappy stage follows
+        (:meth:`MeshRecoveryService.prune`), which keeps what a restore or an
+        open run record can still ask for. Undo and the stage restores read
+        ``foammesh/stages`` and their own copies, never these.
+        """
+        runs = Path(case_path) / 'foammesh' / 'runs'
+        for folder in runs.glob(f'*/publication/{cls._REPLACED_MESH}*'):
+            # One still held open is tried again at the next publication.
+            shutil.rmtree(folder, ignore_errors=True)
+        try:
+            service.prune(case_path, keep=(recovery.recovery_id,))
+        except (OSError, ValueError):
+            logger.warning('old recovery points could not be pruned',
+                           exc_info=True)
+
+    @replaces_case_mesh(first_case)
     def _swap_in_published_mesh(self, session: CaseSession, staged, record,
                                 *, announce: bool = True) -> dict:
         """Replace the active mesh, keeping the previous one recoverable.
@@ -6496,26 +8591,19 @@ runTimeModifiable true;
         ``announce=False`` (DP-2717) leaves the mesh-changed event to the
         caller, which runs this on a worker and publishes from the loop.
         """
-        import os
-
+        from foammesh.core.case import record_generated_mesh
         from foammesh.core.mesh.recovery import MeshRecoveryService
 
         active = session.case_path / 'constant' / 'polyMesh'
-        previous = record.layout.root / 'publication' / 'previous-active-polyMesh'
         service = MeshRecoveryService()
-        recovery = (service.snapshot(session.case_path, operation='mesh.publish')
-                    if active.is_dir() else None)
-        active.parent.mkdir(parents=True, exist_ok=True)
+        recovery = self._recovery_of_case_mesh(
+            service, session.case_path, record)
+        moved, previous = False, None
         try:
-            if active.exists():
-                os.replace(active, previous)
-            os.replace(staged, active)
-        except Exception:
-            if previous.exists() and not active.exists():
-                os.replace(previous, active)
-            raise
-        if recovery is not None:
-            service.mark_available(recovery)
+            previous = self._move_mesh_in(staged, active)
+            moved = True
+            if recovery is not None:
+                service.mark_available(recovery)
             # H9. The run that has just written constant/polyMesh is where
             # the fact that this mesh is ours becomes knowable, and nothing
             # recorded it. `resolve_workflow` therefore read the sidecar's
@@ -6523,9 +8611,23 @@ runTimeModifiable true;
             # mode` -- External mesh -- so the first re-resolution after a
             # save re-opened our own freshly meshed case as an import and
             # collapsed the workflow outline to Scene / Display.
-        from foammesh.core.case import record_generated_mesh
-        record_generated_mesh(session.case_path, provenance={
-            'generated_by': f'gmsh:{record.run_id}'})
+            record_generated_mesh(session.case_path, provenance={
+                'generated_by': f'gmsh:{record.run_id}'})
+        except (OSError, ValueError):
+            # DP-7271. All of it or none: the case keeps the mesh it had, and
+            # no recovery point stands for a replacement that did not happen.
+            if moved:
+                replace_retrying(active, staged)
+                if previous is not None:
+                    replace_retrying(previous, active)
+            if recovery is not None and active.is_dir():
+                shutil.rmtree(recovery.root, ignore_errors=True)
+            raise
+        incomplete = ''
+        if recovery is not None:
+            self._clear_replaced_meshes(session.case_path, service, recovery)
+        elif previous is not None:
+            incomplete = self._keep_incomplete_mesh(previous)
         if announce:
             session.state.bus.publish(
                 Event.ARTIFACT_MESH_CHANGED, operation='mesh.publish',
@@ -6534,14 +8636,80 @@ runTimeModifiable true;
             'destination': str(active),
             'replaced_active_mesh': recovery is not None,
             'recovery_id': recovery.recovery_id if recovery else None,
+            **({'incomplete_mesh': incomplete} if incomplete else {}),
         }
+
+    async def _set_earlier_mesh_aside(self, session: CaseSession,
+                                      record) -> str:
+        """DP-7580. Take the case's mesh out of the way of a run that
+        published none; what to say about it, or ``''`` when there was none.
+
+        The mesh becomes the recovery point *Mesh > Restore previous mesh*
+        reads, as the one a publication replaces does.
+        """
+        active = session.case_path / 'constant' / 'polyMesh'
+        if not _holds_a_mesh(active):
+            return ''
+        from foammesh.core.jobs import pipeline_cancel
+
+        token = pipeline_cancel.current(session.case_path)
+        if token is not None:
+            token.commit()
+        said = await asyncio.to_thread(self._move_mesh_out, session, record)
+        session.state.bus.publish(
+            Event.ARTIFACT_MESH_CHANGED, operation='mesh.publish',
+            run_id=record.run_id)
+        return said
+
+    @replaces_case_mesh(first_case)
+    def _move_mesh_out(self, session: CaseSession, record) -> str:
+        """The file work of :meth:`_set_earlier_mesh_aside`: all or none."""
+        from foammesh.core.case import record_mesh_removed
+        from foammesh.core.mesh.recovery import MeshRecoveryService
+
+        active = session.case_path / 'constant' / 'polyMesh'
+        service = MeshRecoveryService()
+        recovery = self._recovery_of_case_mesh(
+            service, session.case_path, record)
+        aside = record.layout.root / 'publication' / (
+            f'{self._REPLACED_MESH}-{uuid.uuid4().hex[:8]}')
+        moved = False
+        try:
+            aside.parent.mkdir(parents=True, exist_ok=True)
+            replace_retrying(active, aside)
+            moved = True
+            if recovery is not None:
+                service.mark_available(recovery)
+            record_mesh_removed(session.case_path)
+        except (OSError, ValueError):
+            if moved:
+                replace_retrying(aside, active)
+            if recovery is not None:
+                shutil.rmtree(recovery.root, ignore_errors=True)
+            raise
+        if recovery is None:
+            return self._keep_incomplete_mesh(aside)
+        self._clear_replaced_meshes(session.case_path, service, recovery)
+        return EARLIER_MESH_SET_ASIDE
 
     def _mesh_gmsh_runs(self, session: CaseSession,
                         command: Command) -> OperationResult:
         from foammesh.core.gmsh.manifest import list_runs
+        from foammesh.core.run_result import case_holds_another_mesh
+
+        case_path = session.case_path
+
+        def replaced(item) -> bool:
+            """DP-7872. The mesh before this run was put back over it."""
+            mark = item.get('discarded')
+            return case_holds_another_mesh(case_path, item) or (
+                isinstance(mark, dict)
+                and str(mark.get('operation_id')).startswith(
+                    ('undo-', 'restore-')))
 
         return self._read_result(session, command, {
-            'runs': [item for item in list_runs(session.case_path)
+            'runs': [dict(item, replaced=True) if replaced(item) else item
+                     for item in list_runs(case_path)
                      if item.get('engine_id')]})
 
     def _mesh_runs(self, session: CaseSession,
@@ -6550,7 +8718,7 @@ runTimeModifiable true;
         from foammesh.core.jobs.run_listing import list_runs
 
         return self._read_result(session, command, {
-            'runs': list_runs(session.case_path)})
+            'runs': list_runs(session.case_path, session.jobs)})
 
     def _mesh_plan_derive(self, session: CaseSession,
                           command: Command) -> OperationResult:
@@ -6566,21 +8734,23 @@ runTimeModifiable true;
             engine = ENGINE_REGISTRY.get(engine_id)
         except Exception as error:
             raise ValidationFailedError('unknown meshing engine') from error
-        prepared = None
+        prepared = bbox = None
         prepared_store = PreparedGeometryStore(session.case_path)
         revision_id = command.parameters.get('prepared_revision_id')
         if revision_id:
             try:
-                prepared = PreparedGeometryStore(session.case_path).load(
-                    str(revision_id)).reference
+                current = prepared_store.load(str(revision_id))
+                prepared, bbox = current.reference, _prepared_bbox(current)
             except (FileNotFoundError, ValueError) as error:
                 raise PreconditionFailedError(
                     'prepared geometry revision is unavailable',
                     details={'prepared_revision_id': revision_id}) from error
         else:
+            _refuse_two_rows_on_one_face(session, prepared_store)
             try:
                 current = prepared_store.current()
                 prepared = current.reference if current is not None else None
+                bbox = _prepared_bbox(current)
             except ValueError as error:
                 raise PreconditionFailedError(
                     'selected prepared geometry is invalid') from error
@@ -6591,12 +8761,18 @@ runTimeModifiable true;
             created = _ensure_prepared_geometry(
                 session, producer='mesh.plan.derive')
             prepared = created.reference if created is not None else None
+            bbox = _prepared_bbox(created)
         if engine.requires_prepared_geometry and prepared is None:
             raise PreconditionFailedError(
                 f'{engine_id} planning requires imported geometry to prepare')
         run_id = str(command.parameters.get('run_id') or
                      f'plan-r{session.authored_revision}')
         run_path = session.case_path / 'foammesh' / 'runs' / run_id
+        # DP-7923. What the run derives its automatic sizes and its first
+        # layer from, so the plan states those of the run.
+        sizes = getattr(engine, 'domain_sizes', None)
+        domain_sizes = (sizes(session.state.db, session.case_path)
+                        if callable(sizes) else {})
         try:
             plan = engine.create_plan(EnginePlanRequest(
                 case_path=session.case_path, run_path=run_path,
@@ -6604,7 +8780,8 @@ runTimeModifiable true;
                                        engine.native_section),
                 prepared_geometry=prepared,
                 configuration_revision=session.authored_revision,
-                resource_policy=_resource_policy(session.configuration())))
+                resource_policy=_resource_policy(session.configuration()),
+                bbox=bbox, domain_sizes=domain_sizes))
         except (ValueError, TypeError) as error:
             raise ValidationFailedError(str(error)) from error
         return self._read_result(session, command, {
@@ -6612,6 +8789,7 @@ runTimeModifiable true;
             'prepared_geometry': prepared.to_dict() if prepared else None,
         })
 
+    @replaces_case_mesh(first_case)
     def _activate_published_openfoam_mesh(self, session: CaseSession, run,
                                        artifact_id: str) -> tuple[dict, dict]:
         """Stage and atomically activate a repeatable mesh publication.
@@ -6621,7 +8799,6 @@ runTimeModifiable true;
         the active mesh while retaining the last one until ``checkMesh`` has
         accepted the candidate.
         """
-        import os
         from foammesh.core.export.poly_mesh_writer import (
             FoamPolyMeshWriter, PolyMeshWriteError,
         )
@@ -6639,27 +8816,23 @@ runTimeModifiable true;
 
         publication = run.layout.root / 'publication'
         staged = publication / 'polyMesh'
-        previous = publication / 'previous-active-polyMesh'
         active = session.case_path / 'constant' / 'polyMesh'
         publication.mkdir(parents=True, exist_ok=True)
+        if staged.exists():
+            shutil.rmtree(staged)
         try:
             report = FoamPolyMeshWriter().write(staged, mesh)
         except PolyMeshWriteError as error:
             raise ValidationFailedError(str(error)) from error
 
         recovery_service = MeshRecoveryService()
-        recovery = (
-            recovery_service.snapshot(
-                session.case_path, operation='mesh.publish')
-            if active.is_dir() else None)
-        active.parent.mkdir(parents=True, exist_ok=True)
+        recovery = self._recovery_of_case_mesh(
+            recovery_service, session.case_path)
         try:
-            if active.exists():
-                os.replace(active, previous)
-            os.replace(staged, active)
-        except Exception:
-            if previous.exists() and not active.exists():
-                os.replace(previous, active)
+            previous = self._move_mesh_in(staged, active)
+        except OSError:
+            if recovery is not None and active.is_dir():
+                shutil.rmtree(recovery.root, ignore_errors=True)
             raise
         # H9. Publishing a canonical mesh into constant/polyMesh is a mesh
         # this workflow produced; say so, or a later re-resolution calls it
@@ -6692,32 +8865,35 @@ runTimeModifiable true;
         }
 
     @staticmethod
+    @replaces_case_mesh(lambda session, _activation: session.case_path)
     def _rollback_published_openfoam_mesh(session: CaseSession,
                                        activation: dict) -> None:
         """Preserve the rejected candidate and restore the previous mesh."""
-        import os
         active = Path(activation['active'])
         publication = Path(activation['publication'])
         rejected = publication / 'rejected-polyMesh'
         if active.exists():
-            os.replace(active, rejected)
+            # DP-7271. The newest rejected mesh is kept, not every one.
+            put_back_retrying(active, rejected)
         recovery = activation.get('recovery')
         if recovery is not None:
             activation['recovery_service'].restore(
                 session.case_path, recovery)
-        elif Path(activation['previous']).exists():
-            os.replace(Path(activation['previous']), active)
+        elif activation['previous'] is not None:
+            replace_retrying(Path(activation['previous']), active)
 
-    @staticmethod
-    def _commit_published_openfoam_mesh(activation: dict) -> None:
+    @classmethod
+    def _commit_published_openfoam_mesh(cls, activation: dict) -> None:
         """Mark the displaced active mesh recoverable only after QA passes."""
-        import shutil
         recovery = activation.get('recovery')
         if recovery is not None:
-            activation['recovery_service'].mark_available(recovery)
-        previous = Path(activation['previous'])
-        if previous.exists():
-            shutil.rmtree(previous)
+            service = activation['recovery_service']
+            service.mark_available(recovery)
+            # <case>/constant/polyMesh
+            cls._clear_replaced_meshes(
+                Path(activation['active']).parent.parent, service, recovery)
+        elif activation.get('previous') is not None:
+            cls._keep_incomplete_mesh(activation['previous'])   # DP-7509
 
     @staticmethod
     def _pipeline_interface_couples(session: CaseSession) -> tuple[dict, ...]:
@@ -6781,6 +8957,7 @@ runTimeModifiable true;
                     'when the mesh is exported, after it is split into its '
                     'regions, not on the unsplit mesh')
         await self._utility_ready('createNonConformalCouples')
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
         results = []
         for pair in pairs:
@@ -6788,8 +8965,9 @@ runTimeModifiable true;
             master_name = pair['master_patch']
             slave_name = pair['slave_patch']
             semantic = (master_name, slave_name)
-            launch = registry.command(
-                'createNonConformalCouples', semantic, cwd=session.case_path)
+            launch = await asyncio.to_thread(
+                registry.command, 'createNonConformalCouples', semantic,
+                cwd=session.case_path)
             execution = await self._context(session).executor.execute(
                 session, OperationSpec(
                     operation='mesh.interface.non_conformal',
@@ -6797,7 +8975,8 @@ runTimeModifiable true;
                     cwd=session.case_path,
                     mutation=True,
                     timeout=parent.parameters.get(
-                        'interface_timeout_seconds', 900),
+                        'interface_timeout_seconds',
+                        _stage_timeout(parent.parameters, None)),
                     max_output_bytes=4 * 1024 * 1024,
                     log_path=(
                         session.case_path / 'foammesh' / 'logs' /
@@ -6831,6 +9010,9 @@ runTimeModifiable true;
         answer's ``version`` names it; the open version keeps its mesh.
         With ``new_version`` false, and always for an untitled case or a
         case outside a project, the open case is changed, as before.
+
+        DP-7795. ``target_solver`` (optional) is the target the mesher is
+        for, written in the same step; left out, the case keeps its target.
         """
         from foammesh.core.engine import EngineSelectionService
         from foammesh.core.engine import change_mesher
@@ -6840,6 +9022,13 @@ runTimeModifiable true;
         if engine_id not in ENGINE_REGISTRY.ids():
             raise ValidationFailedError(
                 'engine_id must be one of: ' + ', '.join(ENGINE_REGISTRY.ids()))
+        from foammesh.core.case import route as case_route
+        target = str(
+            command.parameters.get('target_solver') or '').strip().lower()
+        if target and target not in case_route.TARGETS:
+            raise ValidationFailedError(
+                'target_solver must be one of: '
+                + ', '.join(case_route.TARGETS))
         requested = command.parameters.get('new_version')
         if requested is not None and not isinstance(requested, bool):
             raise ValidationFailedError(
@@ -6855,7 +9044,8 @@ runTimeModifiable true;
         if retained is None:
             retained = self._engine_retained_artifacts(session)
         preview = service.preview(session.state.db, engine_id, probe=probe,
-                                  retained_artifacts=retained)
+                                  retained_artifacts=retained,
+                                  target_solver=target)
         if not getattr(ENGINE_REGISTRY.get(engine_id),
                        'mixes_cad_and_surfaces', True):
             # DP-638. Refused here, dry run included, because the method page
@@ -6886,7 +9076,7 @@ runTimeModifiable true;
         change = landing.to_dict()
         change['foamcad'] = (change_mesher.foamcad_state(
             session.case_path, made, command.parameters.get('file'))
-            if preview.changed else None)
+            if preview.engine_changed else None)
         change['text'] = change_mesher.preview_lines(
             preview.to_dict(), change)
         if dry_run:
@@ -6895,7 +9085,8 @@ runTimeModifiable true;
         session.require_writable()
         if preview.incompatible_reason:
             raise PreconditionFailedError(
-                'requested meshing engine cannot serve this target solver',
+                'requested meshing engine cannot serve this target solver: '
+                f'{preview.incompatible_reason}',
                 details=preview.to_dict())
         if not preview.selectable:
             raise CapabilityUnavailableError(
@@ -6941,7 +9132,16 @@ runTimeModifiable true;
                              retained, reason: str) -> OperationResult:
         """Write the mesher into *session*'s case (the checks are done)."""
         from foammesh.core.engine import EngineSelectionService
-        if preview.changed and made.get('document'):
+        if preview.engine_changed:
+            from foammesh.core.engine import mesh_of_mesher
+            refused = mesh_of_mesher.no_room(session.case_path,
+                                             preview.current_engine)
+            if refused:                                         # DP-8183
+                raise PreconditionFailedError(
+                    f'The mesher was not changed: {refused}',
+                    details={'error': 'path_too_long'})
+            await self.checks_make_way(session)                 # DP-8984
+        if preview.engine_changed and made.get('document'):
             return await self._engine_from_foamcad(
                 session, command, engine_id, made, preview,
                 command.parameters.get('file'))
@@ -6951,17 +9151,39 @@ runTimeModifiable true;
         _preview, transaction = EngineSelectionService().apply(
             session.state, engine_id, probe=probe, retained_artifacts=retained,
             source=getattr(Source, source_map[command.source.value]),
-            reason=reason)
+            reason=reason, target_solver=preview.requested_target
+            if preview.target_changed else None)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            changed_fields=(('mesh.engine',) if preview.changed else ()),
-            invalidated_outputs=preview.invalidated_tasks,
+            changed_fields=(('mesh.engine',) if preview.engine_changed
+                            else ()) + self._target_changed_fields(preview),
+            invalidated_outputs=tuple(dict.fromkeys(
+                (*preview.invalidated_tasks,
+                 *self._target_moved(session, preview)))),
             payload={'preview': preview.to_dict(),
                      'transaction': transaction.to_dict() if transaction else None,
                      # Plan 49 SR7. The surface intent judged for the new
                      # route; the mesh built on the old one is stale.
                      'surface_intent_issues': self._surface_intent_issues(
                          session, engine_id)})
+
+    @staticmethod
+    def _target_changed_fields(preview) -> tuple:
+        return ('mesh.target_solver',) if preview.target_changed else ()
+
+    def _target_moved(self, session: CaseSession, preview) -> tuple:
+        """DP-7795. What a target changed with the mesher makes stale, as
+        ``mesh.target_solver.set`` says it: the exports and the engine's
+        answer, never the mesh. Returns the outputs named."""
+        if not preview.target_changed:
+            return ()
+        from foammesh.core.facade.facade import (
+            _invalidation_for, _publish_verdict_staleness)
+        changed = self._target_changed_fields(preview)
+        invalidated = _invalidation_for(changed)
+        self._probe_results.clear()
+        _publish_verdict_staleness(session, invalidated, changed)
+        return invalidated
 
     async def _engine_change_in_new_version(
             self, session: CaseSession, command: Command, engine_id: str,
@@ -6977,25 +9199,58 @@ runTimeModifiable true;
         open case is not changed: it keeps its mesher and its mesh. A
         change that fails removes the version it made.
         """
-        from foammesh.core.engine import EngineSelectionService
-        from foammesh.core.engine import change_mesher
-        from foammesh.core.engine.registry import configured_target_solver
-
         foamcad = change.get('foamcad')
         if foamcad is not None and not foamcad.get('found'):
             # Before the copy, so a model that has moved leaves no version.
             raise self._foamcad_file_missing(
                 engine_id, made, command.parameters.get('file'))
         session.state.db.save()
+        # DP-7970. One run from the copy to the packed file: a Cancel leaves
+        # no version.
+        from foammesh.core.case.model import CaseRecordNotWritten
+        from foammesh.core.case.project_file import ProjectFileError
+        from foammesh.core.jobs import pipeline_cancel
+        run = pipeline_cancel.start(session.case_path)
+        try:
+            return await self._changed_version(
+                session, command, engine_id, landing, change, made, probe,
+                retained, reason, run)
+        except pipeline_cancel.PipelineCancelled as error:
+            raise _export_cancelled(
+                'the change was cancelled; no version was made, and this '
+                'case is as it was', 'change_cancelled') from error
+        except (ProjectFileError, CaseRecordNotWritten) as error:
+            # DP-8460. The version's working folder or its file cannot be
+            # made: said in words, where it was raised unhandled. DP-8388:
+            # nor can its record.
+            raise ValidationFailedError(error.message, details={
+                'error': error.code}) from error
+        except asyncio.CancelledError:
+            run.cancelled = True
+            raise
+        finally:
+            pipeline_cancel.finish(run)
+
+    async def _changed_version(
+            self, session: CaseSession, command: Command, engine_id: str,
+            landing, change: dict, made: dict, probe, retained, reason: str,
+            run) -> OperationResult:
+        """The version of :meth:`_engine_change_in_new_version`, as *run*."""
+        from foammesh.core.engine import EngineSelectionService
+        from foammesh.core.engine import change_mesher
+        from foammesh.core.engine.registry import configured_target_solver
+        foamcad = change.get('foamcad')
         written = await asyncio.to_thread(
-            change_mesher.make_version, session.case_path, landing)
+            change_mesher.make_version, session.case_path, landing,
+            check=run.check)
         other = None
         try:
             other = CaseSession.open(written, read_only_on_lock=False)
             other.require_writable()
             preview = EngineSelectionService().preview(
                 other.state.db, engine_id, probe=probe,
-                retained_artifacts=retained)
+                retained_artifacts=retained,
+                target_solver=command.parameters.get('target_solver'))
             if foamcad is not None:
                 # The file found for the open case; the copy records the
                 # same one.
@@ -7003,9 +9258,14 @@ runTimeModifiable true;
                 command = replace(command, parameters={
                     **dict(command.parameters or {}),
                     'file': foamcad['file']})
+            from . import mesher_results
+            mesher = mesher_results.before(other)
             result = await self._engine_change(
                 other, command, engine_id, preview, made, probe, retained,
                 reason)
+            await mesher_results.follow(                        # DP-7874
+                other, mesher, command.operation)
+            run.check()
             target = configured_target_solver(other.state.db)
             other.close(save=True)
             # Plan 54 Addendum A. The changed version is packed into its
@@ -7015,6 +9275,7 @@ runTimeModifiable true;
             held = project_files.session_for(written)
             if held is not None:
                 await asyncio.to_thread(held.save, include_mesh=True)
+            run.commit()
         except BaseException:
             if other is not None:
                 try:
@@ -7076,12 +9337,14 @@ runTimeModifiable true;
             raise self._foamcad_file_missing(engine_id, made, given)
         loaded = await self._load_foamcad(
             session, command, found, route=engine_id,
-            resolve=foamcad_apply.KEEP_MINE)
+            resolve=foamcad_apply.KEEP_MINE, changes_target=True)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            changed_fields=('mesh.engine',),
+            changed_fields=(('mesh.engine',)
+                            + self._target_changed_fields(preview)),
             invalidated_outputs=tuple(dict.fromkeys(
-                (*preview.invalidated_tasks, *loaded.invalidated_outputs))),
+                (*preview.invalidated_tasks, *loaded.invalidated_outputs,
+                 *self._target_moved(session, preview)))),
             payload={'preview': preview.to_dict(), 'transaction': None,
                      'foamcad': loaded.payload,
                      'surface_intent_issues': self._surface_intent_issues(
@@ -7245,7 +9508,7 @@ runTimeModifiable true;
     @staticmethod
     def _require_mesh(session: CaseSession, *, export: bool = False) -> Path:
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
-        if not (poly_mesh / 'points').exists() and not (poly_mesh / 'faces').exists():
+        if not _holds_a_mesh(poly_mesh):
             details = {'case_path': str(session.case_path)}
             if export:
                 # DP-6689. Every export refuses a case with no mesh under
@@ -7255,6 +9518,39 @@ runTimeModifiable true;
                 'the case has no polyMesh' + DomainOperations._second_order_hint(
                     session), details=details)
         return poly_mesh
+
+    @classmethod
+    def _require_openfoam_files(cls, session: CaseSession) -> None:
+        """DP-8189. The mesh the Fluent export and the ASCII/binary
+        conversion read: OpenFOAM's tools open ``constant/polyMesh`` and
+        nothing else, so a Gmsh mesh kept in its own file is none for them."""
+        from foammesh.core.import_export.authored import (
+            no_mesh_to_export_sentence)
+        poly_mesh = session.case_path / 'constant' / 'polyMesh'
+        there = [name for name in cls._POLY_MESH_FILES
+                 if _has_mesh_file(poly_mesh, name)]
+        if len(there) == len(cls._POLY_MESH_FILES):
+            return
+        reason = (no_mesh_to_export_sentence(session.case_path) if there else
+                  cls._su2_target_openfoam_refusal(session))
+        if reason:
+            raise PreconditionFailedError(reason, details={
+                'case_path': str(session.case_path),
+                'error': NO_MESH_TO_EXPORT})
+        cls._require_mesh(session, export=True)
+
+    _POLY_MESH_FILES = ('points', 'faces', 'owner', 'neighbour', 'boundary')
+
+    def _require_changeable_mesh(self, session: CaseSession) -> None:
+        """DP-7500. A polyMesh a transform, a repair or an extrusion can
+        change, and that is the mesh of the case."""
+        self._require_mesh(session)
+        from foammesh.core.import_export.case_mesh import (
+            su2_mesh_beside_an_earlier_one)
+        refusal = su2_mesh_beside_an_earlier_one(session.case_path)
+        if refusal:
+            raise PreconditionFailedError(
+                refusal, details={'error': 'mesh_is_su2'})
 
     @classmethod
     def _require_authored_mesh(cls, session: CaseSession) -> None:
@@ -7278,14 +9574,22 @@ runTimeModifiable true;
 
     @staticmethod
     def _second_order_hint(session: CaseSession) -> str:
-        """Live finding D5: say why a published second-order run left no polyMesh."""
+        """Live finding D5: say why a published second-order run left no polyMesh.
+
+        DP-7580. The newest run's own reason first: it says it for every
+        cause, and where the mesh before it went.
+        """
+        from foammesh.core.gmsh.manifest import unpublished_reason
+        if told := unpublished_reason(session.case_path):
+            return f': {told.rstrip(".")}'
         try:
             order = int(session.state.db.getValue('gmsh/output/elementOrder')
                         or 1)
         except Exception:                                    # noqa: BLE001
             return ''
         if order > 1:
-            return (': the Gmsh mesh is second order and polyMesh is a '
+            said = 'second order' if order == 2 else f'of order {order}'
+            return (f': the Gmsh mesh is {said} and polyMesh is a '
                     'first-order format, so only the native MSH exists; set '
                     'the element order to 1 for an OpenFOAM mesh')
         return ''
@@ -7366,7 +9670,7 @@ runTimeModifiable true;
                     'case_path': str(session.case_path),
                     'entry_id': entry_id, 'error': 'su2_needs_gmsh_route'})
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
-        if (poly_mesh / 'points').exists() or (poly_mesh / 'faces').exists():
+        if _holds_a_mesh(poly_mesh):
             return poly_mesh
         reader, filename = cls._EXPORT_SOURCES.get(entry_id, ('', ''))
         if not reader:
@@ -7389,7 +9693,7 @@ runTimeModifiable true;
         raise PreconditionFailedError(
             f'the case has no mesh the {entry_id} export can read: no '
             f'polyMesh in constant/, and no accepted Gmsh run has recorded a '
-            f'native {filename}',
+            f'native {filename}' + cls._second_order_hint(session),
             details={'case_path': str(session.case_path),
                      'poly_mesh': str(poly_mesh), 'entry_id': entry_id,
                      'error': NO_MESH_TO_EXPORT})
@@ -7404,7 +9708,7 @@ runTimeModifiable true;
         where it looked for each.
         """
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
-        if (poly_mesh / 'points').exists() or (poly_mesh / 'faces').exists():
+        if _holds_a_mesh(poly_mesh):
             return poly_mesh
         from foammesh.core.quality.su2_readiness import native_mesh_path
 
@@ -7453,8 +9757,10 @@ runTimeModifiable true;
                                  command: Command) -> OperationResult:
         path, mesh = self._canonical_artifact(session, command)
         from foammesh.core.mesh import validate_mesh
+        tolerance = command.parameters.get('volume_tolerance')
         try:
-            tolerance = float(command.parameters.get('volume_tolerance', 1e-18))
+            # DP-7681. Without one each cell is judged by its own size.
+            tolerance = None if tolerance is None else float(tolerance)
         except (TypeError, ValueError) as error:
             raise ValidationFailedError('volume_tolerance must be numeric') from error
         report = validate_mesh(
@@ -7469,7 +9775,6 @@ runTimeModifiable true;
         session.require_writable()
         path, mesh = self._canonical_artifact(session, command)
         from foammesh.core.quality.canonical_quality import QualityError, evaluate_volume
-        import os
         try:
             report = evaluate_volume(
                 mesh, policy=str(command.parameters.get('policy', 'balanced')))
@@ -7479,7 +9784,7 @@ runTimeModifiable true;
         temporary = destination.with_suffix('.json.tmp')
         temporary.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + '\n',
                              encoding='utf-8')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         return self._artifact_result(
             session, command, {'artifact_id': path.name, 'report': report.to_dict(),
                                'path': str(destination)}, invalidates=())
@@ -7523,6 +9828,8 @@ runTimeModifiable true;
         session.require_writable()
         path, mesh = self._canonical_artifact(session, command)
         destination_raw = command.parameters.get('destination')
+        from foammesh.core.facade.file_names import named_to_write
+        named_to_write(destination_raw, 'destination')
         destination = (Path(destination_raw) if destination_raw else
                        session.case_path / 'constant' / 'polyMesh').resolve()
         case_root = session.case_path.resolve()
@@ -7549,6 +9856,8 @@ runTimeModifiable true;
         if required_suffix and destination.suffix.lower() != required_suffix:
             raise ValidationFailedError(f'{key} must end with {required_suffix}', details={
                 'destination': raw})
+        from foammesh.core.facade.file_names import named_to_write
+        named_to_write(raw, key)                                 # DP-8882
         return destination
 
     @staticmethod
@@ -7580,7 +9889,8 @@ runTimeModifiable true;
         # that save would raise and take the whole result down with it.
         if not session.read_only:
             session.state.db.save()
-        session.state.bus.publish(event, path=str(session.case_path))
+        session.state.bus.publish(event, path=str(session.case_path),
+                                  operation=command.operation)
         return OperationResult('accepted', command.operation, session.revisions,
                                invalidated_outputs=tuple(invalidates), payload=payload)
 
@@ -7648,9 +9958,13 @@ runTimeModifiable true;
                                       if classification.poly_mesh_path else None)}
         return self._read_result(session, command, payload)
 
-    def _save(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _save(self, session: CaseSession,
+                    command: Command) -> OperationResult:
         session.require_writable()
-        session.state.db.save()
+        session.refuse_outside_change()
+        session.save_state()
+        from . import region_places
+        region_places.save(session)
         from foammesh.core.geometry import GeometryArtifactStore
         try:
             retention = int(command.parameters.get('geometry_revision_keep', 3))
@@ -7660,10 +9974,22 @@ runTimeModifiable true;
                     protect=stage_history.protected_geometry_paths(session))
         except (TypeError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        keep = getattr(session.state.db, 'keepRecords', None)
+        if keep is not None:            # DP-8156: without the old revisions
+            keep()
+        # DP-8650. The settings are written; a large surface takes seconds to
+        # pack, and the window (or the server) goes on meanwhile.
+        packed = None
+        if command.source is not CommandSource.GUI:
+            packed = await asyncio.to_thread(
+                self._pack_project_file, session, command)
+        # DP-7237. Nothing said a case had been saved: the menus wait for it.
+        session.state.bus.publish(Event.PROJECT_SAVED, case_id=str(session.case_path),
+                                  path=str(session.case_path))
         return self._read_result(session, command, {'saved': True,
                                                      'path': str(session.storage_path),
                                                      'geometry_revisions': revisions,
-                                                     'project_file': self._pack_project_file(session, command)})
+                                                     'project_file': packed})
 
     @staticmethod
     def _pack_project_file(session: CaseSession, command: Command):
@@ -7693,7 +10019,31 @@ runTimeModifiable true;
         answer.pop('parts', None)
         return answer
 
-    def _copy(self, session: CaseSession, command: Command) -> OperationResult:
+    @staticmethod
+    async def _writing_beside(session: CaseSession, work, said: str,
+                              error: str = 'copy_cancelled'):
+        """DP-7970. ``work(check, committing)`` writes a copy of the case
+        somewhere else: in a worker thread, so the window goes on, and as a
+        run of the case, so Cancel and closing the window find it.
+
+        Inside a run of the window (Save case as) the last word is that
+        run's; alone, the copy stands from *committing* on. A Cancel before
+        that raises with *said*, and *work* has left nothing."""
+        from foammesh.core.jobs import pipeline_cancel
+        alone = pipeline_cancel.current(session.case_path) is None
+        run = pipeline_cancel.start(session.case_path)
+        try:
+            return await asyncio.to_thread(
+                work, run.check, run.commit if alone else run.check)
+        except pipeline_cancel.PipelineCancelled as cancelled:
+            raise _export_cancelled(said, error) from cancelled
+        except asyncio.CancelledError:
+            run.cancelled = True                # the thread ends by itself
+            raise
+        finally:
+            pipeline_cancel.finish(run)
+
+    async def _copy(self, session: CaseSession, command: Command) -> OperationResult:
         """Copy the case, optionally as a *move* that keeps its history.
 
         ``carry_history`` is for relocating a scratch case: the same case
@@ -7702,23 +10052,37 @@ runTimeModifiable true;
         is its own. The live journal is checkpointed first -- a WAL database is
         three files that only agree between transactions, and copying them
         mid-write yields a history that reads short.
+
+        The revisions answered are those of the case the copy holds: what is
+        asked while it is made waits for it (DP-7970).
         """
         destination = self._destination(session, command)
         from foammesh.core.case import copy_case_directory
         carry_history = bool(command.parameters.get('carry_history'))
-        if carry_history and session.journal is not None:
-            session.journal.checkpoint()
-        result = copy_case_directory(session.case_path, destination,
-                                     carry_history=carry_history)
-        return self._read_result(session, command, {
+        holds = session.revisions
+
+        def work(check, committing):
+            if carry_history and session.journal is not None:
+                session.journal.checkpoint()
+            return copy_case_directory(
+                session.case_path, destination, carry_history=carry_history,
+                check=check, committing=committing,
+                progress=command.parameters.get('on_progress'))
+        result = await self._writing_beside(
+            session, work, 'the copy was cancelled; nothing was written')
+        return dataclasses.replace(self._read_result(session, command, {
             'source': str(result.source), 'destination': str(result.destination),
             'excluded_cache': result.excluded_cache,
-            'carried_history': carry_history})
+            'carried_history': carry_history}), revisions=holds)
 
-    def _archive(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _archive(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.import_export.archive import CaseArchiveService
         destination = self._destination(session, command, required_suffix='.zip')
-        result = CaseArchiveService().create(session.case_path, destination)
+        result = await self._writing_beside(
+            session, lambda check, committing: CaseArchiveService().create(
+                session.case_path, destination, check=check,
+                committing=committing),
+            'the archive was cancelled; no file was written')
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={'archive': {
                                    'archive': str(result.archive), 'files': result.files,
@@ -7774,6 +10138,10 @@ runTimeModifiable true;
             raise ValidationFailedError('cores must be positive')
         execution = None
         if cores > 1:
+            if self._gather_pending(case_root):
+                # DP-8815. The new pieces take the place of those that hold
+                # the last finished step.
+                await self._ensure_reconstructed(session, command)
             self._write_decompose_par_dict(
                 case_root, cores,
                 DecompositionSettings.read(session.state.db))
@@ -7825,10 +10193,11 @@ runTimeModifiable true;
             session, OperationSpec(
                 operation=command.operation, argv=launch.argv, cwd=cwd,
                 mutation=mutation,
-                timeout=command.parameters.get('timeout_seconds', 900),
+                timeout=command.parameters.get('timeout_seconds'),
                 max_output_bytes=4 * 1024 * 1024,
                 expected_artifacts=tuple(expected),
-                recover_mesh=mutation,
+                splits_mesh=utility == 'decomposePar',
+                recover_mesh=mutation, record_extra=(('stage', utility),),
                 cleanup_argv=launch.cleanup_argv),
             on_line=command.parameters.get('on_line'))
 
@@ -7856,13 +10225,19 @@ runTimeModifiable true;
             ))
             terminal = shutil.which('wt.exe')
             if terminal:
-                argv.insert(0, terminal)
+                # DP-7895. A bare ";" starts another tab in Windows Terminal,
+                # inside an argument too: the shell ended at once and the tab
+                # beside it had no program "exec".
+                argv = [terminal, *(part.replace(';', '\\;')
+                                    for part in argv)]
                 # A terminal the user is meant to see: not hidden like the
                 # app's working processes (foammesh.support.hidden_console).
                 creationflags = getattr(subprocess, 'DETACHED_PROCESS', 0)
             else:
                 creationflags = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
-            process = subprocess.Popen(tuple(argv), cwd=session.case_path,
+            # DP-7456. --cd puts it in the case; started from there as well,
+            # it would keep Windows from removing the working folder.
+            process = subprocess.Popen(tuple(argv), cwd=Path.home(),
                                        creationflags=creationflags)
         else:
             terminal = shutil.which('powershell.exe' if __import__('os').name == 'nt'
@@ -8071,7 +10446,7 @@ runTimeModifiable true;
         creation_route = self._creation_route(session, command)
         # SG22: import is engine-blind. A mix of CAD and surfaces is refused
         # when a mesher that cannot take it is chosen (mesh.engine.select).
-        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry import large_import
         from foammesh.core.geometry.diagnostics import budget as budget_module
 
         # Import runs surface diagnostics in-process, and one of them used to
@@ -8101,6 +10476,8 @@ runTimeModifiable true;
             # STL and OBJ declare no length unit and FoamMesh works in metres,
             # so the caller says which the file is in. Absent means metres,
             # which is what every caller got implicitly before this existed.
+            # DP-8863: millimetres for a BREP, as CAD is written; the schema
+            # of the operation says both.
             # `tessellation` is how fine a CAD source is faceted. It used to
             # be a constant inside the store, so the panel that asks for it
             # had nowhere to send the answer and no import ever recorded what
@@ -8112,8 +10489,9 @@ runTimeModifiable true;
             # the owner loop for 9.3 s in one slice at the default deflection,
             # and the audit's import of it sat at "Not Responding" for four
             # minutes.
+            # DP-7973. A large STL in a process of its own.
             imported = await asyncio.to_thread(
-                GeometryArtifactStore(session.case_path).import_file,
+                large_import.import_file, session.case_path,
                 source, budget=budget,
                 unit=command.parameters.get('unit'),
                 tessellation=command.parameters.get('tessellation'))
@@ -8121,7 +10499,9 @@ runTimeModifiable true;
             session.state.bus.publish(
                 Event.JOB_CANCELLED, job_id=job_id, name=command.operation)
             raise PreconditionFailedError(
-                str(error), details={'error': 'import_cancelled'}) from error
+                f'The import of {source.name} was cancelled. The case is as '
+                'it was before it.',
+                details={'error': 'import_cancelled'}) from error
         except RuntimeError as error:
             session.state.bus.publish(
                 Event.JOB_FAILED, job_id=job_id, name=command.operation,
@@ -8165,8 +10545,9 @@ runTimeModifiable true;
         session.state.bus.publish(
             Event.JOB_FINISHED, job_id=job_id, name=command.operation,
             returncode=0)
-        if budget.warnings:
-            imported['diagnostic_warnings'] = list(budget.warnings)
+        noticed = [*(imported.get('import_notes') or ()), *budget.warnings]
+        if noticed:
+            imported['diagnostic_warnings'] = noticed
         # Dialog review API parity: the split angle the import dialog starts
         # its Feature angle box at, and its note (ImportDialog._angleNote).
         imported['split_angle'] = self._import_split_reading(session)
@@ -8200,12 +10581,14 @@ runTimeModifiable true;
         return await self._load_foamcad(session, command, path)
 
     async def _load_foamcad(self, session: CaseSession, command: Command,
-                            path: Path, *, route=None,
-                            resolve=None) -> OperationResult:
+                            path: Path, *, route=None, resolve=None,
+                            changes_target=False) -> OperationResult:
         """The one load of a ``.foamcad``, for ``geometry.import_foamcad``,
         for ``geometry.import`` handed a ``.foamcad`` and for an engine
         change in a case made from one (which gives *route* and *resolve*
-        itself; elsewhere they are the command's).
+        itself; elsewhere they are the command's). *changes_target* is that
+        change's too: it may name another target than the case has (DP-7796),
+        which this load then writes.
 
         The file is opened and checked first, and a refusal writes nothing.
         The geometry goes into the store off the owner loop; every row is
@@ -8240,7 +10623,7 @@ runTimeModifiable true;
             pending = job.open()
         except (FoamCadRefusal, foamcad_apply.ApplyRefusal) as error:
             raise refused(error) from error
-        if wanted_target and job.reimport:
+        if wanted_target and job.reimport and not changes_target:
             from foammesh.core.engine.registry import configured_target_solver
             if configured_target_solver(session.state.db) != wanted_target:
                 raise PreconditionFailedError(
@@ -8292,7 +10675,8 @@ runTimeModifiable true;
             session.state.bus.publish(
                 Event.JOB_CANCELLED, job_id=job_id, name=command.operation)
             raise PreconditionFailedError(
-                str(error), details={'error': 'import_cancelled'}) from error
+                f'Loading {path.name} was cancelled. The case is as it was '
+                'before it.', details={'error': 'import_cancelled'}) from error
         except (FoamCadRefusal, foamcad_apply.ApplyRefusal) as error:
             failed(error.message)
             raise refused(error) from error
@@ -8330,6 +10714,13 @@ runTimeModifiable true;
                             else ()),
             invalidated_outputs=('mesh', 'quality'), payload=report)
 
+    @staticmethod
+    def _reading(session: CaseSession, store):
+        """*store*, which keeps no diagnosis in a case that is open
+        read-only (DP-7284)."""
+        store.read_only = getattr(session, 'read_only', False)
+        return store
+
     async def _geometry_diagnostics(self, session: CaseSession, command: Command) -> OperationResult:
         import asyncio
 
@@ -8341,10 +10732,13 @@ runTimeModifiable true;
         # The arguments are still read here, on the loop, before the thread.
         try:
             reports = await asyncio.to_thread(
-                GeometryArtifactStore(session.case_path).diagnose,
+                self._reading(session, GeometryArtifactStore(
+                    session.case_path)).diagnose,
                 command.parameters.get('geometry_id'),
                 joined=self._interface_geometries(session),
                 sheets=self._role_sheets(session),
+                wanted=self._spoken_of(session),
+                outer_domain=self._has_outer_domain(session),
                 target_cell_size=self._readiness_target_cell_size(session),
                 engine=self._readiness_engine(session))
         except KeyError as error:
@@ -8417,6 +10811,38 @@ runTimeModifiable true;
             return set()
         return surface_intent.sheet_patch_uuids(document)
 
+    @staticmethod
+    def _has_outer_domain(session: CaseSession) -> bool:
+        """Whether the case meshes the space round its bodies (DP-8966)."""
+        from foammesh.core.mesh import snappy_farfield
+
+        try:
+            return snappy_farfield.active(session.state.db) is not None
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _stand_for_build(session: CaseSession):
+        """DP-8044. What gives a model made only with Build solid the solid
+        that stands for it: asked for before the geometry is prepared."""
+        from functools import partial
+
+        from foammesh.core.engine import configured_engine_id
+        from foammesh.core.gmsh.execution import stand_for_build
+
+        if getattr(session, 'read_only', False):
+            return bool
+        return partial(stand_for_build, session.case_path,
+                       configured_engine_id(session.state.db))
+
+    @staticmethod
+    def _rows_and_pairs(session: CaseSession) -> dict:
+        """The surfaces and pairs of the case, for ``interface_takeback``."""
+        try:
+            return session.state.db.data()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return {}
+
     async def _geometry_readiness(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.geometry import GeometryArtifactStore
         # Read on the loop (the db belongs to it); the diagnosis, which reads
@@ -8426,13 +10852,24 @@ runTimeModifiable true;
         engine = self._readiness_engine(session)
         joined = self._interface_geometries(session)
         sheets = self._role_sheets(session)
+        wanted = self._spoken_of(session)
+        outer = self._has_outer_domain(session)
         geometry_id = command.parameters.get('geometry_id')
         destination = command.parameters.get('destination')
+        from foammesh.core.facade.file_names import named_to_write
+        named_to_write(destination, 'destination')
+        store = self._reading(
+            session, GeometryArtifactStore(session.case_path))
+        stand = self._stand_for_build(session)
+        document = self._rows_and_pairs(session)
 
         def work():
-            report = GeometryArtifactStore(session.case_path).readiness_report(
-                geometry_id, joined=joined, sheets=sheets,
-                target_cell_size=target, engine=engine)
+            stand()
+            report = store.readiness_report(
+                geometry_id, joined=joined, sheets=sheets, wanted=wanted,
+                outer_domain=outer, target_cell_size=target, engine=engine)
+            report = interface_takeback.told(
+                report, document, store, engine)
             if destination:
                 path = Path(str(destination))
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -8449,14 +10886,35 @@ runTimeModifiable true;
                 'geometry_id': str(error.args[0])}) from error
         return self._read_result(session, command, report)
 
-    def _geometry_preparation_decide(
-            self, session: CaseSession, command: Command) -> OperationResult:
-        session.require_writable()
+    def _preparation_report_reader(self, session: CaseSession):
+        """What the decision is taken on. The case is read now, its surfaces
+        when the answer is called, in any thread."""
         from foammesh.core.geometry import GeometryArtifactStore
-        from foammesh.core.project import Source
+        target = self._readiness_target_cell_size(session)
+        engine = self._readiness_engine(session)
+        joined = self._interface_geometries(session)
+        sheets = self._role_sheets(session)
+        wanted = self._spoken_of(session)
+        outer = self._has_outer_domain(session)
+        store = GeometryArtifactStore(session.case_path)
+        stand = self._stand_for_build(session)
+        document = self._rows_and_pairs(session)
+
+        def read():
+            stand()
+            report = store.readiness_report(
+                joined=joined, sheets=sheets, wanted=wanted,
+                outer_domain=outer, target_cell_size=target, engine=engine)
+            return interface_takeback.told(
+                report, document, store, engine)
+        return read
+
+    @staticmethod
+    def _preparation_decision(named):
+        """The decision *named*, or its refusal."""
         from foammesh.db.configurations_schema import GeometryPreparationDecision
 
-        raw = str(command.parameters.get('decision', '')).lower()
+        raw = str(named).lower()
         try:
             decision = GeometryPreparationDecision(raw)
         except ValueError as error:
@@ -8467,12 +10925,19 @@ runTimeModifiable true;
             }) from error
         if decision is GeometryPreparationDecision.UNDECIDED:
             raise ValidationFailedError('undecided is not a completion decision')
+        return decision
 
-        report = GeometryArtifactStore(session.case_path).readiness_report(
-            target_cell_size=self._readiness_target_cell_size(session),
-            engine=self._readiness_engine(session),
-            joined=self._interface_geometries(session),
-            sheets=self._role_sheets(session))
+    def _geometry_preparation_decide(
+            self, session: CaseSession, command: Command,
+            report: dict | None = None) -> OperationResult:
+        session.require_writable()
+        from foammesh.core.project import Source
+        from foammesh.db.configurations_schema import GeometryPreparationDecision
+
+        decision = self._preparation_decision(
+            command.parameters.get('decision', ''))
+        if report is None:
+            report = self._preparation_report_reader(session)()
         states = {
             item['diagnostics']['readiness']['state']
             for item in report['geometries']
@@ -8498,6 +10963,9 @@ runTimeModifiable true;
         if (decision in (GeometryPreparationDecision.AS_IS,
                          GeometryPreparationDecision.OVERRIDDEN) and fatal):
             engine = self._readiness_engine(session)
+            # DP-8492. A reason that says what to do is not one to repair.
+            way = ('' if interface_takeback.only_told(report, fatal) else
+                   '. Repair or wrap the geometry, or choose the other engine.')
             raise ValidationFailedError(
                 f'this geometry cannot be meshed by {engine} as it is, and no '
                 'acknowledgement changes that: '
@@ -8506,7 +10974,7 @@ runTimeModifiable true;
                     for item in report['geometries']
                     for reason in ((item['diagnostics'].get('readiness') or {})
                                    .get('reasons') or ())}))
-                + '. Repair or wrap the geometry, or choose the other engine.',
+                + way,
                 details={'readiness_states': sorted(states),
                          'engine': engine,
                          'engine_fatal': fatal})
@@ -8542,6 +11010,61 @@ runTimeModifiable true;
             'rules_version': 1,
             'transaction': tx.to_dict(),
         })
+
+    @functools.wraps(_geometry_preparation_decide)
+    async def _geometry_preparation_decided(
+            self, session: CaseSession, command: Command) -> OperationResult:
+        """DP-7973. The surfaces are graded in a worker, the decision is
+        recorded here."""
+        session.require_writable()
+        self._preparation_decision(
+            command.parameters.get('decision', ''))
+        read = self._preparation_report_reader(session)
+        async with self._surface_work(
+                session, command, 'checking the surfaces') as run:
+            report = await run(read)
+            return self._geometry_preparation_decide(session, command, report)
+
+    async def _accept_the_prepared_geometry(self, session: CaseSession,
+                                            command: Command) -> None:
+        """A run that takes the prepared geometry records it as accepted.
+
+        DP-8003. Unlock Geometry opens the preparation decision again, and a
+        run prepares the geometry with the defaults itself (F-12) without
+        recording that: the mesh was finished, the steps after Preparation
+        were locked by it, and Preparation read "not run yet". This is the
+        decision Proceed on Preparation records, by the same rules: geometry
+        that needs a written reason is left for the person to decide.
+        Nothing here stops a run.
+        """
+        from foammesh.core.geometry import (
+            GeometryArtifactStore, PreparedGeometryStore)
+
+        def to_accept(preparation, read) -> dict | None:
+            decision = preparation.get('decision', 'undecided')
+            decided = str(getattr(decision, 'value', decision)) != 'undecided'
+            store = GeometryArtifactStore(session.case_path)
+            if (decided and preparation.get('geometryFingerprint')
+                    == store.geometry_fingerprint()):
+                return None
+            if PreparedGeometryStore(session.case_path).current() is None:
+                return None
+            return read()       # graded here, not on the window's thread
+
+        try:
+            read = self._preparation_report_reader(session)
+            preparation = dict(_document_view(session).get(
+                'geometryPreparation') or {})
+            report = await asyncio.to_thread(to_accept, preparation, read)
+            if report is not None:
+                self._geometry_preparation_decide(session, dataclasses.replace(
+                    command, operation='geometry.preparation.decide',
+                    parameters={'decision': 'as_is'}), report)
+        except ValidationFailedError:
+            pass                    # it needs a repair, or a written reason
+        except Exception:                                    # noqa: BLE001
+            logger.warning('the geometry of the run was not recorded as '
+                           'accepted', exc_info=True)
 
     @staticmethod
     def _invalidate_geometry_preparation(session: CaseSession) -> bool:
@@ -8584,14 +11107,19 @@ runTimeModifiable true;
         if not geometry_id:
             raise ValidationFailedError('geometry_id is required')
         from foammesh.core.geometry import GeometryArtifactStore
+        entries = GeometryArtifactStore(session.case_path).entries()
+        replace = bool(command.parameters.get('replace_source', False))
         try:
             created = GeometryArtifactStore(session.case_path).split(
-                geometry_id, replace_source=bool(command.parameters.get('replace_source', False)))
+                geometry_id, replace_source=replace,
+                names=_prepared_display_names(session.state.db))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
         except (OSError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        self._carry_geometry_rows(
+            session, entries, [geometry_id], created, replace=replace)
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -8636,10 +11164,16 @@ runTimeModifiable true;
         built = _gb.built_model(session.case_path)
         if built:
             payload['built_model'] = built
+        else:
+            # DP-7892. The names the mesh will carry, where they differ.
+            from foammesh.core.geometry.prepared import written_names_note
+
+            payload['written_names'] = written_names_note(
+                _names_in_the_mesh(session).values())
         return self._read_result(session, command, payload)
 
     def _geometry_patch_edit(self, session: CaseSession, command: Command,
-                             apply) -> OperationResult:
+                             apply, typed=()) -> OperationResult:
         """Run one patch edit and record it as a reversible transaction.
 
         Every edit invalidates the prepared revision, because the prepared
@@ -8647,11 +11181,14 @@ runTimeModifiable true;
         would show the user the old names beside the new ones with no way to
         tell which the solver would see.
         """
+        from . import geometry_settle
+        from foammesh.core.geometry import GeometryArtifactStore
         from foammesh.core.geometry.patches.ops import PatchError
 
         session.require_writable()
         editor = self._patch_editor(session)
         before = self._patch_rows(editor)
+        entries = GeometryArtifactStore(session.case_path).entries()
         try:
             action, detail = apply(editor)
         except PatchError as error:
@@ -8659,7 +11196,9 @@ runTimeModifiable true;
         except (KeyError, OSError) as error:
             raise PreconditionFailedError(str(error)) from error
         rows = editor.rows()
-        reconciled = self._reconcile_geometry_rows(session, before, rows)
+        reconciled = self._reconcile_geometry_rows(
+            session, before, rows, entries=entries,
+            typed={str(name or '').strip() for name in typed})
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -8667,6 +11206,7 @@ runTimeModifiable true;
         return OperationResult(
             'accepted', command.operation, session.revisions,
             invalidated_outputs=('mesh', 'quality'),
+            warnings=geometry_settle.sentences(reconciled),
             payload={'action': action, 'detail': detail,
                      'patches': rows, 'geometry_rows': reconciled})
 
@@ -8677,8 +11217,15 @@ runTimeModifiable true;
         name = command.parameters.get('name')
         if not patch_uuid:
             raise ValidationFailedError('patch_uuid is required')
+        if not any(str(row.get('patch_uuid')) == patch_uuid
+                   and str(row.get('name')) == str(name or '').strip()
+                   for row in self._patch_rows(self._patch_editor(session))):
+            from .facade import refuse_locked_items         # DP-7925
+            refuse_locked_items(session, f'geometry/{patch_uuid}/name',
+                                operation=command.operation)
         return self._geometry_patch_edit(
-            session, command, lambda editor: editor.rename(patch_uuid, name))
+            session, command, lambda editor: editor.rename(patch_uuid, name),
+            typed=(name,))
 
     def _geometry_patches_merge(self, session: CaseSession,
                                 command: Command) -> OperationResult:
@@ -8694,7 +11241,8 @@ runTimeModifiable true;
         name = command.parameters.get('name')
         return self._geometry_patch_edit(
             session, command,
-            lambda editor: editor.merge(list(patch_uuids), name))
+            lambda editor: editor.merge(list(patch_uuids), name),
+            typed=(name,))
 
     def _geometry_patches_split(self, session: CaseSession,
                                 command: Command) -> OperationResult:
@@ -8716,6 +11264,7 @@ runTimeModifiable true;
         like ``geometry.split``, not a reversible manifest edit. ``preview``
         reports what the cut would produce and writes nothing.
         """
+        from . import geometry_settle
         from foammesh.core.geometry import GeometryArtifactStore
         from foammesh.core.geometry.patches.feature_split import FeatureSplitError
 
@@ -8724,6 +11273,7 @@ runTimeModifiable true;
             session.require_writable()
         store = GeometryArtifactStore(session.case_path)
         before = self._patch_rows(self._patch_editor(session))
+        entries = store.entries()
         geometry_id = str(command.parameters.get('geometry_id') or '').strip()
         if not geometry_id:
             # One geometry needs no id; more than one would make the choice
@@ -8755,7 +11305,8 @@ runTimeModifiable true;
         if preview:
             return self._read_result(session, command, result)
         rows = self._patch_editor(session).rows()
-        reconciled = self._reconcile_geometry_rows(session, before, rows)
+        reconciled = self._reconcile_geometry_rows(
+            session, before, rows, entries=entries)
         self._invalidate_geometry_preparation(session)
         report = (result.get('revisions') or [{}])[-1].get('report') or {}
         session.state.bus.publish(
@@ -8765,6 +11316,7 @@ runTimeModifiable true;
         return OperationResult(
             'accepted', command.operation, session.revisions,
             invalidated_outputs=('mesh', 'quality'),
+            warnings=geometry_settle.sentences(reconciled),
             payload={'geometry_id': geometry_id, 'revision': result.get('revision'),
                      'split': report, 'patches': rows,
                      'geometry_rows': reconciled})
@@ -8787,6 +11339,7 @@ runTimeModifiable true;
             session.require_writable()
         store = GeometryArtifactStore(session.case_path)
         before = self._patch_rows(self._patch_editor(session))
+        entries = store.entries()
         ids = command.parameters.get('geometry_ids') or None
         try:
             # DP-6093. Faceting a solid model is seconds of work: a worker.
@@ -8802,7 +11355,10 @@ runTimeModifiable true;
         if preview:
             return self._read_result(session, command, result)
         rows = self._patch_editor(session).rows()
-        reconciled = self._reconcile_geometry_rows(session, before, rows)
+        reconciled = self._reconcile_geometry_rows(
+            session, before, rows, entries=entries,
+            refresh={item['geometry_id'] for item in result['converted']
+                     if item['refaceted']})
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -8843,10 +11399,15 @@ runTimeModifiable true;
             session.require_writable()
         store = GeometryArtifactStore(session.case_path)
         geometry_ids = command.parameters.get('geometry_ids') or None
-        names = self._body_names(session.state.checkout().data())
+        from foammesh.core.geometry.interface_split import bodies_by_file
+
+        document = session.state.checkout().data()
         try:
-            result = store.split_interfaces(geometry_ids, preview=preview,
-                                            names=names)
+            result = store.split_interfaces(
+                geometry_ids, preview=preview,
+                names=self._body_names(document),
+                bodies=bodies_by_file(document.get('geometry')),
+                within=self._one_file_is_left(session))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
@@ -8883,7 +11444,7 @@ runTimeModifiable true;
         the zone (``db/surface_intent.py``), and the snappy writer lowers.
         """
         from foammesh.core.geometry import GeometryArtifactStore
-        from foammesh.core.geometry.patches.pieces import patch_polydata
+        from foammesh.core.geometry.patches.pieces import patch_pieces
         from foammesh.core.project import Source
         from foammesh.db.configurations_schema import CFDType, GeometryType, Shape
 
@@ -8897,6 +11458,11 @@ runTimeModifiable true;
         manifest = self._patch_rows(editor)
         data = session.state.checkout()
         summary: dict = {'bodies': {}, 'interfaces': []}
+        # Before any row goes: a body that shares every wall keeps none.
+        volume_of = {str(side.get('geometry_id')): self._volume_of(
+                         data, str(side.get('geometry_id') or ''))
+                     for item in result['interfaces']
+                     for side in item.get('sides') or ()}
 
         for body in result['bodies']:
             if not body['removed']:
@@ -8908,7 +11474,7 @@ runTimeModifiable true;
                 summary['bodies'][geometry_id] = {'refreshed': False}
                 continue
             kept = self._rows_for(manifest, geometry_id)
-            pieces = patch_polydata(artifact, kept)
+            pieces = patch_pieces(artifact, kept)
             refreshed = self._refresh_polydata(data, keys, kept, pieces)
             # DP-6060. A surface whose every face became the interface is
             # gone from the artifact, so the row that showed it goes too.
@@ -8933,6 +11499,7 @@ runTimeModifiable true;
              for key in body.get('removed') or ()})
 
         sides_of: dict = {}
+        volumes_before: dict = {}
         for item in result['interfaces']:
             # Both bodies are the interface's regions. The first carves its
             # zone with the interface and takes its seed; the second is named
@@ -8941,7 +11508,8 @@ runTimeModifiable true;
             # three bodies it guessed wrong).
             volumes = []
             for side in item.get('sides') or ():
-                volume = self._volume_of(data, str(side.get('geometry_id') or ''))
+                volume = side.get('volume') or volume_of.get(
+                    str(side.get('geometry_id') or ''))
                 if volume is None:
                     raise PreconditionFailedError(
                         'a body this interface joins has no volume in the '
@@ -8956,11 +11524,15 @@ runTimeModifiable true;
                     'name two', details={'interface': item['name'],
                                          'volumes': volumes})
             volume = volumes[0]
+            # DP-8492. For the pair to be taken back with what stood here.
+            volumes_before[str(item['geometry_id'])] = \
+                interface_takeback.volumes_now(data, volumes)
             data.setValue(f'geometry/{volume}/cfdType', CFDType.CELL_ZONE.value)
-            for axis, value in zip(('x', 'y', 'z'), item['inside_point']):
-                data.setValue(
-                    f'geometry/{volume}/zoneInsidePoint/{axis}', float(value))
-            data.setValue(f'geometry/{volume}/zoneInsidePointSet', True)
+            if item['inside_point']:
+                for axis, value in zip(('x', 'y', 'z'), item['inside_point']):
+                    data.setValue(f'geometry/{volume}/zoneInsidePoint/{axis}',
+                                  float(value))
+                data.setValue(f'geometry/{volume}/zoneInsidePointSet', True)
             # The other body keeps its type; it is given its own point, so
             # the side it is on is a body the editor offers and the export
             # can find by the region seed inside it.
@@ -8982,7 +11554,7 @@ runTimeModifiable true;
                     'the interface the cut wrote has no boundary of its own',
                     details={'geometry_id': geometry_id,
                              'interface': item['name']})
-            pieces = patch_polydata(artifacts.get(geometry_id), rows)
+            pieces = patch_pieces(artifacts.get(geometry_id), rows)
             added = []
             for row in rows:
                 name = str(row.get('name'))
@@ -8995,13 +11567,15 @@ runTimeModifiable true;
                 surface.setValue('shape', Shape.TRI_SURFACE_MESH.value)
                 surface.setValue('cfdType', CFDType.INTERFACE.value)
                 surface.setValue('volume', volume)
-                surface.setValue('path', data.addGeometryPolyData(pieces[name]))
+                surface.setValue('path', data.addGeometryPolyData(
+                    pieces[str(row.get('patch_uuid') or name)]))
                 added.append(str(data.addElement('geometry', surface)))
             summary['interfaces'].append({
                 'geometry_id': geometry_id, 'name': item['name'],
                 'volume': str(volume), 'partner_volume': volumes[1],
                 'added': added,
-                'inside_point': list(item['inside_point'])})
+                'inside_point': (list(item['inside_point'])
+                                 if item['inside_point'] else None)})
 
         session.state.commit(
             data, action='split interfaces', source=Source.GUI,
@@ -9012,6 +11586,8 @@ runTimeModifiable true;
             item['added'] = [str(data.remappedKey('geometry', key))
                              for key in item['added']]
         self._name_interface_sides(session, summary['interfaces'])
+        GeometryArtifactStore(session.case_path).keep_volumes_before(
+            volumes_before)
         return summary
 
     async def _surface_intent_auto_pair(self, session: CaseSession,
@@ -9034,12 +11610,13 @@ runTimeModifiable true;
           side, exactly as the dialog's Manual choice writes it.
 
         Walls that touch but share no triangles cannot be cut into one
-        surface; they are listed under ``skipped`` with the reason and the
-        remedy (non-conformal), never silently left alone.
+        surface; they are listed under ``skipped`` with the reason and a
+        remedy that works for them (DP-8286), never silently left alone.
         """
         from foammesh.core.facade import surface_intent_api as api
         from foammesh.core.geometry import GeometryArtifactStore
         from foammesh.core.geometry import touching_walls
+        from foammesh.core.geometry.interface_split import bodies_by_file
         from foammesh.core.project import Source
         from foammesh.db import surface_authoring as authoring
         from foammesh.db import surface_intent as model
@@ -9112,15 +11689,99 @@ runTimeModifiable true;
 
         planned, skipped = [], []
         sides_taken: dict = {}
+        # DP-7561. Gmsh meshes both sides of the pair.
+        from foammesh.core.engine import interface_intent
+        one_side_only = interface_intent.cuts_one_side(
+            self._engine_id(session))
+        both_sides = interface_intent.meshes_the_solids(
+            self._engine_id(session))
+        surface_meshes = touching_walls.surface_mesh_files(
+            GeometryArtifactStore(session.case_path).entries())
+        triangles = {wall.key: wall.triangles for wall in walls}
+        volume_of = {wall.key: wall.volume for wall in walls}
+        one_file = self._one_file_is_left(session)
+        file_of = {wall.key: wall.geometry_id for wall in walls}
+        names_of = {wall.key: wall.name for wall in walls}
+        in_file = Counter(file_of.values())
+
+        def sharing(item) -> list:
+            # DP-8309. snappyHexMesh cannot be given such a side on its own:
+            # the run refuses the non-conformal pair.
+            return [names_of[key] for key in (item.a, item.b)
+                    if one_side_only and in_file[file_of[key]] > 1]
+
         for item in contacts:
             entry = item.to_dict()
+            entry['bodies'] = [file_of[item.a], file_of[item.b]]
+            if (role == model.CONFORMAL and one_file
+                    and file_of[item.a] == file_of[item.b]):
+                skipped.append({**entry, 'reason': (
+                    f'{item.a_name} and {item.b_name} touch, but {one_file}'),
+                    'remedy': (
+                    'Leave them as they are, or import each body as a file '
+                    'of its own.')})
+                continue
+            meshed = [name for name in dict.fromkeys(
+                surface_meshes.get(file_of[key]) for key in (item.a, item.b))
+                if name]
+            if role == model.NON_CONFORMAL and both_sides and meshed:
+                # DP-8286. The run refuses such a pair.
+                skipped.append({**entry, 'reason': (
+                    f'{item.a_name} and {item.b_name} touch, but Gmsh keeps '
+                    'only the solids of CAD files apart, and '
+                    f'{" and ".join(meshed)} '
+                    f'{agreeing(len(meshed), "is a surface mesh", "are surface meshes")}'),
+                    'remedy': touching_walls.gmsh_remedy(item, True)})
+                continue
+            if (role == model.CONFORMAL and not item.conformal
+                    and both_sides):
+                skipped.append({**entry, 'reason': (
+                    f'{item.a_name} and {item.b_name} touch, but their '
+                    'triangles do not line up, so they cannot be cut into '
+                    'one shared surface here'),
+                    'remedy': touching_walls.gmsh_remedy(item, bool(meshed))})
+                continue
+            shared = sharing(item)
+            if role == model.NON_CONFORMAL and shared:
+                skipped.append({**entry, 'reason': (
+                    f'{item.a_name} and {item.b_name} touch, but '
+                    'snappyHexMesh keeps two walls apart only where each is '
+                    f'in a file of its own, and {" and ".join(shared)} '
+                    f'{agreeing(len(shared), "shares its", "share their")} '
+                    'file with other surfaces'), 'remedy': (
+                    'Make this interface conformal, which cuts the shared '
+                    'part out of both.' if item.conformal
+                    else touching_walls.SPLIT_THE_CONTACT)})
+                continue
+            in_part = False
+            if one_side_only and (role == model.NON_CONFORMAL
+                                  or not item.conformal):
+                # DP-7561. snappyHexMesh makes all of one side the interface
+                # and leaves the other out, so each lies wholly on the other.
+                in_part = touching_walls.OFF_SHARE < await asyncio.to_thread(
+                    lambda pair=(triangles[item.a], triangles[item.b]): max(
+                        touching_walls.share_off(*pair),
+                        touching_walls.share_off(*pair[::-1])))
             if role == model.CONFORMAL and not item.conformal:
                 skipped.append({**entry, 'reason': (
                     f'{item.a_name} and {item.b_name} touch, but their '
                     'triangles do not line up, so they cannot be cut into '
                     'one shared surface'), 'remedy': (
+                    touching_walls.SPLIT_THE_CONTACT if in_part else
+                    'Re-import the two bodies meshed on the same triangles.'
+                    if shared else
                     'Make this interface non-conformal, or re-import the '
                     'two bodies meshed on the same triangles.')})
+                continue
+            if role == model.NON_CONFORMAL and in_part:
+                skipped.append({**entry, 'reason': (
+                    f'{item.a_name} and {item.b_name} touch only in '
+                    'part, and snappyHexMesh makes the whole of such a '
+                    'pair the interface, so their other walls would be '
+                    'missing from the mesh'), 'remedy': (
+                    'Make this interface conformal, which cuts the '
+                    'shared part out of both.' if item.conformal
+                    else touching_walls.SPLIT_THE_CONTACT)})
                 continue
             if role == model.NON_CONFORMAL:
                 taken = [key for key in (item.a, item.b)
@@ -9139,29 +11800,49 @@ runTimeModifiable true;
             planned.append(entry)
         payload = {'surface_role': role, 'contacts': planned,
                    'skipped': skipped, 'preview': preview}
-        if preview:
-            return OperationResult('accepted', command.operation,
-                                   session.revisions, payload=payload)
-        if not planned:
-            what = ('a surface of another body touching it' if chosen
-                    else 'two bodies whose walls touch')
-            raise PreconditionFailedError(
-                f'nothing to pair: there is no {what}'
-                + (' that can be paired this way' if skipped else ''),
-                details={'error': 'nothing_touches', 'surface_role': role,
-                         'skipped': skipped})
 
-        if role == model.CONFORMAL:
-            store = GeometryArtifactStore(session.case_path)
+        async def cut_them():
+            """Cut the planned pairs (*preview*: only measure the cut) and
+            move those that no surface came of to *skipped*."""
             bodies = sorted({body for entry in planned
                              for body in entry['bodies']})
             # One cut over every body at once: see the note above.
             try:
                 result = await asyncio.to_thread(
-                    store.split_interfaces, bodies,
-                    names=self._body_names(document))
+                    GeometryArtifactStore(session.case_path).split_interfaces,
+                    bodies, names=self._body_names(document), preview=preview,
+                    bodies=bodies_by_file(geometry), within=one_file)
             except (OSError, ValueError) as error:
                 raise ValidationFailedError(str(error)) from error
+            self._skip_uncut_pairs(result, planned, skipped, volume_of)
+            return bodies, result
+
+        if preview and planned and role == model.CONFORMAL:
+            # DP-8392. What is promised is what the cut will do: a body with
+            # a hole shares triangles and is not cut all the same.
+            await cut_them()
+        if preview:
+            return OperationResult('accepted', command.operation,
+                                   session.revisions, payload=payload)
+        if not planned:
+            what = ('there is no surface of another body touching it'
+                    if chosen else 'no two bodies have walls that touch')
+            raise PreconditionFailedError(
+                f'nothing to pair: {what}'
+                + (' that can be paired this way. '
+                   f'{skipped[0]["reason"]}. {skipped[0]["remedy"]}'
+                   if skipped else ''),
+                details={'error': 'nothing_touches', 'surface_role': role,
+                         'skipped': skipped})
+
+        if role == model.CONFORMAL:
+            bodies, result = await cut_them()
+            if not planned:
+                raise PreconditionFailedError(
+                    f'nothing was paired: {skipped[-1]["reason"]}. '
+                    f'{skipped[-1]["remedy"]}',
+                    details={'error': 'nothing_cut', 'surface_role': role,
+                             'skipped': skipped})
             cut = self._rows_from_the_cut(session, result)
             self._invalidate_geometry_preparation(session)
             session.state.bus.publish(
@@ -9193,12 +11874,64 @@ runTimeModifiable true;
             'accepted', command.operation, session.revisions,
             invalidated_outputs=('mesh', 'quality'), payload=payload)
 
+    @staticmethod
+    def _skip_uncut_pairs(result: dict, planned: list, skipped: list,
+                          volume_of: dict) -> None:
+        """DP-7564. A pair the cut found no shared surface for is no
+        interface, whatever the first look at it said."""
+        made = {frozenset((str(side.get('geometry_id')),
+                           str(side.get('volume') or '')) for side in
+                          item.get('sides') or ())
+                for item in result['interfaces']}
+        whole = {frozenset(name for name, _volume in pair)
+                 for pair in made
+                 if not all(volume for _name, volume in pair)}
+        # DP-8392. A file that is read as one body has no volume to be
+        # known by; its own id stands for it.
+        not_cut = {frozenset(volume or str(name) for name, volume in zip(
+            item['between'], item['volumes'])): item['reason']
+            for item in result['not_cut']}
+        for entry in list(planned):
+            files = list(map(str, entry['bodies']))
+            volumes = [volume_of.get(key) or '' for key in entry['surfaces']]
+            if frozenset(zip(files, volumes)) in made \
+                    or frozenset(files) in whole:
+                continue
+            planned.remove(entry)
+            reason = next(filter(None, (
+                not_cut.get(frozenset(pair)) for pair in itertools.product(
+                    *zip(volumes, files)))), None)
+            skipped.append({**entry, 'reason': reason and (
+                f'{" and ".join(entry["names"])} touch, but {reason}')
+                or (
+                f'{" and ".join(entry["names"])} touch, but no triangle '
+                'of one is drawn at the same corners by the other, so '
+                'they were not cut into one shared surface'),
+                'remedy': reason and (
+                'Undo the pairing that opened it and pair all the '
+                'touching walls at once, or fill its holes on the '
+                'Repair tab.') or (
+                'Re-import the two bodies meshed on the same '
+                'triangles.')})
+
+    def _one_file_is_left(self, session: CaseSession) -> str:
+        """Why the engine does not cut two bodies of one file apart, or ''.
+
+        DP-7693. Gmsh makes the bodies of one file share their faces when it
+        reads it.
+        """
+        from foammesh.core.engine import interface_intent
+
+        if interface_intent.cuts_one_side(self._engine_id(session)):
+            return ''
+        return interface_takeback.JOINED_BY_GMSH
+
     def _walls_by_body(self, session: CaseSession, geometry: dict) -> list:
         """Each surface row with its triangles, the body it belongs to and
         the volume that stands for that body."""
         from foammesh.core.geometry import GeometryArtifactStore
         from foammesh.core.geometry import touching_walls
-        from foammesh.core.geometry.patches.pieces import patch_polydata
+        from foammesh.core.geometry.patches.pieces import patch_pieces
         from foammesh.db import surface_intent as model
 
         artifacts = {str(entry.get('geometry_id')): entry.get('artifact')
@@ -9217,7 +11950,7 @@ runTimeModifiable true;
                 rows = [{'name': model._text(row.get('name')),
                          'geometry_id': geometry_id}
                         for row in surfaces.values()][:1]
-            pieces = patch_polydata(artifact, rows)
+            pieces = patch_pieces(artifact, rows)
             by_uuid = {model._text(row.get('patchUuid')): key
                        for key, row in surfaces.items()
                        if model._text(row.get('patchUuid'))}
@@ -9229,12 +11962,17 @@ runTimeModifiable true;
                     or by_name.get(name)
                 if key is None and len(rows) == 1 and len(surfaces) == 1:
                     key = next(iter(surfaces))
-                if key is None or name not in pieces:
+                piece = pieces.get(str(row.get('patch_uuid') or name))
+                if key is None or piece is None:
                     continue
+                # DP-7693. A body is a volume of the file, not the file: two
+                # solids of one STEP touch as two files do.
+                volume = model._text(surfaces[key].get('volume'))
                 wall = touching_walls.Wall(
-                    key, model._text(surfaces[key].get('name')), geometry_id,
-                    touching_walls.triangles_of(pieces[name]))
-                wall.volume = model._text(surfaces[key].get('volume'))
+                    key, model._text(surfaces[key].get('name')),
+                    (geometry_id, volume),
+                    touching_walls.triangles_of(piece))
+                wall.volume, wall.geometry_id = volume, geometry_id
                 walls.append(wall)
         return walls
 
@@ -9359,13 +12097,14 @@ runTimeModifiable true;
                 key = by_name.get(name)
             if key is None and len(rows) == len(keys):
                 key = str(keys[position])
-            if key is None or name not in pieces:
+            piece = pieces.get(str(row.get('patch_uuid') or name))
+            if key is None or piece is None:
                 continue
             previous = elements[key].value('path')
             if previous:
                 data.removeGeometryPolyData(previous)
             data.setValue(f'geometry/{key}/path',
-                          data.addGeometryPolyData(pieces[name]))
+                          data.addGeometryPolyData(piece))
             moved.append(key)
         return moved
 
@@ -9408,7 +12147,9 @@ runTimeModifiable true;
     # -- one boundary, two stores (R169) ----------------------------------- #
 
     def _reconcile_geometry_rows(self, session: CaseSession,
-                                 before: list, after: list) -> dict:
+                                 before: list, after: list, *,
+                                 entries: list, refresh=(), typed=(),
+                                 pieces=None) -> dict:
         """Give the project tree the boundaries the manifest now holds.
 
         A boundary lives in two stores: the artifact's patch manifest, which
@@ -9424,12 +12165,23 @@ runTimeModifiable true;
         both stores, so the boundaries appear under Geometry, where they are
         used, and not only under Repair, where they were cut.
 
+        DP-7410. How each row follows its surface is
+        :mod:`.geometry_settle`. *entries* is what the store held before the
+        edit: a refusal here puts it back, so the two stores never disagree.
+        *refresh* names the geometries whose triangles were written again,
+        *typed* the names a person typed in this edit, and *pieces* is
+        ``{geometry id: {patch uuid: triangles}}`` where the caller read them off
+        the loop.
+
         Returns what changed per geometry, for the operation payload.
         """
+        from . import geometry_settle
         from foammesh.core.geometry import GeometryArtifactStore
-        from foammesh.core.geometry.patches.pieces import patch_polydata
+        from foammesh.core.geometry.patches.pieces import patch_pieces
         from foammesh.core.project import Source
-        from foammesh.db.configurations_schema import CFDType, GeometryType, Shape
+
+        def said(rows):
+            return [(row.get('patch_uuid'), row.get('name')) for row in rows]
 
         touched = {}
         for geometry_id in {str(row.get('geometry_id') or '')
@@ -9438,89 +12190,68 @@ runTimeModifiable true;
                 continue
             was = self._rows_for(before, geometry_id)
             now = self._rows_for(after, geometry_id)
-            if [row.get('name') for row in was] == [row.get('name') for row in now]:
-                continue
-            touched[geometry_id] = (was, now)
+            if said(was) != said(now) or geometry_id in refresh:
+                touched[geometry_id] = (was, now)
         if not touched:
             return {}
 
+        store = GeometryArtifactStore(session.case_path)
+        held_entries = store.entries()
         artifacts = {str(entry.get('geometry_id')): entry.get('artifact')
-                     for entry in GeometryArtifactStore(session.case_path).entries()}
+                     for entry in held_entries}
+        # DP-7894. What the surfaces that left each file had set on them.
+        left = {str(entry.get('geometry_id')): dict(
+            entry.get('surfaces_left') or {}) for entry in held_entries}
         data = session.state.checkout()
         summary: dict = {}
-        for geometry_id, (was, now) in sorted(touched.items()):
-            artifact = artifacts.get(geometry_id)
-            owned = self._owned_surface_keys(data, geometry_id, was)
-            if not artifact or not owned or not now:
-                # Nothing in the tree stands for this artifact: an import that
-                # never reached the database, or a geometry the user removed.
-                # Saying so beats guessing which rows to replace.
-                summary[geometry_id] = {
-                    'reconciled': False,
-                    'reason': ('no artifact' if not artifact
-                               else 'no boundaries' if not now
-                               else 'no matching geometry row')}
-                continue
-            pieces = patch_polydata(artifact, now)
-            missing = [str(row.get('name')) for row in now
-                       if str(row.get('name')) not in pieces]
-            if missing:
-                raise PreconditionFailedError(
-                    'the geometry artifact does not hold every boundary its '
-                    'manifest names', details={'geometry_id': geometry_id,
-                                               'missing': missing})
-            keep = set(owned)
-            taken = data.getKeys(
-                'geometry',
-                lambda key, element: (str(key) not in keep
-                                      and str(element.get('name')) in pieces))
-            if taken:
-                raise ValidationFailedError(
-                    'another geometry already carries one of these boundary '
-                    'names', details={'geometry_id': geometry_id,
-                                      'geometry_ids': [str(key) for key in taken]})
-            template = data.getElement('geometry', owned[0])
-            inherited = {field: template.value(field)
-                         for field in ('volume', 'cfdType', 'castellationGroup',
-                                       'layerGroup', 'slaveLayerGroup')}
-            for key in owned:
-                path = data.getElement('geometry', key).value('path')
-                if path:
-                    data.removeGeometryPolyData(path)
-                data.removeElement('geometry', key)
-            added = []
-            for row in now:
-                name = str(row.get('name'))
-                element = data.newElement('geometry')
-                element.setValue('gType', GeometryType.SURFACE.value)
-                element.setValue('geometryId', geometry_id)
-                # DP-383. The rebuilt row keeps the patch identity too, or the
-                # first edit on the Repair page would cost the tree the handle
-                # the edit dialog renames by.
-                if row.get('patch_uuid'):
-                    element.setValue('patchUuid', str(row['patch_uuid']))
-                element.setValue('name', name)
-                element.setValue('shape', Shape.TRI_SURFACE_MESH.value)
-                element.setValue('cfdType',
-                                 inherited['cfdType'] or CFDType.BOUNDARY.value)
-                for field in ('volume', 'castellationGroup', 'layerGroup',
-                              'slaveLayerGroup'):
-                    if inherited[field] is not None:
-                        element.setValue(field, inherited[field])
-                element.setValue('path', data.addGeometryPolyData(pieces[name]))
-                added.append(str(data.addElement('geometry', element)))
-            summary[geometry_id] = {
-                'reconciled': True, 'removed': list(owned), 'added': added,
-                'names': [str(row.get('name')) for row in now]}
-
-        if not any(item.get('reconciled') for item in summary.values()):
-            return summary
-        session.state.commit(
-            data, action='reconcile geometry boundaries', source=Source.GUI,
-            target='geometry',
-            reason='; '.join('{0}: {1}'.format(key, ', '.join(item['names']))
-                             for key, item in sorted(summary.items())
-                             if item.get('reconciled')))
+        try:
+            for geometry_id, (was, now) in sorted(touched.items()):
+                artifact = artifacts.get(geometry_id)
+                owned = self._owned_surface_keys(data, geometry_id, was)
+                if not artifact or not owned or not now:
+                    # Nothing in the tree stands for this artifact: an import
+                    # that never reached the database, or a geometry the user
+                    # removed. Saying so beats guessing which rows to replace.
+                    summary[geometry_id] = {
+                        'reconciled': False,
+                        'reason': ('no artifact' if not artifact
+                                   else 'no boundaries' if not now
+                                   else 'no matching geometry row')}
+                    continue
+                stood = {row.get('patch_uuid') for row in was}
+                held = (pieces or {}).get(geometry_id)
+                if held is None:
+                    held = patch_pieces(artifact, now) if (
+                        geometry_id in refresh or any(
+                            row.get('patch_uuid') not in stood
+                            for row in now)) else {}
+                try:
+                    summary[geometry_id] = geometry_settle.settle(
+                        data, geometry_id, was, now, owned, held,
+                        refresh=geometry_id in refresh, typed=typed,
+                        left=left[geometry_id])
+                except geometry_settle.PieceMissing as error:
+                    raise PreconditionFailedError(
+                        'the geometry artifact does not hold every boundary '
+                        'its manifest names', details={
+                            'geometry_id': geometry_id,
+                            'missing': error.names}) from error
+                except geometry_settle.NameTaken as error:
+                    raise ValidationFailedError(str(error), details={
+                        'geometry_id': geometry_id, 'name': error.name,
+                        'geometry_ids': error.keys}) from error
+            if not any(item.get('reconciled') for item in summary.values()):
+                return summary
+            store.keep_surfaces_left(left)
+            session.state.commit(
+                data, action='reconcile geometry boundaries',
+                source=Source.GUI, target='geometry',
+                reason='; '.join('{0}: {1}'.format(key, ', '.join(item['names']))
+                                 for key, item in sorted(summary.items())
+                                 if item.get('reconciled')))
+        except BaseException:
+            store.write_back(entries)
+            raise
         # DP-16. The keys reported back are the ones the rows ended up under:
         # a merge that found an allocated key already taken moves the new row
         # rather than refusing it.
@@ -9529,6 +12260,79 @@ runTimeModifiable true;
                 item['added'] = [str(data.remappedKey('geometry', key))
                                  for key in item['added']]
         return summary
+
+    async def _settle_written_geometry(self, session: CaseSession, before,
+                                       entries: list, geometry_id: str) -> dict:
+        """The rows of one geometry whose file an operation has written.
+
+        DP-7413, DP-7414. Every boundary of the file is a row and every row
+        shows its triangles. They are read off the loop: a large surface
+        takes seconds.
+        """
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.patches.pieces import patch_pieces
+
+        after = self._patch_editor(session).rows()
+        now = self._rows_for(after, geometry_id)
+        artifact = next((entry.get('artifact') for entry in
+                         GeometryArtifactStore(session.case_path).entries()
+                         if str(entry.get('geometry_id')) == geometry_id),
+                        None)
+        if not artifact:
+            return {}
+        held = await asyncio.to_thread(patch_pieces, artifact, now)
+        return self._reconcile_geometry_rows(
+            session, before, after, entries=entries, refresh={geometry_id},
+            pieces={geometry_id: held})
+
+    @staticmethod
+    def _carried_pieces(created: list) -> dict:
+        """``{geometry id: {patch uuid: triangles}}`` of new files.
+
+        For a worker thread: a large surface takes seconds to read.
+        """
+        from foammesh.core.geometry.patches.manifest import rows
+        from foammesh.core.geometry.patches.pieces import patch_pieces
+
+        return {str(entry['geometry_id']): patch_pieces(
+            entry['artifact'], rows([entry])) for entry in created}
+
+    def _carry_geometry_rows(self, session: CaseSession, entries: list,
+                             sources: list, created: list, *,
+                             replace: bool, pieces=None) -> dict:
+        """The rows of the files *created* from *sources* (DP-7415, DP-7418).
+
+        *entries* is what the store held before: a failure puts it back.
+        Nothing is written for files that are not in the surface list; they
+        are taken up with their names the way an import is.
+        """
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.patches.manifest import rows
+        from foammesh.core.project import Source
+        from . import geometry_settle
+
+        try:
+            if pieces is None:
+                pieces = self._carried_pieces(created)
+            data = session.state.checkout()
+            held = {}
+            for entry in entries:
+                gid = str(entry.get('geometry_id'))
+                if gid in {str(item) for item in sources}:
+                    was = rows([entry])
+                    held[gid] = (was, self._owned_surface_keys(
+                        data, gid, was))
+            told = geometry_settle.carry(
+                data, created, held, pieces, replace=replace)
+            if told['reconciled']:
+                session.state.commit(
+                    data, action='carry geometry boundaries',
+                    source=Source.GUI, target='geometry',
+                    reason=', '.join(told['names']))
+        except BaseException:
+            GeometryArtifactStore(session.case_path).write_back(entries)
+            raise
+        return told
 
     @staticmethod
     def _rows_for(rows: list, geometry_id: str) -> list:
@@ -9588,7 +12392,7 @@ runTimeModifiable true;
         Repair page showing the old name and renaming on the Repair page left
         the tree showing the old one. This moves both, or neither.
         """
-        from foammesh.core.geometry.patches.ops import PatchError, RESERVED_NAMES
+        from foammesh.core.geometry.patches.ops import PatchError
         from foammesh.core.project import Source
 
         session.require_writable()
@@ -9597,51 +12401,33 @@ runTimeModifiable true;
             raise ValidationFailedError('geometry_id is required')
         name = command.parameters.get('name')
         name = str('' if name is None else name).strip()
-        if not name:
-            raise ValidationFailedError(
-                'a boundary needs a name',
-                details={'geometry_id': geometry_id})
-        if name in RESERVED_NAMES:
-            raise ValidationFailedError(
-                'OpenFOAM keeps {0!r} for itself'.format(name),
-                details={'name': name, 'reserved': list(RESERVED_NAMES)})
 
         data = session.state.checkout()
         if not data.hasElement('geometry', geometry_id):
             raise PreconditionFailedError(
                 'no such geometry', details={'geometry_id': geometry_id})
         previous = str(data.getElement('geometry', geometry_id).value('name'))
-        taken = data.getKeys(
-            'geometry',
-            lambda key, element: (str(key) != str(geometry_id)
-                                  and str(element.get('name')) == name))
-        if taken:
-            raise ValidationFailedError(
-                'another geometry is already called {0!r}'.format(name),
-                details={'name': name, 'geometry_ids': [str(k) for k in taken]})
-
-        if previous == name:
+        # DP-7985. The name it has is not judged: an import may have given one
+        # that nobody could type, and an edit of something else sends it back.
+        if previous != name:
+            self._judge_name(geometry_id, name, data)
+        else:
             # Saying the same name again is not an error and must not spend a
             # revision or invalidate the prepared geometry.
             return OperationResult(
                 'accepted', command.operation, session.revisions,
                 payload={'geometry_id': geometry_id, 'name': name,
                          'previous_name': previous, 'patch_renamed': False})
+        # DP-7925. Before the manifest is touched, which no working copy shows.
+        from .facade import refuse_locked_items
+        refuse_locked_items(session, 'geometry/{0}/name'.format(geometry_id),
+                            operation=command.operation)
 
         # The manifest goes first: it is the store that can still refuse, and
         # undoing a patch rename is a second write, while abandoning an
         # uncommitted working copy costs nothing.
-        editor = self._patch_editor(session)
-        patch_uuid = self._patch_uuid_for(
-            editor, data.getElement('geometry', geometry_id), previous, data)
-        action = None
-        if patch_uuid is not None:
-            try:
-                action = editor.rename(patch_uuid, name)
-            except PatchError as error:
-                raise ValidationFailedError(str(error)) from error
-            except (KeyError, OSError) as error:
-                raise PreconditionFailedError(str(error)) from error
+        editor, patch_uuid, action = self._rename_patch_of(
+            session, data, geometry_id, previous, name)
 
         data.setValue('geometry/{0}/name'.format(geometry_id), name, 'name')
         try:
@@ -9673,6 +12459,123 @@ runTimeModifiable true;
                      'patch_renamed': patch_uuid is not None,
                      'transaction': transaction.to_dict(),
                      'patches': self._patch_rows(editor)})
+
+    @staticmethod
+    def _judge_name(geometry_id: str, name: str, data=None) -> None:
+        """Refuse a name a boundary cannot take, saying why."""
+        from foammesh.core.geometry.patches.ops import RESERVED_NAMES
+
+        if not name:
+            raise ValidationFailedError(
+                'a boundary needs a name',
+                details={'geometry_id': geometry_id})
+        if name in RESERVED_NAMES:
+            raise ValidationFailedError(
+                'OpenFOAM keeps {0!r} for itself'.format(name),
+                details={'name': name, 'reserved': list(RESERVED_NAMES)})
+        taken = data.getKeys(
+            'geometry',
+            lambda key, element: (str(key) != str(geometry_id)
+                                  and str(element.get('name')) == name)
+        ) if data is not None else ()
+        if taken:
+            raise ValidationFailedError(
+                'another geometry is already called {0!r}'.format(name),
+                details={'name': name, 'geometry_ids': [str(k) for k in taken]})
+
+    judge_name = _judge_name        # the surface dialog asks before it cuts
+
+    def rename_with_row(self, session: CaseSession, data, key: str):
+        """Move the boundary's own name with the name a row edit gave it.
+
+        DP-7619. ``geometry.items.patch {name}`` changed the tree alone, and
+        the mesh kept the old name. *data* is the edit, not yet committed.
+        Returns ``None`` where the row stands for no boundary or keeps its
+        name, or ``finish(operation, failed)``, to be called when the commit
+        is over; it answers with what is to be said about the written names.
+        """
+        from foammesh.core.geometry.patches.ops import PatchError
+        from foammesh.db.configurations_schema import GeometryType
+
+        element = data.getElement('geometry', key)
+        previous = str(session.state.db.getElement(
+            'geometry', key).value('name') or '')
+        name = str(element.value('name') or '').strip()
+        kind = element.value('gType')
+        if (name == previous or getattr(kind, 'value', kind)
+                != GeometryType.SURFACE.value
+                or self._patch_uuid_for(self._patch_editor(session), element,
+                                        previous, data) is None):
+            return self._follow_with_row(session, name, previous)
+        self._judge_name(key, name, data)
+        # A step of the history like `geometry.rename`: undo turns both back.
+        records = stage_history.manifest_text(session.case_path)
+        written = _names_to_follow(session)
+        mark = session.state.history_mark()
+        data.setValue(f'geometry/{key}/name', name, 'name')
+        editor, patch_uuid, action = self._rename_patch_of(
+            session, data, key, previous, name)
+
+        def finish(operation: str, failed: bool) -> str:
+            if failed:
+                try:
+                    editor.rename(patch_uuid, action[1]['before'])
+                except (PatchError, KeyError, OSError):  # pragma: no cover
+                    logger.warning('the name of a boundary was not put back',
+                                   exc_info=True)
+                return ''
+            self._invalidate_geometry_preparation(session)
+            _follow_new_names(session, written)
+            stage_history.record_geometry_step(
+                session, 'geometry.rename', records,
+                stage_history.manifest_text(session.case_path), mark)
+            session.state.bus.publish(
+                Event.ARTIFACT_GEOMETRY_CHANGED, operation=operation,
+                geometry_id=key, action=action, before=previous, after=name)
+            return _note_of_new_names(session, written)
+
+        return finish
+
+    @staticmethod
+    def _follow_with_row(session: CaseSession, name: str, previous: str):
+        """DP-8522. For :meth:`rename_with_row`: a body or a drawn shape that
+        names a boundary without being the row of one."""
+        if name == previous:
+            return None
+        written = _names_to_follow(session)
+        mark = session.state.history_mark()
+
+        def finish(_operation: str, failed: bool) -> str:
+            if not failed:
+                _follow_new_names(session, written)
+                steps = session.state.history.steps_since(mark)
+                if steps:           # one press, one step to undo
+                    session.state.fold_since(mark, steps[0].label)
+            return ''
+
+        return finish
+
+    def _rename_patch_of(self, session: CaseSession, data, geometry_id: str,
+                         previous: str, name: str) -> tuple:
+        """Name the boundary one tree row stands for.
+
+        ``(editor, its uuid, what was done)``; the uuid is ``None`` for a row
+        that stands for no boundary.
+        """
+        from foammesh.core.geometry.patches.ops import PatchError
+
+        editor = self._patch_editor(session)
+        patch_uuid = self._patch_uuid_for(
+            editor, data.getElement('geometry', geometry_id), previous, data)
+        action = None
+        if patch_uuid is not None:
+            try:
+                action = editor.rename(patch_uuid, name)
+            except PatchError as error:
+                raise ValidationFailedError(str(error)) from error
+            except (KeyError, OSError) as error:
+                raise PreconditionFailedError(str(error)) from error
+        return editor, patch_uuid, action
 
     @staticmethod
     def _patch_rows(editor) -> list:
@@ -9746,6 +12649,8 @@ runTimeModifiable true;
         if not isinstance(geometry_ids, list):
             raise ValidationFailedError('geometry_ids must be a list')
         from foammesh.core.geometry import GeometryArtifactStore
+        entries = GeometryArtifactStore(session.case_path).entries()
+        replace = bool(command.parameters.get('replace_sources', False))
         try:
             # Plan 35 CR7: the combined revision is re-diagnosed, and the
             # shell-pair intersection check waits on a Python child per pair
@@ -9753,12 +12658,17 @@ runTimeModifiable true;
             combined = await asyncio.to_thread(
                 GeometryArtifactStore(session.case_path).combine,
                 geometry_ids, name=command.parameters.get('name'),
-                replace_sources=bool(command.parameters.get('replace_sources', False)))
+                replace_sources=replace,
+                names=_prepared_display_names(session.state.db))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
         except (OSError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        pieces = await asyncio.to_thread(self._carried_pieces, [combined])
+        self._carry_geometry_rows(
+            session, entries, geometry_ids, [combined], replace=replace,
+            pieces=pieces)
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -9798,56 +12708,82 @@ runTimeModifiable true;
                 if str(error) == ROTATION_AXIS_ZERO else {}
             raise ValidationFailedError(str(error), details=details) from error
         from foammesh.core.geometry import GeometryArtifactStore
-        from foammesh.core.geometry.moves import BodyNotApart
-        from . import geometry_moves
+        from foammesh.core.sizing import foamcad_fill
+        from . import geometry_moves, large_move
         from .facade import _source as commit_source
 
         store = GeometryArtifactStore(session.case_path)
         before = store.entries()
-        document = session.state.checkout().data()
+        held = session.state.checkout()
+        document = held.data()
+        asked = {'operations': operations, 'geometry_id': geometry_id or None,
+                 'rows': rows, 'whole_model': bool(whole_model)}
 
-        def run():
+        def planned():
             try:
-                plan = geometry_moves.Move(
-                    document, before, operations,
-                    geometry_id=geometry_id or None, rows=rows,
-                    whole_model=bool(whole_model))
+                return geometry_moves.Move(
+                    document, before, **asked,
+                    domain=geometry_moves.domain_round(held))
             except (OSError, TypeError, ValueError) as error:
                 raise ValidationFailedError(str(error)) from error
-            plan.check()
-            places = plan.places()
-            if not plan.what:
-                return plan, places, []
-            try:
-                return plan, places, store.move(
-                    plan.what, operations, places)
-            except BodyNotApart as error:
-                plan.refuse(error.joined)
 
+        def run():
+            plan = planned()
+            return plan, *plan.carry_out(store)
+
+        aside = None
         try:
-            # Plan 35 CR7: as combine -- the re-diagnosis runs off the loop.
-            plan, places, moved = await asyncio.to_thread(run)
-        except KeyError as error:
-            raise PreconditionFailedError('geometry artifact does not exist', details={
-                'geometry_id': str(error.args[0])}) from error
+            if large_move.is_large(before):                      # DP-8184
+                plan = planned()
+                shown = large_move.shown(held, document, plan.rows)
+                db_yaml = session.state.db.toYaml(fast=True)
+                async with self._surface_work(
+                        session, command, 'moving the geometry') as work:
+                    kept = []
+
+                    def beside():
+                        kept.append(large_move.run_move(
+                            session.case_path, db_yaml, plan, before, asked,
+                            shown))
+                    try:
+                        await work(beside)
+                    except BaseException:
+                        if kept and kept[0]:
+                            kept[0].files.back()
+                        raise
+                    aside = kept[0]
+            if aside is not None:
+                places, moved = aside.places, aside.moved
+            else:
+                # Plan 35 CR7: as combine -- the re-diagnosis runs off the loop.
+                plan, places, moved = await asyncio.to_thread(run)
         except (OSError, TypeError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
         try:
+            if aside is not None:
+                store.write_back(aside.entries)
             # DP-6997. What the case says about the geometry goes with it, in
             # one step of the history (`_recording_geometry_step`).
             data = session.state.checkout()
             told = geometry_moves.follow(
                 data, before, store.entries(), matrix=plan.matrix,
                 rows=plan.rows,
-                places={path for held in places.values() for path in held})
+                places={path for held in places.values() for path in held},
+                drawn=aside and aside.drawn, apart=aside and aside.apart)
             self._move_setup_data(data, before, store.entries())
-            session.state.commit(
-                data, action='transform geometry',
-                source=commit_source(command.source),
-                target='geometry', reason='the geometry moved')
+            notes = plan.notes(told)
+            with foamcad_fill.scaled(session, data, before, store.entries()):
+                session.state.commit(
+                    data, action='transform geometry',
+                    source=commit_source(command.source),
+                    target='geometry', reason='the geometry moved')
         except BaseException:
             store.write_back(before)
+            if aside is not None:
+                aside.files.back()
             raise
+        if aside is not None:
+            aside.files.settle()
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
@@ -9855,12 +12791,13 @@ runTimeModifiable true;
             artifact=moved[0]['artifact'] if moved else None)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'),
+            invalidated_outputs=('mesh', 'quality'), warnings=tuple(notes),
             payload={**(moved[0] if moved else {}),
                      'moved_geometry_ids': [entry['geometry_id']
                                             for entry in moved],
                      'moved_rows': sorted(plan.rows),
                      'moved_places': told['places'],
+                     'moved_settings': told['settings'],
                      'moved_pairs': told['pairs']})
 
     @staticmethod
@@ -9880,7 +12817,9 @@ runTimeModifiable true;
         setup_data.write(data, stored)
         return True
 
-    def _geometry_repair(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _geometry_repair(self, session: CaseSession, command: Command) -> OperationResult:
+        from . import geometry_settle
+
         session.require_writable()
         operation = command.parameters.get('repair')
         if not operation:
@@ -9889,6 +12828,8 @@ runTimeModifiable true;
         if not geometry_id:
             raise PreconditionFailedError('geometry_id is required for surface repair')
         from foammesh.core.geometry import GeometryArtifactStore
+        before = self._patch_rows(self._patch_editor(session))
+        entries = GeometryArtifactStore(session.case_path).entries()
         try:
             repaired = GeometryArtifactStore(session.case_path).repair(
                 geometry_id, operation,
@@ -9899,31 +12840,55 @@ runTimeModifiable true;
                 'geometry_id': geometry_id}) from error
         except (OSError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        settled = await self._settle_written_geometry(
+            session, before, entries, str(geometry_id))
         self._invalidate_geometry_preparation(session)
         session.state.bus.publish(
             Event.ARTIFACT_GEOMETRY_CHANGED, operation=command.operation,
             geometry_id=geometry_id, artifact=repaired['artifact'])
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=repaired)
+            invalidated_outputs=('mesh', 'quality'),
+            warnings=geometry_settle.sentences(settled), payload=repaired)
 
     def _geometry_repair_suggest(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.geometry import GeometryArtifactStore
         from foammesh.core.geometry.repair_plan import suggest
         from foammesh.core.geometry.store import is_cad_entry
-        store = GeometryArtifactStore(session.case_path)
+        store = self._reading(
+            session, GeometryArtifactStore(session.case_path))
         geometry_id = command.parameters.get('geometry_id')
         report = store.readiness_report(
             geometry_id,
             target_cell_size=self._readiness_target_cell_size(session),
             engine=self._readiness_engine(session),
             joined=self._interface_geometries(session),
-            sheets=self._role_sheets(session))
+            sheets=self._role_sheets(session),
+            wanted=self._spoken_of(session),
+            outer_domain=self._has_outer_domain(session))
         selected = report.get('geometries', ())
         inferred_route = ('cad' if len(selected) == 1 and is_cad_entry(selected[0])
                           else 'tessellated')
         plan = suggest(report, str(command.parameters.get('route', inferred_route)))
         return self._read_result(session, command, plan)
+
+    @staticmethod
+    def _spoken_of(session: CaseSession) -> set:
+        """DP-8060. The surfaces the case says something of, which a CAD
+        repair may not take away because they are small."""
+        from . import geometry_settle
+
+        try:
+            document = session.state.db.data()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return set()
+        return geometry_settle.wanted(document)
+
+    def _kept_by_a_repair(self, session: CaseSession, plan: dict) -> dict:
+        """What a repair of *plan* has to keep, when it can take faces away."""
+        wanted = (self._spoken_of(session) if plan.get('route') == 'cad'
+                  else set())
+        return {'wanted': wanted} if wanted else {}
 
     async def _geometry_repair_preview(self, session: CaseSession, command: Command) -> OperationResult:
         import asyncio
@@ -9941,7 +12906,8 @@ runTimeModifiable true;
         try:
             report = await asyncio.to_thread(
                 GeometryArtifactStore(session.case_path).preview_repair_plan,
-                plan, progress=progress, cancelled=token.is_set)
+                plan, progress=progress, cancelled=token.is_set,
+                **self._kept_by_a_repair(session, plan))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
@@ -9950,7 +12916,7 @@ runTimeModifiable true;
                 str(error), details={'capability': 'pythonocc-core',
                                      'error': 'occt_unavailable'}) from error
         except ValueError as error:
-            raise ValidationFailedError(str(error)) from error
+            raise _preparation_refused(error, 'repair') from error
         finally:
             self._finish_geometry_prepare(session.case_id, token)
         # DP-89. The store's convention is that a private key on a report
@@ -9962,24 +12928,41 @@ runTimeModifiable true;
             key: value for key, value in report.items()
             if not key.startswith('_')})
 
-    async def _geometry_repair_apply(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _geometry_repair_apply(self, session: CaseSession, command: Command,
+                                     job=None) -> OperationResult:
         import asyncio
+        from . import cad_tessellation
         session.require_writable()
         from foammesh.core.geometry import GeometryArtifactStore
         plan = command.parameters.get('plan') or command.parameters
         if not isinstance(plan, dict):
             raise ValidationFailedError('repair plan must be an object')
+        if job is None and cad_tessellation.only_facets(plan):
+            # DP-8266. Minutes for a large solid, and nothing said so.
+            async with self._shown_work(
+                    session, cad_tessellation.JOB_NAME,
+                    cad_tessellation.body_name(session, plan)) as job:
+                return await self._geometry_repair_apply(session, command, job)
+        what = 'repair' if job is None else 're-tessellation'
         loop = asyncio.get_running_loop()
         def progress(stage, fraction):
             loop.call_soon_threadsafe(
                 lambda: session.state.bus.publish(
                     Event.GEOMETRY_PREPARE_PROGRESS,
                     stage=stage, fraction=float(fraction), operation=command.operation))
+        from . import geometry_settle
+        before = self._patch_rows(self._patch_editor(session))
+        entries = GeometryArtifactStore(session.case_path).entries()
         token = self._start_geometry_prepare(session.case_id)
+
+        def cancelled():
+            return token.is_set() or bool(job is not None and job.cancelled)
+
         try:
             repaired = await asyncio.to_thread(
                 GeometryArtifactStore(session.case_path).apply_repair_plan,
-                plan, progress=progress, cancelled=token.is_set)
+                plan, progress=progress, cancelled=cancelled,
+                **self._kept_by_a_repair(session, plan))
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
@@ -9988,9 +12971,16 @@ runTimeModifiable true;
                 str(error), details={'capability': 'pythonocc-core',
                                      'error': 'occt_unavailable'}) from error
         except ValueError as error:
-            raise ValidationFailedError(str(error)) from error
+            raise _preparation_refused(error, what) from error
         finally:
             self._finish_geometry_prepare(session.case_id, token)
+        settled = await self._settle_written_geometry(
+            session, before, entries, str(repaired['geometry_id']))
+        if cancelled():
+            # DP-8266. The new triangles were written while Cancel was
+            # pressed; the refusal takes them back with the rows.
+            raise _preparation_refused(
+                ValueError('operation_cancelled'), what)
         self._invalidate_geometry_preparation(session)
         self._record_artifact_transaction(
             session, command, target=repaired['geometry_id'],
@@ -10005,7 +12995,8 @@ runTimeModifiable true;
             kind=repaired.get('kind', 'repaired'))
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=repaired)
+            invalidated_outputs=('mesh', 'quality'),
+            warnings=geometry_settle.sentences(settled), payload=repaired)
 
     def _geometry_repair_rollback(self, session: CaseSession, command: Command) -> OperationResult:
         session.require_writable()
@@ -10014,10 +13005,12 @@ runTimeModifiable true;
         if not geometry_id or target is None:
             raise ValidationFailedError('geometry_id and target_revision are required')
         from foammesh.core.geometry import GeometryArtifactStore
-        from . import geometry_moves
+        from foammesh.core.sizing import foamcad_fill
+        from . import geometry_moves, geometry_settle
         from .facade import _source as commit_source
         store = GeometryArtifactStore(session.case_path)
         before = store.entries()
+        rows = self._patch_rows(self._patch_editor(session))
         try:
             restored = store.rollback(str(geometry_id), int(target))
         except KeyError as error:
@@ -10034,11 +13027,25 @@ runTimeModifiable true;
         after = store.entries()
         went = geometry_moves.follow_back(
             data, before, after, str(geometry_id))
-        if self._move_setup_data(data, before, after) or went:
-            session.state.commit(
-                data, action='restore geometry revision',
-                source=commit_source(command.source), target='geometry',
-                reason='the geometry moved back')
+        # DP-7690. A body deleted since that revision is in it again.
+        from foammesh.core.geometry import removal
+        was = next(entry for entry in before
+                   if str(entry['geometry_id']) == str(geometry_id))
+        known = set(data.data()['geometry'])
+        returned = removal.follow_revision(data, was, restored)
+        rows = [*rows, *returned]
+        moved_rows = set(data.data()['geometry']) != known
+        if self._move_setup_data(data, before, after) or went or moved_rows:
+            with foamcad_fill.scaled(session, data, before, after):
+                session.state.commit(
+                    data, action='restore geometry revision',
+                    source=commit_source(command.source), target='geometry',
+                    reason='the geometry moved back')
+        # DP-7414. The restored file has the boundaries and triangles of its
+        # revision, so the rows are brought in line with it.
+        settled = self._reconcile_geometry_rows(
+            session, rows, self._patch_editor(session).rows(),
+            entries=before, refresh={str(geometry_id)})
         self._invalidate_geometry_preparation(session)
         self._record_artifact_transaction(
             session, command, target=str(geometry_id),
@@ -10049,7 +13056,8 @@ runTimeModifiable true;
             artifact=restored['artifact'])
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=restored)
+            invalidated_outputs=('mesh', 'quality'),
+            warnings=geometry_settle.sentences(settled), payload=restored)
 
     async def _geometry_wrap_preview(self, session: CaseSession, command: Command) -> OperationResult:
         import asyncio
@@ -10061,20 +13069,22 @@ runTimeModifiable true;
             Event.GEOMETRY_PREPARE_PROGRESS,
             stage='grid_sizing', fraction=0.0, operation=command.operation)
         token = self._start_geometry_prepare(session.case_id)
+        store = GeometryArtifactStore(session.case_path)
         try:
             preview = await asyncio.to_thread(
-                GeometryArtifactStore(session.case_path).preview_wrap,
+                store.preview_wrap,
                 str(geometry_id), cancelled=token.is_set, **{
                     key: value for key, value in command.parameters.items()
                     if key != 'geometry_id'})
+            # DP-8051. The recovered areas go by face number: whose they are.
+            preview['coarse_preview']['patch_names'] = store.face_names(
+                str(geometry_id), {uuid: shown for uuid, (shown, _written)
+                                   in _names_in_the_mesh(session).items()})
         except KeyError as error:
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
         except (TypeError, ValueError) as error:
-            if hasattr(error, 'code'):
-                raise ValidationFailedError(str(error), details={
-                    'error': error.code, **getattr(error, 'details', {})}) from error
-            raise ValidationFailedError(str(error)) from error
+            raise _preparation_refused(error, 'wrap') from error
         finally:
             self._finish_geometry_prepare(session.case_id, token)
         session.state.bus.publish(
@@ -10111,6 +13121,9 @@ runTimeModifiable true;
         session.state.bus.publish(
             Event.GEOMETRY_PREPARE_PROGRESS,
             stage='grid_sizing', fraction=0.0, operation=command.operation)
+        from . import geometry_settle
+        before = self._patch_rows(self._patch_editor(session))
+        entries = GeometryArtifactStore(session.case_path).entries()
         token = self._start_geometry_prepare(session.case_id)
         try:
             wrapped = await asyncio.to_thread(
@@ -10120,12 +13133,11 @@ runTimeModifiable true;
             raise PreconditionFailedError('geometry artifact does not exist', details={
                 'geometry_id': str(error.args[0])}) from error
         except (TypeError, ValueError) as error:
-            if hasattr(error, 'code'):
-                raise ValidationFailedError(str(error), details={
-                    'error': error.code, **getattr(error, 'details', {})}) from error
-            raise ValidationFailedError(str(error)) from error
+            raise _preparation_refused(error, 'wrap') from error
         finally:
             self._finish_geometry_prepare(session.case_id, token)
+        settled = await self._settle_written_geometry(
+            session, before, entries, str(geometry_id))
         self._invalidate_geometry_preparation(session)
         self._record_artifact_transaction(
             session, command, target=str(geometry_id),
@@ -10142,7 +13154,25 @@ runTimeModifiable true;
             stage='complete', fraction=1.0, operation=command.operation)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=wrapped)
+            invalidated_outputs=('mesh', 'quality'),
+            warnings=(*self._wrap_warnings(
+                wrapped, self._has_outer_domain(session)),
+                      *geometry_settle.sentences(settled)), payload=wrapped)
+
+    @staticmethod
+    def _wrap_warnings(wrapped, outer_domain=False) -> tuple[str, ...]:
+        """What the wrap of the revision just written said of itself."""
+        from foammesh.core.geometry.wrap_leak import sentence
+
+        for record in reversed(wrapped.get('revisions') or ()):
+            if record.get('revision') == wrapped.get('revision'):
+                report = record.get('report') or {}
+                leak = report.get('leak')
+                return tuple(
+                    sentence(leak, outer_domain=outer_domain)
+                    if leak and text == sentence(leak) else text
+                    for text in report.get('warnings', ()))
+        return ()
 
     # -- Slice 4: workflow ------------------------------------------------- #
 
@@ -10255,19 +13285,19 @@ runTimeModifiable true;
             self._surface_intent_gate(
                 session, engine.engine_id,
                 configured_target_solver(session.state.db),
-                stage='dictionaries')
+                stage='dictionaries', castellates=False)
         from foammesh.core.gmsh.execution import ExecutionError
         try:
-            manifest = await asyncio.to_thread(
-                engine.generate_config, session.state.db, bbox, session.case_path,
-                prepared)
+            manifest = await self._written_beside(
+                session, engine.generate_config, session.state.db, bbox,
+                session.case_path, prepared)
         except ExecutionError as error:
             # DP-6522. The Gmsh job writer refuses with its own error (no
             # prepared CAD revision, a surface intent it cannot build); it
             # reached the client as a bare 500. The run pipeline already
             # answers it as a validation failure with its details.
             raise ValidationFailedError(
-                'dictionaries could not be generated: {0}'.format(error),
+                'The case files could not be written: {0}'.format(error),
                 details={'engine': engine.engine_id,
                          **(getattr(error, 'details', None) or {})}) from error
         except (KeyError, OSError, TypeError, ValueError) as error:
@@ -10279,7 +13309,7 @@ runTimeModifiable true;
             # killed. A refusal is a validation failure and has to arrive as
             # one, carrying its reason.
             raise ValidationFailedError(
-                'dictionaries could not be generated: {0}'.format(error),
+                'The case files could not be written: {0}'.format(error),
                 details={'engine': engine.engine_id}) from error
         payload = manifest.to_dict()
         entry = await asyncio.to_thread(
@@ -10291,13 +13321,43 @@ runTimeModifiable true;
             manifest=payload, history_entry_id=entry.entry_id)
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            invalidated_outputs=('mesh', 'quality'), payload=payload)
+            invalidated_outputs=('mesh', 'quality'), payload=payload,
+            warnings=tuple(
+                str(item['message']) for item in payload.get('warnings') or ()
+                if isinstance(item, dict)
+                and item.get('code') in ('refinement.region.outside',
+                                         'snappy.after_base_grid')))
 
-    def _workflow_effective_dictionaries(
+    @staticmethod
+    async def _written_beside(session: CaseSession, work, *args, **kwargs):
+        """DP-8152. *work* writes the dictionaries, off the window's thread:
+        of a large geometry a region point's distance to it is measured for
+        them. A Cancel of the run it is part of ends it."""
+        from foammesh.core.geometry.surface_work import (
+            SurfaceWorkStopped, at_work)
+        from foammesh.core.jobs import pipeline_cancel
+        from foammesh.core.mesh.seed_work import Stopped
+
+        token = pipeline_cancel.current(session.case_path)
+
+        def write():
+            with at_work(session.case_path,
+                         lambda: token is not None and token.cancelled):
+                return work(*args, **kwargs)
+        try:
+            return await asyncio.to_thread(write)
+        except (Stopped, SurfaceWorkStopped) as error:
+            if token is not None:
+                token.check()
+            raise PreconditionFailedError(
+                'the case was closed before it was done') from error
+
+    async def _workflow_effective_dictionaries(
             self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.openfoam.case_builder import CaseBuilder
         try:
-            payload = CaseBuilder.effective_dictionaries(
+            payload = await self._written_beside(
+                session, CaseBuilder.effective_dictionaries,
                 session.case_path, session.state.db)
         except (OSError, ValueError, json.JSONDecodeError) as error:
             raise PreconditionFailedError(str(error)) from error
@@ -10324,8 +13384,8 @@ runTimeModifiable true;
         stage = str(command.parameters.get('stage') or '').strip()
         if tuple(session.jobs.active_job_ids):
             raise PreconditionFailedError(
-                'a case job is running; wait for it to finish before '
-                'resetting a meshing stage')
+                'A run is going on. Wait for it to finish, then reset the '
+                'step.')
 
         engine = resolve_engine(session.state.db)
         # Plan 30 F-15. `reset` is the name every engine answers to now: a
@@ -10339,10 +13399,14 @@ runTimeModifiable true;
                      else session.case_path / 'case')
         await self._gather_reset_input(session, stage)
         try:
-            payload = reset(case_root, stage)
+            async with mesh_replacement(session.case_path):    # DP-7264
+                payload = await asyncio.to_thread(reset, case_root, stage)
         except ValueError as error:
             raise ValidationFailedError(
                 str(error), details={'stage': stage}) from error
+        except MeshInUseError as error:                        # DP-7261
+            raise PreconditionFailedError(str(error), details={
+                'stage': stage, 'error': 'mesh_in_use'}) from error
         # DP-1230. The reset put another mesh in the case root, so processor
         # cases split from the one it replaced -- and a result still waiting
         # in them to be gathered -- are no stage's input any more. Left, the
@@ -10354,6 +13418,10 @@ runTimeModifiable true;
                 self._discard_decomposition(root)
                 (root / self.PENDING_GATHER).unlink(missing_ok=True)
 
+        # DP-7630. The case holds another mesh now, or none.
+        session.state.bus.publish(
+            Event.ARTIFACT_MESH_CHANGED, operation=command.operation,
+            stage=stage)
         return self._read_result(session, command, payload)
 
     async def _gather_reset_input(self, session: CaseSession,
@@ -10371,7 +13439,9 @@ runTimeModifiable true;
             holder = snapshots.resolve(session.case_path).get(predecessor)
             if holder:
                 await self._gather_kept_stage(session, predecessor, holder)
-        except (FacadeError, snapshots.SnapshotError, OSError):
+        except (FacadeError, snapshots.SnapshotError, OSError) as error:
+            if _is_run_cancelled(error):
+                raise                       # DP-8457: stopped, not failed
             logger.warning('the kept %s mesh was not gathered for the reset',
                            predecessor, exc_info=True)
 
@@ -10408,12 +13478,16 @@ runTimeModifiable true;
         from foammesh.core.jobs import pipeline_cancel
 
         token = pipeline_cancel.start(session.case_path)
+        over = earlier_mesh.RunOver(self, session, command)     # DP-8630
         try:
-            return await self._workflow_run_stage_steps(
-                session, command, engine, definition, stage, token)
+            token.check()                                   # DP-7520
+            return await over.ended(await self._workflow_run_stage_steps(
+                session, command, engine, definition, stage, token, over))
         except pipeline_cancel.PipelineCancelled as error:
+            await over.ended()
             raise _stage_run_cancelled(stage) from error
         except Exception as error:
+            await over.ended()
             if token.cancelled and not _is_run_cancelled(error):
                 # A step the Cancel stopped fails in its own words; the
                 # user asked for a stop, and that is what it was.
@@ -10421,20 +13495,33 @@ runTimeModifiable true;
             raise
         finally:
             pipeline_cancel.finish(token)
+            await over.close()                                  # DP-8596
 
     async def _workflow_run_stage_steps(self, session: CaseSession,
                                         command: Command, engine, definition,
-                                        stage, token) -> OperationResult:
+                                        stage, token,
+                                        over=None) -> OperationResult:
         # DP-354. Before anything on this path asks the runtime a question.
         await self._warm_utility_probes()
         await self._warm_meshing_host()
         token.check()
+        await self._accept_the_prepared_geometry(session, command)
+        await self._settle_run_start(session, engine)
+        if over is not None and self._keeps_stage_snapshots(
+                engine, definition.stage):
+            await over.looks()
+        states_before = self._step_documents(session, command)  # DP-7918
         feature_payload = None
         seed_warnings: list[str] = []
         if definition.stage in {'layers', 'snappyHexMesh'}:
             self._default_layers_group(session)
+        refinement_notes = {}
         if definition.stage in {'castellation', 'snappyHexMesh'}:
             self._default_walls_group(session)
+            # DP-8157. Before the feature edges and the mesh this starts from
+            # are touched: the features stage does not ask this any more.
+            self._snappy_intent_gate(session, forget=False)
+            refinement_notes = self._bare_walls_payload(session)
             seed_warnings = await self._snappy_seed_gate(
                 session, allow_region_clash=self._allows_region_clash(command))
             # Snappy consumes ``.eMesh`` edges that only ``surfaceFeatures``
@@ -10444,44 +13531,84 @@ runTimeModifiable true;
             feature_payload = await self._ensure_surface_features(
                 session, command, engine)
             token.check()
-            self._require_current_surface_features(session)
+            await asyncio.to_thread(
+                self._require_current_surface_features, session)
         # Plan 37 UF5. An edited stage never runs on its own previous output:
         # the stage it reads from is put back first, from its kept snapshot,
         # or regenerated from the nearest one that is kept.
         replay = await self._replay_stage_input(
-            session, command, engine, definition)
+            session, command, engine, definition, over)
         token.check()
+        records = await asyncio.to_thread(
+            self._stage_run_records, session.case_path)         # DP-8457
         execution, payload = await self._run_stage_definition(
             session, command, engine, definition)
-        # The stage's job has ended and changed the case: a Cancel from here
-        # on can no longer leave the case as it was, and says so.
-        token.committing = True
+        gathers = bool(
+            execution.succeeded and getattr(definition, 'mutation', True)
+            and payload.get('left_decomposed')
+            and self._keeps_stage_snapshots(engine, definition.stage))
+        if not gathers:
+            # The stage's job has ended and changed the case: a Cancel from
+            # here on can no longer leave the case as it was, and says so.
+            # DP-8457. The result of a parallel stage is still in its parts:
+            # until they are put together a Cancel stops the stage.
+            token.committing = True
         if replay:
             payload['replay'] = replay
         if feature_payload is not None:
             payload['surface_features'] = feature_payload
+        few_cells = await self._few_cells_said(
+            session, payload.get('left_decomposed')) if (
+                execution.succeeded and definition.stage in {
+                    'castellation', 'snap', 'snappyHexMesh'}) else ''
+        if few_cells:
+            seed_warnings = [*seed_warnings, few_cells]
+        if definition.stage in {'castellation', 'snappyHexMesh'}:
+            seed_warnings = [*seed_warnings,
+                             *self._overlapping_zone_notes(session)]
         payload.update(self._region_warnings_payload(seed_warnings))
+        payload.update(refinement_notes)
+        if definition.stage in {'layers', 'snappyHexMesh'}:
+            payload.update(self._layer_notes_payload(
+                session, engine, own=definition.stage == 'layers'))
         if execution.succeeded:
-            # The implicit surfaceFeatures ran and succeeded too, so the tree
-            # records it before the stage that consumed its edges.
-            if feature_payload is not None:
-                self._record_stage_run_success(
-                    session, command, 'snappy.surface_features')
-            payload['task_state'] = self._record_stage_run_success(
-                session, command, getattr(definition, 'task_id', None),
-                warning=bool(execution.warnings),
-                reasons=tuple(execution.warnings),
-                seconds=self._execution_seconds(execution))
-            if (getattr(definition, 'mutation', True)
-                    and payload.get('left_decomposed')
-                    and self._keeps_stage_snapshots(engine, definition.stage)):
+            def record_success():
+                # The implicit surfaceFeatures ran and succeeded too, so the
+                # tree records it before the stage that consumed its edges.
+                if feature_payload is not None:
+                    self._record_stage_run_success(
+                        session, command, 'snappy.surface_features')
+                payload['task_state'] = self._record_stage_run_success(
+                    session, command, getattr(definition, 'task_id', None),
+                    warning=bool(execution.warnings or few_cells),
+                    reasons=(*execution.warnings,
+                             *([few_cells] if few_cells else ())),
+                    seconds=self._execution_seconds(execution))
+
+            if not gathers:
+                record_success()
+            else:
                 # DP-1201. A parallel stage was never kept: its result stayed
                 # in the processor cases, so a later replay found no snapshot
                 # and regenerated it. It is gathered now -- the processor
                 # cases stay, so the next parallel stage still runs off them
                 # -- and the gather keeps it under its own name.
+                # DP-8457. Recorded when the gathered mesh is about to stay,
+                # the last moment a Cancel can stop the stage.
+                def gathered_mesh_stays():
+                    token.commit()
+                    record_success()
+
                 gather = await self._gather_stage_result(
-                    session, command, definition.stage)
+                    session, command, definition.stage, token=token,
+                    before_replace=gathered_mesh_stays)
+                if gather.get('cancelled'):
+                    return await self._withdraw_stopped_stage(
+                        session, command, definition, payload, gather, records)
+                if not token.committing:
+                    # Not gathered: the stage stands in its parts.
+                    token.committing = True
+                    record_success()
                 if gather.get('gathered'):
                     payload['left_decomposed'] = False
                     payload['reconstructed'] = gather.get('execution')
@@ -10501,7 +13628,8 @@ runTimeModifiable true;
                     session, definition.stage, execution))
                 if payload.get('stage_snapshot') is None:
                     payload['stage_snapshot'] = await self._capture_stage_snapshot(
-                        session, engine, definition.stage, execution)
+                        session, engine, definition.stage, execution,
+                        before=states_before)
         else:
             # R92. The task state was recorded only on success, so a stage
             # that failed left the tree holding whatever it said before.
@@ -10513,14 +13641,23 @@ runTimeModifiable true;
             # app had told them something went wrong.
             # DP-6487. A run the recovery gate refused never started, so the
             # step keeps the state it had; the key stays, holding None.
+            # DP-8278. One the person stopped has not failed: its step is not
+            # done, and has its settings.
+            stopped = str((payload.get('job') or {}).get(
+                'status') or '') == 'cancelled'
             payload['task_state'] = None if self._refused_before_start(
                 payload) else self._record_stage_run_failure(
-                session, command, getattr(definition, 'task_id', None))
+                session, command, getattr(definition, 'task_id', None),
+                **({'transition': 'configure'} if stopped else {}))
             job = payload.get('job') or {}
             if str(job.get('status') or '') != 'cancelled':
                 from foammesh.core.jobs.retry import attempt_of
                 payload.update(self._with_retry_offer(
-                    self._stage_failure(definition.stage, job), job,
+                    self._with_memory_note(
+                        session, self._with_zone_note(
+                            session,
+                            self._stage_failure(definition.stage, job))),
+                    job,
                     ranks=payload.get('ranks') or 1,
                     attempt=attempt_of(command.parameters)))
             if payload.get('discard_note'):
@@ -10533,6 +13670,63 @@ runTimeModifiable true;
             warnings=(tuple(seed_warnings) + tuple(execution.warnings or ())
                       + tuple(payload.get('launch_warnings') or ())),
             payload=payload)
+
+    @classmethod
+    def _stage_run_records(cls, case_path) -> dict:
+        """DP-8457. The records a finished stage job rewrites before its
+        parts are put together, as they are now: ``{path: bytes or None}``."""
+        case = Path(case_path)
+        held = {}
+        for name in ('foammesh/dictionaries/stage-runs.json',
+                     'foammesh/dictionaries/last-run.json',
+                     cls.LAYER_COVERAGE_PATH):
+            try:
+                held[case / name] = (case / name).read_bytes()
+            except OSError:
+                held[case / name] = None
+        return held
+
+    async def _withdraw_stopped_stage(self, session: CaseSession,
+                                      command: Command, definition,
+                                      payload: dict, gather: dict,
+                                      records: dict) -> OperationResult:
+        """End a stage stopped while its parts were put together (DP-8457).
+
+        As one stopped while it was meshing: the case has the mesh it had
+        before the stage (the gather has put it back), the parts go, the step
+        is not done and has its settings, and the next run of it starts from
+        the stage before it.
+        """
+        def put_back():
+            for path, content in records.items():
+                try:
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(content)
+                except OSError:
+                    logger.warning('%s still speaks of the stopped stage',
+                                   path.name, exc_info=True)
+
+        answer = {key: payload[key] for key in (
+            'stage', 'utility', 'engine', 'profile_id', 'ranks', 'replay')
+            if key in payload}
+        job = gather['cancelled']
+        answer.update(job_id=job.get('job_id'), job=job)
+        await asyncio.to_thread(
+            self._settle_failed_parallel_run, session,
+            gather.get('execution'), answer)
+        await asyncio.to_thread(put_back)
+        answer['task_state'] = self._record_stage_run_failure(
+            session, command, getattr(definition, 'task_id', None),
+            transition='configure')
+        # A view may have drawn the parts.
+        session.state.bus.publish(
+            Event.ARTIFACT_MESH_CHANGED, operation=command.operation,
+            stage=definition.stage)
+        return OperationResult(
+            'failed', command.operation, session.revisions,
+            invalidated_outputs=('quality',), payload=answer)
 
     # -- Plan 37 UF5: stage snapshots and predecessor replay --------------- #
 
@@ -10552,9 +13746,48 @@ runTimeModifiable true;
             return False
         return True
 
+    async def _settle_run_start(self, session: CaseSession, engine) -> None:
+        """Which mesh this run finds in the case, for the Undo of its stages.
+
+        DP-7968. Asked once and before the first program: a run moves the mesh
+        out of its place and back (every gather does), and an answer from the
+        middle of it is not about the case the person had.
+        """
+        from foammesh.core.jobs import stage_snapshots as snapshots
+        from foammesh.core.jobs.run_records import RecoveryGate
+        from . import stage_history
+
+        await self.checks_make_way(session)                     # DP-8984
+        if not self._keeps_stage_snapshots(engine, 'blockMesh'):
+            return
+
+        def settle():
+            case = session.case_path
+            if RecoveryGate(case).check().blocked:
+                return                  # the run is refused, with the reason
+            snapshots.settle_active(case)
+            store = stage_history.task_store(session, engine.engine_id)
+            stage_history.keep_reached_states(session, store)
+            # DP-8596. The first step this run adds to the history goes back
+            # to this mesh, not to the one the run put in the case to start
+            # from.
+            session.mesh_at_run_start = (snapshots.active(case),
+                                         store.document_texts())
+
+        try:
+            async with mesh_replacement(session.case_path):
+                await asyncio.to_thread(settle)
+        except (LookupError, OSError, ValueError):
+            logger.warning('the mesh the run starts from was not noted',
+                           exc_info=True)
+
     async def _capture_stage_snapshot(self, session: CaseSession, engine,
-                                      stage: str, execution=None) -> dict | None:
+                                      stage: str, execution=None,
+                                      before=None) -> dict | None:
         """Keep what *stage* just published, off the owner loop.
+
+        *before*: the step states as the run found them, for the Undo of a
+        run in a case without a mesh (DP-7918).
 
         Nonessential: a snapshot that cannot be taken (admission, a cancel,
         a disk error) is reported in the payload and never fails the stage.
@@ -10567,10 +13800,13 @@ runTimeModifiable true;
             # Plan 37 UF20. The stage's result is still in the processor
             # cases; the case root is the mesh it started from, and keeping
             # that under this stage's name makes a later replay start from it.
+            await asyncio.to_thread(                            # DP-8891
+                snapshots.supersede, session.case_path, stage)
             return {'captured': False, 'stage': stage, 'reason': 'decomposed',
-                    'message': f'{stage} is still decomposed; the case root '
-                               'is not its result, so it was not kept',
-                    'consequence': 'a re-run that starts from it regenerates it'}
+                    'message': f'the {mesh_stage.step_name(stage)} mesh is '
+                               'still in parts, one for each core, so it was '
+                               'not kept',
+                    'consequence': 'a run that starts from it makes it again'}
         job = getattr(execution, 'job', None)
         argv = tuple(getattr(job, 'argv', ()) or ())
         runtime = {'utility': 'blockMesh' if stage == 'blockMesh'
@@ -10600,7 +13836,8 @@ runTimeModifiable true;
         finally:
             snapshots.release_token(session.case_path, token)
         if captured.get('captured'):
-            self._record_stage_history(session, engine, stage, captured, previous)
+            self._record_stage_history(session, engine, stage, captured,
+                                       previous, before=before)
         return {key: captured.get(key) for key in (
             'captured', 'skipped', 'stage', 'revision', 'path', 'bytes',
             'digest', 'copy_seconds', 'verify_seconds', 'reason',
@@ -10664,33 +13901,57 @@ runTimeModifiable true;
 
     def _record_stage_history(self, session: CaseSession, engine, stage: str,
                               captured: dict, previous: dict | None, *,
-                              cells: int | None = None) -> None:
+                              cells: int | None = None,
+                              before=None) -> None:
         """UXD7: the run is a step in the one undo history. Never fails it."""
         from . import stage_history
         from foammesh.core.workflow.task_state_store import EngineTaskStateStore
         try:
+            start = getattr(session, 'mesh_at_run_start', None)
+            session.mesh_at_run_start = None
+            if start and start[0]:
+                previous, before = start
             store = EngineTaskStateStore(
                 session.case_path, engine.workflow_descriptor())
             stage_history.record_stage_run(
                 session, store, stage, captured, previous,
                 cells if cells is not None else self._polymesh_cell_count(
-                    Path(session.case_path) / 'constant' / 'polyMesh'))
+                    Path(session.case_path) / 'constant' / 'polyMesh'),
+                before)
         except Exception:  # noqa: BLE001 - history is a convenience
             logger.warning('stage run of %s not added to the history', stage,
                            exc_info=True)
 
     async def _gather_stage_result(self, session: CaseSession,
-                                   command: Command, stage: str) -> dict:
+                                   command: Command, stage: str, *,
+                                   token=None, before_replace=None) -> dict:
         """Gather a parallel *stage*'s result into the case root (DP-1201).
 
         ``{'gathered': True, 'execution', 'stage_snapshot'}`` once the case
         root holds it, or ``{'gathered': False, 'stage_snapshot': why}`` when
         the gather failed: the stage stays decomposed and is not kept, and
         the next reader gathers it as before.
+
+        DP-8457. ``{'cancelled': job, 'execution'}`` when the person stopped
+        it, which is no failed gather; the case root is as it was.
         """
+        from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
+
         try:
-            gathered = await self._ensure_reconstructed(session, command)
+            gathered = await self._ensure_reconstructed(
+                session, command, before_replace=before_replace)
+        except PipelineCancelled:
+            return {'cancelled': {'status': 'cancelled'}}
         except PreconditionFailedError as error:
+            if _is_run_cancelled(error) or (
+                    token is not None and token.cancelled):
+                return {'cancelled': dict(
+                            (error.details or {}).get('job') or {},
+                            status='cancelled'),
+                        'execution': getattr(error, 'execution', None)}
+            from foammesh.core.jobs import stage_snapshots
+            await asyncio.to_thread(                            # DP-8891
+                stage_snapshots.supersede, session.case_path, stage)
             return {'gathered': False, 'stage_snapshot': {
                 'captured': False, 'stage': stage,
                 'reason': 'reconstruct_failed', 'message': str(error),
@@ -10813,7 +14074,8 @@ runTimeModifiable true;
                 snapshots.verify, case, stage, revision)
             if not check.get('ok'):
                 raise PreconditionFailedError(
-                    f'the kept {stage} mesh is damaged and cannot be gathered',
+                    f'the kept {mesh_stage.step_name(stage)} mesh is damaged, '
+                    'so its parts cannot be joined',
                     details={'error': 'snapshot_damaged', 'check': check})
             folder = snapshots.stages_root(case) / revision / stage
             gathered = folder / 'constant' / 'polyMesh'
@@ -10829,8 +14091,11 @@ runTimeModifiable true;
                 mutation=False)
             if not execution.succeeded:
                 await asyncio.to_thread(shutil.rmtree, gathered, True)
+                if _execution_cancelled(execution):
+                    raise _gather_cancelled(execution)          # DP-8457
                 raise PreconditionFailedError(
-                    f'the kept {stage} mesh could not be gathered',
+                    f'the parts of the kept {mesh_stage.step_name(stage)} '
+                    'mesh could not be joined',
                     details={'error': 'reconstruct_failed', 'stage': stage,
                              'revision': revision})
             try:
@@ -10866,29 +14131,38 @@ runTimeModifiable true;
         # gathered where it is kept before it is put back.
         await self._gather_kept_stage(session, source['stage'],
                                       source['revision'])
-        token = snapshots.cancel_token(session.case_path)
-        try:
-            await asyncio.to_thread(
-                snapshots.restore, session.case_path, source['stage'],
-                source['revision'], cancel=token)
-        except snapshots.DiskAdmissionError as error:
-            raise PreconditionFailedError(str(error), details=dict(
-                error.details, error='insufficient_disk')) from error
-        finally:
-            snapshots.release_token(session.case_path, token)
-        # Plan 37 UF20. The case-root mesh was just replaced, so processor
-        # cases split from the mesh it replaced are no longer this stage's
-        # input. `_ensure_decomposed` reuses processor cases whose count
-        # matches the ranks, and a parallel re-run of an unlocked
-        # Castellation meshed the old *snapped* mesh from them (MEASURED:
-        # "Initial mesh : cells:3230", not the base grid's 1000), so a raised
-        # refinement level refined nothing. A gather still pending for them
-        # would write that old mesh back over the restored root.
-        await self._discard_off_loop(session.case_path)
-        (session.case_path / self.PENDING_GATHER).unlink(missing_ok=True)
+        # DP-7264. The project file's pack keeps off the mesh until the marks
+        # that speak of the mesh before it are gone too.
+        async with mesh_replacement(session.case_path):
+            token = snapshots.cancel_token(session.case_path)
+            try:
+                await asyncio.to_thread(
+                    snapshots.restore, session.case_path, source['stage'],
+                    source['revision'], cancel=token, inputs_stay=True)
+            except snapshots.DiskAdmissionError as error:
+                raise PreconditionFailedError(str(error), details=dict(
+                    error.details, error='insufficient_disk')) from error
+            finally:
+                snapshots.release_token(session.case_path, token)
+            await asyncio.to_thread(                            # DP-7807
+                mesh_stage.put_back, session.case_path, source['stage'],
+                snapshots.made_at(session.case_path, source['stage'],
+                                  source['revision']))
+            # Plan 37 UF20. The case-root mesh was just replaced, so processor
+            # cases split from the mesh it replaced are no longer this stage's
+            # input. `_ensure_decomposed` reuses processor cases whose count
+            # matches the ranks, and a parallel re-run of an unlocked
+            # Castellation meshed the old *snapped* mesh from them (MEASURED:
+            # "Initial mesh : cells:3230", not the base grid's 1000), so a raised
+            # refinement level refined nothing. A gather still pending for them
+            # would write that old mesh back over the restored root.
+            await self._discard_off_loop(session.case_path)
+            (session.case_path / self.PENDING_GATHER).unlink(missing_ok=True)
+            (session.case_path / self.MESH_BEHIND).unlink(missing_ok=True)
 
     async def _replay_stage_input(self, session: CaseSession, command: Command,
-                                  engine, definition) -> dict | None:
+                                  engine, definition,
+                                  over=None) -> dict | None:
         """Put the mesh *definition*'s stage reads from in place (UF5).
 
         Snap starts from Castellation, Layers from Snap, Castellation from
@@ -10912,7 +14186,8 @@ runTimeModifiable true;
             snapshots._tree_bytes, Path(case) / 'constant' / 'polyMesh')
         try:
             snapshots.require_admission(
-                case, live_bytes, what=f'the mesh {stage} starts from')
+                case, live_bytes, what='the mesh '
+                f'{mesh_stage.step_name(stage)} starts from')
         except snapshots.DiskAdmissionError as error:
             raise PreconditionFailedError(str(error), details=dict(
                 error.details, error='insufficient_disk', stage=stage)) from error
@@ -10924,15 +14199,20 @@ runTimeModifiable true;
                    'regenerated': []}
         if source is not None and source['stage'] == predecessor:
             if not plan['live_is_input']:
+                if over is not None:
+                    await over.begins()
                 await self._restore_stage_snapshot(session, source)
                 summary['restored'] = True
             self._drop_stage_inputs(case, stage)
             return summary
         if not later_output:
             return None
+        if over is not None:
+            await over.begins()
         if source is not None:
             await self._restore_stage_snapshot(session, source)
             summary['restored'] = True
+        states_before = self._step_documents(session, command)  # DP-7918
         for step in plan['regenerate']:
             step_definition = engine.validate(step)
             self._drop_stage_inputs(case, step)
@@ -10941,9 +14221,12 @@ runTimeModifiable true;
             execution, step_payload = await self._run_stage_definition(
                 session, command, engine, step_definition)
             if not execution.succeeded:
+                if _check_was_cancelled(step_payload):
+                    raise _stage_run_cancelled(stage)           # DP-8457
                 raise PreconditionFailedError(
-                    f'{stage} was not run: regenerating {step}, which it '
-                    'starts from, failed',
+                    f'{mesh_stage.step_name(stage)} was not run: '
+                    f'{mesh_stage.step_name(step)}, which it starts from, '
+                    'had to run again first and failed',
                     details={'error': 'replay_failed', 'stage': stage,
                              'replayed': step,
                              'job': step_payload.get('job')})
@@ -10960,11 +14243,14 @@ runTimeModifiable true;
                 kept = (await self._ensure_reconstructed(session, command)
                         or {}).get('stage_snapshot')
             await self._traced(session, step, execution)
+            if over is not None:
+                await asyncio.to_thread(earlier_mesh.follow, case)
             summary['regenerated'].append({
                 'stage': step,
                 'snapshot': kept if kept is not None else
                 await self._capture_stage_snapshot(
-                    session, engine, step, execution)})
+                    session, engine, step, execution,
+                    before=states_before)})
         self._drop_stage_inputs(case, stage)
         return summary
 
@@ -10981,17 +14267,33 @@ runTimeModifiable true;
         The cause is read out of that log here, once, so every surface that
         reports the failure says the same thing.
         """
-        from foammesh.core.run_result import read_failure_cause
+        from foammesh.core.run_result import (
+            crash_sentence, outside_failure, read_failure_cause)
 
+        stage = mesh_stage.step_name(stage)                     # DP-8733
         log = str(job.get('log_path') or '')
+        if job.get('error_category') == 'result':
+            # DP-7983. The program ended well: its log holds no cause.
+            cause = str(job.get('error') or '').strip()
+            return {'reason': f'{stage} failed: {cause}', 'cause': cause,
+                    'details': cause, 'log': log}
         cause, details = read_failure_cause(log)
         # Plan 35 CR5 step 3. How the process ended, decoded: a signal, a
         # lost WSL connection or an earlier run still unresolved says more
         # than `process exited with code 139`.
         decoded = job.get('exit') if isinstance(job.get('exit'), Mapping) else {}
         kind = str(decoded.get('kind') or '')
-        exit_reason = str(decoded.get('reason') or '').strip()
-        if kind in {'segfault', 'fpe', 'oom', 'signal', 'transport',
+        # DP-7667. What the job knows and the log does not comes first.
+        exit_reason = (outside_failure(job)
+                       or str(decoded.get('reason') or '').strip())
+        crash = crash_sentence(kind)
+        if kind == 'oom' and cause in ('', crash):
+            # DP-7927. The end by its code and by its log is said once.
+            cause = '. '.join(filter(None, (
+                exit_reason, str(decoded.get('hint') or '').strip())))
+        elif kind in {'segfault', 'fpe'} and cause in ('', crash):
+            cause = crash
+        elif kind in {'segfault', 'fpe', 'oom', 'signal', 'transport',
                     'recovery_pending'} and exit_reason:
             cause = exit_reason if not cause else f'{exit_reason}: {cause}'
         elif kind == 'abort' and exit_reason:
@@ -11076,7 +14378,8 @@ runTimeModifiable true;
         Returns the extraction payload when a run happened, otherwise ``None``.
         """
         try:
-            self._require_current_surface_features(session)
+            await asyncio.to_thread(
+                self._require_current_surface_features, session)
         except PreconditionFailedError as error:
             if (error.details or {}).get('error') != 'surface_features_stale':
                 raise
@@ -11088,6 +14391,8 @@ runTimeModifiable true;
         execution, payload = await self._run_stage_definition(
             session, command, engine, definition)
         if not execution.succeeded:
+            if _check_was_cancelled(payload):
+                raise _stage_run_cancelled('surfaceFeatures')   # DP-8457
             raise PreconditionFailedError(
                 'surface feature extraction failed; snappy cannot run without '
                 'current feature edges',
@@ -11232,13 +14537,164 @@ runTimeModifiable true;
     def _mark_pending_gather(cls, case_path: Path, stage: str, ranks: int) -> None:
         marker = case_path / cls.PENDING_GATHER
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(
-            json.dumps({'stage': stage, 'ranks': ranks}, indent=2),
-            encoding='utf-8')
+        document = {'stage': stage, 'ranks': ranks}
+        if stage in mesh_stage.STEPS:
+            # DP-7807. The steps of the mesh in the pieces: those of the
+            # ungathered one the stage started from, or of the case's mesh.
+            before = cls._pending_steps(case_path)
+            document['steps'] = mesh_stage.steps_after(
+                {'steps': before} if before
+                else mesh_stage.read(case_path), stage)
+        marker.write_text(json.dumps(document, indent=2), encoding='utf-8')
+
+    @classmethod
+    def _pending_steps(cls, case_path: Path) -> list:
+        """The steps of the mesh that waits in pieces, ``[]`` for none."""
+        try:
+            return list(json.loads((Path(case_path) / cls.PENDING_GATHER)
+                                   .read_text(encoding='utf-8'))['steps'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
 
     @classmethod
     def _gather_pending(cls, case_path: Path) -> bool:
         return (case_path / cls.PENDING_GATHER).is_file()
+
+    #: DP-7263. A stopped parallel run keeps Castellation and Snap as
+    #: processor cases, so ``constant/polyMesh`` is still the mesh from before
+    #: them while the task tree reads them as done. This names the last kept
+    #: stage, and the files the case mesh had then.
+    MESH_BEHIND = 'foammesh/mesh-behind.json'
+
+    @staticmethod
+    def _root_mesh_files(case_path: Path) -> dict:
+        """``{name: size}`` of the case mesh. Not its times: a project that
+        is packed and opened again keeps the sizes, not always the times."""
+        root = Path(case_path) / 'constant' / 'polyMesh'
+        try:
+            return {path.name: path.stat().st_size
+                    for path in root.iterdir() if path.is_file()}
+        except OSError:
+            return {}
+
+    def _mark_mesh_behind(self, case_path: Path, kept: list) -> str | None:
+        """Record that the case mesh is behind the last of *kept*, if it is.
+        Returns that stage. Never raises: the run it is about has ended."""
+        from foammesh.core.jobs import stage_snapshots as snapshots
+
+        marker = Path(case_path) / self.MESH_BEHIND
+        try:
+            last = max(kept, default=None, key=lambda item:
+                       snapshots._stage_rank(item['stage']))
+            manifest = (snapshots.read_manifest(
+                case_path, last['stage'], last['revision']) if last else None)
+            if (not manifest or snapshots.live_mesh_is(
+                    case_path, last['stage'], last['revision'])
+                    or not (manifest.get('layout') == snapshots.DECOMPOSED
+                            or 'decomposed_digest' in manifest)):
+                marker.unlink(missing_ok=True)
+                return None
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps({
+                'stage': last['stage'], 'revision': last['revision'],
+                'root': self._root_mesh_files(case_path)},
+                indent=2, sort_keys=True), encoding='utf-8')
+            return last['stage']
+        except (OSError, ValueError, KeyError):
+            logger.warning('could not record that the case mesh is behind '
+                           'the kept stage', exc_info=True)
+            return None
+
+    @classmethod
+    def mesh_in_pieces(cls, case_path) -> bool:
+        """DP-7263. Whether a kept stage waits to be put in the case root,
+        from the files alone: what a window that opens the case asks."""
+        case = Path(case_path)
+        if cls._gather_pending(case) or earlier_mesh.waits(case):
+            return True
+        try:
+            record = json.loads((case / cls.MESH_BEHIND).read_text(
+                encoding='utf-8'))
+            return record.get('root') == cls._root_mesh_files(case)
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _mesh_behind(self, session: CaseSession,
+                     command: Command) -> dict | None:
+        """``{stage, revision}`` the case mesh is behind, or ``None``.
+
+        The record stands only while the case mesh is the one it was written
+        for, the stage is still kept and the task tree still has it done, so
+        a new mesh, an unlock or a reset ends it without having to know it.
+        """
+        from foammesh.core.jobs import stage_snapshots as snapshots
+
+        case = Path(session.case_path)
+        self._settle_ended_pipeline(session, command)
+        found = earlier_mesh.read(case)
+        if found and not found.get('running'):
+            found = earlier_mesh.settle(case)
+            if found:
+                return {'stage': found.get('stage'),
+                        'revision': found.get('revision'), 'earlier': True,
+                        **({'none': True} if found.get('none') else {})}
+        try:
+            record = json.loads((case / self.MESH_BEHIND).read_text(
+                encoding='utf-8'))
+            stage, revision = str(record['stage']), str(record['revision'])
+            if (self._gather_pending(case)
+                    or record.get('root') != self._root_mesh_files(case)
+                    or snapshots.resolve(case).get(stage) != revision):
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        valid, _later = self._stage_validity(session, command, 'layers')
+        if valid is not None and stage not in valid:
+            return None
+        return {'stage': stage, 'revision': revision}
+
+    async def _bring_up_kept_stage(self, session: CaseSession,
+                                   command: Command) -> dict | None:
+        """DP-7263. Put the stage a stopped run kept in the case root.
+
+        ``None`` when the case mesh is not behind one. A gather that fails
+        raises and leaves the case mesh and the record, so the reader stops
+        and the next one tries again. DP-8630: or the finished mesh from
+        before a run in which the program ended.
+        """
+        from foammesh.core.jobs import stage_snapshots as snapshots
+
+        behind = self._mesh_behind(session, command)
+        if behind is None:
+            return None
+        case_path = Path(session.case_path)
+        if behind.get('earlier'):
+            try:
+                await earlier_mesh.put_back(
+                    self, session, command, earlier_mesh.read(case_path))
+            except (stage_history.StepRefused, snapshots.SnapshotError,
+                    OSError, ValueError) as error:
+                raise PreconditionFailedError(
+                    ('what the run that did not finish left in the case '
+                     f'could not be taken away: {error}')
+                    if behind.get('none') else
+                    'the finished mesh from before the run that did not '
+                    f'finish could not be put back: {error}',
+                    details={'error': 'earlier_mesh_not_put_back'}) from error
+            earlier_mesh.announce(session, command,
+                                  removed=bool(behind.get('none')))
+            return dict(behind, restored=True)
+        from foammesh.core.case import record_generated_mesh
+        async with self._readers_quiet(session):
+            await self._restore_stage_snapshot(session, behind)
+        await asyncio.to_thread(
+            record_generated_mesh, case_path, provenance={
+                'generated_by': f"reconstructPar:{behind['stage']}"})
+        # A view drew the mesh from before the stage.
+        session.state.bus.publish(
+            Event.ARTIFACT_MESH_CHANGED,
+            operation=getattr(command, 'operation', '') or 'mesh.reconstruct')
+        return dict(behind, restored=True)
 
     def _record_gathered_strip(self, session: CaseSession, command: Command,
                                stage: str, seconds) -> None:
@@ -11266,7 +14722,7 @@ runTimeModifiable true;
 
     #: Where the case-root mesh waits while the processor cases are gathered
     #: over it. See `_ensure_reconstructed` for why it has to wait anywhere.
-    PARKED_ROOT_MESH = 'constant/polyMesh.before-gather'
+    PARKED_ROOT_MESH = parked_mesh.PARKED_ROOT_MESH
 
     @staticmethod
     def _polymesh_cell_count(poly_mesh: Path) -> int | None:
@@ -11306,6 +14762,84 @@ runTimeModifiable true;
             total += counted
             seen = True
         return total if seen else None
+
+    def _few_cells_note(self, session: CaseSession, in_pieces,
+                        narrow: str = '') -> str:
+        """DP-7993: a mesh of a handful of cells out of a base grid of
+        thousands, said as the step ends; '' for any other mesh.
+
+        MEASURED: one cell, the inside of a small body round the region
+        point, was accepted without a word. Not a failure: snappyHexMesh did
+        what it was asked, and the mesh check judges the region.
+        """
+        from foammesh.core.mesh import background_estimate
+        try:
+            cells = (self._decomposed_cell_count(session.case_path)
+                     if in_pieces else self._polymesh_cell_count(
+                         session.case_path / 'constant' / 'polyMesh'))
+            if cells is None:
+                return narrow
+            base = self._base_grid_estimate(session).block_cells
+        except Exception:                                   # noqa: BLE001
+            return narrow       # not counted: nothing else is claimed
+        if (cells > background_estimate.FEW_CELLS
+                or base < background_estimate.FEW_OF * max(cells, 1)):
+            return narrow
+        said = (f'The mesh has only {count_text(cells, "cell")}, cut from a '
+                f'base grid of {count_text(base, "cell")}. ')
+        try:
+            where = self._where_the_points_are(session)
+        except Exception:                                   # noqa: BLE001
+            where = ''
+        return said + (where or 'The point of the region is probably in a '
+                       'small space, inside a body for example. ') + (
+                           narrow or 'Check it on Regions.')
+
+    async def _few_cells_said(self, session: CaseSession, in_pieces) -> str:
+        """:meth:`_few_cells_note`, its surfaces measured in a worker."""
+        import asyncio
+
+        from foammesh.core.mesh import region_room
+
+        narrow = await asyncio.to_thread(
+            region_room.of_run, session.case_path)
+        return self._few_cells_note(session, in_pieces, narrow)
+
+    def _room_asked(self, session: CaseSession) -> dict | None:
+        """DP-8967: the regions and the cells of a run, for whether the space
+        of a region is wide enough; ``None`` where that is not asked."""
+        try:
+            db = session.state.db
+            if (self._has_outer_domain(session)
+                    or dict(db.getElements('castellation/refinementVolumes'))
+                    or db.getValue('castellation/gapLevelIncrement')):
+                return None     # outside, or finer in places not looked at
+            regions = [(str(label), [float(value) for value in point])
+                       for label, _kind, point
+                       in self._region_seed_rows(session)[:3]]
+            grid = self._base_grid_estimate(session)
+            cell = float(grid.near_cell or grid.cell)
+            levels = [int(db.getValue(
+                f'castellation/refinementSurfaces/{key}/surfaceRefinement/'
+                'maximumLevel') or 0) for key in dict(
+                    db.getElements('castellation/refinementSurfaces'))]
+            cell /= 2 ** max(levels, default=0)
+            return {'regions': regions, 'cell': cell,
+                    'target': float(grid.cell)}
+        except Exception:                                   # noqa: BLE001
+            return None         # not counted: nothing is claimed
+
+    def _where_the_points_are(self, session: CaseSession) -> str:
+        """DP-8076: the point of each region and the body it stands in."""
+        from foammesh.core.display_unit import typed
+
+        rows = self._region_seed_rows(session)
+        said = [f'The point of region {label}, ({", ".join(map(typed, point))}) '
+                f'm, is {_place_named(self._bodies_round(session, point))}. '
+                for label, _kind, point in rows[:3]]
+        if len(rows) > 3:
+            said.append(f'There are {len(rows) - 3} more regions. ')
+        return ''.join(said)
 
     @staticmethod
     def _discard_decomposition(case_path: Path) -> dict:
@@ -11414,6 +14948,9 @@ runTimeModifiable true;
                 except OSError:
                     pass
             if names:
+                from foammesh.core.mesh.mesh_preview import (
+                    mark_pieces_left_over)
+                mark_pieces_left_over(case)                     # DP-8737
                 payload['held_processor_directories'] = names
                 payload['discard_deferred'] = 'writer_not_confirmed_stopped'
                 payload['discard_note'] = (
@@ -11467,6 +15004,7 @@ runTimeModifiable true;
         root.
         """
         from foammesh.core.jobs import stage_snapshots as snapshots
+        from foammesh.core.mesh.mesh_preview import pieces_left_over
         from foammesh.core.workflow.task_state_store import mesh_identity
         case_path = Path(case_path)
         existing = tuple(case_path.glob('processor[0-9]*'))
@@ -11474,6 +15012,8 @@ runTimeModifiable true;
             return 'none'
         if len(existing) != int(ranks):
             return 'rank_count'
+        if pieces_left_over(case_path):
+            return 'left_over'                                  # DP-8737
         pending = case_path / cls.PENDING_GATHER
         if pending.is_file():
             # A result not yet gathered is a later stage's input only.
@@ -11594,16 +15134,37 @@ runTimeModifiable true;
         rmtree(parked, ignore_errors=True)
 
     async def _ensure_reconstructed(self, session: CaseSession,
-                                    command: Command) -> dict | None:
+                                    command: Command, *,
+                                    before_replace=None) -> dict | None:
         """Rebuild the case-root mesh from the processor cases, if it is stale.
 
         Parallel stages leave their result decomposed and hand the next stage
         the processor cases directly -- reconstructing between every stage cost
         more than the meshing did. The case root is rebuilt here instead, at
         the moment something actually reads it.
+
+        *before_replace* is called once the gathered mesh has been checked,
+        before the mesh it replaces goes; what it raises puts that one back
+        (DP-8457).
         """
+        self._refuse_read_only_gather(session, command)
         if not self._gather_pending(session.case_path):
-            return None
+            # DP-7263. Or a stopped run kept its last stage in pieces.
+            return await self._bring_up_kept_stage(session, command)
+        # DP-7070, DP-7264. The project file's background mesh pack reads
+        # every file of constant/polyMesh. MEASURED on ERE-5: the watchdog's
+        # stacks at the refusal showed it writing the zip while the gather
+        # tried to park the folder. It keeps off the mesh until the gather
+        # is over.
+        async with mesh_replacement(session.case_path):
+            return await self._gather_processor_cases(
+                session, command, before_replace)
+
+    async def _gather_processor_cases(self, session: CaseSession,
+                                      command: Command,
+                                      before_replace=None) -> dict:
+        """The gather :meth:`_ensure_reconstructed` found to be due."""
+        from foammesh.core.jobs.stage_snapshots import carry_level0_edge
         from foammesh.support.utils import rmtree
         case_path = session.case_path
         root_mesh = case_path / 'constant' / 'polyMesh'
@@ -11629,52 +15190,65 @@ runTimeModifiable true;
         # rather than left where it decides on it. Parked, not deleted: if the
         # gather does not produce a mesh to replace it, it goes back.
         self._align_gather_ranks(session)
-        # DP-7070. The project file's background mesh pack (A1), started
-        # when the stage before changed the mesh, reads every file of
-        # constant/polyMesh into the .foammesh file. MEASURED on ERE-5: the
-        # watchdog's stacks at the refusal showed it writing the zip while
-        # the gather tried to park the folder. It is waited out first, off
-        # the GUI thread, as Save, Close and Export wait for it.
-        from foammesh.core.case import project_files
-        await asyncio.to_thread(project_files.wait_for_pack, case_path)
         # DP-1441. A viewer read of the stage before is waited out: it holds
         # the mesh files open, and Windows refuses the rename under it.
         async with self._readers_quiet(session):
+            parked_mesh.put_back(case_path)                    # DP-7968
             if parked.exists():
                 rmtree(parked)
             if root_mesh.is_dir():
                 self._park_root_mesh(root_mesh, parked)
+        steps = self._pending_steps(case_path)
+        if steps:
+            mesh_stage.begin(case_path, steps[-1], steps=steps)
         try:
             execution = await self._run_openfoam_utility(
                 session, command, 'reconstructPar',
                 ('-constant', '-case', str(case_path)),
                 cwd=case_path, mutation=True)
             if not execution.succeeded:
+                if _execution_cancelled(execution):
+                    raise _gather_cancelled(execution)          # DP-8457
                 raise PreconditionFailedError(
-                    'the parallel mesh could not be reconstructed into the '
-                    'case root', details={'error': 'reconstruct_failed'})
+                    'the parts of the parallel mesh could not be joined into '
+                    'one mesh. Run the last step again',
+                    details={'error': 'reconstruct_failed'})
             # And then say so out loud. A gather that returns 0 having done
             # nothing is what DP-70 was, and reading the two counts back is
             # the cheapest thing that can tell the difference.
             if not self._holds_faces(root_mesh):
                 raise PreconditionFailedError(
-                    'the gather reported success and left no mesh in the '
-                    'case root', details={'error': 'reconstruct_incomplete'})
+                    'the parts of the parallel mesh were joined and no mesh '
+                    'came of it. Run the last step again',
+                    details={'error': 'reconstruct_incomplete'})
+            cut = await asyncio.to_thread(
+                mesh_preview.cut_mesh_sentence, root_mesh)
+            if cut:                                            # DP-8877
+                raise PreconditionFailedError(
+                    f'{cut}. Make room and run the last step again',
+                    details={'error': 'reconstruct_incomplete'})
             gathered = self._polymesh_cell_count(root_mesh)
             decomposed = self._decomposed_cell_count(case_path)
             if (gathered is not None and decomposed is not None
                     and gathered != decomposed):
                 raise PreconditionFailedError(
-                    'the gathered mesh does not hold the cells the processor '
-                    'cases do, so the case root is not this stage result',
+                    'the joined mesh does not hold all the cells of its '
+                    'parts, so it is not the mesh of this step. Run the step '
+                    'again',
                     details={'error': 'reconstruct_incomplete',
                              'root_cells': gathered,
                              'processor_cells': decomposed})
+            if before_replace is not None:
+                before_replace()
         except BaseException:
             if parked.is_dir():
                 self._unpark_root_mesh(parked, root_mesh)
+            mesh_stage.abandon(case_path)
             raise
+        if steps:
+            mesh_stage.mark(case_path, steps[-1], chosen=True)
         if parked.exists():
+            carry_level0_edge(parked, root_mesh)               # DP-7800
             rmtree(parked, ignore_errors=True)
         marker = case_path / self.PENDING_GATHER
         try:
@@ -11721,7 +15295,8 @@ runTimeModifiable true;
         case = Path(session.case_path)
         pieces = [path for path in case.glob('processor[0-9]*')
                   if path.is_dir()]
-        if not pieces:
+        if not pieces and (not gather
+                           or self._mesh_behind(session, command) is None):
             return {}
         if tuple(getattr(session.jobs, 'active_job_ids', ()) or ()):
             raise PreconditionFailedError(
@@ -11833,19 +15408,28 @@ runTimeModifiable true;
         utility = await self._utility_ready(definition.utility)
         dictionary = session.case_path / 'system' / definition.dictionary
         if not dictionary.is_file():
+            self._say_why_not_written(session, definition.dictionary)
             raise PreconditionFailedError(
                 f'{definition.dictionary} is required; generate dictionaries first')
         if definition.utility in {'surfaceFeatures', 'snappyHexMesh'}:
-            self._preflight_snappy_inputs(session, definition.utility)
+            await asyncio.to_thread(
+                self._preflight_snappy_inputs, session, definition.utility)
             # Plan 49 SR7. The same surface-intent gate as the pipeline.
-            self._snappy_intent_gate(session)
+            self._snappy_intent_gate(
+                session, castellates=definition.utility == 'snappyHexMesh')
+        elif definition.utility == 'blockMesh':
+            self._refuse_uncountable_base_grid(session)
+        if stage in ('snap', 'layers'):
+            # DP-7800. A mesh an earlier build gathered.
+            from foammesh.core.jobs.stage_snapshots import ensure_level0_edge
+            await asyncio.to_thread(ensure_level0_edge, session.case_path)
         try:
             # Plan 35 CR2 (F11). Preparing the stage copies the input mesh
             # aside -- a whole polyMesh, gigabytes on a large case -- and
             # regenerates its dictionary: file work, done off the loop so
             # the window keeps drawing through it.
-            stage_run = await asyncio.to_thread(
-                engine.run_stage, stage, db=session.state.db,
+            stage_run = await self._written_beside(
+                session, engine.run_stage, stage, db=session.state.db,
                 case_path=session.case_path, executable=utility)
         except (FileNotFoundError, ValueError) as error:
             raise PreconditionFailedError(
@@ -11886,7 +15470,8 @@ runTimeModifiable true;
                 and self._stale_decomposition(
                     session.case_path,
                     len(tuple(session.case_path.glob('processor[0-9]*'))),
-                    definition.stage) == 'pending_result_superseded'):
+                    definition.stage) in ('pending_result_superseded',
+                                         'left_over')):
             # DP-1230. The ungathered result is this stage's own earlier
             # output (or a later stage's), and the input it starts from has
             # just been put back. Gathering it now would write that output
@@ -11926,15 +15511,17 @@ runTimeModifiable true;
                 # even the probed `--allow-run-as-root` the pipeline and the
                 # redistribute pass -- and nothing for a count above the
                 # host's physical cores, which Open MPI refuses.
-                mpi, launch_warning = _mpi_launch_options(registry, ranks)
-                launch = registry.command(
-                    'mpirun',
+                mpi, launch_warning = await asyncio.to_thread(
+                    _mpi_launch_options, registry, ranks)
+                launch = await asyncio.to_thread(
+                    registry.command, 'mpirun',
                     (*mpi, '-np', str(ranks), definition.utility, '-parallel',
                      *stage_run.argv[1:]),
                     cwd=stage_run.cwd)
             else:
-                launch = registry.command(
-                    definition.utility, stage_run.argv[1:], cwd=stage_run.cwd)
+                launch = await asyncio.to_thread(
+                    registry.command, definition.utility, stage_run.argv[1:],
+                    cwd=stage_run.cwd)
         else:
             # Small injected capability doubles used by facade clients before
             # launch profiles existed remain valid native adapters.
@@ -11958,6 +15545,13 @@ runTimeModifiable true;
                     for name in required)
             return path.is_dir() and all((path / name).is_file() for name in required)
 
+        excluded = self._excluded_space_check(session, stage, ranks > 1)
+        of_walls: list[str] = []        # DP-8166
+        writes_root = ranks == 1 and not feature_stage
+        if writes_root:
+            # DP-7807. The mesh says which steps have run on it.
+            await asyncio.to_thread(
+                mesh_stage.begin, session.case_path, definition.stage)
         execution = await self._context(session).executor.execute(session, OperationSpec(
             operation=command.operation,
             argv=launch.argv,
@@ -11984,8 +15578,21 @@ runTimeModifiable true;
                 for processor in sorted(
                     session.case_path.glob('processor[0-9]*'))
             ) if ranks > 1 else (),
-            ranks=ranks,
+            ranks=ranks, record_extra=(('stage', definition.stage),),
+            result_check=excluded,
+            **self._round_snapping(
+                session, (definition.utility,
+                          *(('-parallel',) if ranks > 1 else ())), of_walls),
         ), on_line=command.parameters.get('on_line'))
+        if of_walls:
+            import dataclasses
+            execution = dataclasses.replace(
+                execution, warnings=(*execution.warnings, *of_walls))
+        if writes_root and execution.succeeded:
+            await asyncio.to_thread(mesh_stage.mark, session.case_path,
+                                    definition.stage, chosen=True)
+        elif writes_root:
+            await asyncio.to_thread(mesh_stage.abandon, session.case_path)
         # Plan 50 IP3 (DP-6231). A stage that stopped refining at a cell
         # limit warns: the warning reaches the result and the task.
         limit_warning = await _cell_limit_warning(execution, session.state.db)
@@ -11993,6 +15600,10 @@ runTimeModifiable true;
             import dataclasses
             execution = dataclasses.replace(
                 execution, warnings=(*execution.warnings, limit_warning))
+        if excluded is not None and excluded.unchecked:
+            import dataclasses
+            execution = dataclasses.replace(
+                execution, warnings=(*execution.warnings, excluded.unchecked))
         payload = execution.to_payload()
         if limit_warning:
             payload['cell_limit_warning'] = limit_warning
@@ -12047,7 +15658,8 @@ runTimeModifiable true;
             # loop.
             payload['feature_artifacts'] = await asyncio.to_thread(
                 feature_artifacts)
-            provenance = self._surface_feature_inputs(session)
+            provenance = await asyncio.to_thread(
+                self._surface_feature_inputs, session)
             from foammesh.core.geometry import GeometryArtifactStore
             advisories = []
             # Plan 35 CR7: an uncached diagnosis reads each B-Rep in a CAD
@@ -12078,11 +15690,16 @@ runTimeModifiable true;
                                encoding='utf-8')
             payload['provenance'] = provenance
             payload['feature_warnings'] = advisories
+        if execution.succeeded and definition.stage in {
+                'blockMesh', 'castellation', 'snap'}:
+            # DP-7378. The mesh of an earlier stage has no layers, so what a
+            # layers stage grew on the mesh before says nothing about it.
+            self._forget_layer_coverage(session)
         if execution.succeeded and definition.stage in {'layers', 'snappyHexMesh'}:
             # DP-2402. Layers run on their own are a staged mesh; the
             # combined pass is not, and the record says which it was.
             payload.update(
-                self._layer_coverage_payload(
+                await self._layers_of_the_mesh(
                     session, engine, payload,
                     staged=definition.stage == 'layers'))
         if execution.succeeded and hasattr(engine, 'snapshot_run_config'):
@@ -12131,9 +15748,31 @@ runTimeModifiable true;
         except (OSError, KeyError, TypeError, ValueError):
             return set()
 
+    @staticmethod
+    def _baffle_patches(session: CaseSession, engine) -> set:
+        """Which patches are the sides of a baffle, for the same report."""
+        if not hasattr(engine, 'baffle_patches'):
+            return set()
+        try:
+            return engine.baffle_patches(session.state.db, session.case_path)
+        except (OSError, KeyError, TypeError, ValueError):
+            return set()
+
+    @staticmethod
+    def _shared_face_patches(session: CaseSession, engine) -> set:
+        """Which are the sides of a face zone in the mesh (DP-7802)."""
+        if not hasattr(engine, 'shared_face_patches'):
+            return set()
+        try:
+            return engine.shared_face_patches(
+                session.state.db, session.case_path)
+        except (OSError, KeyError, TypeError, ValueError):
+            return set()
+
     @classmethod
     def _layer_coverage_payload(cls, session: CaseSession, engine,
-                                payload: dict, *, staged: bool = False) -> dict:
+                                payload: dict, *, staged: bool = False,
+                                left_out=()) -> dict:
         """Report the prism layers snappy actually produced, not the request.
 
         Snappy exits successfully even when every layer was rejected, so a
@@ -12149,8 +15788,12 @@ runTimeModifiable true;
             return {}
         report = parse_layer_log(
             text, cls._requested_layer_counts(session, engine),
-            cls._frozen_layer_patches(session, engine))
+            cls._frozen_layer_patches(session, engine),
+            cls._baffle_patches(session, engine),
+            cls._shared_face_patches(session, engine))
         if not report.patches:
+            # DP-7378. An older run's record does not describe this mesh.
+            cls._forget_layer_coverage(session)
             # DP-112. This is the one place that exists to say what the layers
             # stage actually produced, and on a run that produced nothing it
             # returned an empty dict and said nothing at all -- so a stage that
@@ -12164,9 +15807,17 @@ runTimeModifiable true;
                     'snappyHexMesh added no layers: no patch was selected to '
                     'grow them on, so this stage left the mesh unchanged']}
             return {'layer_warnings': [
-                'the layers stage produced no per-patch coverage table, so '
+                'Layers wrote no per-patch coverage table, so '
                 'how many layers reached the mesh could not be read from its '
                 'log']}
+        report.patches = [item for item in report.patches
+                          if item.faces or item.patch not in left_out]
+        for said in cls._dictionary_warnings(               # DP-8186
+                session, 'layers.minimum_above_stack'):
+            for item in report.patches:
+                if item.layers <= 0 and item.patch in (
+                        said.get('requested') or ()):
+                    item.remedy = str(said.get('message') or '')
         document = report.to_dict()
         # DP-2402. Said on the layers page: a mesh built stage by stage is
         # not the one handed to a solver.
@@ -12195,10 +15846,22 @@ runTimeModifiable true;
             temporary.write_text(
                 _json.dumps(document, indent=2, sort_keys=True) + '\n',
                 encoding='utf-8')
-            os.replace(temporary, path)
+            replace_retrying(temporary, path)
         except OSError:
             # Losing the record must not fail the layer stage that produced it.
             pass
+
+    @classmethod
+    def _forget_layer_coverage(cls, session: CaseSession) -> None:
+        """Remove the layer record of a mesh that is no longer the case's."""
+        path = Path(session.case_path) / cls.LAYER_COVERAGE_PATH
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            logger.warning('the previous layer coverage could not be '
+                           'removed: %s', error)
 
     @classmethod
     def _record_gmsh_layer_coverage(cls, session: CaseSession, record) -> dict:
@@ -12241,14 +15904,7 @@ runTimeModifiable true;
         if document:
             cls._write_layer_coverage(session, document)
             return document
-        path = Path(session.case_path) / cls.LAYER_COVERAGE_PATH
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            logger.warning('the previous layer coverage could not be '
-                           'removed: %s', error)
+        cls._forget_layer_coverage(session)
         return {}
 
     def _mesh_layer_coverage(self, session: CaseSession,
@@ -12422,6 +16078,7 @@ runTimeModifiable true;
         from foammesh.support.utils import rename_retrying, rmtree
         root = Path(case_path) / 'constant' / 'polyMesh'
         parked = Path(case_path) / cls.PARKED_ROOT_MESH
+        parked_mesh.put_back(case_path)                        # DP-7968
         if parked.exists():
             rmtree(parked)
         if not root.is_dir():
@@ -12442,19 +16099,25 @@ runTimeModifiable true;
         problem = ''
         if succeeded:
             if not root.is_dir():
-                problem = ('the gather reported success and left no mesh in '
-                           'the case root')
+                problem = ('the parts of the parallel mesh were joined and '
+                           'no mesh came of it')
             else:
                 gathered = cls._polymesh_cell_count(root)
                 decomposed = cls._decomposed_cell_count(Path(case_path))
-                if (gathered is not None and decomposed is not None
+                # DP-8877. reconstructPar ends well on a full disk.
+                problem = mesh_preview.cut_mesh_sentence(root)
+                if (not problem and gathered is not None
+                        and decomposed is not None
                         and gathered != decomposed):
                     problem = (
-                        f'the gathered mesh holds {gathered} cells and the '
-                        f'processor cases {decomposed}, so the case root is '
-                        'not this stage result')
+                        f'the joined mesh holds {gathered} cells and its '
+                        f'parts {decomposed}, so it is not the mesh of this '
+                        'step')
         if parked is not None and parked.is_dir():
             if succeeded and not problem:
+                from foammesh.core.jobs.stage_snapshots import (
+                    carry_level0_edge)
+                carry_level0_edge(parked, root)                # DP-7800
                 rmtree(parked)
             else:
                 if root.is_dir():
@@ -12474,6 +16137,7 @@ runTimeModifiable true;
     @classmethod
     def _clear_pipeline_resume(cls, case_path: Path) -> None:
         try:
+            (Path(case_path) / cls.MESH_BEHIND).unlink(missing_ok=True)
             (Path(case_path) / cls.PIPELINE_RESUME_RECORD).unlink(
                 missing_ok=True)
         except OSError:
@@ -12490,6 +16154,125 @@ runTimeModifiable true;
             logger.warning('could not record where the run stopped',
                            exc_info=True)
 
+    @staticmethod
+    def _kept_stages(stage_snapshots, resumed) -> list[dict]:
+        """``[{stage, revision}]`` a run kept, with those it resumed from."""
+        from foammesh.core.jobs import stage_snapshots as snapshots
+
+        fresh = [{'stage': item['stage'], 'revision': item['revision']}
+                 for item in stage_snapshots
+                 if isinstance(item, dict) and item.get('captured')
+                 and item.get('revision') and item.get('stage')
+                 in snapshots.STAGE_ORDER]
+        if not resumed:
+            return fresh
+        limit = snapshots._stage_rank(resumed['from_stage'])
+        again = {item['stage'] for item in fresh}
+        return [item for item in resumed.get('kept') or ()
+                if snapshots._stage_rank(item['stage']) <= limit
+                and item['stage'] not in again] + fresh
+
+    @classmethod
+    def _note_running_pipeline(cls, case_path: Path, run_id: str,
+                               next_node: str | None, kept: list) -> None:
+        """DP-7807. Where the run could carry on from if the program ended
+        now. ``running`` goes when the run ends, or in
+        :meth:`_settle_ended_pipeline` when it never did."""
+        from datetime import datetime, timezone
+
+        if kept:
+            cls._write_pipeline_resume(case_path, {
+                'run_id': run_id, 'failed_node': next_node, 'stopped': True,
+                'running': True, 'kept': kept,
+                'at': datetime.now(timezone.utc).isoformat()})
+
+    @staticmethod
+    def _own_unfinished_mesh(case_path: Path) -> None:
+        """DP-7807. The mesh a run that did not finish leaves is the
+        project's own too: a first run that was stopped was read as an
+        imported mesh when the case was opened again."""
+        from foammesh.core.case import record_generated_mesh
+
+        found = mesh_stage.settle(case_path)
+        if found and found.get('steps'):
+            try:
+                record_generated_mesh(case_path, provenance={
+                    'generated_by': f"snappy:{found['steps'][-1]}"})
+            except (OSError, ValueError):
+                logger.warning('the unfinished mesh was not recorded',
+                               exc_info=True)
+
+    def _settle_ended_pipeline(self, session: CaseSession,
+                               command: Command, *,
+                               resuming: bool = False) -> str:
+        """DP-7807. Record what a Run to end finished before the program
+        ended, as :meth:`_keep_interrupted_run` does for a stopped one.
+
+        ``''`` when there is nothing to settle or it is settled, else why it
+        cannot be yet: another window has the case, or the step that was
+        running has not been cleaned up. *resuming*: the run that carries on
+        asks, and its own token is not the run that was going (DP-8947).
+        """
+        from foammesh.core.jobs import pipeline_cancel
+        from foammesh.core.jobs import stage_snapshots as snapshots
+        from foammesh.core.jobs.run_records import RecoveryGate
+
+        case = session.case_path
+        found = earlier_mesh.read(case)
+        if (found and found.get('running')
+                and pipeline_cancel.current(case) is None
+                and not getattr(session, 'read_only', False)
+                and not RecoveryGate(case).check().blocked):
+            earlier_mesh.settle(case)                           # DP-8630
+        record = self._read_pipeline_resume(case)
+        if not record or not record.get('running'):
+            return ''
+        if (pipeline_cancel.noting(case) if resuming
+                else pipeline_cancel.current(case) is not None):
+            return 'the run is still going'
+        if (getattr(session, 'read_only', False)
+                or RecoveryGate(case).check().blocked):
+            return ('the run that was going when the program ended has not '
+                    'been cleaned up yet')
+        kept = [item for item in record.get('kept') or ()
+                if isinstance(item, dict) and item.get('stage')
+                in snapshots.STAGE_TASKS]
+        record.pop('running')
+        self._write_pipeline_resume(case, record)
+        waiting = {}
+        for item in kept:
+            waiting.update(self._held_stage(
+                session, command, item['stage'],
+                self._record_stage_run_success(
+                    session, command, snapshots.STAGE_TASKS[item['stage']],
+                    from_snapshot=True)))
+        if waiting:
+            self._write_pipeline_resume(case, dict(record, waiting=waiting))
+        self._own_unfinished_mesh(case)
+        self._mark_mesh_behind(case, kept)
+        return ''
+
+    def _held_stage(self, session: CaseSession, command: Command, stage: str,
+                    recorded) -> dict:
+        """DP-8930. ``{stage: check}`` for a kept stage that *recorded* could
+        not accept behind a check that has not passed, else ``{}``: nobody
+        changed or reset that one."""
+        from foammesh.core.workflow.task_state_store import TaskStateError
+
+        blocked = recorded.get('blocked') if isinstance(recorded, dict) \
+            else None
+        if not blocked:
+            return {}
+        try:
+            _engine_id, store = self._task_state_store(session, command)
+            graph = store.load_result().graph
+            checks = [task for task in graph.blocking_prerequisites(
+                str(blocked['task_id'])) if task in CHECK_TASK_OPERATIONS]
+        except (FacadeError, TaskStateError, LookupError, OSError, ValueError,
+                AttributeError):
+            return {}
+        return {stage: self._check_title(store, checks[0])} if checks else {}
+
     async def _keep_interrupted_run(self, session: CaseSession, command: Command,
                               record, failed_node: str, stopped: bool,
                               stage_snapshots, resumed) -> dict:
@@ -12501,43 +16284,42 @@ runTimeModifiable true;
         it again. Each stage kept by this run is recorded done (its chain,
         never across a gate); stages a resumed run started from were recorded
         when they were kept. Processor cases are discarded -- they hold the
-        interrupted step, which is not kept -- so the case root, the last
-        kept stage, is the case's mesh. Returns ``{kept_stages, recorded,
+        interrupted step, which is not kept. The case root is the last kept
+        stage, or is recorded as behind it (DP-7263) when a parallel run kept
+        that stage in pieces, and its next reader puts it in place. Returns ``{kept_stages, recorded,
         resume}``; ``resume`` is :meth:`_pipeline_resume_point`'s answer.
         """
         from datetime import datetime, timezone
 
         from foammesh.core.jobs import stage_snapshots as snapshots
 
-        kept = []
-        if resumed:
-            limit = snapshots._stage_rank(resumed['from_stage'])
-            kept.extend(item for item in resumed.get('kept') or ()
-                        if snapshots._stage_rank(item['stage']) <= limit)
-        fresh = [{'stage': item['stage'], 'revision': item['revision']}
-                 for item in stage_snapshots
-                 if isinstance(item, dict) and item.get('captured')
-                 and item.get('revision') and item.get('stage')
-                 in snapshots.STAGE_ORDER]
-        kept = [item for item in kept
-                if item['stage'] not in {new['stage'] for new in fresh}]
-        kept.extend(fresh)
-        recorded = []
+        kept = self._kept_stages(stage_snapshots, resumed)
+        fresh = self._kept_stages(stage_snapshots, None)
+        recorded, waiting = [], {}
         for item in fresh:
-            if self._record_stage_run_success(
-                    session, command,
-                    snapshots.STAGE_TASKS[item['stage']],
-                    from_snapshot=True) is not None:
+            answered = self._record_stage_run_success(
+                session, command, snapshots.STAGE_TASKS[item['stage']],
+                from_snapshot=True)
+            if answered is not None:
                 recorded.append(item['stage'])
+                waiting.update(self._held_stage(
+                    session, command, item['stage'], answered))
+                # DP-7833. The step states an Undo or Redo to it brings back.
+                await self._keep_run_documents(
+                    session, command, None, [dict(item, captured=True)])
         # Plan 50 CX1 (DP-6201). The records first: the clean-up below used
         # to raise before where the run stopped was written.
         if kept:
             self._write_pipeline_resume(session.case_path, {
                 'run_id': self._run_manifest_id(record),
                 'failed_node': failed_node, 'stopped': bool(stopped),
-                'kept': kept, 'at': datetime.now(timezone.utc).isoformat()})
+                'kept': kept, 'at': datetime.now(timezone.utc).isoformat(),
+                **({'waiting': waiting} if waiting else {})})
         else:
             self._clear_pipeline_resume(session.case_path)
+        await asyncio.to_thread(earlier_mesh.park, session.case_path)
+        await asyncio.to_thread(self._own_unfinished_mesh, session.case_path)
+        pending = self._mark_mesh_behind(session.case_path, kept)
         held = []
         if (any(session.case_path.glob('processor[0-9]*'))
                 or self._gather_pending(session.case_path)):
@@ -12545,9 +16327,55 @@ runTimeModifiable true;
         answer = {'kept_stages': [item['stage'] for item in kept],
                   'recorded': recorded,
                   'resume': self._pipeline_resume_point(session, command)}
+        if pending:
+            answer['kept_mesh_pending'] = pending
         if held:
             answer['held_processor_directories'] = held
         return answer
+
+    def _step_documents(self, session: CaseSession,
+                        command: Command) -> tuple | None:
+        """The task-state and publication files; ``None`` without an engine."""
+        try:
+            return self._task_state_store(session, command)[1].document_texts()
+        except (FacadeError, LookupError, OSError, ValueError,
+                AttributeError):
+            return None
+
+    async def _keep_run_documents(self, session: CaseSession, command: Command,
+                                  before: tuple | None, kept) -> dict:
+        """Keep the step states beside each stage a run kept (DP-7833).
+
+        *before* are the documents as the run found them, for a run that marks
+        its steps at its end; ``None``: they were marked just now. The last
+        stage gets the states as they are on disk. Returns ``{'kept_stage':
+        [revision, stage]}`` of that one. Never fails the run.
+        """
+        from . import stage_history
+
+        stages = [(str(item['revision']), str(item['stage']))
+                  if isinstance(item, dict) and item.get('captured')
+                  and item.get('revision') and item.get('stage') else None
+                  for item in kept or ()]
+        if not any(stages):
+            return {}
+        earlier, last = [pair for pair in stages[:-1] if pair], stages[-1]
+
+        def write():
+            store = self._task_state_store(session, command)[1]
+            if before is not None:
+                stage_history.write_run_documents(
+                    session.case_path, store, before, earlier)
+            if last:
+                stage_history.write_documents(
+                    session.case_path, *last, store)
+        try:
+            await asyncio.to_thread(write)
+        except Exception:  # noqa: BLE001 - history is a convenience
+            logger.warning('the step states of the run were not kept with its '
+                           'stages', exc_info=True)
+            return {}
+        return {'kept_stage': list(last)} if last else {}
 
     async def _discard_finished_decomposition(self, session: CaseSession,
                                               dag) -> dict:
@@ -12579,8 +16407,34 @@ runTimeModifiable true;
             answer['held_processor_directories'] = list(outcome['held'])
         return answer
 
-    def _pipeline_resume_point(self, session: CaseSession, command: Command,
-                               *, engine=None) -> dict:
+    def _pipeline_resume_point(self, session: CaseSession,
+                               command: Command) -> dict:
+        """:meth:`_resume_point_steps`, for the query: it writes nothing."""
+        try:
+            next(self._resume_point_steps(session, command))
+        except StopIteration as found:
+            return found.value
+        raise AssertionError('the query writes no dictionary')
+
+    async def _pipeline_resume_point_to_run(
+            self, session: CaseSession, command: Command, engine) -> dict:
+        """The same for the resume itself; the dictionaries it compares are
+        written beside the window (DP-8152)."""
+        steps = self._resume_point_steps(session, command, engine)
+        try:
+            write = next(steps)
+            while True:
+                try:
+                    await self._written_beside(session, *write)
+                except (OSError, ValueError, KeyError) as error:
+                    write = steps.throw(error)
+                else:
+                    write = next(steps)
+        except StopIteration as found:
+            return found.value
+
+    def _resume_point_steps(self, session: CaseSession, command: Command,
+                            engine=None):
         """Where a stopped ``workflow.run_pipeline`` can carry on from.
 
         DP-1236. ``{available, from_stage, revision, next_stage, kept,
@@ -12590,9 +16444,11 @@ runTimeModifiable true;
         stage before it counts, and its dictionary is the one it ran from:
         ``blockMeshDict`` always, and with *engine* (the resume itself) each
         phase's ``snappyHexMeshDict`` regenerated from the current settings.
-        The query (no *engine*) writes nothing and leaves the phase
-        dictionaries to the resume, which falls back to an earlier stage when
-        one changed.
+        The query (no *engine*) leaves the phase dictionaries to the resume,
+        which falls back to an earlier stage when one changed, and writes
+        nothing but what a run the program ended in has kept (DP-7807).
+        A generator: it yields each writing of a phase dictionary, for the
+        caller to do, and returns the answer.
         """
         from foammesh.core.jobs import stage_snapshots as snapshots
 
@@ -12601,9 +16457,13 @@ runTimeModifiable true;
                   'next_stage': None, 'kept': [], 'failed_node': None,
                   'stopped': False, 'settings_checked': engine is not None,
                   'reason': 'no run was stopped part-way'}
+        unsettled = self._settle_ended_pipeline(
+            session, command, resuming=engine is not None)
         record = self._read_pipeline_resume(case)
         if not record:
             return answer
+        if unsettled:
+            return dict(answer, reason=unsettled)
         kept = {str(item.get('stage')): str(item.get('revision'))
                 for item in record.get('kept') or ()
                 if isinstance(item, dict) and item.get('revision')}
@@ -12618,31 +16478,39 @@ runTimeModifiable true;
             resolved = {}
         valid, _later = self._stage_validity(session, command, 'layers')
         chosen = None
-        why = 'the stopped run kept no stage'
+        why = 'the stopped run kept no step'
         for stage in snapshots.STAGE_ORDER:
             revision = kept.get(stage)
             if not revision:
                 break
             if resolved.get(stage) != revision:
-                why = f'the kept {stage} mesh is no longer on disk'
+                why = (f'the kept {mesh_stage.step_name(stage)} mesh is no '
+                       'longer on disk')
                 break
             if valid is not None and stage not in valid:
-                why = f'{stage} has changed or been reset since the run stopped'
+                check = (record.get('waiting') or {}).get(stage)
+                why = (f'{mesh_stage.step_name(stage)} runs again, because '
+                       f'{check} had not passed when the run stopped'
+                       if check else
+                       f'{mesh_stage.step_name(stage)} has changed or been '
+                       'reset since the run stopped')
                 break
             manifest = snapshots.read_manifest(case, stage, revision) or {}
             ran_from = str(manifest.get('settings_fingerprint') or '')
             if stage == 'blockMesh' or engine is not None:
                 if engine is not None and stage != 'blockMesh':
                     try:
-                        engine.write_phase_dictionary(
-                            session.state.db, case, stage)
+                        yield (engine.write_phase_dictionary,
+                               session.state.db, case, stage)
                     except (OSError, ValueError, KeyError) as error:
-                        why = f'the {stage} dictionary could not be written: {error}'
+                        why = ('the settings of '
+                               f'{mesh_stage.step_name(stage)} could not be '
+                               f'written: {error}')
                         break
                 if not ran_from or ran_from != snapshots.settings_fingerprint(
                         case, stage):
-                    why = (f'the {stage} settings changed since the run '
-                           'stopped')
+                    why = (f'the {mesh_stage.step_name(stage)} settings '
+                           'changed since the run stopped')
                     break
             chosen = stage
         if chosen is None:
@@ -12650,12 +16518,13 @@ runTimeModifiable true;
             return answer
         order = snapshots.STAGE_ORDER
         following = order[order.index(chosen) + 1:]
+        after = f'resumes after {mesh_stage.step_name(chosen)}'
         answer.update(available=True, from_stage=chosen,
                       revision=kept[chosen],
                       next_stage=following[0] if following else 'checkMesh',
-                      reason=(f'resumes after {chosen}' if chosen == order[-1]
+                      reason=(after if chosen == order[-1]
                               or kept.get(following[0]) is None
-                              else f'resumes after {chosen}: {why}'))
+                              else f'{after}: {why}'))
         return answer
 
     async def run_snappy_pipeline(self, session: CaseSession,
@@ -12684,14 +16553,21 @@ runTimeModifiable true;
         run_log = RunLog()
         token = pipeline_cancel.start(session.case_path)
         started = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        over = earlier_mesh.RunOver(self, session, command)     # DP-8630
         try:
-            return await self._snappy_pipeline(session, command, run_log,
-                                               token)
+            token.check()                                   # DP-7520
+            return await over.ended(await self._snappy_pipeline(
+                session, command, run_log, token, over))
         except pipeline_cancel.PipelineCancelled:
+            await over.ended()
             return self._snappy_run_cancelled_early(session, command, run_log,
                                                     started)
+        except Exception:
+            await over.ended()
+            raise
         finally:
             pipeline_cancel.finish(token)
+            await over.close()                                  # DP-8596
             # DP-6481. Closing waits for the queued lines to reach the disk.
             await asyncio.to_thread(run_log.close)
 
@@ -12732,7 +16608,8 @@ runTimeModifiable true;
         return {'job_id': job_id, 'job': job}
 
     async def _snappy_pipeline(self, session: CaseSession, command: Command,
-                               run_log, token=None) -> OperationResult:
+                               run_log, token=None,
+                               over=None) -> OperationResult:
         session.require_writable()
         if token is None:
             from foammesh.core.jobs.pipeline_cancel import PipelineToken
@@ -12750,44 +16627,61 @@ runTimeModifiable true;
         for name in ('blockMeshDict', 'surfaceFeaturesDict',
                      'snappyHexMeshDict', 'controlDict'):
             if not (session.case_path / 'system' / name).is_file():
+                self._say_why_not_written(session, name)
                 raise PreconditionFailedError(
                     f'{name} is required; generate dictionaries first')
         # Plan 49 SR7. The surface intent, judged by the one capability table
         # before anything is written or launched (plan D7).
         self._snappy_intent_gate(session)
+        if _case_files_of_older_geometry(session):
+            # DP-7412. The run meshes the surfaces the case has now, as the
+            # window's run does, which writes the case files every time.
+            from dataclasses import replace
+            await self._workflow_generate_dictionaries(session, replace(
+                command, operation='workflow.generate_dictionaries',
+                parameters={}))
+        await self._accept_the_prepared_geometry(session, command)
         built_from = self._intent_digest_now(session)
         engine = resolve_engine(session.state.db)
         self._default_walls_group(session)
+        refinement_notes = self._bare_walls_payload(session)
         self._default_layers_group(session)
         try:
-            manifest = engine.refresh_pipeline_config(
+            manifest = await self._written_beside(
+                session, engine.refresh_pipeline_config,
                 session.state.db, session.case_path)
         except (FileNotFoundError, KeyError, TypeError, ValueError) as error:
             raise ValidationFailedError(
-                f'current Snappy dictionaries could not be generated: {error}'
+                f'The case files could not be written: {error}'
             ) from error
-        self._preflight_snappy_inputs(session, 'surfaceFeatures')
+        await asyncio.to_thread(
+            self._preflight_snappy_inputs, session, 'surfaceFeatures')
+        self._refuse_uncountable_base_grid(session)
         token.check()                                       # DP-6541
         # DP-851. The same seed gate the stage route asks, against the
         # blockMeshDict just rewritten above, before any node launches.
-        had_region = self._has_region(session)
+        regions_before = self._region_points(session)
         seed_warnings = await self._snappy_seed_gate(
             session, allow_region_clash=self._allows_region_clash(command))
         token.check()                                       # DP-6541
-        # DP-2734. The gate adds a default fluid region to a case with none,
+        # DP-2734. The gate adds a default fluid region to a case with none
+        # (or moves the one it added, DP-7711),
         # after the dictionaries above were written from the settings without
         # it; each stage then rewrote its dictionary from the settings with
         # it, and the seal refused the run as changed mid-run. Write them
         # again from the settings the run will read.
-        if not had_region and self._has_region(session):
+        if self._region_points(session) != regions_before:
             try:
-                manifest = engine.refresh_pipeline_config(
+                manifest = await self._written_beside(
+                    session, engine.refresh_pipeline_config,
                     session.state.db, session.case_path)
             except (FileNotFoundError, KeyError, TypeError,
                     ValueError) as error:
                 raise ValidationFailedError(
-                    f'current Snappy dictionaries could not be generated: '
-                    f'{error}') from error
+                    f'The case files could not be written: {error}') from error
+        refinement_notes.update(self._layer_notes_payload(session, engine))
+        seed_warnings = [*seed_warnings,
+                         *self._overlapping_zone_notes(session)]
         configuration = _resource_policy(session.configuration())
         mode = ResourceMode(str(command.parameters.get(
             'mode') or configuration['mode']))
@@ -12889,14 +16783,16 @@ runTimeModifiable true;
         # the default, nothing about the route changes.
         from foammesh.core.quality.qualification import qualification_mode
 
-        mode = qualification_mode()
+        # DP-7267. Its own name: under ``mode`` it took the place of the CPU
+        # mode asked for (auto, serial, parallel), which job.json records.
+        qualification = qualification_mode()
         # F-04. The pipeline's checkMesh node is built from the same probed
         # profile ``mesh.check`` uses, so both write the same report.
         # CP-07 item 6. What the launcher needs to actually start the ranks
         # it was asked for, taken from the probed runtime rather than assumed.
         # DP-1263. --oversubscribe when the ranks exceed the physical cores.
-        mpi_options, launch_warning = _mpi_launch_options(
-            registry, allocation.effective_ranks)
+        mpi_options, launch_warning = await asyncio.to_thread(
+            _mpi_launch_options, registry, allocation.effective_ranks)
         launch_warnings = (launch_warning,) if launch_warning else ()
         from foammesh.core.quality.checkmesh_service import checkmesh_request
 
@@ -12913,21 +16809,27 @@ runTimeModifiable true;
         # the split and combined routes give the same 22,178 cells (serial
         # and MPI x2), and the facade run on the curved pipe 10,234 cells
         # either way. Only enforcing qualification pauses at Snap.
+        # Plan 31. The same request ``mesh.check`` builds, from the same
+        # settings. Both nodes write the same report to the same path, so
+        # a threshold that reached only one of them meant the verdict on a
+        # mesh depended on which check had run last.
+        check_request = checkmesh_request(
+            session.state.db, session.case_path)
+        limits_note = ((check_request.limits_note,)
+                       if check_request.limits_note else ())
         dag = openfoam_meshing_dag(
             session.case_path, allocation, split_at_snap=True,
-            pause_at_snap=mode.enforces,
+            pause_at_snap=qualification.enforces,
             layers=not layers_skipped,
             mpi_options=mpi_options,
             check_profile=self._checkmesh_profile()[0],
-            # Plan 31. The same request ``mesh.check`` builds, from the same
-            # settings. Both nodes write the same report to the same path, so
-            # a threshold that reached only one of them meant the verdict on a
-            # mesh depended on which check had run last.
-            check_request=checkmesh_request(
-                session.state.db, session.case_path),
+            check_request=check_request,
             interface_couples=tuple(
                 (pair['master_patch'], pair['slave_patch'])
                 for pair in couples))
+        await self._settle_run_start(session, engine)
+        if over is not None:
+            await over.begins()
         # DP-1236. ``resume`` carries on from the last stage a stopped run
         # kept: that mesh is put back and only the nodes after it run.
         resumed = None
@@ -12935,8 +16837,8 @@ runTimeModifiable true;
             from foammesh.core.execution.dag import resume_dag
             from foammesh.core.jobs import stage_snapshots as snapshots
 
-            resumed = self._pipeline_resume_point(
-                session, command, engine=engine)
+            resumed = await self._pipeline_resume_point_to_run(
+                session, command, engine)
             if not resumed['available']:
                 raise PreconditionFailedError(
                     f'There is nothing to resume: {resumed["reason"]}.',
@@ -12962,9 +16864,12 @@ runTimeModifiable true;
                 await self._restore_stage_snapshot(
                     session, {'stage': from_stage,
                               'revision': resumed['revision']})
+            await asyncio.to_thread(                           # DP-7800
+                snapshots.ensure_level0_edge, session.case_path)
             dag = resume_dag(dag, keeps_at[from_stage])
         else:
             self._clear_pipeline_resume(session.case_path)
+        token.notes = True                                  # DP-8947
         token.check()                                       # DP-6541
         # Plan 30 F-15. Both engines leave the same record behind. Gmsh wrote
         # a run manifest for every run and snappy wrote none, so the Runs
@@ -13007,26 +16912,47 @@ runTimeModifiable true;
         executions = []
         #: Plan 50 IP3 (DP-6231). A node that stopped refining at a limit.
         limit_warnings = []
+        #: DP-7983. Why the mesh was not tested for the excluded spaces.
+        unchecked_spaces = ''
+        #: DP-7993. A mesh of a handful of cells.
+        few_cells = ''
+        #: DP-8166. Walls whose faces could not be told apart, by the last
+        #: step: it judged the mesh there is.
+        shared_walls: list[str] = []
         check_execution = None
         layers_payload = None
         keeps = self._pipeline_stage_keeps(dag.nodes)
         stage_snapshots = []
+        #: DP-8935. The nodes done and not recorded as run yet.
+        from foammesh.core.jobs.stage_inputs import STEPS
+        unmarked = []
+        #: DP-7833. The step states as this run found them.
+        states_before = self._step_documents(session, command)
+        #: DP-7831. The kept stage the next node starts from while the mesh is
+        #: in the processor cases; ``None`` while it is the case root's.
+        in_pieces = None
+        #: DP-8630. The copy made of the mesh the first program changes.
+        noted_point = over.point() if over is not None else None
         for node in dag.nodes:
             # DP-6541. A Cancel that came between two nodes, or while the run
             # directory was being made, stops the run before this node as one
             # inside it would: what the run finished is kept, and it reports
             # cancelled.
-            cancelled_here = token.cancelled
             gather_problem = ''
-            if not cancelled_here:
-                if node.node_id in getattr(engine, 'SPLIT_PHASES', ()):
-                    # The three phases share a command line and differ only in the
-                    # dictionary, so it has to be rewritten before each one.
-                    engine.write_phase_dictionary(
+            if (not token.cancelled and node.node_id
+                    in getattr(engine, 'SPLIT_PHASES', ())):
+                # The three phases share a command line and differ only in the
+                # dictionary, so it has to be rewritten before each one.
+                with suppress(PipelineCancelled):
+                    await self._written_beside(
+                        session, engine.write_phase_dictionary,
                         session.state.db, session.case_path, node.node_id)
+            cancelled_here = token.cancelled
+            if not cancelled_here:
                 utility, arguments = node.argv[0], node.argv[1:]
                 try:
-                    launch = registry.command(utility, arguments, cwd=node.cwd)
+                    launch = await asyncio.to_thread(
+                        registry.command, utility, arguments, cwd=node.cwd)
                 except (FileNotFoundError, ValueError) as error:
                     raise CapabilityUnavailableError(
                         unavailable_utility_text(
@@ -13035,36 +16961,84 @@ runTimeModifiable true;
                                  'reason': str(error)}) from error
                 # DP-1235. Every gather runs with the case root parked.
                 gathers = tuple(node.argv[:1]) == ('reconstructPar',)
-                parked = None
-                if gathers:
-                    # DP-1441. A viewer read of the stage before is waited out.
-                    async with self._readers_quiet(session):
-                        parked = self._park_root_for_gather(session.case_path)
-                run_log.write('==> {0}: {1}'.format(
-                    node.node_id, ' '.join(str(part) for part in node.argv)))
-                try:
-                    execution = await self._context(session).executor.execute(
-                        session, OperationSpec(
-                            operation=f'workflow.pipeline.{node.node_id}',
-                            argv=launch.argv, cwd=node.cwd,
-                            mutation=node.mutates_mesh,
-                            timeout=_stage_timeout(command.parameters,
-                                       MESHER_STAGE_TIMEOUT),
-                            max_output_bytes=10 * 1024 * 1024,
-                            recover_mesh=node.mutates_mesh,
-                            cleanup_argv=launch.cleanup_argv),
-                        on_line=on_line)
-                except BaseException:
+                # DP-7807. The step this node writes into the case's mesh.
+                step = (None if '-parallel' in node.argv
+                        else keeps.get(node.node_id))
+                if step:
+                    await asyncio.to_thread(
+                        mesh_stage.begin, session.case_path, step,
+                        steps=mesh_stage.STEPS[
+                            :mesh_stage.STEPS.index(step) + 1]
+                        if step in mesh_stage.STEPS else None)
+                # DP-7264. The project file's pack keeps off the mesh from
+                # the parking to the settling.
+                async with (mesh_replacement(session.case_path) if gathers
+                            else nullcontext()):
+                    parked = None
                     if gathers:
-                        self._settle_gather(session.case_path, parked, False)
-                    raise
-                gather_problem = (self._settle_gather(
-                    session.case_path, parked, execution.succeeded)
-                    if gathers else '')
+                        # DP-1441. A viewer read of the stage before is waited out.
+                        async with self._readers_quiet(session):
+                            parked = self._park_root_for_gather(session.case_path)
+                    run_log.write('==> {0}: {1}'.format(
+                        node.node_id, ' '.join(str(part) for part in node.argv)))
+                    excluded = self._excluded_space_check(
+                        session, node.node_id, '-parallel' in node.argv)
+                    of_walls: list[str] = []
+                    try:
+                        execution = await self._context(session).executor.execute(
+                            session, OperationSpec(
+                                operation=f'workflow.pipeline.{node.node_id}',
+                                argv=launch.argv, cwd=node.cwd,
+                                mutation=node.mutates_mesh,
+                                timeout=_stage_timeout(command.parameters,
+                                           MESHER_STAGE_TIMEOUT),
+                                max_output_bytes=10 * 1024 * 1024,
+                                recover_mesh=node.mutates_mesh,
+                                splits_mesh=utility == 'decomposePar',
+                                input_stage=in_pieces,
+                                recovery_point=(noted_point if step
+                                                == 'blockMesh' else None),
+                                result_check=excluded,
+                                **self._round_snapping(
+                                    session, node.argv, of_walls),
+                                cleanup_argv=launch.cleanup_argv),
+                            on_line=on_line)
+                    except BaseException:
+                        if gathers:
+                            self._settle_gather(session.case_path, parked, False)
+                        if step:
+                            mesh_stage.abandon(session.case_path)
+                        raise
+                    gather_problem = (self._settle_gather(
+                        session.case_path, parked, execution.succeeded)
+                        if gathers else '')
+                    if step:
+                        if execution.succeeded and not gather_problem:
+                            await asyncio.to_thread(
+                                mesh_stage.mark, session.case_path, step)
+                        else:
+                            await asyncio.to_thread(
+                                mesh_stage.abandon, session.case_path)
                 executions.append(execution.to_payload())
                 limit_warning = await _cell_limit_warning(execution, session.state.db)
                 if limit_warning and limit_warning not in limit_warnings:
                     limit_warnings.append(limit_warning)
+                if excluded is not None and excluded.unchecked:
+                    unchecked_spaces = excluded.unchecked
+                if 'snappyHexMesh' in node.argv:
+                    seed_warnings[:] = [
+                        *(said for said in seed_warnings
+                          if said not in shared_walls), *of_walls]
+                    shared_walls = of_walls
+                if execution.succeeded and node.node_id in (
+                        'castellation', 'snappyHexMesh'):
+                    # DP-8200. The last count is said, not each of them.
+                    if few_cells in seed_warnings:
+                        seed_warnings.remove(few_cells)
+                    few_cells = await self._few_cells_said(
+                        session, '-parallel' in node.argv)
+                    if few_cells:
+                        seed_warnings.append(few_cells)
                 stage_job = executions[-1].get('job') or {}
                 run_log.write('<== {0}: {1} (job {2}, log {3})'.format(
                     node.node_id, stage_job.get('status'),
@@ -13088,6 +17062,15 @@ runTimeModifiable true;
                            else execution.to_payload())
                 job = failure.get('job') or {}
                 stopped = str(job.get('status') or '') == 'cancelled'
+                if node.node_id == 'checkMesh' and not stopped:
+                    # DP-8911. The mesh is made; its check died.
+                    try:
+                        await asyncio.to_thread(
+                            self._file_stopped_check, session, execution.job)
+                        self._publish_pipeline_check(session, execution)
+                    except (OSError, ValueError) as error:
+                        logger.warning('the stopped checkMesh was not '
+                                       'filed: %s', error)
                 # DP-506. This read `error` and `log_path` off the execution
                 # payload, where neither lives -- both are on its `job` -- so
                 # every failed node was reported as "<node> failed" with no
@@ -13095,7 +17078,10 @@ runTimeModifiable true;
                 # way.
                 from foammesh.core.jobs.retry import attempt_of
                 explained = self._with_retry_offer(
-                    self._stage_failure(node.node_id, job), job,
+                    self._with_memory_note(
+                        session, self._with_zone_note(
+                            session,
+                            self._stage_failure(node.node_id, job))), job,
                     ranks=allocation.effective_ranks,
                     attempt=attempt_of(command.parameters))
                 if gather_problem and not stopped:
@@ -13127,6 +17113,10 @@ runTimeModifiable true;
                              'kept_stages': interrupted['kept_stages'],
                              'recorded_stages': interrupted['recorded'],
                              'resume': interrupted['resume'],
+                             **({'kept_mesh_pending':
+                                 interrupted['kept_mesh_pending']}
+                                if interrupted.get('kept_mesh_pending')
+                                else {}),
                              **({'held_processor_directories':
                                  interrupted['held_processor_directories']}
                                 if interrupted.get('held_processor_directories')
@@ -13139,6 +17129,7 @@ runTimeModifiable true;
                                  returncode=job.get('returncode'),
                                  error=reason),
                              **self._region_warnings_payload(seed_warnings),
+                             **refinement_notes,
                              # One failure shape, whichever engine wrote it
                              # (Plan 30 F-03). `RunResultHandle.from_payload`
                              # is the reader; the finisher no longer has to
@@ -13157,17 +17148,42 @@ runTimeModifiable true;
                 # this, and a blocked run will name its fingerprint.
                 checkpoints.append(self._save_snap_checkpoint(
                     session, run_id=str(execution.to_payload().get('job_id') or '')))
+            unmarked.append(node.node_id)
+            if node.node_id in keeps and hasattr(engine, 'mark_stages_run'):
+                # DP-8935. A run stopped after this step leaves it done: the
+                # next step was refused, for the record was of the run before.
+                # The records of the mesh are kept with this step's copy too.
+                self._record_built_intent(
+                    session, 'snappy', 'openfoam', built_from)
+                engine.mark_stages_run(
+                    session.state.db, session.case_path,
+                    [name for name in unmarked if name in STEPS])
+                unmarked.clear()
             if node.node_id in keeps and '-parallel' in node.argv:
                 # Plan 50 IP17 (DP-6303). The stage's result is the processor
                 # cases; they are kept as they are and gathered on demand.
                 stage_snapshots.append(await self._capture_decomposed_stage(
                     session, engine, keeps[node.node_id],
                     allocation.effective_ranks, execution))
+                kept = stage_snapshots[-1] or {}
+                in_pieces = ((str(kept['revision']), str(kept['stage']))
+                             if kept.get('captured') else ())
             elif node.node_id in keeps:
+                in_pieces = None
                 # DP-1202. The case root holds this stage's own result now and
                 # the next node is about to overwrite it.
                 stage_snapshots.append(await self._capture_stage_snapshot(
-                    session, engine, keeps[node.node_id], execution))
+                    session, engine, keeps[node.node_id], execution,
+                    before=states_before))
+            if node.node_id in keeps:
+                # DP-7807. A program that ends in the middle of the run
+                # leaves what a stopped run leaves: where to carry on from.
+                following = dag.nodes[dag.nodes.index(node) + 1:]
+                await asyncio.to_thread(
+                    self._note_running_pipeline, session.case_path,
+                    self._run_manifest_id(record),
+                    following[0].node_id if following else None,
+                    self._kept_stages(stage_snapshots, resumed))
         divergence = SnappyMeshingEngine.seal_divergence(
             revision_seal, SnappyMeshingEngine.revision_seal(
                 session.case_path,
@@ -13189,6 +17205,8 @@ runTimeModifiable true;
         except MeshStateError as error:
             raise ValidationFailedError(
                 f'pipeline output could not be published: {error}') from error
+        await asyncio.to_thread(mesh_stage.finish, session.case_path,
+                                layers=not layers_skipped)
         # DP-2748. The stage route (H9) and the gather (UF20) record that the
         # mesh in constant/polyMesh is the workflow's own; this route -- Run
         # to end, the one API clients and the guided walks take -- never did. Its
@@ -13218,40 +17236,49 @@ runTimeModifiable true;
         snapshot = engine.snapshot_run_config(session.case_path)
         stage_state = engine.mark_pipeline_run(
             session.state.db, session.case_path)
-        quality_report = await self._pipeline_check_off_loop(
-            session, check_execution)
         # VI14 (LIVEV). The stage route writes foammesh/quality/layer-
         # coverage.json from the layers log; the pipeline route never did, so
         # after a run to end the file (and the Layers grown colouring that
         # reads it) still held the previous run's figures.
-        layer_coverage = (
-            self._layer_coverage_payload(session, engine, layers_payload)
-            if layers_payload is not None else {})
+        # DP-7378. A run that grew none removes the record of the run before,
+        # as the Gmsh route does (DP-6252). Written before the check is
+        # filed, which judges the layers with the mesh (DP-7375).
+        layer_coverage = {}
+        if layers_payload is not None:
+            layer_coverage = await self._layers_of_the_mesh(
+                session, engine, layers_payload)
+        else:
+            self._forget_layer_coverage(session)
+        quality_report = await self._pipeline_check_off_loop(
+            session, check_execution)
         from foammesh.core.quality import QualityReport
+        from foammesh.core.quality.level import needs_attention
         from foammesh.core.quality.verdict import verdict_from_report
         quality_verdict = verdict_from_report(
             QualityReport.from_dict(quality_report) if quality_report else None)
-        not_clean = quality_verdict.get('verdict') not in ('pass', None)
+        not_clean = needs_attention(quality_verdict)
         # DP-817. The checkMesh verdict judges the finished mesh, so it is the
         # QA task's warning. It was handed to every task the run covered, and
         # surface features, castellation, snap and layers all read "finished
         # with warnings" for a verdict none of them produced.
         qa_warning = (
-            ('checkMesh verdict: {0}. {1}'.format(
-                quality_verdict.get('verdict'),
-                quality_verdict.get('reason') or '').strip(),)
+            ('checkMesh: {0}'.format(quality_verdict.get('reason') or ''),)
             if not_clean else ())
         # Plan 50 IP3 (DP-6231). A cell limit snappy reached is the
         # castellation task's warning, beside the checkMesh verdict's.
+        castellation_notes = [*limit_warnings, *(
+            [unchecked_spaces] if unchecked_spaces else []),     # DP-7983
+            *([few_cells] if few_cells else [])]
         warned_tasks = (('snappy.qa',) if not_clean else ()) + (
-            ('snappy.castellation',) if limit_warnings else ())
+            ('snappy.castellation',) if castellation_notes else ())
         if not warned_tasks:
             warned_tasks = ('snappy.qa',)
         try:
             recorded = self._record_engine_run_success(
-                session, command, warning=not_clean or bool(limit_warnings),
+                session, command,
+                warning=not_clean or bool(castellation_notes),
                 warning_for=warned_tasks,
-                reasons=qa_warning + tuple(limit_warnings),
+                reasons=qa_warning + tuple(castellation_notes),
                 exclude=('snappy.layers',) if layers_skipped else ())
         except FacadeError:
             # The mesh is on disk and published; a tree that cannot be told
@@ -13259,13 +17286,17 @@ runTimeModifiable true;
             # of the run.
             recorded = None
         if recorded is not None:
-            recorded['warning'] = not_clean or bool(limit_warnings)
+            recorded['warning'] = not_clean or bool(castellation_notes)
             recorded['warning_for'] = list(warned_tasks)
-            recorded['warning_reasons'] = list(qa_warning) + limit_warnings
+            recorded['warning_reasons'] = list(
+                qa_warning) + castellation_notes
             # DP-2815: which run the gates belong to, so a reopen can tell
             # whether they ran.
             recorded['pipeline_run_id'] = str(
                 getattr(record, 'run_id', '') or '')
+        if recorded is not None:
+            recorded.update(await self._keep_run_documents(
+                session, command, states_before, stage_snapshots))
         task_state = self._advance_pipeline_gates(session, command, recorded)
         # Plan 37 UF5. One pipeline run leaves only its finished mesh; that
         # is kept as the all-in-one stage, so it can be compared and a later
@@ -13277,8 +17308,10 @@ runTimeModifiable true;
             stage_snapshot = stage_snapshots[-1] if stage_snapshots else None
         else:
             stage_snapshot = await self._capture_stage_snapshot(
-                session, engine, 'snappyHexMesh')
+                session, engine, 'snappyHexMesh', before=states_before)
             stage_snapshots.append(stage_snapshot)
+        left_out = mesh_stage.left_out_note(                    # DP-7974
+            session.case_path, session.state.db)
         # DP-1236. A finished mesh leaves nothing to resume.
         self._clear_pipeline_resume(session.case_path)
         # Plan 50 IP17 (DP-6305). The final gather was read back against the
@@ -13301,12 +17334,17 @@ runTimeModifiable true;
             'accepted', command.operation, session.revisions,
             invalidated_outputs=('quality', 'exports'),
             warnings=(tuple(seed_warnings) + launch_warnings
-                      + tuple(limit_warnings)),
+                      + tuple(said for said in castellation_notes
+                              if said not in seed_warnings) + limits_note
+                      + ((left_out,) if left_out else ())),
             payload={'allocation': allocation.to_dict(), 'dag': dag.to_dict(),
                      **({'oversubscribed': True} if launch_warnings else {}),
+                     **({'limits_note': limits_note[0]} if limits_note
+                        else {}),
                      **({'cell_limit_warnings': list(limit_warnings)}
                         if limit_warnings else {}),
                      **self._region_warnings_payload(seed_warnings),
+                     **refinement_notes,
                      'run_manifest': record.document if record else {},
                      'stage_snapshot': stage_snapshot,
                      'stage_snapshots': [kept for kept in stage_snapshots
@@ -13314,7 +17352,7 @@ runTimeModifiable true;
                      'executions': executions,
                      **({'resumed': resumed} if resumed else {}),
                      **decomposition_cleanup,
-                     'qualification_mode': mode.value,
+                     'qualification_mode': qualification.value,
                      'checkpoints': checkpoints,
                      **self._snappy_run_job(record, run_log, run_started,
                                             status='done', returncode=0),
@@ -13354,6 +17392,42 @@ runTimeModifiable true;
         clean.SetInputConnection(append.GetOutputPort())
         clean.Update()
         return clean.GetOutput()
+
+    @staticmethod
+    def _drawn_walls(session: CaseSession) -> list:
+        """The surfaces of the drawn shapes snappyHexMesh makes walls of.
+
+        DP-8321. They are in no stored file, so a space was found, and a point
+        put, right through a box that was said to be a wall.
+        """
+        from . import region_places
+
+        return [region_places.surface_of(artifact) for _id, _name, artifact
+                in region_places.drawn_walls(session)]
+
+    def _walled_surface(self, session: CaseSession):
+        """`_assembled_surface` with the drawn walls: what a point is judged
+        by. The size of the model stays that of the stored files."""
+        surface = self._assembled_surface(session)
+        walls = self._drawn_walls(session) if surface is not None else []
+        if not walls:
+            return surface
+        from vtkmodules.vtkFiltersCore import vtkAppendPolyData
+        append = vtkAppendPolyData()
+        for part in (surface, *walls):
+            append.AddInputData(part)
+        append.Update()
+        return append.GetOutput()
+
+    @classmethod
+    def _staged_surfaces(cls, session: CaseSession) -> list:
+        """The surface of each stored file and drawn wall, as
+        `_walled_surface` joins them."""
+        from foammesh.core.geometry import GeometryArtifactStore
+
+        store = GeometryArtifactStore(session.case_path)
+        return [store._polydata(entry) for entry in store.entries()
+                ] + cls._drawn_walls(session)
 
     @staticmethod
     def _seed_candidates(bounds) -> list[tuple[float, float, float]]:
@@ -13396,8 +17470,12 @@ runTimeModifiable true;
         return self._read_result(session, command,
                                  self._suggest_seed_payload(session))
 
-    def _suggest_seed_payload(self, session: CaseSession) -> dict:
-        """The payload of ``geometry.fluid_seed.suggest`` (UXA1 shares it)."""
+    def _suggest_seed_payload(self, session: CaseSession, like=None) -> dict:
+        """The payload of ``geometry.fluid_seed.suggest`` (UXA1 shares it).
+
+        DP-7993. *like* says of a point whether it is in the body the fluid
+        was in before; such a point is offered before any other.
+        """
         from foammesh.core.mesh.sizing import validate_fluid_seed
 
         surface = self._assembled_surface(session)
@@ -13405,15 +17483,35 @@ runTimeModifiable true;
             return {
                 'point': None, 'inside': False, 'source': 'none',
                 'reason': 'this case has no staged geometry to search'}
+        # DP-7711. With an outer domain the fluid is the space around the
+        # bodies: every point inside one is refused at launch.
+        farfield = self._resolved_farfield(session, surface.GetBounds())
+        if farfield is not None:
+            return self._suggest_outside_seed(session, farfield)
         # Plan 36 RP7: the deepest point of the largest enclosed space, when
         # the domain can be labelled; the lattice below is the fallback.
-        delegated = self._suggest_from_fluid_spaces(session, surface)
+        bounds = surface.GetBounds()
+        surface = self._walled_surface(session)
+        delegated = (self._suggest_from_fluid_spaces(session, surface, like)
+                     if like is not None else
+                     self._suggest_from_fluid_spaces(session, surface))
         if delegated is not None:
             return delegated
-        bounds = surface.GetBounds()
         candidates = self._seed_candidates(bounds)
-        centre = list(candidates[0])
-        for candidate in candidates:
+        middle = candidates[0]
+        centre = list(middle)
+        if like is not None:
+            candidates.sort(key=lambda point: not like(point))
+
+        def places():
+            yield from candidates
+            # DP-8958. A thin bent body misses every one of them.
+            from foammesh.core.geometry.clear_point import inside_point
+            found = inside_point(surface)
+            if found is not None:
+                yield found[0]
+
+        for candidate in places():
             try:
                 probe = validate_fluid_seed(surface, candidate)
             except (ValueError, RuntimeError):              # noqa: PERF203
@@ -13423,7 +17521,7 @@ runTimeModifiable true;
                     'point': [float(value) for value in candidate],
                     'inside': True,
                     'source': ('bounding_box_centre'
-                               if candidate == candidates[0] else 'search'),
+                               if candidate == middle else 'search'),
                     'distance_to_surface': probe.get('distance_to_surface'),
                     'reason': 'a point inside the assembled surface'}
         return {
@@ -13431,23 +17529,104 @@ runTimeModifiable true;
             'reason': 'no interior point was found — the surface is probably '
                       'open, so place the seed yourself'}
 
+    @staticmethod
+    def _resolved_farfield(session: CaseSession, geometry_bounds):
+        """The outer domain around the geometry, or ``None``: switched off,
+        or not one that can be built (the launch gate refuses that)."""
+        from foammesh.core.mesh import snappy_farfield
+
+        db = getattr(session.state, 'db', None)
+        try:
+            spec = snappy_farfield.active(db) if db is not None else None
+            return (snappy_farfield.resolve(spec, geometry_bounds)
+                    if spec is not None else None)
+        except Exception:  # noqa: BLE001 - the launch gate names the reason
+            return None
+
+    def _suggest_outside_seed(self, session: CaseSession, farfield) -> dict:
+        """A point in the flow around the bodies, inside the outer domain.
+
+        DP-7711. The suggestion was the deepest point of the largest enclosed
+        space, which for a closed body is the body: the launch then refused
+        the seed the program had placed itself. Judged here by the check the
+        launch asks. The detected outside space gives the point; without a
+        field in time, the emptiest point of a lattice in the outer domain.
+        """
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.mesh import snappy_farfield
+
+        store = GeometryArtifactStore(session.case_path)
+        surfaces = [store._polydata(entry) for entry in store.entries()
+                    ] + self._drawn_walls(session)
+        distance = self._surface_distance(surfaces)
+
+        def in_the_flow(point) -> bool:
+            return not snappy_farfield.exact_findings(
+                farfield, seeds=[('fluid', 'fluid', point)],
+                surfaces=surfaces)
+
+        def answer(point, source):
+            return {
+                'point': [float(value) for value in point], 'inside': True,
+                'external': True, 'source': source,
+                'distance_to_surface': distance(point),
+                'reason': 'a point in the flow around the bodies, inside '
+                          'the outer domain'}
+
+        found = self._suggestion_field(session)
+        if found is not None:
+            field, _surfaces, geometry_bounds, _base_cell = found
+            faces = self._mesh_faces(session, geometry_bounds)
+            for space in field.outside:
+                point = snappy_farfield.seed_inside(
+                    farfield.primitive, field, space.id, geometry_bounds)
+                if point is None:
+                    continue
+                point = self._off_faces(faces, field, point, space.id)
+                if in_the_flow(point):
+                    return answer(point, 'fluid_spaces')
+        for point in sorted(
+                self._seed_candidates(farfield.bounds()), reverse=True,
+                key=lambda point: min(distance(point), -snappy_farfield
+                                      .signed_distance(farfield.primitive,
+                                                       point))):
+            if in_the_flow(point):
+                return answer(point, 'search')
+        return {
+            'point': list(self._seed_candidates(farfield.bounds())[0]),
+            'inside': False, 'source': 'bounding_box_centre',
+            'reason': 'no point was found that is certainly between the '
+                      'bodies and the outer domain, so place the seed '
+                      'yourself'}
+
+    @staticmethod
+    def _surface_distance(surfaces):
+        """``distance(point)``: how far a point is from the nearest surface."""
+        from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+
+        judges = []
+        for surface in surfaces:
+            if surface is not None and surface.GetNumberOfCells():
+                judges.append(vtkImplicitPolyDataDistance())
+                judges[-1].SetInput(surface)
+
+        def distance(point) -> float:
+            point = [float(value) for value in point]
+            return min((abs(judge.EvaluateFunction(point))
+                        for judge in judges), default=0.0)
+
+        return distance
+
     #: Seconds a synchronous suggestion waits for a detection that is not
     #: cached before it falls back to the lattice ("over budget", RP7 point
     #: 3). MEASURED: the annulus labels in 1.1 s at 0.9 M voxels.
     SUGGEST_DETECTION_SECONDS = 5.0
 
-    def _suggest_from_fluid_spaces(self, session: CaseSession, surface):
-        """The fluid-space suggestion payload, or ``None`` to fall back.
-
-        The answer comes from the cache when a detection has run; otherwise
-        the labelling runs on the VTK worker thread -- never on this one,
-        which is the GUI thread in the desktop -- within a budget. The seed
-        is then judged by the same probe the launch gate uses, so a point
-        offered here cannot be refused there.
-        """
+    def _suggestion_field(self, session: CaseSession):
+        """``(field, surfaces, geometry_bounds, base_cell)`` for a synchronous
+        suggestion, or ``None`` when there is no field in time."""
         from foammesh.core.mesh import fluid_regions
         from foammesh.core.mesh.fluid_spaces import FluidSpacesCancelled
-        from foammesh.core.mesh.sizing import validate_fluid_seed
 
         try:
             inputs = self._fluid_space_inputs(session)
@@ -13455,7 +17634,7 @@ runTimeModifiable true;
             return None
         if inputs is None:
             return None
-        surfaces, _geometry_bounds, box, base_cell = inputs
+        surfaces, geometry_bounds, box, base_cell = inputs
         options = self._fluid_space_options(session, base_cell)
         try:
             field = fluid_regions.cached_detection(surfaces, box, **options)
@@ -13468,32 +17647,49 @@ runTimeModifiable true;
         except (TimeoutError, FluidSpacesCancelled, ValueError, RuntimeError,
                 MemoryError):
             return None
+        return field, surfaces, geometry_bounds, base_cell
+
+    def _suggest_from_fluid_spaces(self, session: CaseSession, surface,
+                                   like=None):
+        """The fluid-space suggestion payload, or ``None`` to fall back.
+
+        The answer comes from the cache when a detection has run; otherwise
+        the labelling runs on the VTK worker thread -- never on this one,
+        which is the GUI thread in the desktop -- within a budget. The seed
+        is then judged by the same probe the launch gate uses, so a point
+        offered here cannot be refused there.
+        """
+        from foammesh.core.mesh import fluid_regions
+        from foammesh.core.mesh.seed_classifier import probe_seed
+
+        found = self._suggestion_field(session)
+        if found is None:
+            return None
+        field, surfaces, _geometry_bounds, base_cell = found
         faces = self._mesh_faces(session, _geometry_bounds)
         finest = self._finest_cell(session, base_cell)
-        for space in field.enclosed:
+        spaces = list(field.enclosed)
+        if like is not None:
+            spaces.sort(key=lambda space: not like(space.seed))
+        for space in spaces:
             # RP13 #4: too thin for the finest cell the case refines to.
             if fluid_regions.too_thin(space, finest):
                 continue
             # RP13 #2 / DP-862: never offered on a face of the mesh.
             point = self._off_faces(faces, field, space.seed, space.id)
             try:
-                probe = validate_fluid_seed(surface, point)
-                if not probe.get('valid') and not probe.get('on_surface'):
-                    # A nested multiregion assembly reads an inner space as
-                    # outside by ray parity (DP-391); a component decides.
-                    components = [validate_fluid_seed(part, point)
-                                  for part in surfaces]
-                    valid = [item for item in components if item.get('valid')]
-                    if valid and not any(item.get('on_surface')
-                                         for item in components):
-                        probe = valid[0]
+                probe = probe_seed(surface, surfaces, point)
             except (ValueError, RuntimeError):
                 return None
             if not probe.get('valid'):
                 return None
             return {'point': point, 'inside': True, 'source': 'fluid_spaces',
                     'distance_to_surface': probe.get('distance_to_surface'),
-                    'reason': 'the deepest point of the largest enclosed space',
+                    'reason': (
+                        'the deepest point of the largest enclosed space'
+                        if space.volume >= max(
+                            other.volume for other in field.enclosed)
+                        else 'the deepest point of the space it was in'),
                     'space': {'id': int(space.id),
                               'volume': float(space.volume),
                               'depth': float(space.depth)}}
@@ -13507,14 +17703,15 @@ runTimeModifiable true;
         that it lies inside the geometry: on annulus.stl the default fell
         outside the annular gap, and the only feedback was a meshing error
         several tasks later. This asks the same question
-        `_validate_fluid_seed` asks at launch, against the same assembled
-        surface, so a point this call passes cannot be refused there.
+        `_validate_fluid_seed` asks at launch, by the same reading
+        (`seed_classifier.probe_seed`), so a point this call passes cannot be
+        refused there; one in a body inside another body is inside (DP-8119).
 
         A case with no staged geometry answers `known: False` rather than
         `inside: False` -- there is nothing to be outside of, and a page must
         not warn about a point it cannot judge.
         """
-        from foammesh.core.mesh.sizing import validate_fluid_seed
+        from foammesh.core.mesh.seed_classifier import probe_seed
 
         raw = command.parameters.get('point')
         try:
@@ -13529,7 +17726,9 @@ runTimeModifiable true;
                 'known': False, 'inside': False, 'point': point,
                 'reason': 'this case has no staged geometry to test against'})
         try:
-            probe = validate_fluid_seed(surface, point)
+            probe = probe_seed(
+                self._walled_surface(session),
+                lambda: self._staged_surfaces(session), point)
         except (ValueError, RuntimeError) as error:
             raise ValidationFailedError(str(error)) from error
         # DP-574: outside the body but inside the background box is an
@@ -13574,21 +17773,26 @@ runTimeModifiable true;
 
     # -- Plan 36 RP7: fluid regions from the labelled domain ---------------- #
 
-    @staticmethod
-    def _fluid_space_inputs(session: CaseSession):
+    @classmethod
+    def _fluid_space_inputs(cls, session: CaseSession):
         """``(surfaces, geometry_bounds, box, base_cell)``, or ``None``.
 
-        The surfaces are the staged artifacts -- the set the launch gate
-        judges seeds against -- and the box is the background mesh's (RP1).
+        The surfaces are the staged artifacts and the drawn walls that keep
+        the flow back (:meth:`_flow_walls`), and the box is the background
+        mesh's (RP1).
         """
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import STAND_IN
         from foammesh.core.mesh import fluid_regions
 
         store = GeometryArtifactStore(session.case_path)
-        surfaces = [store._polydata(entry) for entry in store.entries()]
-        surfaces = [surface for surface in surfaces
-                    if surface is not None and surface.GetNumberOfCells()]
-        geometry_bounds = fluid_regions.union_bounds(surfaces)
+        # DP-8105. What stands for a model made with Build solid is not it.
+        stored = [(entry, store._polydata(entry)) for entry in store.entries()
+                  if not entry.get(STAND_IN)]
+        stored = [(entry, surface) for entry, surface in stored
+                  if surface is not None and surface.GetNumberOfCells()]
+        geometry_bounds = fluid_regions.union_bounds(
+            [surface for _entry, surface in stored])
         if geometry_bounds is None:
             return None
         db = getattr(session.state, 'db', None)
@@ -13596,14 +17800,75 @@ runTimeModifiable true;
             db, session.case_path, geometry_bounds)
         if box is None:
             return None
-        return (surfaces, geometry_bounds, box,
+        walls = cls._flow_walls(session, stored) + cls._drawn_walls(session)
+        return (walls or [surface for _entry, surface in stored],
+                geometry_bounds, box,
                 fluid_regions.base_cell_size(db, box, geometry_bounds))
 
     @staticmethod
-    def _fluid_space_options(session: CaseSession, base_cell, resolution=None):
+    def _flow_walls(session: CaseSession, stored) -> list:
+        """The surfaces of *stored*, ``(entry, surface)``, without the
+        patches the flow goes through.
+
+        DP-8867. An internal face or a jump surface (a fan, a porous sheet)
+        divides no space: the mesh is one piece across it. Taken for a wall
+        it made two spaces of one, and a region in each was a mesh the export
+        refused. One that bounds a cell zone still counts, as before.
+        """
+        from foammesh.core.geometry.patches.manifest import rows
+        from foammesh.core.geometry.patches.pieces import (
+            patch_pieces, piece_key)
+        from foammesh.db import surface_intent as model
+
+        state = session.state
+        shown = (state.view().data().get('geometry') or {}
+                 if hasattr(state, 'view') else {})
+        if not any(isinstance(row, Mapping) and model._text(
+                row.get('surfaceRole')) in model.ZONE_FACE_ROLES
+                for row in shown.values()):
+            return [surface for _entry, surface in stored]
+        document = state.db.data()
+        geometry = document.get('geometry') or {}
+        intent = model.prepared_surface_intent(
+            document, [entry for entry, _surface in stored])
+        open_to_flow = {
+            token for token, found in intent.items()
+            if found['role'] in model.ZONE_FACE_ROLES
+            and model._zone_region(geometry, geometry[found['surface']])
+            is None}
+        walls = []
+        for entry, surface in stored:
+            patches = rows([entry])
+            kept = [patch for patch in patches
+                    if patch.get('patch_uuid') not in open_to_flow]
+            if patches and not kept:
+                continue
+            if len(kept) < len(patches):
+                pieces = patch_pieces(entry['artifact'], patches)
+                if (len(pieces) == len(patches)
+                        and sum(piece.GetNumberOfCells()
+                                for piece in pieces.values())
+                        == surface.GetNumberOfCells()):
+                    walls += [pieces[piece_key(patch)] for patch in kept]
+                    continue
+            walls.append(surface)
+        return walls
+
+    @staticmethod
+    def _detection_cache(session: CaseSession) -> dict:
+        """The folder detections are kept in. A case that is open read-only
+        is answered from it, and nothing is added to it (DP-7284)."""
         from foammesh.core.mesh import fluid_regions
 
         options = {'cache_dir': fluid_regions.cache_dir(session.case_path)}
+        if getattr(session, 'read_only', False):
+            options['keep'] = False
+        return options
+
+    @classmethod
+    def _fluid_space_options(cls, session: CaseSession, base_cell,
+                             resolution=None):
+        options = cls._detection_cache(session)
         if resolution is not None:
             options['h'] = float(resolution)
         else:
@@ -13738,7 +18003,12 @@ runTimeModifiable true;
                  'detection_id': None, **tags})
         field = await self._detect_fluid_spaces(
             session, command, inputs, resolution)
-        _surfaces, geometry_bounds, box, base_cell = inputs
+        surfaces, geometry_bounds, box, base_cell = inputs
+        # DP-7712. With an outer domain the fluid is the space around the
+        # bodies, so that is what is proposed unless the caller says not.
+        farfield = self._resolved_farfield(session, geometry_bounds)
+        if farfield is not None and command.parameters.get('external') is None:
+            external = True
         payload = {**fluid_regions.propose(
             field, count, external=external, base_cell=base_cell,
             geometry_bounds=geometry_bounds, box=box,
@@ -13751,6 +18021,10 @@ runTimeModifiable true;
         # face; every seed detect offers is moved off the mesh's faces.
         self._seeds_off_faces(session, field, payload['spaces'],
                               geometry_bounds)
+        if farfield is not None:
+            from foammesh.support.vtk_threads import vtk_run_in_thread
+            await vtk_run_in_thread(self._type_by_bodies, payload['spaces'],
+                                    surfaces)
         # RP13 #3: the labelled answer is kept under an id an apply by ids
         # must name, fingerprinted by the surfaces' content and the box.
         payload.update(self._keep_detection(
@@ -13773,11 +18047,36 @@ runTimeModifiable true;
                             inputs) -> list[dict]:
         """The placement warnings for the spaces a detection proposes."""
         rows = {int(row['id']): row for row in payload.get('spaces') or ()}
-        seeds = [(f'space {space_id}', 'fluid', rows[space_id]['seed'])
+        seeds = [(f'space {space_id}', rows[space_id].get('type') or 'fluid',
+                  rows[space_id]['seed'])
                  for space_id in payload.get('proposed') or ()
                  if space_id in rows]
         return self._placement_warnings(session, field, seeds, inputs,
                                         external=True)
+
+    @staticmethod
+    def _type_by_bodies(rows, surfaces) -> None:
+        """DP-7712: with an outer domain, what each space can be.
+
+        ``in_body`` says the space is the inside of a closed body, by the
+        check the launch asks; the run refuses a fluid there, so its ``type``
+        is ``solid``. Every other space is ``fluid``.
+        """
+        import numpy as np
+
+        from foammesh.core.mesh import snappy_farfield
+
+        parts = [snappy_farfield.triangles(surface) for surface in surfaces]
+        parts = [part for part in parts if len(part)]
+        tris = np.concatenate(parts) if parts else None
+        is_closed = snappy_farfield.closed(tris)
+        for row in rows:
+            inside = False
+            if not row.get('outside') and row.get('seed') is not None:
+                inside = all(snappy_farfield.inside_bodies(
+                    row['seed'], tris, is_closed=is_closed))
+            row['in_body'] = inside
+            row['type'] = 'solid' if inside else 'fluid'
 
     @staticmethod
     def _detection_tags(session: CaseSession, command: Command) -> dict:
@@ -13876,13 +18175,12 @@ runTimeModifiable true;
                 row['seed'] = self._off_faces(faces, field, row['seed'],
                                               row['id'])
 
-    @staticmethod
-    def _keep_detection(session: CaseSession, **record) -> dict:
+    @classmethod
+    def _keep_detection(cls, session: CaseSession, **record) -> dict:
         """RP13 #3: keep a detection beside the cache; its id for the payload."""
-        from foammesh.core.mesh import fluid_regions
-
+        cache = cls._detection_cache(session)
         kept = detection_record.write(
-            fluid_regions.cache_dir(session.case_path),
+            cache['cache_dir'] if cache.get('keep', True) else None,
             case_id=session.case_id, **record)
         return {'detection_id': kept['detection_id']}
 
@@ -13987,8 +18285,26 @@ runTimeModifiable true;
             regions = dict(db.getElements('region') or {}) if db else {}
         except Exception:  # noqa: BLE001 - a case without the section
             regions = {}
+        alone = [{'code': 'one_region_interface', 'message': text}
+                 for text in self._one_region_interfaces(session)]
+        if alone:
+            empty['warnings'] = alone
         if not regions:
             return self._read_result(session, command, empty)
+        # DP-7993: known without the labelled domain.
+        # From what is labelled already: this never starts a labelling.
+        labelled = _GATE_SPACES_LABELLED.set(True)
+        try:
+            places = [{'code': 'geometry_changed', 'message': text} for text
+                      in self._region_place_warnings(session, page=True)]
+        except Exception as error:  # noqa: BLE001 - the rest is still said
+            logger.warning('the places of the regions not judged: %s', error)
+            places = []
+        finally:
+            _GATE_SPACES_LABELLED.reset(labelled)
+        places = alone + places
+        if places:
+            empty['warnings'] = places
         inputs = self._fluid_space_inputs(session)
         if inputs is None:
             return self._read_result(session, command, empty)
@@ -14040,7 +18356,7 @@ runTimeModifiable true;
                     rows[key]['clash_message'] = message
         return self._read_result(session, command, {
             'labelled': True, 'regions': rows,
-            'warnings': self._placement_warnings(
+            'warnings': places + self._placement_warnings(
                 session, field, seeds, inputs)})
 
     async def _geometry_fluid_regions_apply(self, session: CaseSession,
@@ -14191,12 +18507,14 @@ runTimeModifiable true;
                     'no detected space has that id',
                     details={'id': space_id, 'spaces': sorted(spaces)})
             rows.append({'point': list(row['seed']), 'space': space_id})
+            if row.get('type') and not parameters.get('type'):
+                rows[-1]['type'] = row['type']          # DP-7712
         return field, rows
 
     async def _voxel_detection(self, session: CaseSession, parameters):
         """``(record, field)`` of the named detection, if still current."""
         from foammesh.core.mesh import fluid_regions
-        from foammesh.core.mesh.fluid_spaces import _cached
+        from foammesh.core.mesh.fluid_spaces import _assemble, _cached
         from foammesh.support.vtk_threads import vtk_run_in_thread
 
         inputs = self._fluid_space_inputs(session)
@@ -14223,7 +18541,10 @@ runTimeModifiable true;
                     'error': detection_record.DETECTION_STALE,
                     'reason': detection_record.UNKNOWN,
                     'detection_id': record.get('detection_id')})
-        return record, _cached(record['field_key'], cache)
+        field = _cached(record['field_key'], cache)
+        # DP-8076: a field read from its file knows no surface yet.
+        return record, await vtk_run_in_thread(
+            lambda: field.judge_by(_assemble(surfaces)))
 
     def _labelled_field(self, session: CaseSession, command: Command):
         """The cached field for the case as it is, or ``None``: never labels."""
@@ -14359,6 +18680,13 @@ runTimeModifiable true;
             raise ValidationFailedError(
                 'type must be one of: ' + ', '.join(cad_solids.TYPES))
         found, _typing = await self._gmsh_solids(session)
+        if found.built:
+            raise PreconditionFailedError(
+                'the solids of a model made with Build solid cannot be '
+                'typed: each is a region as it is. Name them in the '
+                'physical-group table of the geometry builder.',
+                details={'error': 'built_solids', 'engine': 'gmsh',
+                         'names': [solid.name for solid in found.solids]})
         if not found.solids:
             raise PreconditionFailedError(
                 'this Gmsh case has no closed solid to type: Gmsh does not '
@@ -14496,13 +18824,16 @@ runTimeModifiable true;
                 self._rename_tree_volume(data, token, name)
             written.append((key, token, name or (current or {}).get('name')
                             or solid.name, kind, included, row.get('space')))
-        from .facade import refuse_locked_edit
+        from .facade import (_mark_skipped_steps_set, _skipped_steps_set,
+                             refuse_locked_edit)
         refuse_locked_edit(session, data)       # Plan 37 UF5 DP-1063
+        skipped = _skipped_steps_set(session, command, data)
         transaction = session.state.commit(
             data, action='type solids',
             source=commit_source(command.source),
             target='gmsh.volume_controls.controls',
             reason=f'actor={command.actor.id}')
+        _mark_skipped_steps_set(session, command, skipped)      # DP-8974
         solids = [{'control': str(data.remappedKey(storage, key)),
                    'region_uuid': token, 'name': name, 'type': kind,
                    'included': included,
@@ -14580,11 +18911,14 @@ runTimeModifiable true;
         crossings where the component reads two.
 
         So the seed is accepted when the assembly encloses it *or* any single
-        component does. Both readings are recorded in the refusal, because
-        which one refused it is what tells the user whether the seed or the
-        geometry is wrong.
+        component does, a shell inside another one in the same file included
+        (`seed_classifier.probe_seed`, which `geometry.fluid_seed.check` asks
+        too). Both readings are recorded in the refusal, because which one
+        refused it is what tells the user whether the seed or the geometry is
+        wrong.
         """
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.mesh.seed_classifier import probe_seed
         from foammesh.core.mesh.sizing import validate_fluid_seed
         store = GeometryArtifactStore(session.case_path)
         entries = store.entries()
@@ -14604,23 +18938,27 @@ runTimeModifiable true;
             label = self._region_label(key, region)
             raise PreconditionFailedError(
                 f'{label} seed is outside the domain: the background blocks '
-                'do not cover that point, so blockMesh makes no cells there '
+                'do not cover that point, so there are no cells there '
                 'and snappy cannot find one to start from. Move it into one '
                 'of the blocks.',
                 details={'error': 'invalid_fluid_seed',
                          'reason': 'outside_domain', 'region': label,
                          'point': point,
                          'domain_bounds': list(shape.bounds)})
+        walled_surface = self._walled_surface(session)
         for key, region in regions.items():
             point = region.vector('point')
             label = self._region_label(key, region)
-            assembled = validate_fluid_seed(assembled_surface, point)
+            assembled = probe_seed(
+                walled_surface, lambda: self._staged_surfaces(session),
+                point)
             if assembled['valid']:
                 continue
+            surfaces = self._staged_surfaces(session)
             individual = (
-                [assembled] if len(entries) == 1 else [
-                    validate_fluid_seed(store._polydata(entry), point)
-                    for entry in entries
+                [assembled] if len(surfaces) == 1 else [
+                    validate_fluid_seed(surface, point)
+                    for surface in surfaces
                 ])
             # Sitting on a wall is refused before the components are consulted,
             # and the assembly is the right judge of it: it carries every
@@ -14630,8 +18968,6 @@ runTimeModifiable true;
             # encloses that wall -- a point snappy cannot use either way.
             on_surface = (assembled['on_surface']
                           or any(probe['on_surface'] for probe in individual))
-            if not on_surface and any(probe['valid'] for probe in individual):
-                continue
             details = {'error': 'invalid_fluid_seed', 'region': label,
                        'point': list(point),
                        'assembled_probe': assembled,
@@ -14782,7 +19118,7 @@ runTimeModifiable true;
                 moved = ', '.join(aligned(nudge.moved))  # DP-165
                 warnings.append(
                     f'{where}; it is written {nudge.distance:.3g} m off the '
-                    f'face, at ({moved}), still in its own space.')
+                    f'face, at ({moved}) m, still in its own space.')
                 continue
             warnings.append(
                 f'{where}; snappy may not find the cell it is in, and it is '
@@ -14827,8 +19163,7 @@ runTimeModifiable true;
         finer_h = fluid_regions.recheck_h(field)
         if finer_h is None:
             return None
-        options = {'cache_dir': fluid_regions.cache_dir(session.case_path),
-                   'h': finer_h}
+        options = {**self._detection_cache(session), 'h': finer_h}
         cached = fluid_regions.cached_detection(surfaces, box, **options)
         if cached is not None:
             return cached
@@ -14959,13 +19294,28 @@ runTimeModifiable true;
         space. Both routes ask here now. Refusals raise; the returned list is
         the warnings the launch carries, as ``warnings`` and as
         ``payload['region_warnings']``.
+
+        DP-8152. MEASURED with a surface of a million triangles: these
+        checks held the window for 12.3 s in one piece and 37 s in all,
+        reading it again for each. Of a large geometry they are gone through beside the window,
+        and the run waits.
         """
+        from foammesh.core.mesh import region_room
+
+        from . import region_answers, region_places
+
+        told = await region_answers.launch(
+            session, self, allow_region_clash=allow_region_clash)
+        if told is not None:
+            region_room.keep(session.case_path, self._room_asked(session))
+            return told
         excludes = self._exclude_point_rows(session)
         # DP-6465: every check below reads the labelled fluid spaces, and a
         # check that found none cached waited for the labelling on this
         # thread. They are labelled off it first, here and in
         # `_prime_seed_spaces`, and the checks answer from memory.
         await self._prime_gate_spaces(session)
+        await self._prime_bodies_round(session)
         labelled = _GATE_SPACES_LABELLED.set(True)
         try:
             adopted = self._default_fluid_region(session)
@@ -14976,6 +19326,7 @@ runTimeModifiable true;
                 session, allow_region_clash=allow_region_clash) or ())
             if adopted:
                 warnings.insert(0, adopted)
+            warnings.extend(self._one_region_interfaces(session))
             if excludes:
                 warnings.extend(self._exclude_point_gate(session, excludes))
             warnings.extend(self._farfield_seed_gate(session, excludes))
@@ -14983,10 +19334,84 @@ runTimeModifiable true;
             # both sides of one closed surface, External on a duct -- said,
             # not refused.
             warnings.extend(self._placement_seed_gate(session))
+            try:
+                warnings.extend(self._region_place_warnings(session))
+            except Exception as error:  # noqa: BLE001 - never stops a launch
+                logger.warning('the places of the regions not judged: %s',
+                               error)
+            warnings.extend(await self._uncoupled_wall_gate(session))
         finally:
             _GATE_SPACES_LABELLED.reset(labelled)
         self._record_retained_estimate(session, excludes)
+        region_room.keep(session.case_path, self._room_asked(session))
+        region_places.note(session)
         return warnings
+
+    async def _prime_bodies_round(self, session: CaseSession) -> None:
+        """DP-7993: the bodies round the points the gate asks about, found
+        off the loop as the spaces are."""
+        from . import region_places
+
+        if not await region_places.judge_all(session):
+            return
+        seeds = list(region_places.points(session).values())
+        labelled = _GATE_SPACES_LABELLED.set(True)
+        try:
+            found = self._suggestion_field(session)
+        except Exception:  # noqa: BLE001 - the checks go on without it
+            found = None
+        finally:
+            _GATE_SPACES_LABELLED.reset(labelled)
+        await region_places.look_round(session, [*seeds, *(
+            space.seed for space in (found[0].enclosed if found else ()))])
+
+    @staticmethod
+    def _one_region_interfaces(session: CaseSession) -> list[str]:
+        """DP-8995: the region interfaces of a case without two regions, as
+        the page and the run say them."""
+        from foammesh.core.engine import surface_capabilities
+
+        try:
+            document = surface_capabilities.document_of(session.state.db)
+            return [issue.text() for issue in
+                    surface_capabilities.interfaces_in_one_region(
+                        document, *surface_capabilities.route_target_of(
+                            document), case_path=session.case_path)]
+        except Exception as error:  # noqa: BLE001 - never stops a launch
+            logger.warning('the region interfaces were not judged: %s', error)
+            return []
+
+    async def _uncoupled_wall_gate(self, session: CaseSession) -> list[str]:
+        """DP-7693: two seeded bodies that share a wall nothing couples."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.interface_split import bodies_by_file
+        from foammesh.support.vtk_threads import vtk_run_in_thread
+
+        seeds = self._region_seed_rows(session)
+        if len(seeds) < 2:
+            return []
+        try:
+            document = session.state.db.data()
+            found = await vtk_run_in_thread(
+                GeometryArtifactStore(session.case_path).shared_walls_between,
+                [point for _label, _type, point in seeds],
+                bodies_by_file(document.get('geometry')))
+        except Exception:  # noqa: BLE001 - what cannot be read is said by the
+            return []      # checks that refuse it
+        rows = document.get('geometry') or {}
+        coupled = []
+        for relation in (document.get('surfaceRelations') or {}).values():
+            coupled.append({str((rows.get(str(relation.get(side))) or {}).get(
+                'volume')) for side in ('ownerSurface', 'neighbourSurface')})
+        return [
+            f'{first[1]} and {second[1]} share a wall '
+            f'({count_text(faces, "face")}) that is not a region interface, '
+            'so their regions are meshed with a plain wall each and nothing '
+            'passes between them. To couple them, open the Geometry step, '
+            'double-click the shared wall and choose Region interface '
+            '(Pairing Automatic).'
+            for first, second, faces in found
+            if {str(first[0]), str(second[0])} not in coupled]
 
     async def _prime_gate_spaces(self, session: CaseSession) -> None:
         """DP-6465: label the fluid spaces for the launch gate, off the loop.
@@ -15078,6 +19503,64 @@ runTimeModifiable true;
                     else 'proposed: no surface refinement group was set'))
         return True
 
+    def _bare_walls_payload(self, session: CaseSession) -> dict:
+        """``{'refinement_notes': [...]}`` when a wall is in no refinement
+        group, else ``{}`` (DP-8118).
+
+        New walls join the group FoamMesh made (``default_walls``); a group a
+        person made or changed takes nothing, and the run says what is left.
+        """
+        from foammesh.core.meshing import walls_default
+        try:
+            said = walls_default.without_group_sentence(
+                walls_default.walls_without_group(
+                    session.configuration(), getattr(
+                        self._current_prepared(session), 'group_manifest',
+                        None)))
+        except Exception:  # noqa: BLE001 - a note never stops a run
+            return {}
+        return {'refinement_notes': [said]} if said else {}
+
+    @staticmethod
+    def _dictionary_warnings(session: CaseSession, code: str) -> list[dict]:
+        """What the writer of the case's dictionaries said under *code*."""
+        try:
+            document = json.loads((
+                Path(session.case_path) / 'system'
+                / 'foammesh-dictionaries-manifest.json').read_text(
+                    encoding='utf-8'))
+            return [item for item in document.get('warnings') or ()
+                    if isinstance(item, dict) and item.get('code') == code]
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    @classmethod
+    def _overlapping_zone_notes(cls, session: CaseSession) -> list[str]:
+        """DP-8866. What the case writer said of cell zones that overlap,
+        for the run that makes the mesh: it stood in the manifest alone."""
+        return [str(item.get('message') or '') for item in
+                cls._dictionary_warnings(session, 'zone.shapes_overlap')]
+
+    @classmethod
+    def _layer_notes_payload(cls, session: CaseSession, engine, *,
+                             own: bool = False) -> dict:
+        """``{'layer_notes': [...]}`` where the shares of a layer group were
+        written as lengths, or one asks for a name no boundary has
+        (DP-8522), else ``{}``.
+
+        DP-8134. It stood only in the manifest of the working folder. Nothing
+        for a run that grows no layers; *own* is the Layers step by itself.
+        """
+        skipped = getattr(engine, 'layers_skipped', None)
+        if not own and skipped is not None and skipped(session.case_path):
+            return {}
+        said = [str(item.get('message') or '') for code in (
+                    'layers.shares_written_as_lengths',
+                    'layers.pattern.matches_nothing',
+                    'layers.pattern.name_matches_nothing')
+                for item in cls._dictionary_warnings(session, code)]
+        return {'layer_notes': said} if said else {}
+
     def _default_layers_group(self, session: CaseSession,
                               prepared=None) -> bool:
         """DP-6532. Make the case's default *Walls* layer group.
@@ -15091,6 +19574,8 @@ runTimeModifiable true;
         """
         from foammesh.core.engine import configured_engine_id, resolve_engine
         from foammesh.core.meshing import layers_default
+
+        from .default_layers import drawn_boundaries
         try:
             if configured_engine_id(session.state.db) == 'unselected':
                 return False
@@ -15106,7 +19591,8 @@ runTimeModifiable true;
                 prepared = self._current_prepared(session)
             plan = layers_default.plan_layers_group(
                 session.configuration(),
-                getattr(prepared, 'group_manifest', None))
+                getattr(prepared, 'group_manifest', None),
+                drawn_boundaries(session.state.db))
             if plan is None:
                 return False
         except Exception:  # noqa: BLE001 - a default never blocks a run
@@ -15137,28 +19623,71 @@ runTimeModifiable true;
         point otherwise. Only the adoption on Proceed was missing. Returns the
         sentence naming the adopted seed (the launch carries it as a warning),
         or ``None`` when nothing was adopted.
+
+        DP-7711. The region added here is the program's own as long as nobody
+        edits it. When an outer domain is switched on (or off) afterwards its
+        point is on the wrong side of the body, so it is placed again.
+
+        DP-7993. So it is when the geometry changed and the point is now in
+        another space than the one it was chosen for.
         """
+        from . import region_places
+
+        moved = misplaced = None
         try:
-            if session.state.db.getElements('region'):
-                return None
-            payload = self._suggest_seed_payload(session)
+            regions = session.state.db.getElements('region')
+            if regions:
+                misplaced = self._misplaced_default_region(session, regions)
+                if misplaced is None:
+                    return None
+                moved = misplaced.key
+            payload = (self._suggest_seed_payload(session, misplaced.like)
+                       if misplaced is not None
+                       and misplaced.like is not None
+                       else self._suggest_seed_payload(session))
         except Exception:  # noqa: BLE001 - the gate reports what is wrong
             return None
         point = payload.get('point')
         if not (payload.get('inside') and point and len(point) == 3):
             return None
-        from foammesh.core.project import Source
-        data = session.state.checkout()
-        key, element = data.addNewElement('region')
-        element.setValue('name', 'fluid')
-        element.setValue('type', 'fluid')
-        for axis, value in zip('xyz', point):
-            element.setValue(f'point/{axis}', str(float(value)))
-        session.state.commit(
-            data, action='default fluid region', source=Source.SYSTEM,
-            target='region', reason='proposed: no region was set')
+        if misplaced is not None and misplaced.stuck is not None \
+                and misplaced.stuck(point):
+            # DP-8076. No room for a mesh is left where it was: the page and
+            # the run go on saying where the point is.
+            region_places.stays(session, misplaced.point)
+            return None
+        if misplaced is not None and list(point) == list(misplaced.point):
+            # The body it was in is gone, and it is where it would be put.
+            region_places.note_again(session, point)
+            return None
+        self._place_default_region(session, moved, point)
+        # DP-8076. Noted where it was placed, never where the page has just
+        # said it is wrong: a box round the point became its place for good.
+        # DP-8141. The first one too: a point may have been there before.
+        region_places.note_again(session, point, placed=True)
         from foammesh.core.quantities import aligned
         where = ', '.join(aligned(point))
+        if misplaced is not None and misplaced.inside:
+            return ('The geometry changed, and the point of the fluid region '
+                    '"fluid", which was added automatically, was then '
+                    f'{misplaced.inside}. It was moved to ({where}) m, '
+                    f'{payload.get("reason")}. Move it on Regions if the '
+                    'fluid is elsewhere.')
+        if misplaced is not None and misplaced.divided:
+            return ('The geometry changed, and the space of the fluid region '
+                    '"fluid", which was added automatically, is now in '
+                    f'several parts. Its point was moved to ({where}) m, in '
+                    'the largest of them. Move it on Regions if the fluid is '
+                    'elsewhere.')
+        if moved is not None:
+            return ('The outer domain or the geometry changed, so the fluid '
+                    'region "fluid", which was added automatically, was '
+                    f'moved to ({where}) m, {payload.get("reason")}. Move it '
+                    'on Regions if the fluid is elsewhere.')
+        if payload.get('external'):
+            return (f'No fluid region was set, so one named "fluid" was '
+                    f'added at ({where}) m, {payload.get("reason")}. Move it '
+                    'on Regions if the fluid is elsewhere.')
         source = ('the largest enclosed space the geometry has'
                   if payload.get('source') == 'fluid_spaces'
                   else 'a point inside the geometry')
@@ -15166,12 +19695,361 @@ runTimeModifiable true;
                 f'({where}) m, {source}. Move it on Regions if the '
                 'fluid is elsewhere.')
 
+    def _place_default_region(self, session: CaseSession, key, point) -> None:
+        """Commit the program's own fluid region at *point*: a new one, or
+        the one of *key* moved there."""
+        from foammesh.core.project import Source
+        data = session.state.checkout()
+        if key is None:
+            _key, element = data.addNewElement('region')
+            element.setValue('name', 'fluid')
+            element.setValue('type', 'fluid')
+        for axis, value in zip('xyz', point):
+            if key is None:
+                element.setValue(f'point/{axis}', str(float(value)))
+            else:
+                data.setValue(f'region/{key}/point/{axis}',
+                              str(float(value)))
+        session.state.commit(
+            data, action='default fluid region', source=Source.SYSTEM,
+            target='region', reason=self._default_region_reason(point))
+
     @staticmethod
-    def _has_region(session: CaseSession) -> bool:
+    def _region_points(session: CaseSession) -> dict:
+        """``{key: point}`` of the regions now, to see whether a gate added
+        or moved one."""
         try:
-            return bool(session.state.db.getElements('region'))
+            regions = dict(session.state.db.getElements('region') or {})
         except Exception:  # noqa: BLE001 - a project without regions
-            return False
+            return {}
+        points = {}
+        for key, region in regions.items():
+            try:
+                points[key] = tuple(map(str, region.vector('point')))
+            except Exception:  # noqa: BLE001 - the seed checks refuse it
+                points[key] = None
+        return points
+
+    @staticmethod
+    def _default_region_reason(point) -> str:
+        """What the change log says of a default fluid region: it names the
+        point, so a region somebody moved is told from one nobody did."""
+        return 'proposed: no region was set, placed at ({})'.format(
+            ', '.join(str(float(value)) for value in point))
+
+    def _own_default_region(self, session: CaseSession, regions):
+        """The key of the one region the program added itself, unedited."""
+        if len(regions) != 1:
+            return None
+        key, region = next(iter(dict(regions).items()))
+        placed = self._default_region_reason(
+            [float(value) for value in region.vector('point')])
+        from . import region_places
+        if (str(region.value('name')) != 'fluid'
+                or self._region_type(region) != 'fluid'
+                # DP-8141: a person set the point, if only where it was.
+                or region_places.by_hand(session, [
+                    float(value) for value in region.vector('point')])
+                or not (any(tx.reason == placed
+                            for tx in session.state.log.all())
+                        # DP-7993: it went along when its body was moved.
+                        or region_places.own(session, [
+                            float(value) for value
+                            in region.vector('point')]))):
+            return None
+        return key
+
+    def _misplaced_default_region(self, session: CaseSession,
+                                  regions) -> '_Misplaced | None':
+        """The one region the program added itself, unedited, if its point is
+        not in the fluid any more; else ``None`` (DP-7711).
+
+        DP-7993. Being in an enclosed space is not enough: the inside of a
+        body added round the point is one too. It has to be in the body it
+        was in when it was placed, and in the largest part of it.
+        """
+        from . import region_places
+        from foammesh.core.mesh import snappy_farfield
+        from foammesh.core.mesh.seed_classifier import probe_seed
+
+        key = self._own_default_region(session, regions)
+        if key is None:
+            return None
+        point = [float(value) for value in regions[key].vector('point')]
+        surface = self._assembled_surface(session)
+        if surface is None:
+            return None
+        farfield = self._resolved_farfield(session, surface.GetBounds())
+        surface = self._walled_surface(session)
+        if farfield is None:
+            probe = probe_seed(
+                surface, lambda: self._staged_surfaces(session), point)
+            fits = (probe.get('valid') or self._labelled_enclosed(
+                session, point))
+        else:
+            fits = not any(
+                finding.severity == snappy_farfield.ERROR
+                for finding in snappy_farfield.exact_findings(
+                    farfield, seeds=[('fluid', 'fluid', point)],
+                    surfaces=[surface]))
+        place = region_places.judge(session, point)
+        if place is None:
+            return None if fits else _Misplaced(key, point, False)
+        bodies = region_places.staged_bodies(session)
+
+        def like(other) -> bool:
+            return region_places.same_space(bodies.around(other), place.before)
+
+        was_in = set(place.before[0]['ids']) if place.before else set()
+
+        def stuck(other) -> bool:
+            # The body it was in is still there, and *other* is no better.
+            return bool(was_in & bodies.identities()) and not like(
+                other) and region_places.same_space(
+                    bodies.around(other), place.now)
+
+        if place.moved:
+            return _Misplaced(key, point, bool(fits), like,
+                              inside=_place_named(place.now), stuck=stuck)
+        if not fits:
+            return _Misplaced(key, point, False, like)
+        parts = ([] if farfield is not None
+                 else self._other_parts(session, point, bodies))
+        if parts and parts[0].volume > 1.01 * self._suggestion_field(
+                session)[0].space_at(point).volume:
+            return _Misplaced(key, point, True, like, divided=True)
+        return None
+
+    def _other_parts(self, session: CaseSession, point, bodies=None, *,
+                     page=False) -> list:
+        """DP-7993: the other enclosed spaces inside the body *point* is in,
+        the largest first: a body put across a duct leaves two. A space under
+        a twentieth of the point's own, or too thin to mesh, is left out."""
+        from . import region_places
+        from foammesh.core.mesh import fluid_regions
+
+        found = self._suggestion_field(session)
+        mine = found[0].space_at(point) if found is not None else None
+        if mine is None or not mine.label or mine.outside:
+            return []
+        field, _surfaces, _bounds, base_cell = found
+        finest = self._finest_cell(session, base_cell)
+        spaces = [space for space in field.enclosed
+                  if space.id != mine.label
+                  and space.volume >= 0.05 * mine.volume
+                  and not fluid_regions.too_thin(space, finest)]
+        if not spaces:
+            return []
+        bodies = bodies or region_places.staged_bodies(session)
+        if page and not bodies.at_once(
+                [point, *(space.seed for space in spaces)]):
+            return []       # the run finds them off the loop, and says it
+        round_it = bodies.around(point)
+        if not round_it:
+            return []
+        spaces = [space for space in spaces if region_places.same_space(
+            bodies.around(space.seed), round_it)]
+        if spaces:
+            spaces = self._not_joined_by_a_zone(session, point, spaces)
+        if spaces:
+            reached = self._meshed_with(session, field, [point])
+            spaces = [space for space in spaces if space.id not in reached]
+        return sorted(spaces,
+            key=lambda space: -space.volume)
+
+    @classmethod
+    def _meshed_with(cls, session, field, points) -> set:
+        """DP-8972. The labels of the spaces the mesh of *points* goes into.
+
+        Its cells go on through a region interface and through the faces of a
+        cell zone, so the space behind one is meshed with the space before it.
+        MEASURED: of two touching bodies with a region interface and one
+        region, both were meshed, and the second was said not to be.
+        """
+        def label(point):
+            space = field.space_at(point)
+            return space.label if space is not None and not space.outside \
+                else None
+
+        reached = {label(point) for point in points} - {None, 0}
+        try:
+            sides = [tuple({label(point) for point in side} - {None, 0}
+                           for side in face)
+                     for face in cls._beside_open_faces(session, field.h)]
+        except Exception as error:  # noqa: BLE001 - only a mention
+            logger.info('the interfaces were not read: %s', error)
+            return reached
+        # Two labels on one side: the place is too narrow to tell by.
+        pairs = {(*first, *second) for first, second in sides
+                 if len(first) == len(second) == 1}
+        while more := {name for pair in pairs if reached & set(pair)
+                       for name in pair} - reached:
+            reached |= more
+        return reached
+
+    @staticmethod
+    def _beside_open_faces(session, step) -> list:
+        """Points on the two sides of the faces the cells go through, *step*
+        being the size of a voxel: ``[(points before, points behind)]``."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.moves import _corners
+        from foammesh.core.geometry.patches.manifest import rows
+        from foammesh.core.geometry.patches.pieces import (
+            patch_pieces, piece_key)
+        from foammesh.db import surface_intent as model
+        from . import region_places
+        import numpy as np
+
+        store = GeometryArtifactStore(session.case_path)
+        entries = store.entries()
+        through = {token for token, found in model.prepared_surface_intent(
+            session.state.db.data(), entries).items()
+            if found['role'] in (*model.ZONE_FACE_ROLES,
+                                 *model.INTERFACE_ROLES)}
+        # Asked at every look at the page: a large surface is read once.
+        key = (region_places.staged_bodies(session).signature, through, step)
+        kept = getattr(session, '_open_faces', None)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        found = []
+        for entry in entries if through else ():
+            patches = rows([entry])
+            held = [patch for patch in patches
+                    if patch.get('patch_uuid') in through]
+            if not held:
+                continue
+            if len(held) == len(patches):
+                surfaces = [store._polydata(entry)]
+            else:
+                pieces = patch_pieces(entry['artifact'], patches)
+                surfaces = [pieces.get(piece_key(patch)) for patch in held]
+            for surface in surfaces:
+                if surface is None:
+                    continue
+                triangles, points = _corners(surface)
+                corners = points[triangles]
+                normals = np.cross(corners[:, 1] - corners[:, 0],
+                                   corners[:, 2] - corners[:, 0])
+                area = np.linalg.norm(normals, axis=1)
+                # The largest triangles, and others from all over the face.
+                order = np.argsort(-area, kind='stable')[:np.count_nonzero(
+                    area)]
+                chosen = np.unique(np.r_[order[:12], order[np.linspace(
+                    0, len(order) - 1, min(len(order), 24)).astype(int)]])
+                for index in chosen:
+                    middle = corners[index].mean(axis=0)
+                    away = normals[index] / area[index] * step
+                    found.append(tuple(
+                        [[float(v) for v in middle + side * share * away]
+                         for share in (1.5, 2.5)] for side in (1, -1)))
+        session._open_faces = (key, found)
+        return found
+
+    @staticmethod
+    def _not_joined_by_a_zone(session, point, spaces) -> list:
+        """DP-8943. The *spaces* the faces of a cell zone do not open to the
+        one of *point*: the mesh goes through those."""
+        from foammesh.core.engine.interface_intent import cuts_one_side
+        from foammesh.core.engine.snappy import SnappyMeshingEngine
+        from foammesh.core.geometry import zone_faces
+
+        from .facade import _session_engine
+
+        if not cuts_one_side(_session_engine(session)):
+            return spaces
+        db = session.state.db
+        try:
+            joined = SnappyMeshingEngine.joined_bodies(db)
+            return zone_faces.not_in_one(
+                db, db.data(), joined, point, spaces) if joined else spaces
+        except Exception as error:  # noqa: BLE001 - only a mention
+            logger.info('the zones were not read: %s', error)
+            return spaces
+
+    def _region_place_warnings(self, session: CaseSession, *,
+                               page=False) -> list[str]:
+        """DP-7993: the regions whose point the geometry left elsewhere.
+
+        A point a person set is never moved: what became of it is said, on
+        the page and by the run. The program's own point is placed again by
+        the run, and the *page* says that it will be.
+        """
+        from . import region_places
+
+        try:
+            regions = dict(session.state.db.getElements('region') or {})
+        except Exception:  # noqa: BLE001 - a project without regions
+            return []
+        seeds = {}
+        for key, region in regions.items():
+            try:
+                seeds[key] = [float(v) for v in region.vector('point')]
+            except Exception:  # noqa: BLE001 - the seed checks refuse it
+                continue
+        mine = (self._own_default_region(session, regions)
+                if len(seeds) == len(regions) else None)
+        said = []
+        for key, point in seeds.items():
+            label = self._region_label(key, regions[key])
+            place = region_places.judge(session, point)
+            if place is not None and place.moved:
+                where = _place_named(place.now)
+                said.append(
+                    f'The geometry changed, and the point of region {label}, '
+                    f'which was added automatically, is now {where}. It '
+                    'is placed again when the mesh is made.'
+                    if page and key == mine and not place.stays else
+                    'The geometry changed after the point of region '
+                    f'{label} was set: the point is now {where}, so '
+                    + ('the inside of that body' if place.now
+                       else 'the space round the bodies')
+                    + ' is what is meshed. Move the point on Regions if '
+                    'that is not meant.')
+                continue
+            if key != mine and place is None:
+                continue
+            taken = self._labels_with_a_point(session, seeds.values())
+            field = self._suggestion_field(session)
+            if field is not None and len(seeds) > 1:
+                # Behind an interface of another region's space (DP-8972).
+                taken |= self._meshed_with(session, field[0], seeds.values())
+            parts = [space for space in self._other_parts(session, point,
+                                                          page=page)
+                     if space.id not in taken]
+            if parts:
+                count = len(parts)
+                said.append(
+                    f'The space round the point of region {label} is one of '
+                    f'{count + 1} separate parts inside '
+                    f'{_body_named(self._bodies_round(session, point))}; '
+                    f'{"the other has" if count == 1 else "the others have"} '
+                    'no region and '
+                    f'{"is" if count == 1 else "are"} not meshed. Add a '
+                    'region there on Regions if '
+                    f'{"it is" if count == 1 else "they are"} wanted too.')
+        return said
+
+    @staticmethod
+    def _bodies_round(session: CaseSession, point) -> list:
+        from . import region_places
+        return region_places.staged_bodies(session).around(point)
+
+    def _labels_with_a_point(self, session: CaseSession, points) -> set:
+        """The labelled spaces that hold a region's or an excluded point."""
+        found = self._suggestion_field(session)
+        if found is None:
+            return set()
+        spaces = [found[0].space_at(point) for point in [
+            *points, *(point for _n, point
+                       in self._exclude_point_rows(session))]]
+        return {space.label for space in spaces if space is not None}
+
+    def _labelled_enclosed(self, session: CaseSession, point) -> bool:
+        """Whether the labelled domain has *point* in an enclosed space: what
+        ray parity cannot say of a nested assembly (DP-391)."""
+        found = self._suggestion_field(session)
+        space = found[0].space_at(point) if found is not None else None
+        return bool(space is not None and space.label and not space.outside)
 
     def _region_seed_rows(self, session: CaseSession) -> list:
         """``(label, type, xyz)`` of every region seed with a point."""
@@ -15219,8 +20097,10 @@ runTimeModifiable true;
     def _retained_region_context(self, session: CaseSession) -> dict | None:
         """Plan 37 F-2: what a checked snappy mesh is judged against.
 
-        ``None`` on any other engine. Read on the command thread, so the
-        checkMesh parser -- which may run elsewhere -- touches no database.
+        On any other engine only the bodies typed cell zone are judged
+        (DP-8034), and the boundaries its run found no face for (DP-8190). Read on the
+        command thread, so the checkMesh parser -- which may run elsewhere --
+        touches no database.
         """
         from foammesh.core.quality import retained_regions
 
@@ -15232,7 +20112,10 @@ runTimeModifiable true;
 
             if (self._engine_id(session) not in ENGINE_REGISTRY.ids()
                     or self._regions_are_solids(session)):
-                return None
+                zones = self._zone_bodies_asked(session)
+                runs = Path(session.case_path) / 'foammesh' / 'runs'
+                return {'case_path': session.case_path, 'zones': zones,
+                        'zones_only': True} if zones or runs.is_dir() else None
             # Seeds that cannot be read are not "no seeds": without them
             # the expected count is unknown, so nothing is judged.
             session.state.db.getElements('region')
@@ -15244,15 +20127,326 @@ runTimeModifiable true;
                     estimate.get('excludes') or ()] != names:
                 estimate = None
             seeds = self._region_seed_rows(session)
+            asked = self._asked_for_context(session)
+            if asked:
+                asked['outlines'] = self._outlines_of_the_seeds(
+                    session, [(label, point) for label, _kind, point in seeds])
             return {'case_path': session.case_path,
+                    # DP-7807. The steps asked for that have not run on it.
+                    'unfinished': mesh_stage.missing_steps(
+                        session.case_path, session.state.db),
+                    'left_out': mesh_stage.left_out_note(
+                        session.case_path, session.state.db),
                     'seeds': len(seeds),
                     # DP-2635: each region is named by the seed it holds.
                     'seed_points': [(label, point)
                                     for label, _kind, point in seeds],
-                    'excludes': names, 'estimate': estimate}
+                    'excludes': names, 'estimate': estimate,
+                    'exclude_points': [point for _name, point in excludes],
+                    'zones': self._zone_bodies_asked(session),
+                    'asked': asked}
         except Exception as error:  # noqa: BLE001 - judged without it
             logger.warning('retained-region context not read: %s', error)
             return None
+
+    @staticmethod
+    def _zone_bodies_asked(session: CaseSession) -> list:
+        """DP-8034: the bodies typed cell zone, as `asked_zones.asked` lists
+        them; none for a mesh that was imported, which this project's bodies
+        did not make."""
+        from foammesh.core.import_export.handoff import imported_mesh
+        from foammesh.core.quality import asked_zones
+
+        try:
+            document = session.state.db.data()
+            bodies = asked_zones.asked(document)
+            return ([] if bodies and imported_mesh(session.case_path)
+                    else asked_zones.with_solids(
+                        bodies, document, session.case_path))
+        except Exception as error:  # noqa: BLE001 - judged without them
+            logger.warning('the cell zones asked for were not read: %s', error)
+            return []
+
+    @staticmethod
+    def _asked_for_context(session: CaseSession) -> dict | None:
+        """DP-7561: the boundaries asked for, and the bodies whose surfaces
+        are walls of regions. Read on the command thread, like the rest.
+
+        ``None`` for a mesh this project's surfaces did not make: one
+        imported, extruded, moved or gridded after the last snappy run, whose
+        patch identity record is older than the mesh.
+        """
+        from foammesh.core.quality.patch_identity import case_identity_path
+        from foammesh.db import surface_intent as model
+        from foammesh.openfoam.surface_roles import effective_intent
+
+        mesh = Path(session.case_path) / 'constant' / 'polyMesh'
+        try:
+            made = case_identity_path(session.case_path).stat().st_mtime
+            if any((mesh / name).stat().st_mtime > made + 2
+                   for name in ('points', 'owner', 'boundary')):
+                return None
+        except OSError:
+            return None
+        intent = effective_intent(session.state.db)
+        open_bodies, joined = set(), set()
+        zoned = {str(key) for key, row in (
+            intent.document.get('geometry') or {}).items()
+            if isinstance(row, dict) and row.get('gType') == 'volume'
+            and model._text(row.get('cfdType')) == 'cellZone'}
+        for key, row in (intent.document.get('geometry') or {}).items():
+            if not model._is_surface(row):
+                continue
+            role = intent.role(str(key))
+            if role in (model.CONFORMAL, model.NON_CONFORMAL):
+                joined.add(model._text(row.get('geometryId')))
+            if role not in (model.EXTERNAL, model.BAFFLE, model.CONFORMAL,
+                            model.NON_CONFORMAL) \
+                    or model._text(row.get('volume')) in zoned:
+                # Cells go through an internal face, and round a cell zone.
+                open_bodies.add(model._text(row.get('geometryId')))
+        from foammesh.core.quality.left_out import on_zone_faces
+        through = on_zone_faces(session.case_path)              # DP-8943
+        open_bodies.update(
+            model._text(row.get('geometryId')) for row in (
+                intent.document.get('geometry') or {}).values()
+            if through and model._is_surface(row)
+            and model._text(row.get('patchUuid')) in through)
+        boundaries = DomainOperations._imported_boundaries(session, intent)
+        # DP-8181. And the blocking baffles, which the export names too.
+        boundaries += [dict(row, wall=True, apart=True) for row in
+                       DomainOperations._imported_boundaries(
+                           session, intent, role=model.BAFFLE)]
+        # DP-7805. And the drawn shapes written as a boundary of the mesh.
+        from foammesh.core.engine.snappy import SnappyMeshingEngine
+
+        boundaries += [
+            {'name': name, 'patch': patch, 'geometry_id': '', 'wall': True,
+             'apart': True}
+            for name, patch in SnappyMeshingEngine.drawn_walls(
+                session.state.db)]
+        from foammesh.core.mesh import snappy_farfield
+
+        return {'boundaries': boundaries, 'open_bodies': open_bodies,
+                'joined': joined,
+                # DP-8948. Whose each boundary is, with several regions.
+                'document': (intent.document if len(
+                    model.mesh_region_names(intent.document)) > 1 else None),
+                'far_field': (snappy_farfield.PATCH if snappy_farfield.active(
+                    session.state.db) is not None else None),
+                'box': DomainOperations._background_box(session)}
+
+    @staticmethod
+    def _outlines_of_the_seeds(session: CaseSession, seeds) -> dict:
+        """DP-8960: what a region in joined bodies is held to."""
+        from foammesh.core.engine.snappy import SnappyMeshingEngine
+        from foammesh.core.geometry.zone_faces import outlines_of
+        from foammesh.openfoam.surface_roles import effective_intent
+
+        db = session.state.db
+        try:
+            return outlines_of(
+                db, effective_intent(db).document,
+                SnappyMeshingEngine.joined_bodies(db), seeds)
+        except Exception as error:  # noqa: BLE001 - judged without them
+            logger.warning('the joined bodies were not read: %s', error)
+            return {}
+
+    @staticmethod
+    def _background_box(session: CaseSession):
+        """The bounds of the background grid of the case, or ``None``."""
+        from foammesh.core.engine.surface_capabilities import prepared_mapping
+        from foammesh.core.engine.snappy import SnappyMeshingEngine
+
+        try:
+            return SnappyMeshingEngine.background_box(
+                session.state.db, prepared_mapping(session.case_path))
+        except Exception as error:  # noqa: BLE001 - judged without it
+            logger.info('the background grid was not read: %s', error)
+            return None
+
+    @staticmethod
+    def _imported_boundaries(session: CaseSession, intent=None,
+                             role=None) -> list:
+        """The surfaces of the imported geometry that are to be boundaries of
+        the mesh (or have the other *role*), with the patch each was written
+        as."""
+        from foammesh.db import surface_intent as model
+        from foammesh.openfoam.case_builder import group_manifest_path
+        from foammesh.openfoam.surface_roles import effective_intent
+
+        intent = intent or effective_intent(session.state.db)
+        wanted = role or model.EXTERNAL
+        rows = {
+            model._text(row.get('patchUuid')): (row, intent.role(str(key)))
+            for key, row in (intent.document.get('geometry') or {}).items()
+            if model._is_surface(row) and model._text(row.get('patchUuid'))}
+        try:
+            groups = json.loads(group_manifest_path(session.case_path)
+                                .read_text(encoding='utf-8'))['groups']
+        except (OSError, ValueError, KeyError):
+            groups = []
+        from foammesh.core.quality.left_out import on_zone_faces
+
+        boundaries, through = [], on_zone_faces(session.case_path)
+        for group in groups:
+            row, role = rows.get(str(group.get('patch_uuid') or ''),
+                                 (None, None))
+            if row is None or role != wanted \
+                    or str(group.get('patch_uuid') or '') in through:
+                continue
+            category = (model._text(row.get('boundaryCategory'))
+                        or str(group.get('category') or '') or 'wall')
+            boundaries.append({
+                'name': model._text(row.get('name'))
+                or str(group.get('display_name') or group['solver_name']),
+                'patch': str(group['solver_name']),
+                'patch_uuid': str(group.get('patch_uuid') or ''),
+                'geometry_id': str(group.get('geometry_id') or ''),
+                'wall': category in ('wall', 'unassigned')})
+        return boundaries
+
+    @staticmethod
+    def _left_out_patches(case_path, boundaries, seeds, excludes) -> set:
+        """DP-7984: the patches that bound only a space left out on purpose.
+        Read on a worker; none of them when that cannot be told."""
+        from foammesh.core.quality import left_out
+
+        try:
+            return left_out.patches(
+                case_path, boundaries, seeds=seeds, excludes=excludes)
+        except Exception as error:  # noqa: BLE001 - judged without it
+            logger.warning('the excluded spaces were not compared: %s', error)
+            return set()
+
+    async def _layers_of_the_mesh(self, session: CaseSession, engine,
+                                  payload: dict, *, staged: bool = False
+                                  ) -> dict:
+        """:meth:`_layer_coverage_payload`, without the surfaces of a space
+        left out on purpose (DP-7984): they are not in the mesh, so no layer
+        on them failed to grow."""
+        excludes = [point for _name, point in
+                    self._exclude_point_rows(session)]
+        from foammesh.core.quality.left_out import on_zone_faces
+        left, through = set(), on_zone_faces(session.case_path)
+        if excludes:
+            left = await asyncio.to_thread(
+                self._left_out_patches, session.case_path,
+                self._imported_boundaries(session),
+                [point for _label, _kind, point
+                 in self._region_seed_rows(session)], excludes)
+        if through:                                             # DP-8943
+            from foammesh.openfoam.case_builder import group_manifest_path
+            left = left | {str(group['solver_name']) for group in json.loads(
+                group_manifest_path(session.case_path).read_text(
+                    encoding='utf-8'))['groups']
+                if str(group.get('patch_uuid') or '') in through}
+        return self._layer_coverage_payload(
+            session, engine, payload, staged=staged,
+            **({'left_out': left} if left else {}))
+
+    @staticmethod
+    def _bodies_of_the_seeds(context: dict) -> tuple[dict, set]:
+        """DP-7561: ``{seed: (name, low, high)}`` of the smallest closed body
+        each seed lies in, and the ids of the bodies that hold a seed."""
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.moves import encloses
+
+        seeds = list(context.get('seed_points') or ())
+        store = GeometryArtifactStore(context['case_path'])
+        around, held = {}, set()
+        for entry in store.entries() if seeds else ():
+            polydata = store._polydata(entry)
+            if polydata is None or not polydata.GetNumberOfCells():
+                continue
+            box = polydata.GetBounds()
+            low, high = box[0::2], box[1::2]
+            inside = [seed for seed in seeds if all(
+                a < float(v) < b for a, v, b in zip(low, seed[1], high))]
+            if not inside:
+                continue
+            for (label, _point), within in zip(inside, encloses(
+                    [(polydata, None)], [point for _l, point in inside])):
+                if not within:
+                    continue
+                identity = str(entry.get('geometry_id') or '')
+                held.add(identity)
+                if identity in context['asked']['open_bodies']:
+                    continue
+                size = math.prod(b - a for a, b in zip(low, high))
+                if str(label) not in around or size < around[str(label)][0]:
+                    around[str(label)] = (size, str(
+                        entry.get('name') or identity), low, high, identity)
+        # DP-8997. The mesh goes on behind an interface of that body: through
+        # the bodies joined to it, or, where they are not known, anywhere.
+        outlines = context['asked'].get('outlines') or {}
+        joined = context['asked'].get('joined') or ()
+        return {**outlines, **{
+            label: (*item[1:4], outlines[label][1:3] if label in outlines
+                    else None if item[4] in joined else item[2:4])
+            for label, item in around.items()}}, held
+
+    @staticmethod
+    def _apply_asked_for(context: dict, parsed, regions, held) -> None:
+        """DP-7561: file a mesh whose regions or boundaries are not the ones
+        asked for as a failure (`core/quality/asked_for`)."""
+        from foammesh.core.mesh.poly_mesh_boundary import _read_boundary
+        from foammesh.core.quality import asked_for, asked_zones
+
+        try:
+            patches = {patch.name for patch in _read_boundary(
+                Path(context['case_path']) / 'constant' / 'polyMesh',
+                any_format=True) if patch.end_face > patch.start_face}
+        except Exception as error:  # noqa: BLE001 - judged without them
+            logger.info('the boundary was not compared: %s', error)
+            patches = None
+        narrow = []
+        try:
+            narrow = asked_for.narrow(
+                context['case_path'], context['asked']['boundaries'],
+                patches or (),
+                [point for _label, point in context.get('seed_points') or ()],
+                context['asked'].get('box'))
+        except Exception as error:  # noqa: BLE001 - judged without them
+            logger.warning('the narrow parts were not looked for: %s', error)
+        far = context['asked'].get('far_field')
+        asked_for.apply(parsed, asked_for.assess(
+            regions, patches=patches, narrow=narrow,
+            narrow_space=context.get('narrow_space') or '',
+            inside=bool(far and patches is not None and far not in patches),
+            left_out=lambda: DomainOperations._left_out_patches(
+                context['case_path'],
+                [row for row in context['asked']['boundaries']
+                 if not row.get('apart')],
+                [point for _label, point in context.get('seed_points') or ()],
+                context.get('exclude_points') or ()),
+            empty_zones=DomainOperations._empty_cell_zones(
+                context['case_path']), bodies=asked_zones.missing(
+                context.get('zones') or (), context['case_path']),
+            boundaries=[
+                dict(row, holds_region=row['geometry_id'] in held)
+                for row in context['asked']['boundaries']]))
+
+    @staticmethod
+    def _empty_cell_zones(case_path) -> list:
+        """DP-7803: the cell zones snappyHexMesh was asked for that hold no
+        cell in the mesh."""
+        from foammesh.core.import_export.zone_split import _zones
+
+        try:
+            asked = Path(case_path) / 'system' / 'snappyHexMeshDict'
+            mesh = Path(case_path) / 'constant' / 'polyMesh'
+            if (asked.stat().st_mtime
+                    > (mesh / 'boundary').stat().st_mtime + 2):
+                return []           # written again since this mesh was made
+            text = asked.read_text(encoding='utf-8')
+            sizes = _zones(mesh, 'cellZones')
+        except Exception as error:  # noqa: BLE001 - judged without them
+            logger.info('the cell zones were not compared: %s', error)
+            return []
+        return [name for name in dict.fromkeys(
+            re.findall(r'\bcellZone\s+(\w+);', text))
+            if not sizes.get(name)]
 
     @staticmethod
     def _apply_retained_regions(context: dict | None, parsed) -> None:
@@ -15265,8 +20459,34 @@ runTimeModifiable true;
         """
         if not context or parsed is None:
             return
+        from foammesh.core.quality import judge_beside
+
+        if not judge_beside.judge(context, parsed):         # DP-8381
+            DomainOperations._judge_here(context, parsed)
+
+    @staticmethod
+    def _judge_here(context: dict, parsed) -> None:
+        from foammesh.core.quality.checkmesh_parser import say_no_memory
+        from foammesh.support.resource_budget import refusals_told
+
+        with refusals_told() as told:
+            DomainOperations._judge_what_was_asked_for(context, parsed)
+        say_no_memory(parsed, told)         # DP-8222
+
+    @staticmethod
+    def _judge_what_was_asked_for(context: dict, parsed) -> None:
+        if context.get('zones_only'):
+            DomainOperations._apply_cell_zones(context, parsed)
+            return
         from foammesh.core.quality import retained_regions
 
+        mesh_stage.say_left_out(parsed, context.get('left_out'))
+        unfinished = context.get('unfinished') or ()
+        if 'castellation' in unfinished:
+            # DP-7807. The base grid follows no surface yet: that is all
+            # there is to say about it.
+            mesh_stage.judge(parsed, unfinished)
+            return
         try:
             counted = None
             if getattr(parsed, 'regions', None) is None and context['excludes']:
@@ -15279,6 +20499,7 @@ runTimeModifiable true;
         except Exception as error:  # noqa: BLE001 - the check still files
             logger.warning('retained regions not judged: %s', error)
         DomainOperations._apply_thin_regions(context, parsed)
+        mesh_stage.judge(parsed, unfinished)
 
     @staticmethod
     def _apply_thin_regions(context: dict | None, parsed) -> None:
@@ -15291,14 +20512,69 @@ runTimeModifiable true;
         """
         if not context or parsed is None or parsed.incomplete:
             return
+        from foammesh.core.mesh import region_room, transform_record
         from foammesh.core.quality import thin_regions
 
+        bodies, held, narrow = {}, set(), ''
+        if context.get('asked'):
+            try:
+                bodies, held = DomainOperations._bodies_of_the_seeds(context)
+            except Exception as error:  # noqa: BLE001 - judged without them
+                logger.warning('bodies of the regions not read: %s', error)
+        owned = None
+        if (context.get('asked') or {}).get('document'):
+            from foammesh.core.mesh import stray_faces
+
+            try:
+                owned = stray_faces.owned_boundaries(
+                    context['asked']['document'], context['case_path'])
+            except Exception as error:  # noqa: BLE001 - judged without them
+                logger.warning('owners of the boundaries not read: %s', error)
+        regions = None
         try:
+            regions = thin_regions.measure(
+                context['case_path'], context.get('seed_points') or (),
+                bodies, frame=transform_record.load(context['case_path']),
+                owned=owned)
+            narrow = region_room.of_run(context['case_path'])   # DP-8967
             thin_regions.apply(parsed, thin_regions.assess(
-                thin_regions.measure(context['case_path'],
-                                     context.get('seed_points') or ())))
+                regions, narrow=narrow))
         except Exception as error:  # noqa: BLE001 - the check still files
             logger.warning('thin regions not judged: %s', error)
+        if context.get('asked'):
+            try:
+                DomainOperations._apply_asked_for(
+                    dict(context, narrow_space=narrow), parsed, regions,
+                    held)
+            except Exception as error:  # noqa: BLE001 - the check still files
+                logger.warning('regions and boundaries not compared: %s',
+                               error)
+        else:
+            DomainOperations._apply_cell_zones(context, parsed)
+
+    @staticmethod
+    def _apply_cell_zones(context: dict, parsed) -> None:
+        """DP-8034: file a mesh without a cell zone asked for as a failure,
+        where the regions cannot be compared too. So is one without a face
+        of an inlet or another boundary asked for (DP-8190)."""
+        from foammesh.core.gmsh.manifest import (
+            boundaries_without_faces, lacks_outer_domain, size_too_large)
+        from foammesh.core.quality import asked_for, asked_zones
+
+        try:
+            if parsed.incomplete:
+                return
+            bodies = asked_zones.missing(
+                context.get('zones') or (), context['case_path'])
+            lost = boundaries_without_faces(context['case_path'])
+            inside = lacks_outer_domain(context['case_path'])
+            too_large = size_too_large(context['case_path'])    # DP-9015
+            if bodies or lost or inside or too_large:
+                asked_for.apply(parsed, asked_for.assess(
+                    None, bodies=bodies, lost=lost, inside=inside,
+                    too_large=too_large))
+        except Exception as error:  # noqa: BLE001 - the check still files
+            logger.warning('the cell zones were not compared: %s', error)
 
     def _farfield_seed_gate(self, session: CaseSession, excludes) -> list[str]:
         """Plan 37 UF14: with a farfield, the seeds against it and the bodies.
@@ -15462,6 +20738,80 @@ runTimeModifiable true;
             rows.append((name or f'exclude {key}', point))
         return rows
 
+    @staticmethod
+    def _round_snapping(session: CaseSession, argv, said: list) -> dict:
+        """What is done to the mesh before snappyHexMesh starts and once it
+        has ended. *said* gets what there is to say of it.
+
+        DP-8068: the symmetry faces are plain ones meanwhile. DP-8166: a face
+        where the walls of two parts lie on each other gets the name of the
+        part it is on. DP-8934: the ranks get the fields a span reads.
+        """
+        if 'snappyHexMesh' not in argv:
+            return {}
+        import functools
+
+        from foammesh.core.engine.snappy import SnappyMeshingEngine
+        from foammesh.openfoam import snapped_patch_types as types
+        from foammesh.openfoam import span_fields
+
+        case, shared = session.case_path, []
+
+        def before(decomposed):
+            # Read now: the project may be edited while the mesher works.
+            try:
+                shared.append(SnappyMeshingEngine.shared_walls(
+                    session.state.db, case))
+            except Exception:  # noqa: BLE001 - said once there is a mesh
+                logger.exception('the walls of the case could not be read')
+            types.as_patch(case, decomposed=decomposed)
+            if decomposed:
+                span_fields.give_to_ranks(case)             # DP-8934
+
+        def after(decomposed):
+            try:
+                shared[0].rename(types.meshes(case, decomposed))
+                said.extend(shared[0].warnings())
+            except Exception:  # noqa: BLE001 - the mesh is as it was made
+                logger.exception('the faces of shared walls were not judged')
+                said.append(
+                    'Where the walls of two parts lie on each other, the '
+                    'faces may have the name of either wall: it could not be '
+                    'checked which part each face is on.')
+            # After it: a wall put back into the mesh has its type to get.
+            types.as_declared(case, decomposed=decomposed)
+
+        return {name: functools.partial(change, decomposed='-parallel' in argv)
+                for name, change in (('before_launch', before),
+                                     ('after_exit', after))}
+
+    def _excluded_space_check(self, session: CaseSession, step: str,
+                              decomposed: bool):
+        """DP-7983: what tests *step*'s mesh for the spaces the exclude points
+        name, or ``None``. Made on the command thread: it reads the project;
+        the mesh is read when the run calls it, on a worker.
+        """
+        from foammesh.core.quality import excluded_spaces
+
+        if step not in excluded_spaces.STEPS:
+            return None
+        excludes = self._exclude_point_rows(session)
+        seeds = [(label, point) for label, _kind, point
+                 in self._region_seed_rows(session)] if excludes else []
+        if not seeds:
+            return None
+
+        def triangles():
+            import numpy as np
+
+            from foammesh.core.mesh.exclude_points import triangles as read
+            return np.concatenate([np.zeros((0, 3, 3)), *map(
+                read, self._staged_surfaces(session))])
+
+        return excluded_spaces.ExcludedSpaceCheck(
+            session.case_path, excludes, seeds, step=step,
+            decomposed=decomposed, triangles=triangles)
+
     def _exclude_point_gate(self, session: CaseSession, excludes) -> list[str]:
         """Plan 37 UF18: the UF16 exclude-point preflight, at launch.
 
@@ -15614,7 +20964,11 @@ runTimeModifiable true;
 
     @staticmethod
     def _preflight_snappy_inputs(session: CaseSession, utility: str) -> None:
-        """Fail before launch when an immutable staged surface is missing/stale."""
+        """Fail before launch when an immutable staged surface is missing/stale.
+
+        DP-8217. It hashes the surfaces, half a second of a million triangles
+        each time, and so do the two below: runs do it in a worker.
+        """
         import hashlib
         import json
         import re
@@ -15630,6 +20984,13 @@ runTimeModifiable true;
         except (OSError, json.JSONDecodeError) as error:
             raise PreconditionFailedError(
                 f'invalid staged-surface manifest: {error}') from error
+        if _case_files_of_older_geometry(session):
+            raise PreconditionFailedError(
+                'the surfaces have changed since the case files were '
+                f'written; generate the dictionaries again before running '
+                f'{utility}',
+                details={'error': 'staged_surfaces_superseded',
+                         'utility': utility})
         missing = []
         stale = []
         for item in manifest.get('surfaces', ()):
@@ -15690,30 +21051,73 @@ runTimeModifiable true;
             return
         if not sidecar.is_file():
             raise PreconditionFailedError(
-                'surface feature artifacts have no provenance; rerun surfaceFeatures',
+                'It is not known what the feature edges were made from. '
+                'Run Feature edges again, then this step.',
                 details={'error': 'surface_features_stale'})
         try:
             recorded = json.loads(sidecar.read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
             raise PreconditionFailedError(
-                'surface feature provenance is unreadable; rerun surfaceFeatures',
+                'The record of what the feature edges were made from cannot '
+                'be read. Run Feature edges again, then this step.',
                 details={'error': 'surface_features_stale'}) from error
         current = cls._surface_feature_inputs(session)
         if any(recorded.get(key) != current.get(key)
                for key in ('sources', 'included_angles', 'dictionary_sha256')):
             raise PreconditionFailedError(
-                'surface feature artifacts are stale; rerun surfaceFeatures',
+                'Feature edges is out of date: a surface or an angle changed '
+                'since. Run Feature edges again, then this step.',
                 details={'error': 'surface_features_stale',
                          'recorded': recorded, 'current': current})
 
     # -- Slice 5: mesh info / QA / transforms / repair / recovery ---------- #
 
-    def _mesh_info(self, session: CaseSession, command: Command) -> OperationResult:
-        self._require_mesh(session)
+    def _mesh_info(self, session: CaseSession, command: Command):
         from foammesh.core.mesh.info import MeshInfoService
         unit = command.parameters.get('display_unit', 'm')
         service = MeshInfoService()
-        info = service.inspect(session.case_path, display_unit=unit)
+        if (self._target_solver(session) == 'su2'
+                and not _holds_a_mesh(
+                    session.case_path / 'constant' / 'polyMesh')):
+            # DP-8029. The mesh of an SU2 case is the file Gmsh wrote.
+            from .mesh_presence import native_msh_only
+            path = native_msh_only(session.case_path)
+            if path is not None:
+                async def read_the_file():
+                    try:
+                        info = await asyncio.to_thread(
+                            service.inspect_file, session.case_path, path,
+                            display_unit=unit)
+                    except (OSError, ValueError) as error:
+                        raise PreconditionFailedError(
+                            '{0} could not be read: {1}'.format(
+                                path.name, error)) from error
+                    return self._mesh_info_result(
+                        session, command, service, info)
+                return read_the_file()
+        self._require_mesh(session)
+        return self._mesh_info_read(session, command, service, unit)
+
+    async def _mesh_info_read(self, session, command, service, unit
+                              ) -> OperationResult:
+        """DP-8716. The files of a mesh of 1.4 M cells held the window for
+        5 to 6 s: they are read on a worker thread."""
+        from foammesh.core.case import mesh_guard
+
+        while True:
+            try:
+                info = await asyncio.to_thread(
+                    mesh_guard.read_aside, session.case_path,
+                    lambda: service.inspect(session.case_path,
+                                            display_unit=unit))
+            except mesh_guard.MeshReplaced:
+                await mesh_guard.replaced(session.case_path)
+                self._require_mesh(session)
+                continue
+            return self._mesh_info_result(session, command, service, info)
+
+    def _mesh_info_result(self, session, command, service, info
+                          ) -> OperationResult:
         payload = _to_payload(info)
         report = command.parameters.get('report')
         if report:
@@ -15775,22 +21179,8 @@ runTimeModifiable true;
     # -- Plan 41 GN25b S3: the automatic size field ------------------------ #
 
     def _sizing_status_payload(self, session: CaseSession) -> dict:
-        from foammesh.core.sizing import field_runner, service
-        from foammesh.core.sizing.staging import (
-            StagingError, geometry_digest)
-        payload = field_runner.status(session.case_path)
-        try:
-            staged, fingerprint, bounds = service.stage_case(session.case_path)
-            inputs = service.resolve_inputs(session.state.db, bounds)
-            key = field_runner.reuse_key(geometry_digest(staged), inputs)
-        except (StagingError, ValueError) as error:
-            payload['geometry'] = str(error)
-            return payload
-        payload = field_runner.status(session.case_path, key)
-        payload['current_key'] = key
-        payload['inputs'] = inputs.to_dict()
-        payload['prepared_fingerprint'] = fingerprint
-        return payload
+        from foammesh.core.sizing import service
+        return service.field_status(session.state.db, session.case_path)
 
     def _sizing_field_status(self, session: CaseSession,
                              command: Command) -> OperationResult:
@@ -15843,15 +21233,45 @@ runTimeModifiable true;
         ``foammesh/sizing/proposals.json``; a value the user typed is never
         replaced by a re-derive.
         """
+        try:
+            return await self._compute_size_field(session, command)
+        except PreconditionFailedError as error:
+            if (error.details or {}).get('outcome') != 'cancelled':
+                raise
+            return OperationResult(
+                'failed', command.operation, session.revisions,
+                warnings=('The computation was cancelled. No new size field '
+                          'was made.',), payload={})
+
+    async def _compute_size_field(self, session: CaseSession,
+                                  command: Command) -> OperationResult:
         from foammesh.core.gmsh.launch_profiles import configured_profiles
         from foammesh.core.engine.registry import configured_engine_id
-        from foammesh.core.sizing import field_runner, service
+        from foammesh.core.sizing import field_runner, service, tool_surfaces
         from foammesh.core.sizing.field_model import SizeField, SizeFieldError
         from foammesh.core.sizing.staging import (
-            StagingError, geometry_digest)
+            StagingError, geometry_digest, kept_while_read)
         session.require_writable()
+
+        async def beside(function):
+            # DP-8277. MEASURED with a million triangles: some 20 s before the
+            # tool started, and nothing in the status bar to cancel.
+            async with self._surface_work(
+                    session, command,
+                    'preparing the surfaces for the size field') as work:
+                return await work(function)
+
+        def stage() -> tuple:
+            staged, _fingerprint, bounds = service.stage_case(
+                session.case_path)
+            return staged, bounds, geometry_digest(staged)
+
         try:
-            staged, fingerprint, bounds = service.stage_case(session.case_path)
+            staged, bounds, digest = await beside(stage)
+            if service.staged_flat(session.case_path, staged, bounds):
+                raise PreconditionFailedError(                 # DP-8939
+                    service.flat_refusal(
+                        session.state.db, session.case_path, bounds))
             overrides = {k: command.parameters[k] for k in (
                 'hmin', 'hmax', 'hbulk', 'gradation', 'nodes_per_two_pi',
                 'nodes_per_gap', 'feature_angle', 'smoothing', 'aniso')
@@ -15860,7 +21280,14 @@ runTimeModifiable true;
                 session.state.db, bounds, overrides)
         except (StagingError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
-        key = field_runner.reuse_key(geometry_digest(staged), inputs)
+        key = field_runner.reuse_key(digest, inputs)
+        # DP-7335. One-off values are not stored, so the field also remembers
+        # which stored inputs it was computed beside.
+        try:
+            stored_key = field_runner.reuse_key(
+                digest, service.resolve_inputs(session.state.db, bounds))
+        except ValueError:
+            stored_key = key
         folder = field_runner.field_dir(session.case_path)
         reused = bool(command.parameters.get('reuse', True)) \
             and field_runner.reusable(session.case_path, key)
@@ -15871,73 +21298,84 @@ runTimeModifiable true;
                 raise CapabilityUnavailableError(
                     field_runner.tool_setup.missing_text())
             folder.mkdir(parents=True, exist_ok=True)
-            argv = field_runner.build_argv(profiles[0], staged, folder, inputs)
-            execution = await self._context(session).executor.execute(
-                session, OperationSpec(
-                    operation=command.operation, argv=argv,
-                    cwd=session.case_path, timeout=_stage_timeout(
-                        command.parameters, 3600),
-                    log_path=field_runner.sizing_dir(
-                        session.case_path) / 'field.log',
-                    expected_artifacts=(ExpectedArtifact(
-                        folder / 'field.json', kind='sizing-field',
-                        validator=lambda path: path.is_file()
-                        and path.stat().st_size > 0),),
-                    artifact_event=Event.ARTIFACT_QUALITY_CHANGED,
-                    expects_mesh_change=False),
-                on_line=command.parameters.get('on_line'))
-            payload['job'] = execution.to_payload()
-            if not execution.succeeded:
-                tail = execution.job.output or ''
-                refusal = field_runner.refusal_for(
-                    tail, execution.job.returncode)
-                return OperationResult(
-                    'failed', command.operation, session.revisions,
-                    warnings=(refusal or execution.job.error
-                              or 'the size field run did not finish',),
-                    payload=payload)
+            async with tool_surfaces.handed_over(
+                    staged, folder, inputs.feature_angle, beside) as handed:
+                limit = _stage_timeout(command.parameters,     # DP-8900
+                                       MESHER_STAGE_TIMEOUT)
+                argv = field_runner.build_argv(
+                    profiles[0], handed.given, folder, inputs, limit)
+                execution = await self._context(session).executor.execute(
+                    session, OperationSpec(
+                        operation=command.operation, argv=argv,
+                        cwd=session.case_path, timeout=limit,
+                        log_path=field_runner.sizing_dir(
+                            session.case_path) / 'field.log',
+                        expected_artifacts=(ExpectedArtifact(
+                            folder / 'field.json', kind='sizing-field',
+                            validator=lambda path: path.is_file()
+                            and path.stat().st_size > 0),),
+                        artifact_event=Event.ARTIFACT_QUALITY_CHANGED,
+                        expects_mesh_change=False),
+                    on_line=command.parameters.get('on_line'))
+                payload['job'] = execution.to_payload()
+                if not execution.succeeded:
+                    tail = execution.job.output or ''
+                    refusal = field_runner.refusal_for(
+                        tail, execution.job.returncode)
+                    if execution.job.status is JobStatus.CANCELLED:
+                        refusal = ('The computation was cancelled. No new '
+                                   'size field was made.')     # DP-8113
+                    return OperationResult(
+                        'failed', command.operation, session.revisions,
+                        warnings=(refusal or field_runner.tool_sentence(tail)
+                                  or execution.job.error
+                                  or 'the size field run did not finish',),
+                        payload=payload)
+                await asyncio.to_thread(handed.finish, folder)
         try:
             field = SizeField.load(folder)
         except SizeFieldError as error:
             raise ValidationFailedError(str(error)) from error
-        if not reused:
+        if reused:
+            field_runner.record_stored_key(session.case_path, stored_key)
+        else:
             field_runner.write_record(
-                session.case_path, key, geometry_digest(staged), inputs,
-                staged, field)
+                session.case_path, key, digest, inputs, staged, field,
+                stored_key)
         engine = configured_engine_id(session.state.db)
         settings = service.stored_inputs(session.state.db)
         settings.update(inputs.to_dict())
         store = service.store_for(session.case_path)
-        # Plan 47 SZ9 (Q1). The field is the Gmsh background once it exists,
-        # unless the user switched that off; the Gmsh numbers follow suit.
-        settings['use_as_background'] = service.background_wanted(
-            settings, store)
-        # GN25f. A split STL stages its solids (face0) but the groups are bound
-        # to the patches cut from them (elbow_1): say which is which.
-        aliases, categories = self._sizing_patch_names(session)
-        # Plan 47 SZ1. Both engines on every run, whichever is selected.
-        # FIX-H. A grid the user typed or already ran is respected, and
-        # every level is computed against the cell it really gives (Plan 41
-        # 4.8.3), not against the field's own grid. The service decides which
-        # engines have such a grid.
-        extras = {engine_id: service.grid_extras(
-            engine_id, session.state.db, session.case_path, bounds)
-            for engine_id in service.ENGINES}
-        # GN25f. Curves and volumes of the prepared geometry (Gmsh rows).
-        gmsh_extra = service.gmsh_extras(
-            'gmsh', session.state.db, session.case_path, staged, settings)
-        notes = list(gmsh_extra.pop('notes', ()))
-        gmsh_extra['walls'] = {
-            name for name in field.per_surface()
-            if service.publishes_as_wall((aliases.get(name, name), categories.get(
-                aliases.get(name, name), '')))}
-        extras['gmsh'].update(gmsh_extra)
-        rows = service.proposals_all(field, staged, bounds, settings, extras)
-        rows.append(service.background_proposal())
-        # Plan 41 GN25c. The case refines groups, not surfaces.
-        rows, unbound = service.regroup(session.state.db, rows, aliases)
-        changed = store.propose(rows, field_digest=key)
-        store.notes = notes
+
+        def counted(data, aliases):
+            service.count_held(data, session.case_path, field, staged,
+                               aliases, store)
+            return service.gmsh_cells(data, field, staged, bounds, store)
+
+        # DP-8215. MEASURED with a million triangles: the window stood still
+        # for 23 s while the proposals were worked out.
+        try:
+            with kept_while_read():
+                async with self._surface_work(
+                        session, command, 'reading the size field') as work:
+                    changed, unbound = await self._sizing_propose(
+                        session, store, field, staged, bounds, settings, key,
+                        work)
+                    tets = await work(functools.partial(
+                        counted, session.state.checkout(),
+                        self._sizing_patch_names(session)[0]))
+        except (PreconditionFailedError, asyncio.CancelledError) as error:
+            if not reused:
+                # The proposals of this field were never made.
+                field_runner.forget_run(session.case_path)
+            if (getattr(error, 'details', None) or {}).get(
+                    'outcome') != 'cancelled':
+                raise
+            return OperationResult(
+                'failed', command.operation, session.revisions,
+                warnings=('The computation was cancelled.' + (
+                    '' if reused else ' No new size field was made.'),),
+                payload=payload)
         store.save()
         # DP-6676. A value a FoamCAD model filled that this run has no value
         # for stays, with its own words on its mark.
@@ -15945,13 +21383,136 @@ runTimeModifiable true;
         payload.update({
             'engine': engine, 'leaves': field.leaf_count,
             'estimated_hex_cells': field.estimated_hex_cells(),
-            'estimated_tets': field.estimated_tets(),
+            'estimated_tets': tets or field.estimated_tets(),
             'proposals': len(store.entries), 'changed': changed,
-            'unbound_surfaces': unbound, 'notes': notes,
-            'badges': store.badges(),
+            'unbound_surfaces': unbound, 'notes': list(store.notes),
+            # DP-7951. By target; no page shows them.
+            'reasons': store.reasons(),
+            'badges': store.badges(service.current_values(
+                session.state.db, list(store.entries))[0]),
             'tips': foamcad_fill.tips(store)})
         return OperationResult(
             'accepted', command.operation, session.revisions, payload=payload)
+
+    async def _sizing_propose(self, session: CaseSession, store, field,
+                              staged, bounds, settings: dict,
+                              key: str, work) -> tuple:
+        """Record in *store* what *field* proposes for the case as it is now.
+
+        Returns ``(changed targets, surfaces no group refines)``; the caller
+        saves the store. *work* is that of :meth:`_surface_work`: the
+        triangles of the surfaces are read and measured there (DP-8215).
+        """
+        from foammesh.core.engine import configured_engine_id
+        from foammesh.core.sizing import service
+        # Plan 47 SZ9 (Q1). The field is the Gmsh background once it exists,
+        # unless the user switched that off; the Gmsh numbers follow suit.
+        settings['use_as_background'] = service.background_wanted(
+            settings, store, session.state.db)
+        # GN25f. A split STL stages its solids (face0) but the groups are bound
+        # to the patches cut from them (elbow_1): say which is which.
+        aliases, categories = self._sizing_patch_names(session)
+        data, case_path = session.state.checkout(), session.case_path
+
+        def propose() -> tuple:
+            # Plan 47 SZ1. Both engines on every run, whichever is selected.
+            # FIX-H. A grid the user typed or already ran is respected, and
+            # every level is computed against the cell it really gives (Plan
+            # 41 4.8.3), not against the field's own grid. The service decides
+            # which engines have such a grid.
+            # DP-7530. And the field's own grid is counted over the block the
+            # writer makes.
+            extras = {engine_id: service.grid_extras(
+                engine_id, data, case_path, bounds, field.hbulk, store)
+                for engine_id in service.ENGINES}
+            store.base_cell = service.grid_cell(extras['snappy'])
+            # GN25f. Curves and volumes of the prepared geometry (Gmsh rows).
+            gmsh_extra = service.gmsh_extras(
+                'gmsh', data, case_path, staged, settings)
+            notes = list(gmsh_extra.pop('notes', ()))
+            gmsh_extra['walls'] = {
+                name for name in field.per_surface()
+                if service.publishes_as_wall((
+                    aliases.get(name, name),
+                    categories.get(aliases.get(name, name), '')))}
+            gmsh_extra.update(service.gmsh_layer_scope(
+                data, case_path, field.per_surface(), aliases))
+            said = gmsh_extra['notes'] = []
+            gmsh_extra['asked'] = service.layers_asked(data, store)
+            extras['gmsh'].update(gmsh_extra)
+            rows = service.proposals_all(
+                field, staged, bounds, settings, extras)
+            if configured_engine_id(data) in service.FIELD_ENGINES:
+                notes += said
+            rows.append(service.background_proposal())
+            rows += service.layer_switch(rows, store)
+            # DP-7533. The grid a FoamCAD model sized stays the model's.
+            rows = [row for row in rows
+                    if row.target not in service.GRID_TARGETS
+                    or row.target not in store.entries
+                    or not store.entries[row.target].from_model]
+            # DP-8155. The field does not measure how thick a body is, nor how
+            # thin a fin of one flat surface is (DP-8245).
+            apart = ()
+            if service.bodies_with_cells_of_their_own(data) \
+                    or data.getElements('region'):
+                rows, apart = service.with_body_levels(
+                    data, case_path, rows, copy.deepcopy(store), aliases,
+                    categories, int(settings.get('nodes_per_gap') or 0),
+                    *(float((field.settings or {}).get(name) or 0)
+                      for name in ('hmin', 'hmax')))
+            # Plan 41 GN25c. The case refines groups, not surfaces.
+            rows, unbound = service.regroup(data, rows, aliases, apart)
+            changed = store.propose(rows, field_digest=key)
+            store.notes = notes
+            return changed, unbound
+
+        return await work(propose)
+
+    async def _sizing_propose_again(self, session: CaseSession, store,
+                                    command: Command) -> None:
+        """DP-7530. Propose again when the base grid is not the one the
+        proposals were counted from: room, an outer box or a cell count set
+        since the size field was computed. The field itself is the same."""
+        import math
+        from foammesh.core.sizing import field_runner, service, staging
+        from . import size_field_preview
+        entry = store.entries.get(service.GRID_TARGETS[0])
+        if store.base_cell is None or entry is None:
+            return
+        try:
+            _staged, _fingerprint, bounds = service.stage_case(
+                session.case_path)
+        except (service.StagingError, ValueError):
+            return
+        extras = service.grid_extras(
+            'snappy', session.state.db, session.case_path, bounds,
+            entry.size, store)
+        cell, grid = service.grid_cell(extras), extras.get('grid')
+        if cell is None or math.isclose(cell, store.base_cell,
+                                        rel_tol=1e-6) and (
+                grid is None or 'user_cell' in extras
+                or [grid['mode'], *grid['cells']] == [
+                    getattr(store.entries.get(target), 'value', None)
+                    for target in service.GRID_TARGETS[:4]]):
+            return
+        with staging.kept_while_read():
+            async with self._surface_work(
+                    session, command, 'reading the size field') as work:
+                try:
+                    self._require_current_size_field(session)
+                    field, staged, bounds, settings = await work(
+                        functools.partial(
+                            size_field_preview.loaded,
+                            session.state.checkout(), session.case_path,
+                            self._sizing_patch_names(session)[0]))
+                except (PreconditionFailedError, ValidationFailedError):
+                    return      # an old field: its proposals are as they were
+                settings.update((field_runner.saved_run(
+                    session.case_path) or {}).get('inputs') or {})
+                await self._sizing_propose(
+                    session, store, field, staged, bounds, settings,
+                    store.field_digest, work)
 
     def _sizing_patch_names(self, session: CaseSession) -> tuple[dict, dict]:
         """``(aliases, categories)`` of the patches the field's surfaces became.
@@ -15959,7 +21520,7 @@ runTimeModifiable true;
         ``aliases`` maps a staged solid (``face0``) to the patch cut from it
         (``elbow_1``); ``categories`` maps a patch to its boundary category.
         """
-        from foammesh.core.sizing import service
+        from foammesh.core.sizing import service, staging
         aliases, categories = {}, {}
         try:
             for patch in self._patch_editor(session).rows():
@@ -15974,6 +21535,15 @@ runTimeModifiable true;
                             service._safe(name)
         except Exception:                                    # noqa: BLE001
             aliases, categories = {}, {}
+        # DP-7990. Two files both hold a solid face0. Where the geometry is
+        # prepared, each staged surface is known by the boundary it is part
+        # of, and that boundary by its row.
+        rows = _names_by_patch(session.state.db.data().get('geometry') or {})
+        for staged, group in staging.staged_groups(session.case_path).items():
+            name = rows.get(str(group.get('patch_uuid') or ''))
+            if name:
+                aliases[staged] = service._safe(name)
+                categories.setdefault(service._safe(name), '')
         # Plan 47 SZ12 (live, elbow). The patch `elbow` cut from the solid
         # `elbow` aliases nothing; the tree row it stands for is the body's
         # one surface (`elbow_surface`).
@@ -15992,26 +21562,32 @@ runTimeModifiable true;
         # DP-6676. ``tips``: what the mark of a value a FoamCAD model filled
         # says. A marked value with no tip is FoamMesh's own proposal.
         tips = foamcad_fill.tips(store)
-        if command.parameters.get('badges_only'):
-            # Plan 41 GN25c. Pages ask for the badges on every refresh; the
-            # current values are only needed to apply.
-            return self._read_result(session, command, {
-                'field_digest': store.field_digest,
-                'badges': store.badges(), 'tips': tips,
-                'notes': list(store.notes),
-                'locked': [t for t, e in store.entries.items() if e.locked]})
+        # DP-7550. The mark is of the value the control holds.
         values, unresolved = service.current_values(
             session.state.db, list(store.entries))
+        badges = store.badges(values)
+        if command.parameters.get('badges_only'):
+            # Plan 41 GN25c. Pages ask for the badges on every refresh.
+            return self._read_result(session, command, {
+                'field_digest': store.field_digest,
+                'badges': badges, 'tips': tips,
+                'waiting': store.waiting(values),
+                'notes': list(store.notes), 'reasons': store.reasons(),
+                'locked': [t for t, e in store.entries.items() if e.locked]})
         return self._read_result(session, command, {
             'field_digest': store.field_digest,
             'proposals': [item.to_dict() for item in store.entries.values()],
-            'badges': store.badges(), 'tips': tips, 'current': values,
+            'badges': badges, 'tips': tips, 'current': values,
+            'reasons': store.reasons(),
             'unresolved': unresolved})
 
-    def _sizing_proposals_apply(self, session: CaseSession,
-                                command: Command) -> OperationResult:
+    async def _sizing_proposals_apply(self, session: CaseSession,
+                                      command: Command) -> OperationResult:
         """Fill the empty or field-sourced controls; leave typed ones alone."""
-        from foammesh.core.sizing import service
+        from foammesh.core.engine import configured_engine_id
+        from foammesh.core.sizing import gmsh_mapping, service
+        from foammesh.core.sizing.proposals import (
+            SKIP_STAGE_RAN, SKIP_STEP_LOCKED, SKIP_TYPED, SOURCE_USER)
         from foammesh.core.project import Source
         session.require_writable()
         store = service.store_for(session.case_path)
@@ -16021,24 +21597,53 @@ runTimeModifiable true;
         if engine is not None and engine not in service.ENGINES:
             raise ValidationFailedError(
                 f'engine must be one of {", ".join(service.ENGINES)}')
+        self._require_current_size_field(session)
+        await self._sizing_propose_again(session, store, command)
+        # DP-7533. Asked before the Apply below records what it writes.
+        typed_grid = service.base_grid_is_users(
+            session.state.db, session.case_path, store)
         data = session.state.checkout()
         # Plan 47 SZ4. A surface or body no group refines gets one, so the
         # field's levels, layers and bands have somewhere to land.
         aliases, categories = self._sizing_patch_names(session)
+        # DP-7925. What a locked step holds is not written from another page.
+        from .facade import (_mark_skipped_steps_set, _skipped_steps_set,
+                             locked_paths, refuse_locked_edit)
+        locked_by = locked_paths(session)
+        held = {t: step for t in store.entries
+                if (step := locked_by(service.stored_under(t)))}
         targets = [t for t, e in store.entries.items()
                    if (wanted is None or t in wanted)
                    and (engine is None or e.engine == engine)
-                   and not e.locked]
-        created = service.ensure_groups(data, targets, aliases, categories)
+                   and not e.locked and t not in held]
+        # DP-7972. Nor what is stored on a surface of a locked geometry.
+        unbound: dict = {}
+        created = service.ensure_groups(data, targets, aliases, categories,
+                                        locked_by, unbound,
+                                        service.on_their_own(
+                                            store.entries.values()))
         values, unresolved = service.current_values(data, list(store.entries))
+        # DP-8179. A Background box a person ticked and then unticked is
+        # theirs: unticked reads as never set, so it was ticked again.
+        off = wanted is None and service.BACKGROUND in store.entries \
+            and not service.background_wanted(
+                {'use_as_background': values.get(service.BACKGROUND)}, store,
+                data)
         writes, skipped = store.apply(
             values, targets=wanted,
             defaults=service.defaults_for(values, data),
             engine=engine)
+        if off and writes.pop(service.BACKGROUND, None):
+            skipped[service.BACKGROUND] = SKIP_TYPED
+            store.entries[service.BACKGROUND].source = SOURCE_USER
+            store.entries[service.BACKGROUND].applied = None
         skipped.update({t: r for t, r in unresolved.items()
                         if engine is None
                         or store.entries[t].engine == engine})
-        from foammesh.core.sizing.proposals import SOURCE_USER
+        for target in unbound:
+            writes.pop(target, None)
+            skipped[target] = SKIP_STEP_LOCKED
+            store.entries[target].applied = None
         for target in list(writes):
             if service.ramp_is_users(data, target):
                 # DP-2865. The body's group is not a distance ramp: the
@@ -16047,27 +21652,31 @@ runTimeModifiable true;
                 skipped[target] = 'typed'
                 store.entries[target].source = SOURCE_USER
                 store.entries[target].applied = None
+        switch = gmsh_mapping.LAYER_ON
+        if writes.get(switch) is False and service.stack_is_typed(
+                data, store):
+            # DP-7915. The layers are a person's own: the note says why the
+            # field proposes none, and they stay on.
+            writes.pop(switch)
+            skipped[switch] = 'typed'
+            store.entries[switch].applied = None
         # GN25f. The grid's counts are read in counts mode only. A target cell
         # size the user typed keeps the mode it was typed for.
         # FIX-H. And keeps its grid: the counts beside a typed target size
         # are not read by blockMesh, but they are in its fingerprint, so
         # writing them staled a blockMesh that had run on the typed size.
-        from foammesh.core.sizing.proposals import (
-            SKIP_STAGE_RAN, SKIP_TYPED)
         ran = service.stages_run(session.case_path)
-        typed_grid = service.base_grid_is_users(
-            session.state.db, session.case_path)
         for target in list(writes):
             stage = service.owning_stage(target)
-            if stage is None:
+            if stage is None and target not in held:
                 continue
-            if stage in ran:
+            if stage in ran or target in held:
                 # FIX-H. A control of a stage that already ran upstream of
                 # the page applying (Base grid: blockMesh, the features
                 # angle: surfaceFeatures) is not rewritten from Castellation:
-                # the write staled that stage and Castellate refused. The
-                # proposal stays as the badge on the owning page, where an
-                # edit reruns the stage through the normal path.
+                # the write staled that stage and Castellate refused. An
+                # edit on the owning page reruns the stage through the
+                # normal path.
                 reason = SKIP_STAGE_RAN
             elif typed_grid and target.startswith('meshing.base_grid.'):
                 reason = SKIP_TYPED
@@ -16096,6 +21705,8 @@ runTimeModifiable true;
             entry = store.entries.get(target)
             if entry is not None:
                 entry.applied = None
+        if service.BACKGROUND in done:
+            service.tick_background_row(data)               # DP-8177
         if done or created:
             source_map = {
                 'gui': Source.GUI, 'rest': Source.API, 'cli': Source.CLI,
@@ -16104,6 +21715,8 @@ runTimeModifiable true;
             # levels a FoamCAD model filled are counted from: they are
             # counted again in this commit, on the store held here.
             from foammesh.core.sizing import foamcad_fill
+            refuse_locked_edit(session, data)               # DP-7925
+            set_again = _skipped_steps_set(session, command, data)
             with foamcad_fill.lend(session, store):
                 session.state.commit(
                     data, action='apply size field proposals',
@@ -16111,11 +21724,34 @@ runTimeModifiable true;
                     target='sizing/proposals',
                     reason=f'{count_text(len(done), "control")} set from '
                            'the size field')
+            _mark_skipped_steps_set(session, command, set_again)  # DP-8974
         store.save()
+        steps = {**held, **unbound}
+        # DP-7915. The switch is on another page than the button: say it.
+        notes = []
+        if switch in done and configured_engine_id(
+                session.state.db) in service.FIELD_ENGINES:
+            notes.append(
+                'The boundary layers are switched on again: they fit now.'
+                if writes[switch] else 'The boundary layers are switched '
+                f'off: {store.entries[switch].rule}.')
+        if engine in (None, 'gmsh') and service.BACKGROUND not in held \
+                and (wanted is None or service.BACKGROUND in wanted) \
+                and configured_engine_id(
+                    session.state.db) in service.FIELD_ENGINES:
+            # DP-8177. The field was computed and is not what is meshed with.
+            said = service.background_note(session.state.db, store) \
+                or service.target_kept_note(session.state.db, store)
+            notes += [said] if said else []
         return OperationResult(
             'accepted', command.operation, session.revisions,
-            payload={'applied': done, 'skipped': skipped,
-                     'groups_created': created})
+            payload={'applied': done, 'skipped': skipped, 'notes': notes,
+                     'groups_created': created,
+                     # DP-7972. Which locked step holds what was left out.
+                     'locked_steps': {
+                         t: steps[t] for t, why in skipped.items()
+                         if t in steps and why in (
+                             SKIP_STAGE_RAN, SKIP_STEP_LOCKED)}})
 
     def _sizing_proposals_lock(self, session: CaseSession,
                                command: Command) -> OperationResult:
@@ -16131,54 +21767,63 @@ runTimeModifiable true;
 
     # -- Plan 41 GN25c: the card's preview, conformity and Refine to field -- #
 
-    def _sizing_loaded_field(self, session: CaseSession):
-        """``(field, staged, bounds, settings, engine)`` or a refusal."""
-        from foammesh.core.engine.registry import configured_engine_id
-        from foammesh.core.sizing import field_runner, service
+    def _require_current_size_field(self, session: CaseSession) -> None:
+        """Refuse unless the saved field is of the case as it is now.
+
+        DP-7335. An old field measured and split the cells of a mesh it was
+        not made for; DP-7547, and its sizes were applied to another model.
+        """
+        found = self._sizing_status_payload(session)
+        if found['state'] == 'none':
+            raise PreconditionFailedError(
+                found.get('reason') or 'Compute the size field first.')
+        if found.get('geometry'):
+            raise PreconditionFailedError(
+                'The size field is out of date: ' + found['geometry']
+                + '. Prepare the geometry, then compute the size field again.')
+        if found['state'] != 'ready':
+            raise PreconditionFailedError(
+                'The size field is out of date: the geometry or the sizing '
+                'inputs changed since it was computed; compute the size field '
+                'again.')
+
+    def _sizing_current_field(self, session: CaseSession):
+        """The saved field, refused unless it is current."""
+        from foammesh.core.sizing import field_runner
         from foammesh.core.sizing.field_model import SizeField, SizeFieldError
-        from foammesh.core.sizing.staging import StagingError
+        self._require_current_size_field(session)
         try:
-            field = SizeField.load(field_runner.field_dir(session.case_path))
+            return SizeField.load(field_runner.field_dir(session.case_path))
         except SizeFieldError as error:
             raise PreconditionFailedError(
                 'Compute the size field first: ' + str(error)) from error
-        try:
-            staged, _fingerprint, bounds = service.stage_case(
-                session.case_path)
-        except (StagingError, ValueError) as error:
-            raise ValidationFailedError(str(error)) from error
-        settings = service.stored_inputs(session.state.db)
-        settings.update(field.settings)
-        return (field, staged, bounds, settings,
-                configured_engine_id(session.state.db))
 
     def _sizing_field_preview(self, session: CaseSession,
                               command: Command) -> OperationResult:
         """What the card shows, and the arrays the viewport overlay draws.
 
-        The overlay arrays are saved beside the field as ``preview.npz`` so
-        the viewport reads them without the field in memory.
+        DP-8215. Of a large geometry it is worked out by
+        ``size_field_preview.answer``, which the asynchronous read waits for;
+        asked for at once, that it ``waits`` is the answer until it is known.
         """
-        import numpy as np
-        from foammesh.core.sizing import field_runner, preview
-        try:
-            field, staged, bounds, settings, engine = \
-                self._sizing_loaded_field(session)
-        except PreconditionFailedError as error:
+        from foammesh.core.engine.registry import configured_engine_id
+        from foammesh.core.sizing import field_runner, service
+        from . import size_field_preview
+        if (field_runner.saved_run(session.case_path) is not None
+                and service.unread(session.case_path)):
+            # DP-7973. Shown when Compute has read them, in a worker.
             return self._read_result(session, command, {
-                'available': False, 'reason': str(error)})
-        payload = preview.summary(field, staged, bounds, engine)
-        thin = tuple(item['patch'] for item in payload['thin'])
-        arrays = preview.overlay_arrays(
-            field, staged, float(settings.get('feature_angle') or 30.0), thin)
-        folder = field_runner.sizing_dir(session.case_path)
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / 'preview.npz'
-        np.savez(path, **arrays)
-        payload.update({'available': True, 'overlay': str(path),
-                        'features': int(len(arrays['features'])),
-                        'thin_faces': int(arrays['thin'].sum())})
-        return self._read_result(session, command, payload)
+                'available': False, 'reason': (
+                    'The geometry changed since the size field was computed. '
+                    'Compute it again.')})
+        if size_field_preview.large(session):
+            return self._read_result(
+                session, command, size_field_preview.kept(session)
+                or dict(size_field_preview.WAITS))
+        return self._read_result(session, command, size_field_preview.payload(
+            session.state.db, session.case_path,
+            configured_engine_id(session.state.db),
+            self._sizing_patch_names(session)))
 
     async def _sizing_conformity(self, session: CaseSession,
                                  command: Command) -> OperationResult:
@@ -16189,8 +21834,7 @@ runTimeModifiable true;
             PolyMeshReadError, read_poly_mesh)
         from foammesh.core.sizing import conformity, field_runner, mesh_cells
         try:
-            field, _staged, _bounds, _settings, _engine = \
-                self._sizing_loaded_field(session)
+            field = self._sizing_current_field(session)
         except PreconditionFailedError as error:
             return self._read_result(session, command, {
                 'available': False, 'reason': str(error)})
@@ -16230,25 +21874,33 @@ runTimeModifiable true;
         import asyncio
         from foammesh.core.sizing import refine
         session.require_writable()
-        field, _staged, _bounds, _settings, _engine = \
-            self._sizing_loaded_field(session)
+        field = self._sizing_current_field(session)
+        # DP-7531. The cells are split in the whole mesh. What the pieces of
+        # a parallel stage hold is gathered into it first, and the pieces go,
+        # or the next parallel stage would run on them and drop the split.
+        pieces = await self._take_whole_mesh(session, command)
         try:
             labels, total = await asyncio.to_thread(
                 refine.cells_to_refine, field, session.case_path)
         except refine.RefineError as error:
             raise PreconditionFailedError(str(error)) from error
-        payload = {'cells': int(total), 'to_refine': int(len(labels))}
+        payload = {'cells': int(total), 'to_refine': int(len(labels)),
+                   **pieces}
         if not len(labels):
             return OperationResult(
                 'accepted', command.operation, session.revisions,
                 warnings=('no cell is larger than 1.5 times the field, so '
                           'nothing was refined',), payload=payload)
         utility = await self._utility_ready('refineMesh')
-        refine.write_files(session.case_path, labels)
+        self._ensure_openfoam_case(session)
+        from foammesh.core.jobs import stage_snapshots as snapshots
+        kept = snapshots.live_kept_stage(session.case_path)
+        files = refine.write_files(session.case_path, labels)
         registry = self._capabilities_registry()
         semantic = refine.argv(session.case_path)
         if hasattr(registry, 'command'):
-            launch = registry.command('refineMesh', semantic,
+            launch = await asyncio.to_thread(
+                registry.command, 'refineMesh', semantic,
                                       cwd=session.case_path)
             argv = launch.argv
         else:
@@ -16262,14 +21914,44 @@ runTimeModifiable true;
                 max_output_bytes=4 * 1024 * 1024,
                 log_path=session.case_path / 'foammesh' / 'logs'
                 / 'refineMesh.log',
+                # DP-8938. It writes over the mesh and ends well on a full
+                # disk: a mesh cut short goes and the one before comes back.
+                recover_mesh=True,
+                result_check=lambda: mesh_preview.cut_mesh_sentence(
+                    session.case_path / 'constant' / 'polyMesh'),
                 invalidated_outputs=('quality',)),
             on_line=command.parameters.get('on_line'))
         payload['job'] = execution.to_payload()
+        warnings = list(execution.warnings)
+        if execution.succeeded:
+            # The labels name cells of the mesh before the split.
+            files['cell_set'].unlink(missing_ok=True)
+            if kept is not None:
+                warnings += await self._keep_refined_stage(
+                    session, kept[1], payload)
+        elif execution.job.error or execution.job.reason:
+            warnings.insert(0, execution.job.error or execution.job.reason)
         return OperationResult(
             'accepted' if execution.succeeded else 'failed',
             command.operation, session.revisions,
             invalidated_outputs=('quality',),
-            warnings=tuple(execution.warnings), payload=payload)
+            warnings=tuple(warnings), payload=payload)
+
+    async def _keep_refined_stage(self, session: CaseSession, stage: str,
+                                  payload: dict) -> list[str]:
+        """DP-7531. Keep the refined mesh as *stage*'s result.
+
+        The next stage starts from the kept mesh of the stage before it. That
+        was still the mesh from before Refine to field, so it was put back
+        and the refinement was lost, serial and parallel alike.
+        """
+        found = await self._keep_gathered_stage(session, stage)
+        payload['stage_snapshot'] = found
+        if found is None or found.get('captured'):
+            return []
+        return ['The refined mesh could not be kept, so the next step starts '
+                'from the mesh before it: '
+                + str(found.get('message') or found.get('reason') or 'unknown')]
 
     async def _mesh_check(self, session: CaseSession,
                           command: Command) -> OperationResult:
@@ -16301,6 +21983,7 @@ runTimeModifiable true;
         await self._ensure_reconstructed(session, command)
         self._require_mesh(session)
         utility = await self._utility_ready('checkMesh')
+        self._ensure_openfoam_case(session)
         from foammesh.core.quality import (
             CheckMeshRequest, MeshCheckService, parse_checkmesh)
         from foammesh.core.quality.checkmesh_service import checkmesh_flags
@@ -16332,8 +22015,9 @@ runTimeModifiable true;
         semantic_argv = checkmesh_flags(profile=profile, request=request) + (
             '-case', str(session.case_path))
         if hasattr(registry, 'command'):
-            launch = registry.command(
-                'checkMesh', semantic_argv, cwd=session.case_path)
+            launch = await asyncio.to_thread(
+                registry.command, 'checkMesh', semantic_argv,
+                cwd=session.case_path)
         else:
             from foammesh.core.openfoam_runtime import LaunchCommand
             launch = LaunchCommand((utility, *semantic_argv))
@@ -16382,7 +22066,18 @@ runTimeModifiable true;
         ), on_line=command.parameters.get('on_line'))
         payload = execution.to_payload()
         payload['profile_source'] = profile.source
+        if request.limits_note:
+            payload['limits_note'] = request.limits_note
         parsed = execution.parsed if isinstance(execution.parsed, dict) else {}
+        if not execution.succeeded and not _check_was_cancelled(payload):
+            # DP-8911. No report was filed, and the Gmsh limits or an older
+            # report stood for this mesh: Good, ready to use.
+            parsed = await asyncio.to_thread(
+                self._file_stopped_check, session, execution.job)
+            payload['parsed'] = parsed
+            payload['check_stopped'] = parsed['result']['level_line']
+            self._publish_pipeline_check(
+                session, execution, command.operation)
         verdict = parsed.get('result') if isinstance(parsed.get('result'), dict) else {}
         # DP-869. checkMesh's own tally is not the acceptance rule. The
         # profile runs `-allGeometry`, whose concave-cell test has no angle
@@ -16394,13 +22089,16 @@ runTimeModifiable true;
         # meshes `Mesh OK`. The parser already grades that finding advisory
         # and the mesh runnable; refusing here made `foammesh check` exit 1
         # and stopped every automation recipe on a runnable mesh. A mesh with
-        # only advisory findings is accepted as a blemish -- the Gmsh gate's
-        # rule -- and says so; a blocking finding still refuses.
+        # only advisory findings is accepted -- the Gmsh gate's rule -- and
+        # carries them in ``quality_blemish``; a blocking finding still
+        # refuses. DP-7375: it is a warning only when the mesh is Poor.
         mesh_accepted = (
             verdict.get('incomplete') is False
             and (verdict.get('mesh_ok') is True
                  or verdict.get('runnable') is True))
-        blemish_warnings: tuple[str, ...] = ()
+        level_warnings = (
+            (str(verdict.get('level_line') or ''),)
+            if mesh_accepted and verdict.get('level') == 'poor' else ())
         if mesh_accepted and verdict.get('mesh_ok') is not True:
             from types import SimpleNamespace
 
@@ -16417,18 +22115,14 @@ runTimeModifiable true;
                 'advisory': list(verdict.get('advisory_findings') or ()),
                 'line': line,
             }
-            blemish_warnings = (
-                f'{line or "checkMesh reported advisory findings"}; every '
-                'finding is advisory, so the mesh is runnable and accepted '
-                'as a blemish.',)
         # Plan 30 F-05. **Accept anyway** on a snappy mesh lands here: snappy
         # publishes as it goes, so the mesh checkMesh judged is the mesh on
         # disk and there is nothing to re-mesh -- only a decision to record
         # against it. A refusal to bind the decision is raised at the caller
         # rather than swallowed, exactly as it is on the Gmsh route.
-        override = (self._accept_checked_mesh(session, command, payload,
-                                              verdict)
-                    if execution.succeeded and not mesh_accepted else None)
+        override = (self._accept_checked_mesh(
+            session, command, payload, verdict, passed=mesh_accepted)
+            if execution.succeeded else None)
         # checkMesh is one of the QA task's checks, so the row is advanced by
         # the route runner that knows which others the selection asked for --
         # not here, where only this one check's verdict is in view. A poor
@@ -16440,11 +22134,14 @@ runTimeModifiable true;
             command.operation,
             session.revisions, invalidated_outputs=('quality',),
             warnings=(tuple(execution.warnings) + tuple(profile_warnings)
-                      + blemish_warnings),
+                      + level_warnings
+                      + ((request.limits_note,) if request.limits_note
+                         else ())),
             payload=payload)
 
     def _accept_checked_mesh(self, session: CaseSession, command: Command,
-                             payload: dict, verdict=None) -> dict | None:
+                             payload: dict, verdict=None, *,
+                             passed: bool = False) -> dict | None:
         """Record the decision to keep a mesh checkMesh refused, or ``None``.
 
         Plan 30 F-02/F-05. ``accept_quality`` reached only ``mesh.gmsh.run``,
@@ -16452,8 +22149,17 @@ runTimeModifiable true;
         snappy user could not record an acceptance at all. The decision is
         bound to this engine's own QA task and to the report checkMesh just
         wrote, so it lapses when the mesh does.
+
+        DP-8090. checkMesh passes a mesh (*passed*) that lacks a boundary
+        asked for, and the app's own finding offers Accept anyway for it.
+        That decision was not recorded, so the export still refused the mesh.
         """
         if not command.parameters.get('accept_quality'):
+            return None
+        if passed and not (
+                (verdict or {}).get('runnable') is False
+                and (self._current_report(session, 'checkmesh') or {}).get(
+                    'overridable')):
             return None
         # CP-05 item 3 on this route. Generation and structural validity are
         # checkMesh's own verdict, which has already been read by the time
@@ -16536,6 +22242,7 @@ runTimeModifiable true;
         try:
             engine_id, store = self._task_state_store(session, command)
             task_id = qa_task_id(engine_id)
+            self._checks_for(session)['failures'].pop(task_id, None)
             if waived:
                 return store.record_atomic_run_success(
                     [task_id], warning=warning, waived=(task_id,))
@@ -16548,6 +22255,25 @@ runTimeModifiable true;
             # No engine selected yet, no store, or the graph refused: the
             # check still ran and its report stands; only the row is left.
             return {'advanced': [], 'blocked': {'reason': str(error)}}
+
+    def _leave_qa_open(self, session: CaseSession, command: Command,
+                       reason: str) -> None:
+        """DP-8911. The check gave no verdict: the step is not done, whatever
+        an earlier check of it said, and its page says why."""
+        from foammesh.core.engine.base import qa_task_id
+        from foammesh.core.workflow.task_state_store import TaskStateError
+
+        try:
+            engine_id, store = self._task_state_store(session, command)
+            task_id = qa_task_id(engine_id)
+            store.take_back_check(task_id)
+            self._checks_for(session)['failures'][task_id] = {
+                'operation': command.operation, 'code': 'check_unavailable',
+                'reason': 'check_stopped', 'message': reason,
+                'retryable': True}
+        except (TaskStateError, FacadeError, LookupError, OSError,
+                AttributeError, ValueError):
+            logger.debug('the Quality step was not taken back', exc_info=True)
 
     # -- QA-06: the route decides which checks run ------------------------- #
 
@@ -16585,6 +22311,9 @@ runTimeModifiable true;
             return await self._run_optional_check(session, command, pressed)
         route = route_key(target, engine)
         previous = load_route_record(session.case_path)
+        # DP-7586. Hashes the mesh of the case once, away from the window;
+        # the answers below find the digests ready.
+        await asyncio.to_thread(self._kept_mesh_report, session)
         terminal = required[-1]
         entries: list[dict] = []
         outcome: OperationResult | None = None
@@ -16602,12 +22331,22 @@ runTimeModifiable true;
                 continue
             entry, produced = await self._run_route_check(
                 session, command, name)
+            if produced is not None and _check_was_cancelled(
+                    produced.payload):
+                # DP-7930. A stopped check says nothing about the mesh: it
+                # marked the step "finished with warnings".
+                return produced
             entries.append(entry)
             if name == terminal:
                 outcome = produced
         verdict = compose_verdict(entries)
-        # DP-869. A route that passed on a blemish advances its row as a
-        # warning, never as a clean pass.
+        # DP-869, DP-7375. A route that passed on a Poor mesh advances its row
+        # as a warning; a Fair one is fine to use and advances it as done. An
+        # entry filed without a level is judged by its blemish.
+        attention = any(
+            entry['level'] in ('poor', 'unusable')
+            if entry.get('level') not in (None, '', 'unchecked')
+            else bool(entry.get('blemish')) for entry in entries)
         blemished = [str(entry['blemish']) for entry in entries
                      if entry.get('blemish')]
         record = {
@@ -16623,6 +22362,8 @@ runTimeModifiable true;
         payload['route_checks'] = record
         missing = [entry['check'] for entry in entries
                    if entry.get('verdict') == 'missing']
+        stopped = next((entry['stopped'] for entry in entries
+                        if entry.get('stopped')), '')
         if missing:
             # Plan 37 UF4 DP-1026. This used to read "this route still owes
             # gmsh-native" in a payload nothing displayed: the row did not
@@ -16632,16 +22373,25 @@ runTimeModifiable true;
             payload['task_state'] = {'advanced': [], 'blocked': {
                 'reason': reason, 'missing': [str(name) for name in missing]}}
             payload['message'] = reason
+        elif stopped:
+            # DP-8911. The step read "finished with warnings" and the next
+            # one opened, on a mesh checkMesh never judged.
+            reason = f'{stopped} The Quality step is not marked done.'
+            self._leave_qa_open(session, command, reason)
+            payload['task_state'] = {
+                'advanced': [], 'blocked': {'reason': reason}}
+            payload['message'] = reason
         else:
             # Plan 40 UXA6 (#1). checkMesh was not among the checks that
             # rated this mesh: the row says evidenced, not done.
+            warned = verdict != PASSED or attention
             extra = ({'evidenced': True}
-                     if any(e.get('check') == 'su2-readiness'
+                     if not warned and any(e.get('check') == 'su2-readiness'
                             for e in entries)
                      and not any(e.get('check') == 'checkmesh'
                                  for e in entries) else {})
             payload['task_state'] = self._record_qa_run(
-                session, command, warning=verdict != PASSED or bool(blemished),
+                session, command, warning=warned,
                 waived='quality_override' in payload, **extra)
         warnings = tuple(outcome.warnings) if outcome is not None else ()
         return OperationResult(
@@ -16717,9 +22467,12 @@ runTimeModifiable true;
             'verdict': 'passed' if produced.status == 'accepted' else 'failed',
             'mesh_identity': self._route_check_identity(session, check),
             'detail': self._route_check_detail(session, check),
+            'level': self._route_check_level(session, check),
         }
         # DP-869. Accepted with advisory findings only: the check passed the
-        # policy, and the row must still say it was not clean.
+        # policy, and the record still says what checkMesh counted.
+        if (produced.payload or {}).get('check_stopped'):
+            entry['stopped'] = str(produced.payload['check_stopped'])
         blemish = (produced.payload or {}).get('quality_blemish')
         if produced.status == 'accepted' and blemish:
             entry['blemish'] = str(blemish.get('line') or 'advisory findings')
@@ -16736,9 +22489,8 @@ runTimeModifiable true;
         from foammesh.core.facade.quality_routes import (
             CHECK_LABELS, NATIVE_GMSH_CHECK,
         )
-        from foammesh.core.gmsh.quality import REPORT_TASK_ID
 
-        report = self._current_report(session, REPORT_TASK_ID)
+        report = self._kept_mesh_report(session)
         entry = {'check': NATIVE_GMSH_CHECK, 'status': 'ran',
                  'label': CHECK_LABELS[NATIVE_GMSH_CHECK]}
         if not report:
@@ -16750,18 +22502,57 @@ runTimeModifiable true;
         gate = str(report.get('gate_verdict')
                    or report.get('verdict') or '').lower()
         entry.update({
-            # DP-910. A blemish is inside the allowance the user authored
-            # and publishes on its own (`core.gmsh.quality`), so the route
-            # does not call it failed; it carries the blemish instead.
+            # DP-910. A blemish is inside the allowance the user authored, or
+            # below a limit nobody typed (DP-7376), and publishes on its own
+            # (`core.gmsh.quality`), so the route does not call it failed; it
+            # carries the blemish instead.
             'verdict': 'passed' if gate in ('pass', 'blemish') else 'failed',
             'native_verdict': gate,
             'mesh_identity': str(report.get('subject_mesh_fingerprint')
                                  or report.get('report_fingerprint') or ''),
             'detail': self._native_route_detail(report) or gate,
         })
+        from foammesh.core.gmsh.quality import gate_verdict_dict
+        from foammesh.core.quality.level import level_of
+
+        entry['level'] = level_of(gate_verdict_dict(report))
         if gate == 'blemish':
-            entry['blemish'] = entry['detail'] or 'Gmsh element gate: blemish'
+            entry['blemish'] = (
+                entry['detail'] or 'a few elements are below the Gmsh limit')
         return entry
+
+    def _kept_mesh_report(self, session: CaseSession) -> dict | None:
+        """The element report of the mesh the case holds.
+
+        DP-7586. Every Gmsh run writes the one report of the case, a refused
+        run too, and the case then still holds the mesh of a run before. That
+        mesh is judged by the report of the run that made it: the kept run
+        whose mesh is in the case, or the newest kept one when the mesh was
+        changed since. With no kept run it is the newest report, as before.
+        """
+        from foammesh.core.gmsh.manifest import (
+            EXPORTABLE, run_disposition, run_documents)
+        from foammesh.core.gmsh.quality import REPORT_TASK_ID
+        from foammesh.core.import_export.case_mesh import mesh_changed_after
+        from foammesh.core.quality import binding
+
+        case = Path(session.case_path)
+        # Only a run with a mesh file of its own has an element report. One
+        # that published is the maker of that mesh even while its acceptance
+        # is still being recorded.
+        kept = [document for _root, document in run_documents(case)
+                if not document.get('discarded')
+                and any(dict(row or {}).get('format') == 'msh'
+                        for row in document.get('artifacts') or ())
+                and (run_disposition(document) in EXPORTABLE
+                     or dict(dict(document.get('publication') or {}).get(
+                         'export') or {}).get('checksums'))]
+        made_by = next((document for document in kept
+                        if not mesh_changed_after(case, document)),
+                       kept[0] if kept else {})
+        stored = made_by.get(binding.RUN_REPORT_KEY)
+        return (dict(stored) if stored else
+                self._current_report(session, REPORT_TASK_ID))
 
     @staticmethod
     def _native_route_detail(report: dict) -> str:
@@ -16783,11 +22574,10 @@ runTimeModifiable true;
         reuse is only safe when the identity travels with the evidence.
         """
         from foammesh.core.facade.quality_routes import NATIVE_GMSH_CHECK
-        from foammesh.core.gmsh.quality import REPORT_TASK_ID
         from foammesh.core.quality.checkmesh_service import MeshCheckService
 
         if check == NATIVE_GMSH_CHECK:
-            report = self._current_report(session, REPORT_TASK_ID) or {}
+            report = self._kept_mesh_report(session) or {}
             return str(report.get('subject_mesh_fingerprint')
                        or report.get('report_fingerprint') or '')
         stored = MeshCheckService.load_report(session.case_path, check)
@@ -16799,6 +22589,14 @@ runTimeModifiable true;
         stored = MeshCheckService.load_report(session.case_path, check)
         result = getattr(stored, 'result', None)
         return str(getattr(result, 'verdict', '') or '')
+
+    def _route_check_level(self, session: CaseSession, check: str) -> str:
+        """How good the mesh is by the report *check* filed (DP-7375)."""
+        from foammesh.core.quality.checkmesh_service import MeshCheckService
+        from foammesh.core.quality.verdict import verdict_from_report
+
+        return str(verdict_from_report(MeshCheckService.load_report(
+            session.case_path, check)).get('level') or '')
 
     def _current_quality_report(self, session: CaseSession):
         """The stored verdict of the check this project's target asks for.
@@ -16883,6 +22681,7 @@ runTimeModifiable true;
             'report': _to_payload(report) if report else None,
             'gate': self._current_report(session, _GATE_TASK) or None,
             'waivers': waivers,
+            'settings_moved_on': stage_history.settings_moved_on(session),
             'route_checks': self._route_checks_payload(session)})
 
     def _route_checks_payload(self, session: CaseSession) -> dict:
@@ -17053,7 +22852,7 @@ runTimeModifiable true;
                         writer.writerow((key, json.dumps(value) if isinstance(value, (list, dict)) else value))
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -17069,7 +22868,7 @@ runTimeModifiable true;
             'available': [op.value for op in operations]})
 
     async def _mesh_repair(self, session: CaseSession, command: Command) -> OperationResult:
-        self._require_mesh(session)
+        self._require_changeable_mesh(session)
         operation = command.parameters.get('repair')
         if not operation:
             raise ValidationFailedError('a repair operation is required')
@@ -17079,7 +22878,11 @@ runTimeModifiable true;
         except ValueError as error:
             raise ValidationFailedError('unknown repair operation', details={
                 'repair': operation}) from error
+        from foammesh.core.facade.file_names import named_to_write
+        named_to_write(command.parameters.get('subset_destination'),
+                       'subset_destination')
         utility = await self._utility_ready(repair.utility_name)
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
         launcher = getattr(registry, 'command', None)
         from foammesh.core.mesh.repair import MeshRepairService, RepairRequest
@@ -17094,6 +22897,7 @@ runTimeModifiable true;
                 launcher=launcher).run(
                     session.case_path, request,
                     subset_destination=command.parameters.get('subset_destination'),
+                    timeout=_stage_timeout(command.parameters, None),
                     on_line=command.parameters.get('on_line'))
         except (OSError, ValueError, RuntimeError) as error:
             raise ValidationFailedError(str(error)) from error
@@ -17106,11 +22910,18 @@ runTimeModifiable true;
             session.revisions, invalidated_outputs=('quality',),
             payload={**result.to_dict(), **pieces})
 
-    def _mesh_recovery_list(self, session: CaseSession, command: Command) -> OperationResult:
+    async def _mesh_recovery_list(self, session: CaseSession,
+                                  command: Command) -> OperationResult:
         from foammesh.core.mesh.recovery import MeshRecoveryService
         service = MeshRecoveryService()
         points = service.list_points(session.case_path)
+        # DP-7830. The points come in no order of time, and the question named
+        # the last of them. Off the loop: the copy is read to be sure of it.
+        newest = await asyncio.to_thread(
+            service.latest_available, session.case_path)
         return self._read_result(session, command, {
+            #: The point ``mesh.restore`` puts back when it is given no other.
+            'restores': newest.recovery_id if newest is not None else None,
             'recovery_points': [
                 {**point.to_dict(), **service.manifest_payload(point)} for point in points]})
 
@@ -17120,13 +22931,129 @@ runTimeModifiable true;
         service = MeshRecoveryService()
         # Verified before the pieces go: they may hold the only copy of a
         # parallel result, and a restore that cannot happen must not cost it.
-        if service.latest_available(session.case_path) is None:
-            raise PreconditionFailedError('no recovery point is available')
+        # DP-7830. The copy the person was asked about, not whichever is the
+        # newest by the time they answer.
+        asked = str(command.parameters.get('recovery_id') or '')
+        point = await asyncio.to_thread(
+            service.available, session.case_path, asked)
+        if point is None:
+            raise PreconditionFailedError(
+                'the saved copy of the mesh you chose is no longer there, so '
+                'nothing was changed. Choose Restore previous mesh again'
+                if asked else 'no recovery point is available')
+        kept = service.kept_stage(point)
+        if kept is not None:
+            # DP-7831. A stage a parallel run kept in pieces is gathered first.
+            await self._gather_kept_stage(session, kept[1], kept[0])
+        # DP-7968. Redo may still bring back the mesh this one replaces.
+        from . import stage_history
+        store = stage_history.task_store(session, 'snappy')
+        stage_history.keep_reached_states(session, store)
+        replaced = stage_history.kept_in_case(session)
         pieces = await self._take_whole_mesh(session, command, gather=False)
-        outcome = service.restore_previous(session.case_path)
-        return self._artifact_result(session, command,
-                                     {**_to_payload(outcome), **pieces},
-                                     event=Event.ARTIFACT_RESTORED)
+        await self.checks_make_way(session)                     # DP-8984
+        async with mesh_replacement(session.case_path):        # DP-7264
+            outcome = await asyncio.to_thread(
+                service.restore_previous, session.case_path,
+                point.recovery_id)
+        try:
+            await self._follow_restored_mesh(
+                session, command, outcome.point, kept)
+        except (FacadeError, LookupError, OSError, ValueError):
+            # The mesh is back; what is said about it could not be brought.
+            logger.warning('the records of the restored mesh were not put '
+                           'back', exc_info=True)
+        stage_history.record_restore(session, store, kept, replaced)
+        session.state.history.restored = True                   # DP-8999
+        await self._recount_gmsh_strip(session, command)
+        result = self._artifact_result(session, command,
+                                       {**_to_payload(outcome), **pieces},
+                                       event=Event.ARTIFACT_RESTORED)
+        stage_history.steps_changed(session, command.operation)     # DP-7958
+        return result
+
+    @staticmethod
+    def _keep_steps_of_gmsh_run(session: CaseSession, store, root) -> None:
+        """DP-7958. The step states with the mesh of the run in *root*, for
+        the restore that brings it back; a kept snappy stage has its own."""
+        from . import stage_history
+
+        tasks, publications = store.document_texts()
+        try:
+            (Path(root) / _RUN_STEPS_FILE).write_text(json.dumps({
+                'tasks': tasks, 'publications': publications,
+                'geometry': stage_history.made_with(session).get('geometry'),
+            }), encoding='utf-8')
+        except (OSError, TypeError, ValueError):
+            logger.warning('the step states of the run were not kept',
+                           exc_info=True)
+
+    @staticmethod
+    def _steps_of_gmsh_run(root) -> dict:
+        """The step states and the settings (DP-7834) the run in *root* kept."""
+        found = DomainOperations._read_json(Path(root) / _RUN_STEPS_FILE)
+        try:
+            found['settings'] = (Path(root) / _RUN_SETTINGS_FILE).read_text(
+                encoding='utf-8')
+        except OSError:
+            logger.info('the settings of the restored mesh are not known')
+        return found
+
+    async def _follow_restored_mesh(self, session: CaseSession,
+                                    command: Command, point, kept) -> None:
+        """What is shown about the case's mesh follows a restore (DP-7832).
+
+        *kept* is the ``(revision, stage)`` the point read, for a mesh that
+        came from a kept stage: its layers and its step states are kept beside
+        the stage (DP-7958). A Gmsh mesh's are those of the run that made it,
+        whose quality answer is the case's again too. Any other mesh is a
+        copy, with the step states of the case it was taken from.
+        """
+        from foammesh.core.gmsh.manifest import (
+            RunLayout, RunManifest, follow_restored_mesh)
+        from foammesh.core.gmsh.quality import REPORT_PATH
+        from foammesh.core.mesh import mesh_stage
+        from foammesh.core.mesh.recovery import MeshRecoveryService
+        from . import stage_history
+
+        case = Path(session.case_path)
+        # What speaks of the mesh this one replaced: a reader would bring the
+        # stage it names up over the restored mesh.
+        for name in (self.PENDING_GATHER, self.MESH_BEHIND):
+            (case / name).unlink(missing_ok=True)
+        if kept is not None:
+            await asyncio.to_thread(
+                stage_history.restore_layers, case, *kept)
+            await asyncio.to_thread(
+                stage_history.restore_strips, case, *kept)
+            await asyncio.to_thread(
+                stage_history.restore_check, case, *kept)       # DP-7975
+        found = await asyncio.to_thread(
+            follow_restored_mesh, case, point.recovery_id)
+        if found is not None:
+            root, document = found
+            record = RunManifest(root.name, RunLayout(root), document)
+            self._record_gmsh_layer_coverage(session, record)
+            judged = document.get('quality_report')
+            if isinstance(judged, dict):
+                self._write_json_whole(case / REPORT_PATH, judged)
+        engine_id, store = self._task_state_store(session, command)
+        stage = ''
+        if kept is not None:
+            documents, stage = stage_history.read_documents(
+                case, *kept) or {}, kept[1]
+        elif found is not None:
+            documents = self._steps_of_gmsh_run(found[0])
+        else:
+            documents = MeshRecoveryService.steps_of(point, engine_id) or {}
+            made = mesh_stage.read(case)
+            if made is not None:
+                last = made['steps'][-1]
+                # The cells on the steps, counted again on this mesh.
+                await asyncio.to_thread(
+                    stage_history.restore_strips, case, '', last)
+                stage = '' if made.get('finished') else last
+        stage_history.steps_of_restored_mesh(session, store, documents, stage)
 
     async def _transform(self, session: CaseSession, command: Command, kind: str) -> OperationResult:
         # Dialog review 2026-12-04. A move by 0, 0, 0, a turn by 0 deg or
@@ -17139,8 +23066,9 @@ runTimeModifiable true;
         if refusal:
             raise ValidationFailedError(refusal, details={
                 'operation': command.operation, 'refusal': refusal})
-        self._require_mesh(session)
+        self._require_changeable_mesh(session)
         utility = await self._utility_ready('transformPoints')
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
         from foammesh.core.mesh import MeshInfoService, MeshTransformRequest
         try:
@@ -17159,21 +23087,43 @@ runTimeModifiable true;
                 raise ValidationFailedError('field transformation is supported only for rotation')
             semantic_argv.insert(1, '-rotateFields')
         if hasattr(registry, 'command'):
-            launch = registry.command(
-                'transformPoints', semantic_argv, cwd=session.case_path)
+            launch = await asyncio.to_thread(
+                registry.command, 'transformPoints', semantic_argv,
+                cwd=session.case_path)
         else:
             from foammesh.core.openfoam_runtime import LaunchCommand
             launch = LaunchCommand((utility, *semantic_argv))
+        from foammesh.core.mesh import moved_pairs, transform_record
         pieces = await self._take_whole_mesh(session, command)
-        before = MeshInfoService().inspect(session.case_path).to_dict()
+        refusal = moved_pairs.refusal(session.case_path, request)
+        if refusal:                                            # DP-7741
+            raise ValidationFailedError(refusal, details={
+                'operation': command.operation, 'refusal': refusal})
+        from foammesh.core.case import adopt_unrecorded_workflow_mesh
+        # DP-7744. While the files are still the ones its run published.
+        adopt_unrecorded_workflow_mesh(session.case_path)
+        before = (await asyncio.to_thread(
+            MeshInfoService().inspect, session.case_path)).to_dict()
         poly_mesh = session.case_path / 'constant' / 'polyMesh'
         required = ('points', 'faces', 'owner', 'neighbour', 'boundary')
 
+        refused = []
+
         def valid_mesh(path: Path) -> bool:
-            return path.is_dir() and all((path / name).is_file() for name in required)
+            if not (path.is_dir() and all(
+                    _has_mesh_file(path, name) for name in required)):
+                return False
+            cut = mesh_preview.cut_mesh_sentence(path)         # DP-8877
+            refused.extend([cut] if cut else [])
+            return not cut
 
         def inspect_after(_result):
             from foammesh.core.mesh.transform import MeshTransformService
+            # DP-7741. transformPoints leaves the boundary file as it was:
+            # the pairs in it take the move with the points, and a failure
+            # here puts the mesh before the move back.
+            moved_pairs.move_boundary(
+                poly_mesh, transform_record.request_matrix(request))
             try:
                 MeshTransformService._record_mutation(session.case_path, request)
             except (FileNotFoundError, ValueError):
@@ -17184,11 +23134,11 @@ runTimeModifiable true;
 
         execution = await self._context(session).executor.execute(session, OperationSpec(
             operation=command.operation, argv=launch.argv, cwd=session.case_path,
-            mutation=True, timeout=command.parameters.get('timeout_seconds', 300),
+            mutation=True, timeout=command.parameters.get('timeout_seconds'),
             max_output_bytes=4 * 1024 * 1024,
             expected_artifacts=(ExpectedArtifact(
                 poly_mesh, kind='polyMesh', validator=valid_mesh),),
-            parser=inspect_after, recover_mesh=True,
+            parser=inspect_after, parser_off_loop=True, recover_mesh=True,
             artifact_event=Event.ARTIFACT_MESH_CHANGED,
             invalidated_outputs=('quality',),
             cleanup_argv=launch.cleanup_argv,
@@ -17200,7 +23150,7 @@ runTimeModifiable true;
         return OperationResult(
             'accepted' if execution.succeeded else 'failed', command.operation,
             session.revisions, invalidated_outputs=('quality',),
-            warnings=execution.warnings, payload=payload)
+            warnings=(*execution.warnings, *refused), payload=payload)
 
     async def _mesh_rotate(self, session, command):
         return await self._transform(session, command, 'rotate')
@@ -17212,11 +23162,11 @@ runTimeModifiable true;
         return await self._transform(session, command, 'scale')
 
     async def _mesh_extrude(self, session: CaseSession, command: Command) -> OperationResult:
-        self._require_mesh(session)
+        self._require_changeable_mesh(session)
         utility = await self._utility_ready('extrudeMesh')
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
         import math
-        import os
         import re
         source_patch = command.parameters.get('source_patch')
         exposed_patch = command.parameters.get('exposed_patch')
@@ -17227,6 +23177,13 @@ runTimeModifiable true;
             raise ValidationFailedError('source_patch and exposed_patch must be safe patch names')
         if model not in {'plane', 'wedge'}:
             raise ValidationFailedError('extrude model must be plane or wedge')
+        if model == 'wedge':
+            from foammesh.core.mesh.extrusion_options import (
+                wedge_sides_problem)
+            problem = wedge_sides_problem(source_patch, exposed_patch)
+            if problem:                                          # DP-8000
+                raise ValidationFailedError(problem, details={
+                    'error': 'wedge_sides_same', 'field': 'exposed_patch'})
         data = {
             'constructFrom': 'patch', 'sourceCase': '"."',
             'sourcePatches': [source_patch], 'exposedPatchName': exposed_patch,
@@ -17246,41 +23203,83 @@ runTimeModifiable true;
                         not all(math.isfinite(v) for v in (*point, *axis, angle)) or
                         sum(v * v for v in axis) == 0):
                     raise ValueError('wedge point, axis, and angle must be finite and valid')
-                data['sectorCoeffs'] = {'point': point, 'axis': axis, 'angle': angle}
+                # DP-7486. OpenFOAM 13 reads axisPt/axis/angle; the older
+                # sectorCoeffs/point form stopped every wedge.
+                data.update(axisPt=list(point), axis=list(axis), angle=angle)
         except (TypeError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
+        region = command.parameters.get('region')
+        if region and (not isinstance(region, str)
+                       or not safe_name.fullmatch(region)):
+            raise ValidationFailedError('region must be a safe OpenFOAM name')
+        poly_mesh = session.case_path / 'constant' / 'polyMesh'
+        extruded = (session.case_path / 'constant' / region / 'polyMesh'
+                    if region else poly_mesh)
+        # DP-7742. OpenFOAM reads a 2D mesh by the coordinate planes.
+        from foammesh.core.mesh.extrusion_options import (
+            ExtrudeModel, SideOffPlaneError, require_side_on_plane)
+        try:
+            await asyncio.to_thread(require_side_on_plane, [extruded],
+                                    source_patch, ExtrudeModel(model))
+        except SideOffPlaneError as error:
+            raise ValidationFailedError(str(error), details={
+                'error': error.code, 'patch': source_patch}) from error
+        if model == 'wedge':
+            # DP-7486. The way round that extrudes out of the mesh.
+            from foammesh.core.mesh.extrusion_options import wedge_axis
+            try:
+                data['axis'] = list(await asyncio.to_thread(
+                    wedge_axis, extruded, source_patch, point, axis, angle))
+            except (OSError, ValueError) as error:
+                raise ValidationFailedError(str(error)) from error
+        from foammesh.core.export.source_mesh import cells_without_volume
         from foammesh.openfoam.dict_format import format_dictionary_file
         dictionary = session.case_path / 'system' / 'extrudeMeshDict'
         dictionary.parent.mkdir(parents=True, exist_ok=True)
         temporary = dictionary.with_suffix('.tmp')
         temporary.write_text(
             format_dictionary_file('extrudeMeshDict', data), encoding='utf-8')
-        os.replace(temporary, dictionary)
-        region = command.parameters.get('region')
+        replace_retrying(temporary, dictionary)
         semantic_argv = []
         if region:
-            if not isinstance(region, str) or not safe_name.fullmatch(region):
-                raise ValidationFailedError('region must be a safe OpenFOAM name')
             semantic_argv.extend(('-region', region))
         semantic_argv.extend(
             ('-dict', 'system/extrudeMeshDict',
              '-case', str(session.case_path)))
         if hasattr(registry, 'command'):
-            launch = registry.command(
-                'extrudeMesh', semantic_argv, cwd=session.case_path)
+            launch = await asyncio.to_thread(
+                registry.command, 'extrudeMesh', semantic_argv,
+                cwd=session.case_path)
         else:
             from foammesh.core.openfoam_runtime import LaunchCommand
             launch = LaunchCommand((utility, *semantic_argv))
-        poly_mesh = session.case_path / 'constant' / 'polyMesh'
         required = ('points', 'faces', 'owner', 'neighbour', 'boundary')
         pieces = await self._take_whole_mesh(session, command)
+        refused = []
+
+        def usable(path):
+            if not (path.is_dir() and
+                    all(_has_mesh_file(path, name) for name in required)):
+                return False
+            cut = mesh_preview.cut_mesh_sentence(path)         # DP-8877
+            if cut:
+                refused.append(cut)
+                return False
+            count = cells_without_volume(extruded)
+            if count:
+                from foammesh.core.quantities import agreeing, count_text
+                refused.append(
+                    f'{count_text(count, "cell")} of the extruded mesh '
+                    f'{agreeing(count, "has", "have")} no volume or '
+                    f'{agreeing(count, "is", "are")} inside out')
+            return not count
+
         execution = await self._context(session).executor.execute(session, OperationSpec(
             operation=command.operation, argv=launch.argv, cwd=session.case_path,
-            mutation=True, timeout=command.parameters.get('timeout_seconds', 300),
+            mutation=True, timeout=command.parameters.get('timeout_seconds'),
             max_output_bytes=4 * 1024 * 1024,
             expected_artifacts=(ExpectedArtifact(
-                poly_mesh, kind='polyMesh', validator=lambda path: path.is_dir() and
-                all((path / name).is_file() for name in required)),),
+                poly_mesh, kind='polyMesh', validator=usable),),
             recover_mesh=True, artifact_event=Event.ARTIFACT_MESH_CHANGED,
             invalidated_outputs=('quality',),
             cleanup_argv=launch.cleanup_argv,
@@ -17292,37 +23291,74 @@ runTimeModifiable true;
         return OperationResult(
             'accepted' if execution.succeeded else 'failed', command.operation,
             session.revisions, invalidated_outputs=('quality',),
-            warnings=execution.warnings, payload=payload)
+            warnings=(*execution.warnings, *refused), payload=payload)
 
     # -- Slice 6: import / export / conversion ----------------------------- #
 
-    def _import_native(self, session: CaseSession, command: Command) -> OperationResult:
+    def _import_native(self, session: CaseSession, command: Command, *,
+                       source_read: bool = False) -> OperationResult:
         session.require_writable()
-        from foammesh.core.import_export.native_mesh import NativeMeshImportService
         source = self._source(command)
         destination = command.parameters.get('copy_destination')
-        if destination and Path(destination).suffix.lower() == '.foammesh':
-            return self._import_native_into_version(
-                session, command, source, Path(destination))
+        # DP-7427. The mesh was read already, off the loop.
+        read = {'source_read': True} if source_read else {}
         if destination:
-            result = NativeMeshImportService().import_into_copy(
-                source, session.case_path, Path(destination))
-            return self._read_result(session, command, {
-                'target_case': str(result.target_case),
-                'source_case': str(result.source_case),
-                'fingerprint': result.fingerprint})
-        result = NativeMeshImportService().import_from_case(source, session.case_path)
-        return self._artifact_result(session, command, _to_payload(result))
+            return self._import_native_into_copy(
+                session, command, source, Path(destination), read)
+        from foammesh.core.import_export.native_mesh import NativeMeshImportService
+        try:
+            result = NativeMeshImportService().import_from_case(
+                source, session.case_path, **read)
+        except ValueError as error:
+            raise ValidationFailedError(str(error), details={
+                'source': str(source)}) from error
+        return dataclasses.replace(
+            self._artifact_result(session, command, _to_payload(result)),
+            warnings=getattr(result, 'warnings', ()))
+
+    async def _import_native_into_copy(self, session: CaseSession,
+                                       command: Command, source,
+                                       destination: Path,
+                                       read: dict) -> OperationResult:
+        """The import into a copy of the case, off the window's thread
+        (DP-7970): the open case is untouched."""
+        from foammesh.core.import_export.native_mesh import NativeMeshImportService
+        said = ('the import into a copy was cancelled; nothing was written, '
+                'and this case is as it was')
+        try:
+            if destination.suffix.lower() == '.foammesh':
+                return await self._writing_beside(
+                    session, lambda check, committing:
+                    self._import_native_into_version(
+                        session, command, source, destination, dict(
+                            read, check=check), committing), said)
+            result = await self._writing_beside(
+                session, lambda check, committing:
+                NativeMeshImportService().import_into_copy(
+                    source, session.case_path, destination, check=check,
+                    committing=committing,
+                    progress=command.parameters.get('on_progress'), **read),
+                said)
+        except ValueError as error:
+            raise ValidationFailedError(str(error), details={
+                'source': str(source)}) from error
+        return dataclasses.replace(self._read_result(session, command, {
+            'target_case': str(result.target_case),
+            'source_case': str(result.source_case),
+            'fingerprint': result.fingerprint}),
+            warnings=getattr(result, 'warnings', ()))
 
     def _import_native_into_version(self, session: CaseSession,
                                     command: Command, source,
-                                    destination: Path) -> OperationResult:
+                                    destination: Path, read: dict,
+                                    committing=None) -> OperationResult:
         """DP-6912. ``copy_destination`` naming a ``.foammesh``: the copy
         with the imported mesh is written as that version file (in
         ``<project>/FoamMesh/`` its project is recorded) and closed; the
         open case is untouched."""
         from foammesh.core.case import project_file as pf
         from foammesh.core.case import project_files
+        from foammesh.core.case.model import CaseRecordNotWritten
         from foammesh.core.engine.change_mesher import _work_root_setting
         from foammesh.core.import_export.native_mesh import (
             NativeMeshImportService)
@@ -17332,21 +23368,22 @@ runTimeModifiable true;
 
         def write(folder):
             imported['result'] = NativeMeshImportService().import_into_copy(
-                source, session.case_path, Path(folder))
+                source, session.case_path, Path(folder), **read)
         try:
             project_files.write_new_version(
                 destination, write, project=project,
-                work_root=_work_root_setting())
-        except pf.ProjectFileError as error:
+                work_root=_work_root_setting(), stop=read.get('check'),
+                committing=committing)
+        except (pf.ProjectFileError, CaseRecordNotWritten) as error:
             raise ValidationFailedError(error.message, details={
                 'error': error.code, 'copy_destination': str(destination)}
             ) from error
         result = imported['result']
-        return self._read_result(session, command, {
+        return dataclasses.replace(self._read_result(session, command, {
             'target_case': str(destination),
             'source_case': str(result.source_case),
             'fingerprint': result.fingerprint,
-            'version_file': True})
+            'version_file': True}), warnings=getattr(result, 'warnings', ()))
 
     def _import_foammesh_handoff(self, session: CaseSession,
                                  command: Command) -> OperationResult:
@@ -17388,13 +23425,15 @@ runTimeModifiable true;
             converter = ConverterFormat(fmt)
         except ValueError as error:
             raise ValidationFailedError('unknown converter format', details={'format': fmt}) from error
-        await self._utility_ready(converter.utility_name)
+        request = ConverterRequest(converter, source)
+        utility = await asyncio.to_thread(lambda: request.utility_name)
+        await self._utility_ready(utility)
         registry = self._capabilities_registry()
         try:
             result = await ConverterImportService(
-                {converter.utility_name: converter.utility_name}, session.jobs,
+                {utility: utility}, session.jobs,
                 launcher=registry.command).import_file(
-                    session.case_path, ConverterRequest(converter, source))
+                    session.case_path, request)
         except (OSError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
         if result.succeeded:
@@ -17404,7 +23443,7 @@ runTimeModifiable true;
         return OperationResult(
             'accepted' if result.succeeded else 'failed', command.operation,
             session.revisions, invalidated_outputs=('quality',),
-            payload=result.to_dict())
+            warnings=result.warnings, payload=result.to_dict())
 
     def _quality_fidelity(self, session: CaseSession,
                           command: Command) -> OperationResult:
@@ -17582,23 +23621,24 @@ runTimeModifiable true;
                 None, 'unavailable',
                 'this case has not chosen a mesher, so nothing asked '
                 'for a cell size')
-        from foammesh.core.mesh import fine_zone
-        try:
-            zoned = str(session.state.db.getValue(
-                'baseGrid/fineZone/method')) != fine_zone.NONE
-        except Exception:                                   # noqa: BLE001
-            zoned = False
-        if zoned:
-            # Plan 58. An Auto cell comes from the fine zone, which follows
-            # the geometry, not from the block the mesh fills.
+        # DP-8303. The base grid is made round the geometry, not round the
+        # mesh, which fills the block or a part of the model only.
+        if hasattr(engine, 'base_cell_size'):
             bounds = self._generation_bounds(session) or bounds
         size, source, reason = engine.requested_cell_size(
             session.state.db, bounds=bounds,
-            hex_bounds=self._bounding_hex_bounds(session) or bounds)
+            hex_bounds=self._bounding_hex_bounds(session) or bounds,
+            case_path=session.case_path)
         return RequestedSize(size, source, reason)
 
     def _generation_bounds(self, session: CaseSession):
         """DP-576. The imported geometry's extent, else the bounding hex's."""
+        from foammesh.core.geometry import GeometryArtifactStore
+
+        from . import region_answers
+        kept = region_answers.extent(GeometryArtifactStore(session.case_path))
+        if kept is not None:
+            return kept
         try:
             surface = self._assembled_surface(session)
         except Exception:                                   # noqa: BLE001
@@ -17896,7 +23936,14 @@ runTimeModifiable true;
                 continue
             faces = []
             for reference in group.get('source_refs') or ():
+                # DP-7990. The reference counts its faces over the whole
+                # file. A CAD face says that number in the name of its solid;
+                # its ``face_index`` starts again in every part.
                 index = reference.get('face_index')
+                if 'xde_name' in reference:
+                    whole = re.fullmatch(
+                        r'face(\d+)', str(reference.get('original_name')))
+                    index = whole.group(1) if whole else index
                 if index is not None:
                     faces.append(int(index))
             mapping[uuid] = (geometry_id, tuple(faces))
@@ -18113,6 +24160,7 @@ runTimeModifiable true;
             raise ValidationFailedError(str(error)) from error
 
         path = waiver_module.write(session.case_path, waiver)
+        self._decision_to_be_saved(session)
         return self._read_result(session, command, {
             'waiver': waiver.to_dict(),
             'waiver_fingerprint': waiver.fingerprint,
@@ -18231,9 +24279,7 @@ runTimeModifiable true;
         An engine with no native gate keeps the old `canonical` lookup and,
         finding nothing, still says "not evaluated" -- which is then true.
         """
-        from foammesh.core.gmsh.quality import REPORT_TASK_ID
-
-        report = self._current_report(session, REPORT_TASK_ID)
+        report = self._kept_mesh_report(session)
         if report is None:
             report = self._current_report(session, 'canonical')
         if report is None:
@@ -18464,7 +24510,7 @@ runTimeModifiable true;
             'readout': readout_module.readout_for(task_id, document).to_dict()})
 
     def _require_export_authorization(self, session: CaseSession,
-                                      command: Command):
+                                      command: Command, summary=None):
         """Plan 23 §8.6. Call before creating the destination, never after.
 
         A refusal that fires after the file exists has already published the
@@ -18482,7 +24528,8 @@ runTimeModifiable true;
 
         try:
             stamp = authorize(command.operation,
-                              summary=self._qualification_summary(session),
+                              summary=(summary or
+                                       self._qualification_summary(session)),
                               case_path=session.case_path)
         except ExportRefused as error:
             raise PreconditionFailedError(str(error)) from error
@@ -18541,6 +24588,8 @@ runTimeModifiable true;
     @staticmethod
     def _record_export_intent(session: CaseSession, target: str,
                               destination) -> None:
+        if getattr(session, 'read_only', False):
+            return      # DP-7284. Noted in the case, which is not ours now.
         from foammesh.core.engine import surface_capabilities
         document = surface_capabilities.document_of(session.state.db)
         if document:
@@ -18589,6 +24638,8 @@ runTimeModifiable true;
         target = configured_target_solver(session.state.db)
         entries = ImportExportService(utilities).export_entries(
             case_path=session.case_path, target_solver=target)
+        entries = [self._asked_entry(session, entry, target)
+                   for entry in entries]
         recommended = 'su2' if target == 'su2' else 'openfoam'
         # DP-7039 (user, 2026-12-15). The project file is not an export
         # format: it is what Open in FoamFlow / SU2Flow saves and hands
@@ -18614,7 +24665,34 @@ runTimeModifiable true;
             'meshes_a_section': bool(_meshes_a_section(session.state.db)),
         })
 
-    def _export_native(self, session: CaseSession, command: Command) -> OperationResult:
+    @classmethod
+    def _asked_entry(cls, session: CaseSession, entry, target: str):
+        """DP-7506. *entry*, refused in the list when its export would be.
+
+        The list looked at the files there are, the export also at the target
+        and the element order: OpenFOAM was on offer in a case meshed for SU2,
+        and SU2 for a second-order mesh, and both were refused when pressed.
+        """
+        from dataclasses import replace
+        name = entry.entry_id
+        if name == 'foammesh':
+            name = 'su2' if target == 'su2' else 'openfoam'
+        in_case = name in ('fluent', 'openfoam_format')          # DP-8189
+        if not entry.available or not in_case and \
+                name != 'openfoam' and name not in cls._EXPORT_SOURCES:
+            return entry
+        try:
+            if in_case:
+                cls._require_openfoam_files(session)
+            elif name == 'openfoam':
+                cls._require_authored_mesh(session)
+            else:
+                cls._require_exportable_mesh(session, name)
+        except PreconditionFailedError as refusal:
+            return replace(entry, available=False, reason=str(refusal))
+        return entry
+
+    async def _export_native(self, session: CaseSession, command: Command) -> OperationResult:
         from foammesh.core.import_export.service import ImportExportService
         self._require_authored_mesh(session)            # DP-6689
         self._export_intent_gate(session, 'openfoam')   # Plan 49 SR7
@@ -18624,21 +24702,59 @@ runTimeModifiable true;
         # refusal with its reason, as the other exports give; it reached the
         # local API as an unhandled ValueError and an HTTP 500.
         try:
-            result = ImportExportService().export_native_case(session.case_path, destination)
+            # DP-8821. The whole mesh is copied: beside the window.
+            result = await self._writing_beside(
+                session, lambda check, committing:
+                ImportExportService().export_native_case(
+                    session.case_path, destination, check=check,
+                    committing=committing),
+                'the export was cancelled; no file was written',
+                'export_cancelled')
         except (OSError, ValueError) as error:
-            raise ValidationFailedError(str(error)) from error
+            from foammesh.support import long_paths
+            raise ValidationFailedError(
+                long_paths.no_room_for_export(destination)
+                if isinstance(error, OSError)
+                and long_paths.was_too_long(error) else str(error)) from error
         self._record_export_intent(session, 'openfoam', destination)
         return self._read_result(session, command, {'export': _to_payload(result),
                                                     'destination': str(destination),
                                                     'qualification': qualification})
 
-    #: The exports that convert through Gmsh. Plan 35 CR7: Gmsh is native
-    #: code the window does not load, and its WSL route used to hold the
-    #: owner loop for up to 900 s, so these run in a worker process. CGNS
-    #: converts through Gmsh whenever the case has an accepted Gmsh run.
-    _GMSH_EXPORTS = frozenset({'gmsh', 'med', 'unv', 'cgns'})
+    @staticmethod
+    def _require_room(destination: Path, entry_id: str) -> None:
+        """DP-8172. A mesh file with a longer path than Windows allows is
+        refused in plain words, before it is made."""
+        from foammesh.core.import_export.handoff import SU2_SIDECAR_SUFFIX
+        from foammesh.support import long_paths
+        beside = (len(SU2_SIDECAR_SUFFIX + '.tmp') - len('.su2')
+                  if entry_id == 'su2' else 0)
+        if (len(os.path.abspath(destination)) + beside > long_paths.FILE_LIMIT
+                and long_paths.limited()):
+            raise ValidationFailedError(
+                long_paths.no_room_for_export(Path(destination).parent),
+                details={'error': 'path_too_long', 'field': 'destination'})
+
+    @staticmethod
+    async def _look_at_su2_mesh(session: CaseSession) -> None:
+        """DP-8821. The SU2 check compares every file of the mesh with what
+        its run wrote. They are read here, beside the window; the check then
+        has the answers, which are kept until a file changes."""
+        from foammesh.core.import_export.service import ImportExportService
+        await asyncio.to_thread(
+            ImportExportService.native_su2_artifact, session.case_path)
 
     async def _dataset_export(self, session, command, entry_id) -> OperationResult:
+        """One mesh file, written by a worker process.
+
+        Plan 35 CR7: most convert through Gmsh, native code the window does
+        not load, whose WSL route used to hold the owner loop for up to
+        900 s. DP-7747, DP-7843: the VTU and the SU2 file too, as nothing
+        could stop a thread that was writing one, and Cancel did not know of
+        it.
+        """
+        if entry_id == 'su2':
+            await self._look_at_su2_mesh(session)
         self._require_exportable_mesh(session, entry_id)
         # Plan 49 SR7. SU2 is judged as SU2; every other dataset carries the
         # mesh's named groups and no solver coupling.
@@ -18646,7 +24762,7 @@ runTimeModifiable true;
         self._export_intent_gate(session, intent_target)
         qualification = self._require_export_authorization(session, command)
         destination = self._destination(session, command)
-        from foammesh.core.import_export.service import ImportExportService
+        self._require_room(destination, entry_id)
         adapter = {
             'vtk': 'export_vtu',
             'cgns': 'export_cgns',
@@ -18655,59 +24771,109 @@ runTimeModifiable true;
             'med': 'export_med',
             'unv': 'export_unv',
         }[entry_id]
+        project = None
+        if entry_id == 'su2':
+            # DP-7392. Read here, on the thread that owns the project.
+            from foammesh.core.import_export.handoff import snapshot_project
+            project = snapshot_project(session.state.db)
         try:
             with self._replacing(session, command, destination, entry_id):
-                if entry_id in self._GMSH_EXPORTS:
-                    payload = await self._export_in_worker(
-                        session, adapter, destination)
-                else:
-                    # Plan 35 CR7: a VTK write is file work, off the loop.
-                    payload = dict(_to_payload(await asyncio.to_thread(
-                        getattr(ImportExportService(), adapter),
-                        session.case_path, destination)))
+                payload = await self._export_in_worker(
+                    session, adapter, destination, project=project)
         except (OSError, ValueError) as error:
             raise ValidationFailedError(str(error)) from error
         self._record_export_intent(session, intent_target, destination)
         payload['qualification'] = qualification
         return self._read_result(session, command, payload)
 
-    async def _export_in_worker(self, session, adapter: str,
-                                destination) -> dict:
+    async def _export_in_worker(self, session, adapter: str, destination, *,
+                                project=None, record: bool = True) -> dict:
         """One ``ImportExportService`` export, run in a worker process.
 
         A refusal the service raised comes back as the same ``ValueError`` or
         ``OSError``; a worker that died says the writer crashed; one that
         could not start or was stopped says so. Nothing falls back to running
-        the conversion in this process.
+        the conversion in this process. *project* is the snapshot of the
+        project an SU2 export reads; without *record* the export is not
+        written into the history.
         """
-        from foammesh.core.jobs import local_worker
+        from dataclasses import asdict
+
+        from foammesh.core.import_export.handoff import SU2_SIDECAR_SUFFIX
+        from foammesh.core.jobs import local_worker, pipeline_cancel
         from foammesh.support import resource_budget as budget
 
-        operation = 'export.dataset'
+        # DP-7935. The export this is a step of: a Cancel that came before
+        # there was a worker to stop stops it here.
+        run = pipeline_cancel.current(session.case_path)
+
+        def cancelled() -> bool:
+            return run is not None and run.cancelled
+        fmt = adapter.removeprefix('export_')
+        # These two hold the whole mesh in the worker.
+        operation = ('export.vtk' if fmt in ('vtu', 'su2')
+                     else 'export.dataset')
         estimate = budget.estimate_peak_bytes(operation, None)
         try:
-            grant = await budget.controller().admit(
-                operation, estimate, priority=budget.PRIORITY_INTERACTIVE)
+            grant = await _unless_cancelled(budget.controller().admit(
+                operation, estimate, priority=budget.PRIORITY_INTERACTIVE),
+                cancelled)
         except budget.OverBudget as refusal:
             raise CheckOverBudgetError(
                 f'the export was not started: {refusal}',
                 details=dict(refusal.to_dict(), outcome='refused',
                              operation=operation, retryable=True)) from None
-        async with grant:
-            outcome = await local_worker.run_worker(
-                operation, {'parameters': {
-                    'format': adapter.removeprefix('export_'),
-                    'case_path': str(Path(session.case_path).resolve()),
-                    'destination': str(Path(destination).resolve()),
-                    'gmsh_runtime': _gmsh_runtime()}},
-                cap_bytes=grant.cap_bytes, group=str(session.case_path))
+        # DP-7746. A stopped worker leaves its file, unfinished under its own
+        # name or, stopped at the end, whole under the person's: the next
+        # export to that name was refused for a file of an export that was
+        # reported as not run.
+        from foammesh.core.import_export.service import ImportExportService
+        target, token = Path(destination).resolve(), uuid.uuid4().hex
+        left, stopped = [ImportExportService.staging_path(target, token)], True
+        # The Gmsh conversion writes that file under one more name first.
+        left.append(left[0].with_name(f'{left[0].stem}.part{target.suffix}'))
+        if not target.exists():
+            left.append(target)
+        # DP-7843. The hand-off beside an SU2 file: of an earlier export of
+        # that name it is kept as it was, with the file it describes.
+        beside, before = None, None
+        if fmt == 'su2':
+            beside = target.with_name(target.stem + SU2_SIDECAR_SUFFIX)
+            before = beside.read_bytes() if beside.is_file() else None
+            left += [beside.with_name(beside.name + '.tmp')]
+            left += [beside] if before is None else []
+        parameters = {}
+        if project is not None:
+            parameters['project'] = asdict(project)
+        if not record:
+            parameters['record'] = False
+        try:
+            async with grant:
+                outcome = await local_worker.run_worker(
+                    'export.dataset', {'parameters': {
+                        'format': fmt, 'staging_id': token,
+                        'case_path': str(Path(session.case_path).resolve()),
+                        'destination': str(target),
+                        'gmsh_runtime': _gmsh_runtime(), **parameters}},
+                    cap_bytes=grant.cap_bytes, group=str(session.case_path),
+                    cancelled=cancelled)
+            # A worker that answered has cleaned up after itself.
+            stopped = not (outcome.ok
+                           or outcome.status == local_worker.FAILED)
+        finally:
+            if stopped:
+                await asyncio.to_thread(_remove_unfinished, left)
+                if before is not None and (not beside.is_file()
+                                           or beside.read_bytes() != before):
+                    beside.write_bytes(before)
         if outcome.ok:
             return dict(outcome.payload.get('result') or {})
         if outcome.status == local_worker.FAILED:
             if outcome.error_class in ('OSError', 'FileNotFoundError',
                                        'PermissionError'):
                 raise OSError(outcome.message)
-            if outcome.error_class == 'RuntimeError':
+            if (outcome.error_class == 'RuntimeError'
+                    and fmt not in ('vtu', 'su2')):
                 raise CapabilityUnavailableError(
                     outcome.message, details={'capability': 'gmsh',
                                               'error': 'gmsh_unavailable'})
@@ -18716,22 +24882,32 @@ runTimeModifiable true;
                        retryable=True)
         if outcome.status == local_worker.CRASHED:
             raise ValidationFailedError(
-                'export failed (the Gmsh writer crashed); the case is '
+                f'export failed (the '
+                f'{ {"vtu": "VTK", "su2": "SU2"}.get(fmt, "Gmsh")} '
+                'writer crashed); the case is '
                 'untouched and the export can be run again', details=details)
         if outcome.status == local_worker.OVER_BUDGET:
             raise CheckOverBudgetError(
                 f'the export stopped: {outcome.message}', details=details)
+        if outcome.status == local_worker.CANCELLED:
+            raise CheckUnavailableError(
+                'the export was cancelled; no file was written',
+                details=dict(details, error='export_cancelled'))
+        # The worker's sentences are about the checks it mostly runs.
         raise CheckUnavailableError(
-            f'the export did not run: {outcome.message}', details=details)
+            'the export did not run: '
+            + outcome.message.replace('the check', 'the export'),
+            details=details)
 
     @staticmethod
-    def _replacing(session, command, destination, entry_id):
+    def _replacing(session, command, destination, entry_id, said=None):
         """The one overwrite an export may do, when it was asked (DP-680).
 
         ``overwrite`` is honoured for the two exports the Export page offers
         it on, an OpenFOAM case folder and an SU2 file; asked of any other
         format it is refused rather than ignored.
         """
+        from foammesh.core.import_export import export_press
         from foammesh.core.import_export.overwrite import (
             FOLDER, SU2, replacing)
         overwrite = bool(command.parameters.get('overwrite', False))
@@ -18740,8 +24916,13 @@ runTimeModifiable true;
             raise ValidationFailedError(
                 f'overwrite is offered for OpenFOAM case folders and SU2 '
                 f'files only, not {entry_id}')
-        return replacing(destination, kind or FOLDER, overwrite=overwrite,
-                         protected=(session.case_path,))
+        press = export_press.current()
+        if press is not None:
+            # DP-7935. The files are brought together when the press ends.
+            said = press.said
+        return export_press.held(replacing(
+            destination, kind or FOLDER, overwrite=overwrite,
+            protected=(session.case_path,), said=said))
 
     async def _export_vtk(self, session, command):
         return await self._dataset_export(session, command, 'vtk')
@@ -18761,15 +24942,81 @@ runTimeModifiable true;
     async def _export_unv(self, session, command):
         return await self._dataset_export(session, command, 'unv')
 
+    def _fluent_destination(self, session, command) -> Path | None:
+        """DP-8188. Where the Fluent file goes: where the caller says, else
+        the exports folder of a case Close takes away (:func:`person_folder`,
+        the rule of DP-7969), under a name that is free. None for a case in a
+        folder of the person's own, which keeps it in ``fluentInterface``."""
+        from foammesh.core.case import project as projects
+        from foammesh.core.case.project_files import case_name
+        from foammesh.core.case.scratch import is_scratch_case, suggested_name
+        from foammesh.core.import_export import export_press
+        case = Path(session.case_path)
+        if command.parameters.get('destination'):
+            destination = self._destination(session, command,
+                                            required_suffix='.msh')
+            if destination.exists():
+                raise ValidationFailedError(
+                    f'export destination already exists: {destination}')
+            return destination
+        scratch = is_scratch_case(case)
+        if not scratch and projects.version_file(case) is None:
+            return None
+        folder = projects.person_folder(case)
+        if folder is None:
+            raise ValidationFailedError(
+                'destination path is required: the case has no name yet, and '
+                'the folder it is in is removed when it is closed')
+        name = suggested_name(case) if scratch else case_name(case)
+        if not scratch:                                         # DP-8172
+            from foammesh.core.import_export.offered_place import (
+                fitting, folders_of)
+            folder, name = fitting(folders_of(case), name)
+        destination, number = folder / f'{name}.msh', 2
+        while destination.exists():
+            destination = folder / f'{name}_{number}.msh'
+            number += 1
+        press = export_press.current()
+        if press is not None:
+            press.look(str(destination))
+        return destination
+
     async def _export_fluent(self, session, command):
-        self._require_mesh(session, export=True)
+        self._require_openfoam_files(session)
+        self._export_intent_gate(session, 'native')              # DP-8881
         await self._utility_ready('foamMeshToFluent')
         qualification = self._require_export_authorization(session, command)
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
         from foammesh.core.import_export.fluent_export import FluentMeshExportService
-        result = await FluentMeshExportService(
-            session.jobs, utility='foamMeshToFluent',
-            launcher=registry.command).run(session.case_path)
+        from foammesh.core.import_export.export_press import held, set_aside
+        from foammesh.core.import_export.fluent_zones import region_kinds
+        case = Path(session.case_path).resolve()
+        destination = self._fluent_destination(session, command)
+        result = None
+        try:
+            if destination is not None:
+                await asyncio.to_thread(destination.parent.mkdir,
+                                        parents=True, exist_ok=True)
+            # DP-7935. The converter writes over the file of the last export.
+            written = case / 'fluentInterface' / f'{case.name}.msh'
+            with (held(set_aside(written)) if destination is None
+                  else set_aside(written, give_back=True)):
+                result = await FluentMeshExportService(
+                    session.jobs, utility='foamMeshToFluent',
+                    launcher=registry.command).run(
+                        session.case_path,
+                        kinds=region_kinds(session.state.db),
+                        destination=destination,
+                        timeout=_stage_timeout(command.parameters, None))
+                if not result.succeeded:
+                    raise _NothingWritten
+        except _NothingWritten:
+            pass
+        except OSError as error:
+            raise ValidationFailedError(str(error)) from error
+        if result.succeeded:
+            self._record_export_intent(session, 'native', result.output)
         payload = dict(result.to_dict())
         payload['qualification'] = qualification
         return OperationResult(
@@ -18777,21 +25024,47 @@ runTimeModifiable true;
             session.revisions, payload=payload)
 
     async def _export_format_convert(self, session: CaseSession, command: Command) -> OperationResult:
-        self._require_mesh(session, export=True)
+        self._require_openfoam_files(session)
         write_format = command.parameters.get('write_format')
         if write_format not in {'ascii', 'binary'}:
             raise ValidationFailedError('write_format must be ascii or binary')
         await self._utility_ready('foamFormatConvert')
+        self._ensure_openfoam_case(session)
         registry = self._capabilities_registry()
+        from foammesh.core.import_export.case_mesh import (
+            changed_run, record_files_rewritten)
         from foammesh.core.import_export.format_convert import FoamFormatConvertService
-        result = await FoamFormatConvertService(
-            session.jobs, utility='foamFormatConvert',
-            launcher=registry.command).run(
-                session.case_path, write_format=write_format,
-                compression=bool(command.parameters.get('compression', False)),
-                commit_settings=bool(command.parameters.get('commit_settings', False)),
-                on_line=command.parameters.get('on_line'))
+        from foammesh.core.jobs import pipeline_cancel
+        run = pipeline_cancel.start(session.case_path)               # DP-7935
+        try:
+            changed = await asyncio.to_thread(changed_run, session.case_path)
+            run.check()
+            result = await FoamFormatConvertService(
+                session.jobs, utility='foamFormatConvert',
+                launcher=registry.command).run(
+                    session.case_path, write_format=write_format,
+                    compression=bool(command.parameters.get('compression', False)),
+                    commit_settings=bool(command.parameters.get('commit_settings', False)),
+                    timeout=_stage_timeout(command.parameters, None),
+                    on_line=command.parameters.get('on_line'), run=run)
+            run.check()
+        except pipeline_cancel.PipelineCancelled as error:
+            raise _export_cancelled(
+                'the conversion was cancelled; the mesh and its settings are '
+                'as they were') from error
+        finally:
+            pipeline_cancel.finish(run)
         if result.succeeded:
+            if changed is None:
+                # DP-7500. The same mesh in other bytes is still the run's.
+                await asyncio.to_thread(
+                    record_files_rewritten, session.case_path)
+            # DP-8021. And its check is still a check of it.
+            from foammesh.core.quality.checkmesh_service import (
+                MeshCheckService)
+            await asyncio.to_thread(
+                MeshCheckService.follow_rewritten_files, session.case_path,
+                result.before_fingerprint, result.after_fingerprint)
             session.state.bus.publish(
                 Event.ARTIFACT_MESH_CHANGED, operation=command.operation)
         return OperationResult(
@@ -18821,14 +25094,22 @@ runTimeModifiable true;
         ``app`` is ``foamflow`` or ``su2flow``; left out, the case's target
         decides (SU2 → SU2Flow, else FoamFlow). ``program`` is the
         application's program; left out, the one remembered from the last
-        press, the ``FOAMMESH_FOAMFLOW`` / ``FOAMMESH_SU2FLOW`` variable or
-        an installed copy. With none it is refused (``flow_program_not_found``)
-        and the window asks where it is. ``check_only`` answers which
-        application and program a press would use, and does nothing."""
+        press, the ``FOAMMESH_FOAMFLOW`` / ``FOAMMESH_SU2FLOW`` variable, the
+        one Windows opens the file with or an installed copy. With none it is
+        refused (``flow_program_not_found``) and the window asks where it is.
+        ``check_only`` answers which application and program a press would
+        use, and does nothing.
+
+        DP-7391, DP-7394. Inside Erevnaa.AI (:mod:`foammesh.support.hosting`)
+        the file is sent to the host, which opens it: ``sent`` is true,
+        ``opened`` is not (the host may still be asking in which tab), and
+        nothing is looked for or started here, whatever the host answers.
+        ``opened_by`` says which it was."""
         from dataclasses import replace
         from foammesh.core.case import flow_apps
         from foammesh.core.case import project_files
         from foammesh.settings.app_settings import appSettings
+        from foammesh.support import hosting
         parameters = dict(command.parameters or {})
         requested = parameters.pop('app', None)
         given = str(parameters.pop('program', '') or '').strip()
@@ -18847,38 +25128,64 @@ runTimeModifiable true;
                         'error': 'flow_program_invalid', 'field': 'program',
                         'app': flow.app_id})
             program = Path(given).expanduser()
+        elif hosting.request_folder() is not None:
+            program = None
+        elif hosting.hosted_in_tab():
+            program = flow_apps.find_program(flow)
         else:
             try:
                 remembered = appSettings.getFlowProgram(flow.app_id)
             except Exception:                                # noqa: BLE001
                 remembered = ''
             program = flow_apps.find_program(flow, remembered)
+        requests = None if given else hosting.request_folder()
         facts = {'app': flow.app_id, 'app_name': flow.name,
                  'target_solver': flow.target,
-                 'program': str(program) if program else ''}
+                 'program': str(program) if program else '',
+                 'opened_by': ('host' if requests is not None
+                               else 'program' if program else '')}
         held = project_files.session_for(session.case_path)
         facts['project_file'] = str(held.path) if held is not None else ''
         if check_only:
             return self._read_result(session, command, facts)
-        if program is None:
-            raise PreconditionFailedError(
-                f'{flow.name} was not found on this computer. Choose its '
-                f'program ({flow.name}.exe) and press Open in {flow.name} '
-                f'again.', details={'error': 'flow_program_not_found',
-                                    'app': flow.app_id, 'app_name': flow.name})
+        missing = PreconditionFailedError(flow_apps.not_found(flow), details={
+            'error': 'flow_program_not_found', 'app': flow.app_id,
+            'app_name': flow.name})
+        if program is None and requests is None:
+            raise missing
         if held is None:
             raise PreconditionFailedError(
                 f'This case has no project file yet, so there is nothing to '
                 f'open in {flow.name}. Save the case first.', details={
                     'error': 'no_project_file', 'app': flow.app_id})
-        exported = await self._export_foammesh(session, replace(
-            command, operation='case.export.foammesh', parameters=parameters))
-        payload = dict(getattr(exported, 'payload', None) or {})
+        # DP-7935. A Cancel while the file is saved: the application is not
+        # opened.
+        from foammesh.core.jobs import pipeline_cancel
         progress = parameters.get('on_progress') or (lambda _message: None)
-        progress('Saving the FoamMesh file')
-        # Packed whole now, mesh included, so no background pack rewrites
-        # the file while the application is reading it.
-        await asyncio.to_thread(held.save, include_mesh=True)
+        run = pipeline_cancel.start(session.case_path)
+        try:
+            with held.saving_whole():
+                exported = await self._export_foammesh(session, replace(
+                    command, operation='case.export.foammesh',
+                    parameters=parameters))
+            payload = dict(getattr(exported, 'payload', None) or {})
+            progress('Saving the FoamMesh file')
+            # Packed whole now, mesh included, so no background pack rewrites
+            # the file while the application is reading it.
+            await asyncio.to_thread(held.save, include_mesh=True)
+            run.check()
+        except pipeline_cancel.PipelineCancelled as error:
+            raise _export_cancelled(
+                f'Cancelled: {flow.name} was not opened. The FoamMesh file '
+                'was saved.') from error
+        finally:
+            pipeline_cancel.finish(run)
+        if requests is not None:
+            progress(f'Sending the FoamMesh file to {flow.name}')
+            await self._send_to_the_host(requests, flow, held.path)
+            payload.update(facts, pid=None, opened=False, sent=True,
+                           project_file=str(held.path))
+            return self._read_result(session, command, payload)
         progress(f'Opening {flow.name}')
         try:
             pid = flow_apps.launch(program, held.path)
@@ -18889,14 +25196,66 @@ runTimeModifiable true;
                     'error': 'flow_launch_failed', 'app': flow.app_id,
                     'program': str(program),
                     'project_file': str(held.path)}) from error
-        try:
-            appSettings.setFlowProgram(flow.app_id, str(program))
-        except Exception:                                    # noqa: BLE001
-            logger.warning('the %s program was not remembered', flow.name,
-                           exc_info=True)
+        # DP-7389. A program that ends at once is not open. Exit code 0 is
+        # one that gave the file to a window it already has.
+        code = await asyncio.to_thread(flow_apps.exit_code_at_once, pid)
+        # Kept is what a person chose. One that closed at once is let go of,
+        # or the next press would try it again and never ask.
+        if code or (given and not flow_apps.is_registered(program)):
+            try:
+                if not code:
+                    appSettings.setFlowProgram(flow.app_id, str(program))
+                elif appSettings.getFlowProgram(flow.app_id) == str(program):
+                    appSettings.setFlowProgram(flow.app_id, '')
+            except Exception:                                # noqa: BLE001
+                logger.warning('the %s program was not remembered', flow.name,
+                               exc_info=True)
+        if code:
+            shown = (code if abs(code) < 0x10000
+                     else '0x' + format(code & 0xffffffff, 'X'))
+            raise PreconditionFailedError(
+                f'The FoamMesh file was saved, but {flow.name} closed again '
+                f'at once (exit code {shown}), so it is not open. Start '
+                f'{flow.name} by itself to see why ({program}).', details={
+                    'error': 'flow_launch_failed', 'app': flow.app_id,
+                    'program': str(program), 'exit_code': code,
+                    'project_file': str(held.path)})
         payload.update(facts, project_file=str(held.path), pid=pid,
-                       opened=True)
+                       opened=True, opened_by='program')
         return self._read_result(session, command, payload)
+
+    @staticmethod
+    async def _send_to_the_host(requests, flow, file) -> None:
+        """DP-7394. Ask the host of FoamMesh's tab to open *file* in *flow*,
+        and come back when it has taken that over. It is the only one that
+        starts anything: what it refuses is raised with its own sentence, and
+        with no answer the reader is told where the file is."""
+        import threading
+        from foammesh.support import hosting
+        stopped = threading.Event()
+        try:
+            answer = await asyncio.to_thread(
+                hosting.ask_to_open, requests, flow.app_id, file,
+                seconds=hosting.answer_seconds(), stopped=stopped)
+        except OSError:
+            logger.warning('the host was not asked to open %s', flow.name,
+                           exc_info=True)
+            answer = None
+        finally:
+            stopped.set()
+        if answer is not None and answer.ok:
+            return
+        code = answer.code if answer is not None else 'no_answer'
+        said = answer.message if answer is not None else ''
+        raise PreconditionFailedError(
+            said or (
+                f'The FoamMesh file is saved, but Erevnaa.ai did not open it '
+                f'in {flow.name}. It is here: {file}'),
+            details={'error': ('flow_program_not_found'
+                               if code == hosting.NOT_INSTALLED
+                               else 'flow_launch_failed'),
+                     'app': flow.app_id, 'app_name': flow.name,
+                     'host_code': code, 'project_file': str(file)})
 
     async def _export_foammesh_su2(self, session: CaseSession,
                                    command: Command) -> OperationResult:
@@ -18911,29 +25270,55 @@ runTimeModifiable true;
                 'export. Nothing has been exported.',
                 details={'error': 'foammesh_su2_options',
                          'field': 'options'})
+        await self._look_at_su2_mesh(session)
         self._require_exportable_mesh(session, 'su2')
         self._export_intent_gate(session, 'su2')        # Plan 49 SR7
         qualification = self._require_export_authorization(session, command)
         target, deliver = self._foammesh_target(session, command)
-        from foammesh.core.import_export import foammesh_export
+        from foammesh.core.import_export import export_press, foammesh_export
         from foammesh.core.import_export import foammesh_records as records
         from foammesh.core.import_export.handoff import snapshot_project
-        from foammesh.core.import_export.service import ImportExportService
+        from foammesh.core.import_export.service import (
+            ImportExportService, su2_name_in)
+        from foammesh.core.jobs import pipeline_cancel
 
         # Read on the thread that owns the project; the packing runs in a
         # worker thread.
         project = snapshot_project(session.state.db)
         sizing = records.sizing_summary(session.state.db, session.case_path,
                                         'gmsh')
+        # DP-7843. Cancel stops the worker that writes the SU2 file, or ends
+        # the packing at its next block.
+        token = pipeline_cancel.start(session.case_path)
+
+        def keep(packed):
+            export_press.commit(token)          # the project file changes now
+            return deliver(packed)
         try:
             with self._foammesh_staging(session, target) as packed:
+                exported = await self._export_in_worker(
+                    session, 'export_su2',
+                    packed.parent / 'su2' / su2_name_in(target),
+                    project=project, record=False)
+                token.check()
                 payload = await asyncio.to_thread(
                     ImportExportService().export_foammesh_su2,
                     session.case_path, packed, db=project,
                     foamcad=foammesh_export.foamcad_origin(project),
-                    provenance={'sizing': sizing}, deliver=deliver)
+                    provenance={'sizing': sizing}, deliver=keep,
+                    exported=exported, check=token.check)
+        except (pipeline_cancel.PipelineCancelled,
+                CheckUnavailableError) as error:
+            if not token.cancelled:
+                raise
+            raise CheckUnavailableError(
+                'the export was cancelled; the FoamMesh file was not written',
+                details={'error': 'export_cancelled', 'outcome': 'cancelled',
+                         'retryable': True}) from error
         except (OSError, ValueError, RuntimeError) as error:
             raise ValidationFailedError(str(error)) from error
+        finally:
+            pipeline_cancel.finish(token)
         self._record_export_intent(session, 'su2', target)
         payload = dict(payload or {})
         payload['qualification'] = qualification
@@ -18966,8 +25351,17 @@ runTimeModifiable true;
                     f'destination out. Nothing has been exported.', details={
                         'error': 'foammesh_destination',
                         'field': 'destination', 'project_file': str(target)})
+            if not held.takes_an_export():                  # DP-8325
+                raise PreconditionFailedError(
+                    f'{held.mesh_not_saved} The FoamMesh file was not '
+                    f'exported.', details={
+                        'error': 'mesh_not_saved',
+                        'project_file': str(target)})
 
             def keep(packed):
+                # DP-8880. What the file holds is not what the last export
+                # put there: that one may have been without the extrusion.
+                _FOAMMESH_FILE_WRITTEN.pop(str(target), None)
                 return project_files.store_handoff(session.case_path, packed)
         else:
             if not given:
@@ -19011,13 +25405,17 @@ runTimeModifiable true;
     def _foammesh_staging(session: CaseSession, target):
         """Where the hand-off is written before it goes into the project
         file *target*: in the case's ``exports`` folder, which is not packed,
-        and gone afterwards."""
+        and gone afterwards. DP-8172: with the start of its name only. The
+        whole name of a long one was twice in the path of every file of the
+        mesh, and the hand-off was not written."""
         exports = Path(session.case_path) / 'exports'
         had = exports.is_dir()
-        folder = exports / f'.handoff-{uuid.uuid4().hex[:8]}'
+        from foammesh.core.case.project_file import HANDOFF_STAGING
+        folder = exports / f'{HANDOFF_STAGING}{uuid.uuid4().hex[:8]}'
         folder.mkdir(parents=True)
         try:
-            yield folder / Path(target).name
+            target = Path(target)
+            yield folder / (target.stem[:24].rstrip(' .') + target.suffix)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
             if not had:
@@ -19046,6 +25444,14 @@ runTimeModifiable true;
                 raise ValidationFailedError(problem, details={
                     'error': 'wedge_axis_zero', 'field': 'options.axis',
                     'axis': list(raw.get('axis'))})
+        if isinstance(raw, dict) and raw.get('model') == 'plane':
+            from foammesh.core.mesh.extrusion_options import (
+                plane_thickness_problem)
+            problem = plane_thickness_problem(raw.get('thickness'))
+            if problem:                                          # DP-8883
+                raise ValidationFailedError(problem, details={
+                    'error': 'thickness_not_above_zero',
+                    'field': 'options.thickness'})
         # DP-6689. No mesh is refused in words, before any gate, destination
         # check or OpenFOAM tool (only the options' own check comes first).
         self._require_authored_mesh(session)
@@ -19053,7 +25459,7 @@ runTimeModifiable true;
         qualification = self._require_export_authorization(session, command)
         foammesh = entry_id == 'foammesh'
         from foammesh.core.wsl_paths import behind_drive_alias
-        extra = {}
+        extra, kept = {}, []
         if foammesh:
             destination, extra['deliver'] = self._foammesh_target(
                 session, command)
@@ -19079,12 +25485,15 @@ runTimeModifiable true;
         from foammesh.core.import_export.handoff import (
             HandoffVerificationError)
         from foammesh.core.import_export.zone_split import ZoneSplitRefusal
+        from foammesh.core.mesh.extrusion_options import (
+            RegionSidesError, SideOffPlaneError)
+        from foammesh.core.jobs.pipeline_cancel import PipelineCancelled
         service = AuthoredExportService(
             capabilities=self._capabilities_registry())
         try:
             with (self._foammesh_staging(session, destination) if foammesh
                   else self._replacing(session, command, destination,
-                                       entry_id)) as written:
+                                       entry_id, kept)) as written:
                 payload = await (service.run_foammesh if foammesh
                                  else service.run)(
                     session, behind_drive_alias(written), **extra,
@@ -19092,6 +25501,12 @@ runTimeModifiable true;
                     options=options,
                     on_line=command.parameters.get('on_line'),
                     on_progress=command.parameters.get('on_progress'))
+        except PipelineCancelled as error:                   # DP-7747
+            left = 'the FoamMesh file was not' if foammesh else 'no file was'
+            raise CheckUnavailableError(
+                f'the export was cancelled; {left} written', details={
+                    'error': 'export_cancelled', 'outcome': 'cancelled',
+                    'retryable': True}) from error
         except NoMeshToExportError as error:
             # DP-6689. The service's own check, should the mesh go between
             # the check above and the write.
@@ -19103,7 +25518,13 @@ runTimeModifiable true;
             # Plan 49 SR8 (DP-6007). The final check's refusal carries the
             # sidecar's verdict -- its path and each fault's code -- not
             # only the sentence.
-            raise ValidationFailedError(str(error), details={
+            # DP-7502. And where the files are, or that the older ones are
+            # back.
+            where = ('What was there before is still there.'
+                     if command.parameters.get('overwrite') else
+                     'The files are kept there so that you can look at them.')
+            raise ValidationFailedError(
+                f'{error} The folder is {destination}. {where}', details={
                 'error': 'handoff_check_failed',
                 'handoff': error.result.summary()}) from error
         except FoamMeshExportError as error:
@@ -19126,11 +25547,27 @@ runTimeModifiable true;
             # build: the sentence, and the code that names which.
             raise ValidationFailedError(error.message, details={
                 'error': error.code}) from error
-        except (OSError, ValueError, RuntimeError) as error:
+        except (RegionSidesError, SideOffPlaneError) as error:
+            # DP-7742, DP-7745.
             raise ValidationFailedError(
-                self._su2_target_openfoam_refusal(session) or str(error)
+                f'{error} Nothing has been exported.', details={
+                    'error': error.code, 'field': 'boundaries'}) from error
+        except (OSError, ValueError, RuntimeError) as error:
+            from foammesh.support import long_paths
+            said = str(error)
+            if isinstance(error, OSError) and long_paths.was_too_long(error):
+                # DP-8172. The FoamMesh file is there: what has no room is
+                # the case it is made from.
+                said = (f'The FoamMesh file was not written: '
+                        f'{long_paths.no_room(session.case_path)}'
+                        if foammesh
+                        else long_paths.no_room_for_export(destination))
+            raise ValidationFailedError(
+                self._su2_target_openfoam_refusal(session) or said
             ) from error
         payload = dict(payload or {})
+        if kept:                                             # DP-7503
+            payload['notes'] = [*(payload.get('notes') or ()), *kept]
         self._record_export_intent(session, 'openfoam', destination)
         payload['qualification'] = qualification
         return self._read_result(session, command, payload)
@@ -19146,7 +25583,7 @@ runTimeModifiable true;
         (Plan 28: an SU2 run publishes no polyMesh by design).
         """
         mesh = Path(session.case_path) / 'constant' / 'polyMesh'
-        if (mesh / 'points').exists() or (mesh / 'faces').exists():
+        if _holds_a_mesh(mesh):
             return ''
         try:
             from foammesh.core.engine.registry import configured_target_solver
@@ -19174,6 +25611,19 @@ _FOAMMESH_FILE_WRITTEN: dict = {}
 CHECK_TASK_OPERATIONS = DomainOperations.CHECK_TASK_OPERATIONS
 
 
+#: DP-7263. The operations that write out or measure the case mesh from inside
+#: the write queue, besides the ones that call ``_ensure_reconstructed``
+#: themselves (Check mesh, the SU2 check, ``mesh.reconstruct`` and every
+#: operation that edits the mesh).
+KEPT_MESH_READERS = (
+    'case.export.native', 'case.export.vtk', 'case.export.cgns',
+    'case.export.gmsh', 'case.export.su2', 'case.export.med',
+    'case.export.unv', 'case.export.fluent', 'case.export.format_convert',
+    'case.export.authored', 'case.export.foammesh', 'case.open_in_flow',
+    'quality.fidelity', 'quality.resolution')
+#: The ones that read it beside the queue.
+KEPT_MESH_QUERIES = ('mesh.info', 'quality.cell_fields')
+
 #: Plan 35 CR2. The operations that parse a mesh and so run in a worker
 #: process, never in the window's.
 WORKER_OPERATIONS = ('quality.fidelity', 'quality.resolution',
@@ -19192,6 +25642,35 @@ def _unreadable_mesh(refusals: list) -> dict:
             'read_error': refusal['reason']}
 
 
+#: DP-8754. What the job id of a check begins with.
+_CHECK_JOB = 'quality-check-'
+
+
+class _CheckCancel:
+    """What every Cancel asks of a job that is not the job manager's: that
+    ``cancelled`` is set (``core.geometry.diagnostics.budget``)."""
+
+    def __init__(self, stop):
+        self._loop, self._stop = asyncio.get_running_loop(), stop
+        self._cancelled = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    @cancelled.setter
+    def cancelled(self, value) -> None:
+        if value and not self._cancelled:
+            self._cancelled = True
+            self._loop.call_soon_threadsafe(self._stop)
+
+
+def _check_was_cancelled(payload) -> bool:
+    """DP-7930. Whether the job of a check was cancelled before it ended."""
+    job = (payload or {}).get('job')
+    return isinstance(job, dict) and job.get('status') == 'cancelled'
+
+
 def _check_failure(operation: str, error: FacadeError) -> dict:
     """What the task page says about a check that produced no verdict."""
     details = dict(getattr(error, 'details', None) or {})
@@ -19201,13 +25680,29 @@ def _check_failure(operation: str, error: FacadeError) -> dict:
             'retryable': bool(details.get('retryable', True))}
 
 
-#: Plan 37 UF4. What every check refusal ends on: the one thing to press.
-_CHECK_AGAIN = 'then press Check & Proceed again.'
-_CHECK_AGAIN_SENTENCE = 'Then press Check & Proceed again.'
+def _check_again(task_id: str = '') -> str:
+    """Plan 37 UF4. What every check refusal ends on: the one thing to
+    press, by the caption it has (DP-8992)."""
+    from foammesh.core.workflow.step_tabs import checked_by
+
+    return f'then press {checked_by(task_id)[1]} again.'
 
 
-def _actionable_check_error(title: str, operation: str,
-                            error: FacadeError) -> FacadeError:
+def _check_again_sentence(task_id: str = '') -> str:
+    return _check_again(task_id).replace('then press', 'Press', 1)
+
+
+def _without_operation(text: str, operation: str) -> str:
+    """*text* without the id of the check, which no person knows (DP-8425):
+    the sentence it is put into names the check and says what became of it."""
+    name = re.escape(operation)
+    text = re.sub(rf'^{name} (?:was not started|stopped|failed|did not '
+                  r'produce a result): ', '', text)
+    return re.sub(rf'\b{name}\b', 'it', text)
+
+
+def _actionable_check_error(title: str, operation: str, error: FacadeError,
+                            task_id: str = '') -> FacadeError:
     """``error`` reworded as what failed and what to do, class kept.
 
     Plan 37 UF4 DP-1025. A check that could not produce a verdict reached the
@@ -19220,7 +25715,10 @@ def _actionable_check_error(title: str, operation: str,
     details = dict(getattr(error, 'details', None) or {})
     if details.get('actionable'):
         return error
-    raw = str(error).strip().rstrip('.')
+    from foammesh.core.workflow.step_tabs import checked_by
+
+    again, tab = _check_again(task_id), checked_by(task_id)[0]
+    raw = _without_operation(str(error).strip().rstrip('.'), operation)
     outcome = str(details.get('outcome') or '')
     if isinstance(error, CheckOverBudgetError):
         if outcome == 'refused':
@@ -19228,19 +25726,19 @@ def _actionable_check_error(title: str, operation: str,
                     'for it right now ({1}). The mesh is unchanged. Close '
                     'other programs, or wait a minute for WSL to hand back '
                     'the memory the mesher used, {2}').format(
-                        title, raw, _CHECK_AGAIN)
+                        title, raw, again)
         else:
             text = ('{0} needed more memory than this PC had free and '
                     'was stopped ({1}). The mesh is unchanged. Close other '
                     'programs to free memory, {2}').format(
-                        title, raw, _CHECK_AGAIN)
+                        title, raw, again)
     elif isinstance(error, CheckUnavailableError):
-        text = ('{0} could not run, so Quality was not marked done ({1}). '
+        text = ('{0} could not run, so {3} was not marked done ({1}). '
                 'The mesh is unchanged; {2} If it keeps happening, restart '
-                'FoamMesh.').format(title, raw, _CHECK_AGAIN)
+                'FoamMesh.').format(title, raw, again, tab)
     else:
         text = ('{0} could not check this mesh: {1}. Fix what it names, '
-                '{2}').format(title, raw, _CHECK_AGAIN)
+                '{2}').format(title, raw, again)
     details.update(actionable=True, operation=details.get('operation')
                    or operation)
     try:
@@ -19328,6 +25826,69 @@ def looked_after_error(error, profile) -> PreconditionFailedError:
         'distribution': distribution})
 
 
+class _NothingWritten(Exception):
+    """An export program ended without its file; its result says why."""
+
+
+def _preparation_refused(error, what: str):
+    """DP-8113. A repair or a wrap that ended without a result; *what* names
+    it. The word of the code for a Cancel was all a person read."""
+    details = dict(getattr(error, 'details', None) or {})
+    code = getattr(error, 'code', None)
+    if code:
+        details['error'] = code
+    said = str(error)
+    if 'operation_cancelled' in (code, said):
+        details['error'] = 'operation_cancelled'
+        said = (f'The {what} was cancelled. The geometry is as it was '
+                'before it.')
+    return ValidationFailedError(said, details=details)
+
+
+def _export_cancelled(
+        said: str = 'the export was cancelled; no file was written',
+        error: str = 'export_cancelled'):
+    return CheckUnavailableError(said, details={
+        'error': error, 'outcome': 'cancelled',
+        'retryable': True})
+
+
+async def _unless_cancelled(wait, cancelled):
+    """DP-7935. *wait* for a turn, a ``Grant``, or stop waiting at a Cancel."""
+    waiting = asyncio.ensure_future(wait)
+    try:
+        while not waiting.done() and not cancelled():
+            await asyncio.wait({waiting}, timeout=0.1)
+        if not cancelled():
+            return waiting.result()
+        if waiting.done() and waiting.exception() is None:
+            async with waiting.result():                    # give it back
+                pass
+        raise _export_cancelled()
+    finally:
+        waiting.cancel()
+
+
+def _remove_unfinished(paths) -> None:
+    """DP-7746. Remove what a stopped export left at *paths*.
+
+    Windows lets go of a file a moment after the process that wrote it ends.
+    """
+    import time
+    for path in paths:
+        shutil.rmtree(f'{path}.d', ignore_errors=True)       # DP-8280
+        for wait in (0.1, 0.3, 0.6, 1.0, None):
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except OSError as error:
+                if wait is None:
+                    logger.warning('%s of a stopped export could not be '
+                                   'removed: %s', path, error)
+                    break
+                time.sleep(wait)
+
+
 def _gmsh_runtime() -> dict:
     """The WSL distribution and user Gmsh runs as, for a worker to inherit.
 
@@ -19353,6 +25914,7 @@ def _unsettled_pipeline_run(case_path) -> dict | None:
     run never earned.
     """
     from foammesh.core.quality import QualityReport
+    from foammesh.core.quality.level import needs_attention
     from foammesh.core.quality.verdict import verdict_from_report
 
     case_path = Path(case_path)
@@ -19406,12 +25968,11 @@ def _unsettled_pipeline_run(case_path) -> dict | None:
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
     verdict = verdict_from_report(report)
-    # The run's own rule (run_snappy_pipeline): anything but a pass is the
+    # The run's own rule (run_snappy_pipeline): a mesh worse than Fair is the
     # QA task's warning.
-    warning = verdict.get('verdict') not in ('pass', None)
-    reasons = (('checkMesh verdict: {0}. {1}'.format(
-        verdict.get('verdict'), verdict.get('reason') or '').strip(),)
-        if warning else ())
+    warning = needs_attention(verdict)
+    reasons = (('checkMesh: {0}'.format(verdict.get('reason') or ''),)
+               if warning else ())
     return {'run_id': run_id, 'mesh_fingerprint': live,
             'warning': warning, 'reasons': reasons}
 
@@ -19432,6 +25993,23 @@ def _settle_pipeline_run(case_path, run_id: str) -> None:
 def _is_run_cancelled(error) -> bool:
     details = getattr(error, 'details', None) or {}
     return isinstance(details, dict) and details.get('cancelled') is True
+
+
+def _execution_cancelled(execution) -> bool:
+    """DP-8457. Whether a program ended because the person stopped it."""
+    return _check_was_cancelled(execution.to_payload())
+
+
+def _gather_cancelled(execution):
+    """DP-8457. The error of a gather the person stopped."""
+    error = PreconditionFailedError(
+        'putting the parts of the parallel mesh together was cancelled; the '
+        'mesh of the case is as it was before',
+        details={'error': 'run_cancelled', 'cancelled': True,
+                 'utility': 'reconstructPar',
+                 'job': execution.to_payload().get('job')})
+    error.execution = execution
+    return error
 
 
 def _stage_run_cancelled(stage):

@@ -32,7 +32,6 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -42,6 +41,7 @@ import numpy as np
 
 from foammesh.core.gmsh import pass_snapshots
 from foammesh.core.jobs import stage_snapshots as snapshots
+from foammesh.core.mesh.mesh_stage import step_name
 from foammesh.core.section import section_colour
 from foammesh.core.section.section_jobs import SectionRequest
 
@@ -97,8 +97,8 @@ class CompareTarget:
     @property
     def label(self) -> str:
         if self.available:
-            return f'{self.stage} · {self.revision}'
-        return f'{self.stage} · unavailable'
+            return f'{step_name(self.stage)} · {self.revision}'
+        return f'{step_name(self.stage)} · unavailable'
 
     @property
     def case_id(self) -> str:
@@ -119,14 +119,14 @@ def _missing_reason(case, stage, revision) -> str:
             continue
         why = {'quota': 'the stage snapshot quota was full',
                'free_space': 'the disk was down to its free-space reserve',
-               'decomposed': 'the mesh was decomposed when the stage ended',
+               'decomposed': 'the mesh was still in parts when the step ended',
                }.get(str(entry.get('reason')), str(entry.get('reason') or ''))
-        text = f'no {stage} snapshot was kept: {why}'
+        text = f'no {step_name(stage)} mesh was kept: {why}'
         if entry.get('consequence'):
             text += f' ({entry["consequence"]})'
         return text + '.'
     where = f' for revision {revision}' if revision else ''
-    return f'no {stage} snapshot is kept{where}.'
+    return f'no {step_name(stage)} mesh is kept{where}.'
 
 
 def _gmsh_pass_target(case, stage, verify) -> CompareTarget:
@@ -174,8 +174,8 @@ def compare_targets(case_path, stages=STAGES, revision: str | None = None, *,
             # Plan 50 IP17. Kept as processor cases and not gathered yet.
             targets.append(CompareTarget(
                 stage, holder, reason=(
-                    f'the {stage} mesh is kept split across processors and '
-                    'has not been gathered.')))
+                    f'the {step_name(stage)} mesh is kept in parts, one for '
+                    'each core, and they are not joined yet.')))
             continue
         if not holder or manifest is None or folder is None:
             targets.append(CompareTarget(
@@ -192,8 +192,8 @@ def compare_targets(case_path, stages=STAGES, revision: str | None = None, *,
                                 + check.get('missing', []))
                 targets.append(CompareTarget(
                     stage, reason=(
-                        f'the {stage} snapshot in {holder} cannot be '
-                        'verified: ' + (', '.join(broken) or 'no manifest')
+                        f'the {step_name(stage)} mesh in {holder} cannot be '
+                        'verified: ' + (', '.join(broken) or 'no record of them')
                         + ' no longer match what was kept.'), **fields))
                 continue
         targets.append(CompareTarget(
@@ -296,7 +296,9 @@ async def gather_kept(case_path, stages=STAGES, revision=None) -> list[str]:
         try:
             if await snapshots.gather_if_needed(case_path, stage, holder):
                 gathered.append(stage)
-        except Exception:                                   # noqa: BLE001
+        except Exception as error:                          # noqa: BLE001
+            if (getattr(error, 'details', None) or {}).get('cancelled'):
+                break                       # DP-8457: stopped, not failed
             logger.warning('kept %s mesh not gathered', stage, exc_info=True)
     return gathered
 
@@ -314,12 +316,14 @@ async def run_compare(case_path, stages=STAGES, *, planes, mode, arrays=(),
     """
     import asyncio
 
+    from foammesh.support import temp_folders
+
     started = clock()
     await gather_kept(case_path, stages, revision)
     targets = await asyncio.to_thread(compare_targets, case_path, stages,
                                       revision, verify=verify)
-    root = Path(scratch_root) if scratch_root else Path(
-        tempfile.gettempdir()) / 'foammesh-section'
+    root = Path(scratch_root) if scratch_root else (
+        temp_folders.named('section'))
     directory = root / f'compare-{uuid.uuid4().hex[:12]}'
     directory.mkdir(parents=True, exist_ok=True)
     result = CompareResult(directory=str(directory))

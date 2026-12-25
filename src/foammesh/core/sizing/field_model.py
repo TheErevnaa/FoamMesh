@@ -41,6 +41,10 @@ class SizeField:
     leaves_size: np.ndarray
     meta: dict
     directory: Path | None = None
+    #: DP-7778. The cells Gmsh makes of it in the bodies, and what they were
+    #: counted for (``service.count_held``).
+    held: int | None = None
+    held_of: str | None = None
 
     def __post_init__(self):
         self.origin = np.asarray(self.origin, dtype=float)
@@ -69,8 +73,9 @@ class SizeField:
                 for st in ((directory / name).stat(),))
         except OSError:
             pass
-        if key is not None and key in _LOADED_FIELDS:
-            return _LOADED_FIELDS[key]
+        field = _LOADED_FIELDS.get(key)
+        if field is not None:
+            return field
         field = cls._read(directory)
         if key is not None:
             _LOADED_FIELDS.clear()
@@ -129,6 +134,14 @@ class SizeField:
                    or self.meta.get('estimated_hex_cells') or 0)
 
     def estimated_tets(self) -> int:
+        """The cells Gmsh makes; in the whole octree box, which is what the
+        tool counts, while :attr:`held` is not known.
+
+        DP-7778. Gmsh fills the bodies, not the box round them: a pipe was
+        shown with 55 times the cells it got.
+        """
+        if self.held is not None:
+            return int(self.held)
         return int(self.meta.get('estimated_tets_in_octree_box')
                    or self.meta.get('estimated_tets') or 0)
 

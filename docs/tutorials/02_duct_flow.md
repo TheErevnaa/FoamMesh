@@ -27,7 +27,3 @@ Goal: mesh the fluid volume inside a duct/manifold.
 foammesh mesh duct.stl -o duct_case/
 foammesh checkmesh duct_case/log.checkMesh    # if you captured the log
 ```
-
-## Agent shortcut
-The **internal_duct** strategy proposes wall refinement + layers sized to the
-passage. Accept or tweak per patch.

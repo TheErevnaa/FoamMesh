@@ -48,6 +48,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from foammesh.support.utils import replace_retrying
+
 #: Bumped whenever a stored field would be read differently.
 #: 4 (CHT1): spaces may carry the closed shell that bounds them exactly.
 CACHE_VERSION = 4
@@ -219,6 +221,11 @@ class FluidSpaces:
                        if int(label) in self._byId and shell is not None
                        and shell.GetNumberOfCells()}
         self._testers = {}
+        #: The surfaces labelled (:meth:`judge_by`), and their locator.
+        self._walls = self._locator = None
+        #: Voxel -> whether its centre is off the wall band, as asked.
+        self._clearance = {}
+        self._tolerance = 1e-9 * math.dist(self.box[::2], self.box[1::2])
         # Every space with an exact shell, thin or not: MEASURED at 0.98 mm
         # voxels the pipe wall is two voxels across and an ordinary space,
         # and a seed 0.6 mm from its outer face read the cold fluid's wall
@@ -292,6 +299,10 @@ class FluidSpaces:
         One index computation and one array read: cheap enough to call on
         every frame of a drag (Plan 36 I4). In the hull of a domain that is
         not a cuboid but off its blocks it is `OUTSIDE_DOMAIN` (RP13 #5).
+
+        DP-8076. Within two voxels of a surface the surfaces themselves
+        decide (:meth:`_reached`): the label of a voxel is right for its
+        centre only.
         """
         index = self._index(point)
         if index is None:
@@ -301,7 +312,103 @@ class FluidSpaces:
         label = int(self._flat[index])
         if self._near is not None and self._near[index]:
             label = self._exact_label(point, index, label)
+        elif self._walls is not None:
+            label = self._reached(point, index, label)
         return self._lookup[label]
+
+    def judge_by(self, surface) -> 'FluidSpaces':
+        """Take *surface*, the one labelled, to judge points beside it."""
+        if self._walls is None:
+            self._walls = surface
+        return self
+
+    @property
+    def walls(self):
+        """The surface points are judged by, or ``None``."""
+        return self._walls
+
+    def _wall_locator(self):
+        from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+
+        from foammesh.core.geometry.facets import facets_only
+
+        with self._lock:
+            if self._locator is None:
+                locator = vtkStaticCellLocator()
+                locator.SetDataSet(facets_only(self._walls))
+                locator.BuildLocator()
+                self._locator = locator
+            return self._locator
+
+    def _reached(self, point, index, label) -> int:
+        """DP-8076: the space of *point*, from the voxels it can be reached
+        from without crossing a surface.
+
+        A voxel has the space of its centre. MEASURED: 0.7 mm behind the face
+        of a box in a duct, in voxels of 8.9 mm, a point read the duct, so
+        the program left its region point inside the box and meshed the box.
+        A centre further than the wall band from every surface is certainly
+        in its space. So the nearest such centre on a clear line decides, or
+        one on a clear line from a centre that is; else a centre in the band
+        on a clear line; else the space is not known here (0).
+        """
+        from vtkmodules.vtkCommonCore import mutable
+        from vtkmodules.vtkCommonDataModel import vtkGenericCell
+
+        locator, clearance = self._wall_locator(), self._clearance
+        band = WALL_BAND * max(self.spacing)
+        cell, spot = vtkGenericCell(), [0.0, 0.0, 0.0]
+        number, other, value = mutable(0), mutable(0), mutable(0.0)
+
+        def clear(first, second) -> bool:
+            return not locator.IntersectWithLine(
+                first, second, self._tolerance, value, spot, [0.0, 0.0, 0.0],
+                other, number, cell)
+
+        def certain(at, centre) -> bool:
+            found = clearance.get(at)
+            if found is None:
+                found = clearance[at] = not \
+                    locator.FindClosestPointWithinRadius(
+                        centre, band, spot, cell, number, other, value)
+            return found
+
+        nx, ny, nz = self.dimensions
+        i, j, k = index % nx, (index // nx) % ny, index // (nx * ny)
+        point = [float(value) for value in point]
+        # The centre of its own voxel is the nearest one: this answers every
+        # point that is not beside a surface, on each frame of a drag.
+        own = [self._origin[axis] + (at + 0.5) * self.spacing[axis]
+               for axis, at in enumerate((i, j, k))]
+        if (label and label not in self.shells and certain(index, own)
+                and clear(point, own)):
+            return label
+        low = [max(0, at - 2) for at in (i, j, k)]
+        block = self.labels[low[2]:k + 3, low[1]:j + 3, low[0]:i + 3]
+        c, b, a = np.nonzero(block)
+        places = np.column_stack([a, b, c]) + low
+        centres = np.asarray(self._origin) + (places + 0.5) * self.spacing
+        flat = places @ (1, nx, nx * ny)
+        order = np.argsort(((centres - point) ** 2).sum(axis=1),
+                           kind='stable')
+        sure, near = [], []
+        for row in order:
+            at, centre = int(flat[row]), centres[row].tolist()
+            found = int(self._flat[at])
+            if found in self.shells:
+                continue        # the shell has said that it is not in there
+            if not certain(at, centre):
+                near.append((centre, found))
+                continue
+            if clear(point, centre):
+                return found
+            sure.append((centre, found))
+        near = [row for row in near if clear(point, row[0])]
+        for between, _found in near[:8]:
+            for centre, found in sure:
+                if clear(between, centre):
+                    return found
+        return near[0][1] if near else 0
 
     def _inside_shell(self, label, point) -> bool:
         """Whether *point* is inside the stored shell of space *label*."""
@@ -335,6 +442,8 @@ class FluidSpaces:
         for shell in self._shellOrder:
             if self._inside_shell(shell, point):
                 return shell
+        if self._walls is not None:
+            return self._reached(point, index, label)
         if label not in self.shells:
             return label
         nx, ny, nz = self.dimensions
@@ -437,6 +546,26 @@ class FluidSpaces:
             built[label] = self.surface(label, cap=cap, cancelled=cancelled)
         return built
 
+    def keep_surfaces(self, built: dict, boxed) -> dict:
+        """DP-8152. The surfaces another process *built* of this field, as
+        :meth:`surfaces` keeps and answers them; one that is drawn already
+        stays the same object."""
+        cap = min(MAX_SURFACE_TRIANGLES,
+                  TOTAL_SURFACE_TRIANGLES // max(1, len(built)))
+        answer = {}
+        with self._lock:
+            for label, surface in built.items():
+                old = self._surfaces.get(label)
+                if (old is not None and (label in self._boxed)
+                        == (label in boxed) and old.GetNumberOfCells()
+                        == surface.GetNumberOfCells()):
+                    surface = old
+                self._boxed.pop(label, None)
+                if label in boxed:
+                    self._boxed[label] = cap
+                self._surfaces[label] = answer[label] = surface
+        return answer
+
     # -- the file cache ---------------------------------------------------
 
     def save(self, path) -> Path:
@@ -469,7 +598,7 @@ class FluidSpaces:
                                 meta=np.frombuffer(
                                     json.dumps(meta).encode('utf-8'),
                                     dtype=np.uint8), **arrays)
-        temporary.replace(path)
+        replace_retrying(temporary, path)
         return path
 
     @classmethod
@@ -645,7 +774,7 @@ def _assemble(surfaces):
 def detect(surfaces, box, *, h=None, base_cell=None, max_voxels=MAX_VOXELS,
            refine=True, build_surfaces=False, surface_key=None,
            cache_dir=None, use_cache=True, cancelled=None, progress=None,
-           domain=None):
+           domain=None, keep=True):
     """Label every connected space of *box* cut by *surfaces*.
 
     *surfaces* is one ``vtkPolyData`` or a sequence of them (see
@@ -659,7 +788,8 @@ def detect(surfaces, box, *, h=None, base_cell=None, max_voxels=MAX_VOXELS,
     distance chunks, connectivity slabs and surface passes (RP13 #7: a cancel
     is honoured within 250 ms at 2 M voxels); *progress* is called
     ``progress(stage, fraction)``. With *cache_dir* the field is read from
-    and written to ``cache_dir/fluid_spaces-<key>.npz``.
+    and written to ``cache_dir/fluid_spaces-<key>.npz``; with *keep* off it
+    is only read from there (DP-7284: a case open read-only).
 
     *domain* (RP13 #5; read from a `DomainExtent` *box* when not given) is a
     domain that is not a cuboid: voxels off its blocks have no background
@@ -698,12 +828,13 @@ def detect(surfaces, box, *, h=None, base_cell=None, max_voxels=MAX_VOXELS,
             # CLI must print the facade's JSON).
             result.elapsed = time.perf_counter() - started
             _remember(result)
-            if cache_dir is not None:
+            if cache_dir is not None and keep:
                 try:
                     result.save(Path(cache_dir) / f'fluid_spaces-{key}.npz')
                 except OSError:
                     pass
         result.surface_key = str(surface_key)
+        result.judge_by(assembled)
         if not (automatic and refine):
             break
         thinnest = min((2 * space.depth for space in result.enclosed),
@@ -1251,60 +1382,10 @@ def _enclosed(shell, points) -> list:
 
 
 def _inside_point(shell):
-    """``(point, half_thickness)`` inside the closed *shell*, or ``None``.
+    """``(point, half_thickness)`` inside the closed *shell*, or ``None``."""
+    from foammesh.core.geometry.clear_point import inside_point
 
-    From the centres of its largest triangles a ray is cast both ways along
-    the normal; the midpoint to the first wall it meets, where the shell
-    encloses it, is inside. The one deepest in the shell wins (a chord along
-    a slot is long, but its midpoint sits off the slot's middle plane).
-    """
-    from vtkmodules.vtkCommonCore import vtkPoints
-    from vtkmodules.vtkFiltersGeneral import vtkOBBTree
-
-    bounds = shell.GetBounds()
-    reach = 2.0 * math.sqrt(sum((bounds[2 * axis + 1] - bounds[2 * axis]) ** 2
-                                for axis in range(3)))
-    if not reach > 0:
-        return None
-    triangles = []
-    for cell in range(shell.GetNumberOfCells()):
-        corners = shell.GetCell(cell).GetPoints()
-        if corners.GetNumberOfPoints() < 3:
-            continue
-        a, b, c = (np.array(corners.GetPoint(index)) for index in range(3))
-        normal = np.cross(b - a, c - a)
-        area = float(np.linalg.norm(normal))
-        if area > 0:
-            triangles.append((area, (a + b + c) / 3, normal / area))
-    triangles.sort(key=lambda item: -item[0])
-    tree = vtkOBBTree()
-    tree.SetDataSet(shell)
-    tree.BuildLocator()
-    candidates = []
-    for _area, centre, normal in triangles[:8]:
-        for direction in (normal, -normal):
-            hits = vtkPoints()
-            tree.IntersectWithLine(centre + direction * 1e-9 * reach,
-                                   centre + direction * reach, hits, None)
-            if not hits.GetNumberOfPoints():
-                continue
-            hit = np.array(hits.GetPoint(0))
-            candidates.append(((centre + hit) / 2,
-                               float(np.linalg.norm(hit - centre)) / 2))
-    if not candidates:
-        return None
-    inside = [candidate for candidate, enclosed in zip(
-        candidates, _enclosed(shell, [point for point, _ in candidates]))
-        if enclosed]
-    if not inside:
-        return None
-    from foammesh.core.geometry.facets import distance_to
-
-    distance = distance_to(shell)
-    depths = [abs(float(distance.EvaluateFunction(*point)))
-              for point, _half in inside]
-    best = max(range(len(inside)), key=depths.__getitem__)
-    return tuple(float(value) for value in inside[best][0]), depths[best]
+    return inside_point(shell)
 
 
 def _enclosed_voxels(shell, spacing, first, dims) -> list:
@@ -1382,6 +1463,11 @@ def _lost_shells(surface, labels, assigned, spaces, spacing, first,
             continue    # a free voxel: the labelling holds this space
         if excluded is not None and excluded[k, j, i]:
             continue    # RP13 #5: no background cells there to mesh it
+        # DP-8958. A box round a thin slot has its middle in the slot.
+        volume = _shell_volume(shell)
+        if any(_enclosed(other, [point])[0] and _shell_volume(other) < volume
+               for other in shells if other is not shell):
+            continue
         if nextId > np.iinfo(np.uint16).max:
             break
         # The voxel holding the seed is always the space's, so the launch's

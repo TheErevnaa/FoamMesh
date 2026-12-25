@@ -68,6 +68,13 @@ QScrollBar::handle:horizontal {
 QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
     background: {{foreground.muted}};
 }
+/* DP-8694. A part with no rule is drawn by the base style: the free track as
+   a dotted chequer, the end buttons and the corner in its own greys. */
+QScrollBar::add-page, QScrollBar::sub-page,
+QAbstractScrollArea::corner { background: transparent; border: none; }
+QScrollBar::add-line, QScrollBar::sub-line {
+    background: transparent; border: none; width: 0; height: 0;
+}
 
 /* -- tabs ---------------------------------------------------------------- */
 

@@ -41,10 +41,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from foammesh.support.utils import replace_retrying
 from .qualification import QualificationMode, qualification_mode
 
 SUMMARY_SCHEMA_VERSION = 1
@@ -247,6 +247,9 @@ def mesh_quality_block(check_mesh: Mapping | None,
     detail = {'check_mesh': authoritative,
               'canonical_quality': other or 'not evaluated'}
     fingerprint = str((check_mesh or {}).get('report_fingerprint') or '')
+    if (check_mesh or {}).get('level'):
+        # DP-7375. The word every other surface shows for this mesh.
+        detail['level'] = str((check_mesh or {})['level'])
     # Plan 37 F-2. A snappy mesh in more pieces than its seeds ask for is
     # said in the summary in the same sentence the QA page shows: how many
     # regions, the probable cause and what to do.
@@ -434,7 +437,7 @@ def write(case_path: str | Path, summary: Summary) -> Path:
     temporary.write_text(
         json.dumps(summary.to_dict(), indent=2, sort_keys=True) + '\n',
         encoding='utf-8')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return path
 
 

@@ -6,15 +6,13 @@ from typing import Optional
 from foammesh.support.validation import validateFloat
 
 from PySide6.QtCore import QRegularExpression
-from PySide6.QtGui import QDoubleValidator, QRegularExpressionValidator, QIntValidator
+from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import QLineEdit
 
+from widgets.typed_number import NumberEdit
 
-class FloatEdit(QLineEdit):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.setValidator(QDoubleValidator(self))  # DP-6407: goes with the box
 
+class FloatEdit(NumberEdit):
     def validate(self, name: str, low: Optional[float] = None,
                  high: Optional[float] = None, lowInclusive=True, highInclusive=True):
         return validateFloat(self.text(), name, low, high, lowInclusive, highInclusive)
@@ -32,7 +30,6 @@ class MonitorNameEdit(QLineEdit):
         self.setValidator(QRegularExpressionValidator(QRegularExpression(r'^[A-Za-z_][A-Za-z0-9_.-]*'), self))
 
 
-class IntEdit(QLineEdit):
+class IntEdit(NumberEdit):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.setValidator(QIntValidator(self))
+        super().__init__(*args, whole=True, **kwargs)

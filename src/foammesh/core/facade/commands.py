@@ -11,8 +11,8 @@ import json
 class ActorKind(str, Enum):
     """Who sent a command: a person at the window, or a program.
 
-    DP-6579. There is no kind for agents: a program driving FoamMesh is an
-    ``API_CLIENT`` (or ``CLI``) whatever it is, and an in-process driver says
+    DP-6579. A program driving FoamMesh is an ``API_CLIENT`` (or ``CLI``)
+    whatever it is, and an in-process driver says
     so with ``CommandSource.AUTOMATION``.
     """
     HUMAN = 'human'
@@ -27,6 +27,22 @@ class CommandSource(str, Enum):
     CLI = 'cli'
     AUTOMATION = 'automation'
     SYSTEM = 'system'
+
+
+class RowFields(dict):
+    """``{row: its fields}``, for one patch of many rows of a collection.
+
+    DP-8265. The window binds the 200 faces of a part to a group in one
+    command and one step of the history. It is made in the process of the
+    window only: a request holds plain JSON, so ``geometry.items.patch`` is
+    for everybody else what it was, one row at a time.
+    """
+
+
+def rows_of(command) -> RowFields | None:
+    """The rows a patch of many is for, else ``None``."""
+    rows = command.parameters.get('rows')
+    return rows if isinstance(rows, RowFields) and rows else None
 
 
 @dataclass(frozen=True)

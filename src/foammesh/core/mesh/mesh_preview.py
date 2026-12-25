@@ -32,18 +32,23 @@ decide *whether* to start a worker are plain file reads.
 """
 from __future__ import annotations
 
-import os
+import json
+import logging
 import time
 import uuid
 from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.mesh.bent_faces import turn
 from foammesh.core.mesh.poly_mesh_boundary import (
     PolyMeshReadError, _raw_member, _close_raw, _read_boundary, _numbers,
     _SCAN_CHUNK, read_counts, read_face_zone_surfaces,
     read_poly_mesh_boundary,
 )
+from foammesh.support.utils import replace_retrying
+
+logger = logging.getLogger(__name__)
 
 OPERATION = 'mesh.preview'
 VOLUME_OPERATION = 'mesh.volume'
@@ -117,12 +122,125 @@ def mesh_written_at(root):
     return newest
 
 
+#: DP-8737. Beside the case mesh: the processor folders a stopped or failed
+#: run left, by the time of their mesh. They hold no mesh of the case.
+LEFT_OVER_PIECES = ('foammesh', 'left-over-pieces.json')
+
+
+def mark_pieces_left_over(case) -> None:
+    """Record that the processor folders now in *case* are left over.
+
+    The mesh put back after a stopped run keeps its own times, so what the
+    run wrote is the newer of the two while it waits to be removed. Never
+    raises: without the record the newer one is drawn, as before.
+    """
+    case = Path(case)
+    try:
+        if not any(case.glob('processor[0-9]*')):
+            clear_pieces_mark(case)
+            return
+        _note_pieces(case, {'written': mesh_written_at(case / 'processor0')})
+    except OSError:
+        logger.warning('the left-over processor folders were not noted',
+                       exc_info=True)
+
+
+def mark_pieces_being_written(case) -> None:
+    """Record that a program is writing the processor folders of *case*.
+
+    Whatever ends it, a cancel, a crash or a full disk, they are not read
+    as the mesh until :func:`clear_pieces_mark` says they are whole. What
+    cannot be recorded is raised: nothing has been written yet.
+    """
+    _note_pieces(Path(case), {'writing': True})
+
+
+def clear_pieces_mark(case) -> None:
+    """The processor folders are whole, or gone."""
+    record = Path(case).joinpath(*LEFT_OVER_PIECES)
+    for wait in (0.05, 0.1, 0.2, 0.4):
+        try:
+            record.unlink(missing_ok=True)
+            return
+        except PermissionError:             # Windows: it is being read
+            time.sleep(wait)
+    record.unlink(missing_ok=True)
+
+
+def _note_pieces(case: Path, note: dict) -> None:
+    record = case.joinpath(*LEFT_OVER_PIECES)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(note), encoding='utf-8')
+
+
+def _pieces_note(case) -> dict:
+    try:
+        note = json.loads(Path(case).joinpath(*LEFT_OVER_PIECES).read_text(
+            encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
+def cut_mesh_file(mesh) -> str:
+    """The first file of the ``polyMesh`` folder that is cut short; ``''``
+    for none.
+
+    An OpenFOAM program can end well on a full disk. It closes every file it
+    writes with a line of stars, so one that opens with its banner and does
+    not end so was cut short.
+    """
+    for name in ('points', 'faces', 'owner', 'neighbour', 'boundary'):
+        try:
+            with (Path(mesh) / name).open('rb') as handle:
+                head = handle.read(2)
+                size = handle.seek(0, 2)
+                handle.seek(max(0, size - 200))
+                tail = handle.read()
+        except FileNotFoundError:
+            continue                    # compressed, or not of this mesh
+        except OSError:
+            return name
+        if not size or (head == b'/*' and b'// ****' not in tail):
+            return name
+    return ''
+
+
+def cut_mesh_sentence(mesh) -> str:
+    """:func:`cut_mesh_file` in words, or ``''``."""
+    name = cut_mesh_file(mesh)
+    return name and (f'the new mesh is not complete: its file "{name}" was '
+                     'only partly written. The disk may be full')
+
+
+def broken_piece(case) -> str:
+    """The first processor folder without a whole mesh; ``''`` for none."""
+    case = Path(case)
+    folders = sorted(path for path in case.glob('processor[0-9]*')
+                     if path.is_dir())
+    for folder in folders:
+        if cut_mesh_file(folder / 'constant' / 'polyMesh'):
+            return folder.name
+    return ''
+
+
+def pieces_left_over(case) -> bool:
+    """Whether the record is of these pieces, and not of ones split since."""
+    case = Path(case)
+    try:
+        note = _pieces_note(case)
+        return bool(note) and (bool(note.get('writing')) or note['written']
+                               == mesh_written_at(case / 'processor0'))
+    except (OSError, KeyError):
+        return False
+
+
 def case_layout(case) -> str | None:
     """``'reconstructed'``, ``'decomposed'`` or None when there is no mesh.
 
     The reconstructed mesh wins unless it is missing or older than the
-    processor mesh (DP-140): see ``PolyMeshLoader._caseType``, which asks
-    this.
+    processor mesh (DP-140), and over pieces a stopped run left (DP-8737):
+    see ``PolyMeshLoader._caseType``, which asks this.
     """
     case = Path(case)
     processor = case / 'processor0'
@@ -134,7 +252,8 @@ def case_layout(case) -> str | None:
     decomposed = mesh_written_at(processor)
     if reconstructed is None:
         return 'decomposed'
-    if decomposed is not None and decomposed > reconstructed:
+    if (decomposed is not None and decomposed > reconstructed
+            and not pieces_left_over(case)):
         return 'decomposed'
     return 'reconstructed'
 
@@ -492,6 +611,36 @@ def feature_edges(polydata):
     return edges.GetOutput()
 
 
+def join_pieces(data):
+    """``data`` with the points one where the pieces of the cores meet.
+
+    DP-8751. Each core writes its own points, so the border between two
+    pieces of a patch was an open edge and was drawn over the flat face. The
+    faces, their order and their data stay: a pick names the same face. A
+    point is written in decimals and held in single precision, so the two
+    copies may differ in the last digit.
+    """
+    from vtkmodules.vtkCommonDataModel import vtkPolyData
+    from vtkmodules.vtkFiltersCore import vtkCleanPolyData
+
+    if not data.GetNumberOfPolys():
+        return data
+    clean = vtkCleanPolyData()
+    clean.SetInputData(data)
+    clean.PointMergingOn()
+    clean.SetToleranceIsAbsolute(True)
+    clean.SetAbsoluteTolerance(
+        2.5e-7 * max(abs(value) for value in data.GetBounds()))
+    clean.ConvertPolysToLinesOff()
+    clean.ConvertLinesToPointsOff()
+    clean.ConvertStripsToPolysOff()
+    clean.Update()
+    joined = vtkPolyData()
+    joined.ShallowCopy(clean.GetOutput())
+    same = joined.GetNumberOfCells() == data.GetNumberOfCells()
+    return joined if same else data
+
+
 #: Cell data on an internalMesh exterior built from its patches: the index of
 #: the patch (in the region's boundary order) each face belongs to. Plan 39
 #: VI4. It reaches the window as the exterior's ``patchId``.
@@ -646,7 +795,7 @@ def _write_xml(data, path: Path, *, compress: bool = False) -> int:
     if not writer.Write():
         temporary.unlink(missing_ok=True)
         raise OSError(f'could not write {path}')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return path.stat().st_size
 
 
@@ -675,7 +824,7 @@ def _write_ids(ids, path: Path) -> int:
     temporary = path.with_name(path.name + '.part')
     with open(temporary, 'wb') as stream:
         np.save(stream, ids, allow_pickle=False)
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return path.stat().st_size
 
 
@@ -922,6 +1071,9 @@ def build_preview(operation: str, args: dict) -> dict:
     payload['source_faces'] = {f'{r}\0{c}\0{n}': int(d.GetNumberOfCells())
                                for r, c, n, d in surfaces}
     payload['triangles'] = int(sum(_triangles(d) for *_k, d in surfaces))
+    in_pieces = (counts or {}).get('layout') == 'decomposed'
+    if in_pieces:
+        surfaces = [(*key, join_pieces(d)) for *key, d in surfaces]
     if not volume:
         surfaces, payload['decimated'] = decimate_parts(
             surfaces, max_triangles=max_triangles, max_bytes=max_bytes)
@@ -937,7 +1089,10 @@ def build_preview(operation: str, args: dict) -> dict:
                     if category == 'internalMesh' else None)
         parts.append((region, f'exterior:{category}', name,
                       exterior if exterior is not None
+                      else join_pieces(exterior_surface(grid)) if in_pieces
                       else exterior_surface(grid)))
+    for *_key, data in parts:
+        turn(data)                                              # DP-8665
     edges = [feature_edges(data) for *_key, data in parts]
 
     out_dir.mkdir(parents=True, exist_ok=True)

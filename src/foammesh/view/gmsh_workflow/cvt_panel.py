@@ -24,6 +24,7 @@ session with :meth:`set_context`.
 from __future__ import annotations
 
 import threading
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
@@ -33,21 +34,30 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from foammesh.core import display_unit
+from foammesh.core.facade.errors import FacadeError
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import cvt_remesh
+from foammesh.core.gmsh.session_entities import typed_as_stored
 from foammesh.core.quantities import count_text
+from foammesh.support.weak_slot import weak_slot
+from foammesh.view.case_change import AsBuilt
 from foammesh.view.main_window.flow_layout import FlowLayout
 from foammesh.view.theming.metrics import (
     GAP_TIGHT, CompactDoubleSpinBox, CompactSpinBox)
-from foammesh.view.workflow_controls.length_box import ModelLengthBox
+from foammesh.view.workflow_controls.length_box import (
+    ModelLengthBox, length_cell)
+from foammesh.view.widgets.answer_label import AnswerLabel
+from foammesh.view.widgets.enable_in_place import enable_in_place
 from widgets import async_dialog
+from widgets.layout_widgets import widgets_in
 
 COLUMNS = ('', 'Before', 'After')
 
 
 class _Bridge(QObject):
-    done = Signal(object)
-    failed = Signal(str)
+    #: The number of the case, the report, and why there is none.
+    ended = Signal(int, object, str)
 
 
 def _fit_chip_holder(holder) -> None:
@@ -100,10 +110,14 @@ class CvtRemeshPanel(QWidget):
         self._scale = None
         self._last = None
         self._busy = False
+        self._case_no = 0
+        self._running = None            # the controller of the run
+        self._measureOwed = False
+        #: DP-9006. The line that counts the chosen surfaces, and its mesh.
+        self._counted = ('', None)
         self._updating = False
         self._bridge = _Bridge(self)
-        self._bridge.done.connect(self._finished)
-        self._bridge.failed.connect(self._failed)
+        self._bridge.ended.connect(self._onEnded)
         self.setObjectName('gmshCvtPanel')
         w = cvt_remesh.worker()
         defaults = w.CVT_DEFAULTS
@@ -167,10 +181,10 @@ class CvtRemeshPanel(QWidget):
         self._edge.setObjectName('gmshCvtEdge')
         self._edge.setEnabled(False)
         self._edge.setToolTip(self.tr(
-            'Mean edge length of the new triangles, in model units. Needs '
+            'Mean edge length of the new triangles. Needs '
             'the surfaces: points = area / (sqrt(3)/2 * h^2).'))
         self._edge.editingFinished.connect(self._edgeEdited)
-        form.addRow(self.tr('Target edge length'), self._edge)
+        form.addRow(self.tr('Target edge length'), length_cell(self._edge, self))
 
         self._iterations = CompactSpinBox(self)
         self._iterations.setObjectName('gmshCvtIterations')
@@ -195,17 +209,19 @@ class CvtRemeshPanel(QWidget):
         self._radius_length.setObjectName('gmshCvtNormalRadiusLength')
         self._radius_length.setEnabled(False)
         self._radius_length.setToolTip(self.tr(
-            'The same radius as a length in model units: the radius times '
+            'The same radius as a length: the radius times '
             'the scale radius Revoropt divides the mesh by'))
         self._radius_length.editingFinished.connect(self._radiusLengthEdited)
-        form.addRow(self.tr('  = length'), self._radius_length)
+        form.addRow(self.tr('  = length'),
+                    length_cell(self._radius_length, self))
 
         self._tolerance = ModelLengthBox(self)
         self._tolerance.setObjectName('gmshCvtTolerance')
         self._tolerance.setToolTip(self.tr(
             'Largest distance the new surface may move from the old one. 0 '
             'means half a mean edge length.'))
-        form.addRow(self.tr('Deviation limit'), self._tolerance)
+        form.addRow(self.tr('Deviation limit'),
+                    length_cell(self._tolerance, self))
 
         self._replace = QCheckBox(self.tr('Replace originals'), self)
         self._replace.setObjectName('gmshCvtReplace')
@@ -247,9 +263,8 @@ class CvtRemeshPanel(QWidget):
         buttons.addStretch(1)
         layout.addLayout(buttons)
 
-        self._note = QLabel(self)
+        self._note = AnswerLabel(self)
         self._note.setObjectName('gmshCvtNote')
-        self._note.setWordWrap(True)
         self._note.setVisible(False)
         layout.addWidget(self._note)
 
@@ -259,6 +274,7 @@ class CvtRemeshPanel(QWidget):
         self._table.setHorizontalHeaderLabels([self.tr(c) for c in COLUMNS])
         self._table.verticalHeader().setVisible(False)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._table.setTabKeyNavigation(False)
         self._table.setMinimumHeight(150)
         self._table.setVisible(False)
         layout.addWidget(self._table)
@@ -268,6 +284,7 @@ class CvtRemeshPanel(QWidget):
         self._preview.setEnabled(False)
         self._preview.toggled.connect(self._showPreview)
         layout.addWidget(self._preview)
+        self._asBuilt = AsBuilt(self)
         # Plan 48 PA3: the local API drives this panel as a person does.
         self._api = CvtApi(self)
         session = pa3_routes.announce_from_app('cvt', self._api)
@@ -308,11 +325,29 @@ class CvtRemeshPanel(QWidget):
         picker.pickAccepted.connect(self._onPicked)
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._note.setText(text)
         self._note.setVisible(bool(text))
 
     def note(self) -> str:
         return self._note.text()
+
+    def forgetCase(self) -> None:
+        """DP-7933. The surfaces and the last remesh are of the case that
+        closed."""
+        self._case_no += 1                      # DP-8983: a run under way
+        running = self._running
+        if running is not None and not getattr(running, 'goes_on', False):
+            # DP-8996. It is for nothing now. Ending it takes a moment.
+            threading.Thread(target=running.cancel, name='gmsh-cvt-stop',
+                             daemon=True).start()
+        self._area = self._scale = None
+        self._forgetResult()
+        self._tags = []
+        self._asBuilt.putBack()                              # DP-8168
+        self._faces.clear()
+        self._say('')
+        self._showChips()
 
     # -- the surfaces -------------------------------------------------------- #
 
@@ -341,8 +376,7 @@ class CvtRemeshPanel(QWidget):
     def _parse(text: str):
         """``(tags, bad words)`` of a typed line such as ``surface:4; 7 7``."""
         tags, bad = [], []
-        for word in str(text or '').replace(';', ',').replace(
-                ' ', ',').split(','):
+        for word in typed_as_stored(text or '', 2).split(','):     # DP-8813
             word = word.strip()
             if not word:
                 continue
@@ -423,9 +457,8 @@ class CvtRemeshPanel(QWidget):
         """The chips shown: ``(tag, known)`` in order."""
         layout = self._chips.layout()
         out = []
-        for index in range(layout.count()):
-            chip = layout.itemAt(index).widget()
-            if chip is not None and not chip.property('removed'):
+        for _index, chip in widgets_in(layout):
+            if not chip.property('removed'):
                 out.append((int(chip.property('surfaceTag')),
                             not bool(chip.property('unknownTag'))))
         return out
@@ -499,8 +532,8 @@ class CvtRemeshPanel(QWidget):
         """Remesh waits for a surface and for every tag to be valid."""
         if invalid is None:
             invalid = self._chipRule.isVisibleTo(self)
-        self._run.setEnabled(
-            not self._busy and bool(self._tags) and not invalid)
+        enable_in_place(
+            self._run, not self._busy and bool(self._tags) and not invalid)
 
     def removeFace(self, tag: int) -> None:
         """The chip's press: take *tag* out of the surfaces."""
@@ -534,6 +567,9 @@ class CvtRemeshPanel(QWidget):
         self._radius_length.setEnabled(False)
         if not faces or controller is None:
             return {}
+        if self._busy:          # DP-8983: it would hold the window till then
+            self._measureOwed = True
+            return {}
         try:
             found = cvt_remesh.measure(controller, faces)
         except cvt_remesh.CvtRefusal as error:
@@ -544,9 +580,41 @@ class CvtRemeshPanel(QWidget):
         self._radius_length.setEnabled(True)
         self._sitesEdited()
         self._radiusEdited()
-        self._say(self.tr('%d triangles, area %.6g, mean edge %.4g.') % (
-            found['triangles'], found['area'], found['mean_edge'] or 0.0))
+        # DP-8980. In the project's unit, which is named.
+        area, length = (display_unit.power_unit(p) for p in (2, 1))
+        self._say(' '.join(filter(None, (
+            self.tr('%s, area %s %s, mean edge %s %s.') % (
+                count_text(found['triangles'], 'triangle'),
+                display_unit.significant(found['area'] * area[0]), area[1],
+                display_unit.significant(
+                    (found['mean_edge'] or 0.0) * length[0]), length[1]),
+            found.get('note')))))
+        self._counted = (self.note(), self._meshKey())
         return found
+
+    def _meshKey(self) -> tuple:
+        """The mesh a count is of: the session's and the accepted run's."""
+        from foammesh.core.gmsh import run_mesh
+
+        controller = self._controller()
+        try:
+            run = run_mesh.accepted_mesh(
+                getattr(controller, 'case_path', None), changed_too=True).key
+        except run_mesh.RunMeshRefused:
+            run = None
+        return (getattr(getattr(controller, 'session', None), 'meshed_at',
+                        None), run)
+
+    def meshShown(self, shown: bool = True) -> None:
+        """DP-9006. Another mesh is on screen. A count of the one before is
+        taken back; it is not read anew here, for that loads the new mesh and
+        would hold the window."""
+        text, mesh = self._counted
+        if (shown and text and self.note() == text
+                and self._meshKey() != mesh):
+            self._counted = ('', None)
+            self._say(self.tr('The mesh is a new one. Choose the surfaces '
+                              'again to see their count.'))
 
     # -- the paired fields --------------------------------------------------- #
 
@@ -640,28 +708,36 @@ class CvtRemeshPanel(QWidget):
     def busy(self) -> bool:
         return self._busy
 
-    def run(self) -> dict:
-        """Remesh the picked surfaces; returns the report (``{}`` on refusal)."""
+    def _wanted(self):
+        """What the controls ask for, as the call that remeshes, or ``None``
+        with the reason said. DP-8983: read on the window's thread; the call
+        touches no widget."""
         controller = self._controller()
         if controller is None:
             self._say(self.tr('There is no mesh yet; generate one first.'))
-            return {}
+            return None
         faces = self.faces()
         if not faces:
             self._say(self.tr('Pick at least one surface.'))
-            return {}
+            return None
         unknown = self.unknownFaces()
         if unknown:
             self._say(self.tr('The model has no surface %s.') % ', '.join(
                 str(t) for t in unknown))
+            return None
+        self._forgetResult()
+        return partial(cvt_remesh.run, controller, faces, self.values(),
+                       target_edge_length=None,
+                       replace=self.replaceOriginals(),
+                       tolerance=self._tolerance.modelValue() or None)
+
+    def run(self) -> dict:
+        """Remesh the picked surfaces; returns the report (``{}`` on refusal)."""
+        remesh = None if self._busy else self._wanted()
+        if remesh is None:
             return {}
-        edge = None
-        values = self.values()
         try:
-            report = cvt_remesh.run(
-                controller, faces, values,
-                target_edge_length=edge, replace=self.replaceOriginals(),
-                tolerance=self._tolerance.modelValue() or None)
+            report = remesh()
         except cvt_remesh.CvtRefusal as error:
             self._say(str(error))
             return {}
@@ -669,29 +745,50 @@ class CvtRemeshPanel(QWidget):
         return report
 
     def runAsync(self) -> bool:
-        """The button: the same run, off the window's thread."""
-        if self._busy:
+        """The button: the same run, off the window's thread.
+
+        DP-8983. All of :meth:`run` was there, with the table, the buttons and
+        the surfaces in the viewport it fills, which can end the program.
+        """
+        remesh = None if self._busy else self._wanted()
+        if remesh is None:
             return False
         self._busy = True
-        self._run.setEnabled(False)
+        self._running = self._controller()
+        enable_in_place(self._run, False)
+        self._undo.setEnabled(False)            # it would wait for the run
         self._say(self.tr('Remeshing…'))
+        bridge, number = self._bridge, self._case_no
 
         def work():
+            report, reason = {}, ''
             try:
-                self._bridge.done.emit(self.run())
+                report = remesh()
             except Exception as error:                   # noqa: BLE001
-                self._bridge.failed.emit(str(error))
+                reason = str(error) or type(error).__name__
+            try:
+                bridge.ended.emit(number, report, reason)
+            except RuntimeError:                         # the window is gone
+                pass
         threading.Thread(target=work, name='gmsh-cvt', daemon=True).start()
         return True
 
-    def _finished(self, _report) -> None:
+    def _onEnded(self, number: int, report: dict, reason: str) -> None:
         self._busy = False
+        self._running = None
         self._updateRun()
-
-    def _failed(self, message: str) -> None:
-        self._busy = False
-        self._updateRun()
-        self._say(message)
+        controller = self._controller()
+        self._undo.setEnabled(controller is not None and bool(
+            cvt_remesh.status(controller)['can_undo']))
+        owed, self._measureOwed = self._measureOwed, False
+        if number == self._case_no:                 # else it was closed
+            if reason:
+                self._say(reason)
+            else:
+                self._adopt(report)
+        said = self.note()
+        if owed and self.refreshMeasure():      # others were chosen meanwhile
+            self._say(' '.join(filter(None, (said, self.note()))))
 
     def _adopt(self, report: dict) -> None:
         self._last = report
@@ -720,13 +817,28 @@ class CvtRemeshPanel(QWidget):
         rows = summary.get('rows') or []
         self._table.setRowCount(len(rows))
         for i, row in enumerate(rows):
-            for j, value in enumerate((row['name'], row['before'],
-                                       row['after'])):
+            # DP-7718. Lengths and areas in the project's unit, which is named.
+            factor, unit = display_unit.power_unit(row.get('power', 0))
+            name = f"{row['name']} ({unit})" if unit else row['name']
+            for j, value in enumerate((name, row['before'], row['after'])):
                 text = ('-' if value is None else
                         (f'{value:,}' if isinstance(value, int)
-                         else f'{value:.4g}') if j else str(value))
+                         else display_unit.significant(value * factor))
+                        if j else str(value))
                 self._table.setItem(i, j, QTableWidgetItem(text))
+        # DP-8980. The first column was cut before the unit it ends in.
+        self._table.resizeColumnToContents(0)
         self._table.setVisible(bool(rows))
+
+    def _forgetResult(self) -> None:
+        """DP-8979. Another remesh starts: the table and what can be done with
+        the result are not of the one before."""
+        if self._preview.isChecked():
+            self._preview.setChecked(False)
+        self._last = None
+        for button in (self._keep, self._export, self._preview):
+            button.setEnabled(False)
+        self._fillSummary({})
 
     def summaryRows(self) -> list:
         return [[self._table.item(i, j).text() for j in range(3)]
@@ -764,7 +876,8 @@ class CvtRemeshPanel(QWidget):
             return {}
         try:
             done = cvt_remesh.undo(controller)
-        except cvt_remesh.CvtRefusal as error:
+        except (cvt_remesh.CvtRefusal, FacadeError) as error:
+            self._undo.setEnabled(cvt_remesh.status(controller)['can_undo'])
             self._say(str(error))
             return {}
         self.adoptUndone(done, cvt_remesh.status(controller)['can_undo'])
@@ -808,8 +921,15 @@ class CvtRemeshPanel(QWidget):
             if widget is None:
                 return None
             from foammesh.rendering.gmsh_plugin_view import GmshPluginView
-            self._plugin_view = GmshPluginView(widget)
+            self._plugin_view = GmshPluginView(
+                widget, changed=weak_slot(self._previewGone))
         return self._plugin_view
+
+    def _previewGone(self) -> None:
+        """The window took the surfaces off: the tick says so."""
+        blocked = self._preview.blockSignals(True)
+        self._preview.setChecked(False)
+        self._preview.blockSignals(blocked)
 
     def _showPreview(self, on: bool) -> dict:
         view = self._view()
@@ -829,7 +949,8 @@ class CvtRemeshPanel(QWidget):
         for key, row in shown['rows'].items():
             path = row.get('host_path') or row['path']
             if Path(path).is_file():
-                out[key] = view.show('cvt:' + key, path, row['name'])
+                out[key] = view.show('cvt:' + key, path, row['name'],
+                                     row.get('scale'))
         # the old surface under the new one: draw the new one last
         return out
 

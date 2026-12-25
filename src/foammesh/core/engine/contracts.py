@@ -477,6 +477,10 @@ class EnginePlanRequest:
     prepared_geometry: PreparedGeometryRef | None = None
     configuration_revision: int | str | None = None
     resource_policy: Mapping[str, object] = field(default_factory=dict)
+    #: DP-7923. The extent of the prepared geometry and who set the target
+    #: size, which the run derives its automatic sizes from.
+    bbox: object = None
+    domain_sizes: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         case = Path(self.case_path).resolve()

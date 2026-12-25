@@ -5,7 +5,7 @@
 
 Surface import (STL/OBJ), unit handling, a non-destructive transform stack, and
 bounding-box utilities — all independent of Qt so they are unit-testable and
-reusable by the GUI, API, CLI and agent. CAD (STEP/IGES/BREP) lives in the
+reusable by the GUI, API and CLI. CAD (STEP/IGES/BREP) lives in the
 ``cad`` subpackage (phase 05); diagnostics/repair in ``diagnostics`` (phase 06).
 """
 

@@ -14,6 +14,7 @@ from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError,
 )
 from foammesh.core.facade.operations import OperationDescriptor
+from foammesh.core.facade.plan48 import gm5_routes
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
 
@@ -117,6 +118,7 @@ def _call(session, method, *args, **kwargs) -> dict:
     try:
         return dict(getattr(api, method)(*args, **kwargs) or {})
     except ValueError as error:
+        gm5_routes.locked_refusal(session, error)
         raise ValidationFailedError(str(error)) from error
 
 
@@ -199,6 +201,5 @@ def ensure_folder(path) -> None:
 
 def save_text(path, text: str) -> None:
     """Write *text* to *path* as UTF-8, making its folder first."""
-    from pathlib import Path
-    ensure_folder(path)
-    Path(path).write_text(text, encoding='utf-8')
+    from foammesh.support.whole_files import write_text
+    write_text(path, text)                                   # DP-7971

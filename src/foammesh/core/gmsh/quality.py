@@ -29,8 +29,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from foammesh.core.quantities import agreeing, count_text
+from foammesh.support.error_words import without_class
 
 CALCULATION_VERSION = 'gmsh.quality.v2'
+
+#: The minimum FoamMesh starts a case with (``db/configurations_schema.py``).
+DEFAULT_MINIMUM = 0.1
+#: Who set the limit a row was judged against.
+SET_BY_USER = 'user'
+SET_BY_DEFAULT = 'default'
 
 #: Gmsh quality measures and whether a higher value is better.
 MEASURES = {
@@ -68,7 +75,7 @@ BLEMISH = 'blemish'
 PASS = 'pass'
 VERDICT_SEVERITY = {PASS: 0, BLEMISH: 1, FAIL: 2, INVALID: 3}
 #: A blemish publishes on its own -- it is inside the allowance the user
-#: authored. A fail may be accepted by a human, recorded as a waiver. An
+#: authored, or below a limit nobody typed (DP-7376). A fail may be accepted by a human, recorded as a waiver. An
 #: invalid element is never acceptable by anyone: a solver cannot integrate
 #: over an inverted or zero-volume cell, so there is nothing to consent to.
 OVERRIDABLE = frozenset({BLEMISH, FAIL})
@@ -91,6 +98,21 @@ class QualityLimit:
     allowed_fraction: float = 0.0
     allowed_count: int = 0
     hard_floor: float = 0.0
+    #: One of the further limits, which exist only because a person added them.
+    further: bool = False
+
+    @property
+    def set_by(self) -> str:
+        """Whether a person set this limit, or FoamMesh started with it.
+
+        DP-7376. Missing a limit nobody asked for lowers the level of the
+        mesh; it does not refuse it. A minimum, an allowance or a floor that
+        differs from the starting value was typed, and is a limit.
+        """
+        started = (abs(self.minimum - DEFAULT_MINIMUM) < 1e-9
+                   and not self.allowed_fraction and not self.allowed_count
+                   and not self.hard_floor)
+        return SET_BY_DEFAULT if started and not self.further else SET_BY_USER
 
     def to_dict(self) -> dict:
         return {
@@ -225,13 +247,17 @@ class MetricVerdict:
     reason: str = ''
     substituted_for: str = ''
     offending: tuple[OffendingElement, ...] = ()
+    limit_set_by: str = SET_BY_USER
+    #: DP-8153. The boundary-layer cells the figures above leave out: their
+    #: own count, count below the limit, worst and mean. Empty when none are.
+    layer_cells: dict = field(default_factory=dict)
 
     @property
     def accepted(self) -> bool:
         return self.verdict in (PASS, BLEMISH)
 
     def to_dict(self) -> dict:
-        return {
+        document = {
             'measure': self.measure,
             'requestedMinimum': self.requested_minimum,
             'achievedMinimum': self.achieved_minimum,
@@ -243,8 +269,12 @@ class MetricVerdict:
             'accepted': self.accepted,
             'reason': self.reason,
             'substitutedFor': self.substituted_for,
+            'limitSetBy': self.limit_set_by,
             'offending': [item.to_dict() for item in self.offending],
         }
+        if self.layer_cells:
+            document['layerCells'] = dict(self.layer_cells)
+        return document
 
 
 @dataclass(frozen=True)
@@ -271,6 +301,7 @@ class QualityVerdict:
     metrics: tuple[MetricVerdict, ...] = ()
     warnings: tuple[str, ...] = ()
     offending: tuple[OffendingElement, ...] = field(default=())
+    limit_set_by: str = SET_BY_USER
 
     @property
     def governing(self) -> MetricVerdict | None:
@@ -294,6 +325,7 @@ class QualityVerdict:
             'verdict': self.verdict,
             'allowance': self.allowance,
             'overridable': self.overridable,
+            'limitSetBy': self.limit_set_by,
             'metrics': [item.to_dict() for item in self.metrics],
             'warnings': list(self.warnings),
             'offending': [item.to_dict() for item in self.offending],
@@ -333,7 +365,8 @@ def _fraction(value, *, name: str) -> float:
     return fraction
 
 
-def derive_limit(values: dict, *, context: str = 'optimization') -> QualityLimit:
+def derive_limit(values: dict, *, context: str = 'optimization',
+                 further: bool = False) -> QualityLimit:
     """One metric/limit/allowance triple from its configuration block."""
     values = dict(values or {})
     measure = _measure(values.get('qualityType') or values.get('measure'),
@@ -353,7 +386,7 @@ def derive_limit(values: dict, *, context: str = 'optimization') -> QualityLimit
         measure=measure, minimum=minimum,
         allowed_fraction=_fraction(values.get('allowedFraction', 0.0),
                                    name='allowedFraction'),
-        allowed_count=allowed_count, hard_floor=hard_floor)
+        allowed_count=allowed_count, hard_floor=hard_floor, further=further)
 
 
 def extra_limit_rows(value) -> list:
@@ -379,7 +412,7 @@ def extra_limit_rows(value) -> list:
 def derive_thresholds(values: dict) -> QualityThresholds:
     values = dict(values or {})
     primary = derive_limit(values)
-    passes = int(values.get('netgenPasses', 3) or 0)
+    passes = int(values.get('netgenPasses', 1) or 0)
     if not 0 <= passes <= 10:
         raise QualityError(f'netgenPasses {passes} is outside 0-10')
     extra = []
@@ -394,7 +427,8 @@ def derive_thresholds(values: dict) -> QualityThresholds:
         # judged it: the mesh was accepted with no Gamma row.
         extra_rows = list(values['limits'])[1:]
     for index, row in enumerate(extra_limit_rows(extra_rows)):
-        limit = derive_limit(row, context=f'extraLimits[{index}]')
+        limit = derive_limit(row, context=f'extraLimits[{index}]',
+                             further=True)
         if limit.measure in seen:
             raise QualityError(
                 f'quality measure {limit.measure!r} is limited twice; each '
@@ -470,6 +504,7 @@ def _judge(limit: QualityLimit, block: dict) -> MetricVerdict:
         layer_total = int(layer.get('total', 0) or 0)
         if inverted and layer_total:
             total += layer_total
+            layer = {}
         minimum, below = worst, max(below, counted)
     elif below == 0:
         verdict, reason = PASS, ''
@@ -478,6 +513,14 @@ def _judge(limit: QualityLimit, block: dict) -> MetricVerdict:
             f'{below} of {total} elements ({share:.2f}%) fall below the '
             f'requested {limit.measure} of {limit.minimum:g}, within the '
             f'allowance of {allowance}; the worst is {minimum:.4g}')
+    elif limit.set_by == SET_BY_DEFAULT:
+        # DP-7376. The limit FoamMesh starts with is a preference, not a
+        # reason to throw a mesh away: no element is inverted, so a solver
+        # runs on it. The level says how good it is.
+        verdict, reason = BLEMISH, (
+            f'{below} of {total} elements ({share:.2f}%) fall below the '
+            f'preferred {limit.measure} of {limit.minimum:g}; the worst is '
+            f'{minimum:.4g}')
     else:
         verdict, reason = FAIL, (
             f'{below} of {total} elements ({share:.2f}%) fall below the '
@@ -489,7 +532,27 @@ def _judge(limit: QualityLimit, block: dict) -> MetricVerdict:
         measure=limit.measure, requested_minimum=limit.minimum,
         achieved_minimum=minimum, achieved_mean=mean, below_threshold=below,
         total=total, allowance=allowance, verdict=verdict, reason=reason,
-        substituted_for=substituted, offending=offending)
+        substituted_for=substituted, offending=offending,
+        limit_set_by=limit.set_by,
+        layer_cells={} if not layer.get('total') else {
+            'total': int(layer['total']),
+            'belowThreshold': int(layer.get('below_threshold') or 0),
+            'achievedMinimum': layer.get('minimum'),
+            'achievedMean': layer.get('mean')})
+
+
+def _is_poor(verdict) -> bool:
+    """Whether the level of the mesh by *verdict* is Poor (DP-7375)."""
+    from foammesh.core.quality.level import POOR, metric_level
+
+    return metric_level(verdict.to_dict()) == POOR
+
+
+def _said_of_a_published_mesh(advice: str) -> str:
+    """The remedy for a mesh nothing refused: no allowance to raise."""
+    return (advice
+            .replace('the mesh was refused on quality', 'the mesh is Poor', 1)
+            .replace(', or raise the allowance for this case', ''))
 
 
 def _the_remedy_that_can_act(governing, per_measure: dict, *,
@@ -526,7 +589,7 @@ def _the_remedy_that_can_act(governing, per_measure: dict, *,
         return ("the mesh was refused on quality with 'Optimize' switched "
                 'off, so Gmsh ran no optimisation pass over the tetrahedra it '
                 "built. Turn 'Optimize' back on (its default) under Advanced "
-                'on the Generate mesh step; the repair pass is not a '
+                'on the Generate step; the repair pass is not a '
                 'substitute for it.')
     if not bad_faces or surface_share < volume_share:
         return ('the mesh was refused on quality and the repair pass was off; '
@@ -645,7 +708,7 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
                     measure=UNQUERYABLE_SUBSTITUTE, minimum=limit.minimum,
                     allowed_fraction=limit.allowed_fraction,
                     allowed_count=limit.allowed_count,
-                    hard_floor=limit.hard_floor)
+                    hard_floor=limit.hard_floor, further=limit.further)
         if block is None:
             warnings.append(
                 f'{limit.measure} was limited but the run recorded no '
@@ -661,7 +724,8 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
                 total=total, allowance=0, verdict=FAIL,
                 reason=(f'{limit.measure} has a limit of {limit.minimum:g} '
                         'but this mesh was not measured for it; generate '
-                        'the mesh again to judge it')))
+                        'the mesh again to judge it'),
+                limit_set_by=limit.set_by))
             continue
         judged = _judge(limit, dict(block))
         if judged.substituted_for:
@@ -688,8 +752,12 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
     # and this is the only place that knows the mesh was refused.
     # DP-780. With the mesher's own optimiser switched off, the refusal is
     # judged too: that switch, not the repair pass, is the remedy to name.
-    if overall in (FAIL, INVALID) and (not thresholds.repair_poor_elements
-                                       or not thresholds.optimize):
+    # DP-7376. A mesh below the starting limit is published, and a Poor one
+    # still gets the same advice.
+    published = overall == BLEMISH and _is_poor(governing)
+    advice = []
+    if (published or overall in (FAIL, INVALID)) and (
+            not thresholds.repair_poor_elements or not thresholds.optimize):
         # DP-76. Only where the remedy can act. A mesh carrying a boundary
         # layer is one it cannot: MEASURED on drone_quadcopter, with the
         # repair pass turned on, UntangleMeshGeometry refused the mesh
@@ -699,7 +767,7 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
         if layered and thresholds.repair_poor_elements:
             pass                    # the pass ran; there is nothing to name
         elif layered:
-            warnings.append(
+            advice.append(
                 'the mesh was refused on quality and the repair pass was '
                 "off, but turning on 'Repair poor elements' would not "
                 'rescue this mesh: it carries a boundary layer, and Gmsh '
@@ -707,8 +775,10 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
                 'while the relocation pass was measured moving nothing. '
                 'Change the layer, the surface sizing, or the geometry.')
         else:
-            warnings.append(_the_remedy_that_can_act(
+            advice.append(_the_remedy_that_can_act(
                 governing, per_measure, optimize=thresholds.optimize))
+    warnings += [_said_of_a_published_mesh(text) if published else text
+                 for text in advice]
     return QualityVerdict(
         measure=governing.measure,
         requested_minimum=governing.requested_minimum,
@@ -716,15 +786,15 @@ def assess(thresholds: QualityThresholds, achieved: dict | None) -> QualityVerdi
         achieved_mean=governing.achieved_mean,
         below_threshold=governing.below_threshold,
         total=governing.total,
-        # A blemish is inside the allowance the user authored, so it publishes
-        # without a further decision -- but it is recorded as a blemish, never
-        # as a clean pass.
+        # A blemish is inside the allowance the user authored, or below a
+        # limit nobody typed (DP-7376), so it publishes without a further
+        # decision -- but it is recorded as a blemish, never as a clean pass.
         accepted=overall in (PASS, BLEMISH),
         reason=governing.reason, verdict=overall,
         allowance=governing.allowance,
         overridable=overall in OVERRIDABLE,
         metrics=tuple(verdicts), warnings=tuple(warnings),
-        offending=governing.offending)
+        offending=governing.offending, limit_set_by=governing.limit_set_by)
 
 
 def build_report(verdict: QualityVerdict, thresholds: QualityThresholds, *,
@@ -807,6 +877,7 @@ def disto_from_jacobians(smallest, largest):
     smallest = np.asarray(smallest, dtype=np.float64)
     largest = np.asarray(largest, dtype=np.float64)
     out = np.where(largest < 0, -1.0, 0.0)
+    out[np.isnan(largest)] = np.nan             # not measured (DP-4115)
     positive = largest > 0
     out[positive] = np.minimum(1.0, smallest[positive] / largest[positive])
     return out
@@ -901,6 +972,14 @@ def gate_verdict_dict(report: dict | None) -> dict:
     word = str(document.get('gate_verdict') or document.get('verdict') or '')
     document['verdict'] = {'warning': BLEMISH}.get(word, word)
     document.setdefault('offending', [])
+    asked = document.pop('asked_for', None) or {}
+    if asked.get('findings'):
+        # DP-8374. Good elements, and not the mesh asked for.
+        document.update(
+            blocking=[*(document.get('blocking') or ()), *asked['findings']],
+            askedFor=dict(asked), overridable=False)
+        if document['verdict'] != 'invalid':
+            document['verdict'] = 'fail'
     return document
 
 
@@ -1118,6 +1197,10 @@ def main(job):
         gmsh.model.add('gm12_mesh')
         gmsh.merge(job['mesh'])
         blocks, coords = read_surface_mesh(set(job.get('only') or []))
+        scale = float(job.get('mesh_scale') or 1.0)
+        coords = coords * scale
+        for block in blocks:
+            block['xyz'] = block['xyz'] * scale
         if not blocks:
             raise ValueError('the mesh has no surface elements to measure')
         names = {'%d:%d' % (d, t): gmsh.model.getPhysicalName(d, t) for d, t in gmsh.model.getPhysicalGroups()}
@@ -1259,8 +1342,8 @@ def latest_report(roots):
 
 def surface_deviation(mesh, reference, *, tolerance_mm=None, unit='m',
                       sampling_tolerance_model=None, max_level=5, only=None,
-                      occ_target_unit=None, work=None, profile=None,
-                      runner=None) -> dict:
+                      occ_target_unit=None, mesh_scale=1.0, work=None,
+                      profile=None, runner=None) -> dict:
     """Deviation of the surface elements of a mesh file from a reference.
 
     *mesh* is a ``.msh`` (any order; a 2D-only mesh is fine) or an SU2 mesh.
@@ -1269,8 +1352,11 @@ def surface_deviation(mesh, reference, *, tolerance_mm=None, unit='m',
     answer is in millimetres: ``fields`` is ``{patch: array}`` in the order
     of ``elements``; ``sampling`` states the tolerance the high-order sampling
     settled to, the levels and how many elements did not settle.
+
+    DP-7364. *mesh_scale* multiplies the mesh's coordinates before they are
+    held against the reference: the metres in one unit of its file.
     """
-    import tempfile
+    from foammesh.support import temp_folders
     import numpy as np
     from foammesh.core.gmsh.element_quality import (
         QualityFileError, run_worker, su2_to_msh, _profile)
@@ -1279,8 +1365,19 @@ def surface_deviation(mesh, reference, *, tolerance_mm=None, unit='m',
     mesh = Path(mesh).resolve()
     if not mesh.is_file():
         raise DeviationError('%s: no such file' % mesh.name)
-    folder = (Path(work) if work else Path(tempfile.mkdtemp(prefix='gm12d'))
-              ).resolve()
+    if not work:
+        # DP-7664: a folder of its own, taken away with the answer in hand.
+        work = temp_folders.make('deviation')
+        try:
+            return surface_deviation(
+                mesh, reference, tolerance_mm=tolerance_mm, unit=unit,
+                sampling_tolerance_model=sampling_tolerance_model,
+                max_level=max_level, only=only,
+                occ_target_unit=occ_target_unit, mesh_scale=mesh_scale,
+                work=work, profile=profile, runner=runner)
+        finally:
+            temp_folders.remove(work)
+    folder = Path(work).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     kind_of_mesh = 'su2' if mesh.suffix.lower() == '.su2' else 'msh'
     source = su2_to_msh(mesh, folder / 'from_su2.msh') if kind_of_mesh == 'su2' \
@@ -1314,7 +1411,8 @@ def surface_deviation(mesh, reference, *, tolerance_mm=None, unit='m',
                'tolerance': tolerance, 'share': SAMPLING_SHARE,
                'sampling_tolerance': sampling_tolerance_model,
                'max_level': int(max_level), 'only': list(only or []),
-               'occ_target_unit': occ_target_unit, 'out': to_rt(folder)}
+               'occ_target_unit': occ_target_unit,
+               'mesh_scale': float(mesh_scale), 'out': to_rt(folder)}
         if runner is None:
             report = run_worker(DEVIATION_WORKER, job, folder, profile=profile)
         else:
@@ -1322,7 +1420,8 @@ def surface_deviation(mesh, reference, *, tolerance_mm=None, unit='m',
     except QualityFileError as error:
         raise DeviationError(str(error))
     if report.get('error'):
-        raise DeviationError('%s: %s' % (mesh.name, report['error']))
+        raise DeviationError('%s: %s' % (
+            mesh.name, without_class(report['error'])))
     table = np.load(folder / 'deviation.npz')
     names = report.get('names') or {}
     physical = np.asarray(table['physical'])
@@ -1413,7 +1512,7 @@ def deviation_readout(result: dict, scale=None):
     top = float(scale) if scale else live.absolute_scale(fields.values())
     rng = live.scale_range(top, False)
     note = ('Distance to the trimmed CAD faces, unsigned. High-order faces '
-            'sampled to %.3g mm.' % result['sampling']['tolerance_mm']
+            'sampled to %.3g m.' % (result['sampling']['tolerance_mm'] / 1e3)
             if result['distance'].startswith('trimmed')
             else 'Distance to the tessellated reference, unsigned.')
     if result['sampling']['unconverged']:

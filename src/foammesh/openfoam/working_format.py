@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from foammesh.support.utils import replace_retrying
+
 #: ``writeFormat binary``; ``writePrecision`` then only touches text parts.
 BINARY = 'binary'
 #: ``writeFormat ascii; writePrecision 12``.
@@ -169,7 +171,7 @@ def rewrite_label_list_ascii(path: Path) -> bool:
     text = prefix + _ascii_labels(values) + raw[end:]
     temporary = path.with_name(path.name + '.foammesh-ascii')
     temporary.write_bytes(text)
-    temporary.replace(path)
+    replace_retrying(temporary, path)
     return True
 
 
@@ -185,7 +187,7 @@ def rewrite_boundary_header(path: Path) -> bool:
     fixed = _ascii_header(raw[:cut + 1]) + raw[cut + 1:]
     temporary = path.with_name(path.name + '.foammesh-ascii')
     temporary.write_bytes(fixed)
-    temporary.replace(path)
+    replace_retrying(temporary, path)
     return True
 
 

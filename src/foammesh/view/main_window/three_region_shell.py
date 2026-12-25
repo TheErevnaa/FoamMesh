@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import GAP, apply_bar_metrics
 
 from .output_tabs import CONSOLE_HEADER_HEIGHT, ConsoleHeader
@@ -58,8 +59,8 @@ class ElidingPushButton(QPushButton):
         option = QStyleOptionButton()
         self.initStyleOption(option)
         option.text = self.displayedText().replace('&', '&&')
-        painter = QStylePainter(self)
-        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        with QStylePainter(self) as painter:
+            painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
 
 
 REGION_A_MINIMUM = 190
@@ -958,16 +959,17 @@ class _ClearOverView(QObject):
             return
         self._pending = True
 
-        def run() -> None:
-            self._pending = False
-            try:
-                self.sync()
-                uncovered, self._uncovered = self._uncovered, None
-                if uncovered is not None:
-                    self._repaint_uncovered(uncovered)
-            except RuntimeError:                  # the splitter was deleted
-                pass
-        QTimer.singleShot(0, self, run)
+        QTimer.singleShot(0, self, weak_slot(self._sync_now))
+
+    def _sync_now(self) -> None:
+        self._pending = False
+        try:
+            self.sync()
+            uncovered, self._uncovered = self._uncovered, None
+            if uncovered is not None:
+                self._repaint_uncovered(uncovered)
+        except RuntimeError:                      # the splitter was deleted
+            pass
 
     def corner_radii(self) -> tuple[int, int, int, int]:
         """The card's corner radii (top-left, top-right, bottom-right,
@@ -1557,13 +1559,6 @@ def install_three_region_shell(ui) -> ThreeRegionShell:
         handle = splitter.handle(index)
         handle.setAccessibleName(name)
         handle.setToolTip(name)
-
-    # The old vertical ADS container has no visual owner in the current shell.
-    # Detach it instead of retaining a zero-height compatibility band.
-    dock_container = getattr(ui, 'dockContainer', None)
-    if dock_container is not None:
-        dock_container.hide()
-        dock_container.setParent(None)
 
     ui.regionSplitter = splitter
     ui.regionAHost = region_a

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QLabel
 
+from foammesh.core import display_unit
 from foammesh.app import app
 from foammesh.view.theming.status_colors import set_status
 
@@ -70,6 +71,9 @@ SPACE_MESSAGES = {
 }
 #: While the space is still being worked out; added to the verdict's line.
 WORKING = 'Working out the space…'
+#: DP-8152. Of a large geometry the inside is worked out as well.
+MESSAGES['working'] = WORKING
+STATUSES['working'] = 'info'
 
 #: Plan 36 RP10. What the accessible description says after the position.
 SPOKEN = {
@@ -78,18 +82,21 @@ SPOKEN = {
     'on_surface': 'On the surface.',
     'unknown': 'Cannot tell inside from outside.',
     'open_to_outside': 'Inside, but open to the outside.',
+    'working': WORKING,
 }
-SPOKEN_SPACE = 'Inside {name}, {volume:.4f} cubic metres.'
+SPOKEN_SPACE = 'Inside {name}, {volume}.'
 
 
 def spoken_position(point) -> str:
     """``x 0.08, y 0, z 0.25 metres.`` -- a point as it is read out."""
-    x, y, z = (float(value) for value in point)
-    return f'x {x:.4g}, y {y:.4g}, z {z:.4g} metres.'
+    x, y, z = (display_unit.typed(display_unit.to_display(value))
+               for value in point)
+    return f'x {x}, y {y}, z {z} {display_unit.in_words()}.'
 
 
 def _volume(value) -> str:
-    return f'{float(value):.4f} m³'
+    from foammesh.core.display_unit import format_volume
+    return format_volume(value)
 
 
 def _geometryManager():
@@ -161,16 +168,11 @@ class SeedFeedback(QLabel):
         if box is None or not begin(region_id, box):
             return
         self._volumes = True
-        manager.seedSpaceChanged.connect(self._rejudge)
 
     def _endVolumes(self, manager) -> None:
         if not self._volumes:
             return
         self._volumes = False
-        try:
-            manager.seedSpaceChanged.disconnect(self._rejudge)
-        except (RuntimeError, TypeError):
-            pass
         manager.endRegionVolumes()
 
     def _rejudge(self) -> None:
@@ -199,7 +201,20 @@ class SeedFeedback(QLabel):
         fade = getattr(manager, 'fadeGeometryForSeed', None)
         if fade is not None:
             fade(True)
+        self._listen(manager, True)
         self._beginVolumes(manager, region_id)
+
+    def _listen(self, manager, on: bool) -> None:
+        """Judge the point again when more is known about the geometry: its
+        spaces, or of a large one which side is inside (DP-8152)."""
+        changed = getattr(manager, 'seedSpaceChanged', None)
+        try:
+            if on:
+                changed.connect(self._rejudge)
+            else:
+                changed.disconnect(self._rejudge)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
 
     def judge(self, point, announce: bool = True) -> str | None:
         """Judge *point* and say so, on this line and in the viewport.
@@ -260,6 +275,7 @@ class SeedFeedback(QLabel):
         self._active = False
         manager = _geometryManager()
         if manager is not None:
+            self._listen(manager, False)
             self._endVolumes(manager)
             preview = getattr(manager, 'previewSeed', None)
             if preview is not None:
@@ -294,6 +310,8 @@ class SeedFeedback(QLabel):
         if not state.get('active'):
             return
         verdict, space = self._verdict, state.get('space')
+        if verdict == 'working':
+            return
         if state.get('working'):
             self.setText(self.text() + ' ' + self.tr(WORKING))
             return
@@ -304,7 +322,7 @@ class SeedFeedback(QLabel):
             self.setText(self.tr(SPACE_MESSAGES['inside']).format(
                 name=name, volume=_volume(space.volume)))
             self._spaceText = self.tr(SPOKEN_SPACE).format(
-                name=name, volume=float(space.volume))
+                name=name, volume=_volume(space.volume))
         elif space.outside and state.get('external'):
             self.setText(self.tr(SPACE_MESSAGES['external']).format(
                 volume=_volume(space.volume)))

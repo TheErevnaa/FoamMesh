@@ -50,6 +50,8 @@ import shutil
 import struct
 import zipfile
 
+from foammesh.support.utils import replace_retrying
+
 MAGIC = b'FOAMMESH'
 CONTAINER_VERSION = 1
 SUFFIX = '.foammesh'
@@ -131,6 +133,21 @@ def safe_entry_name(name: str) -> str:
             f'The entry name {name!r} is not a plain relative path, so it '
             f'was refused.')
     return '/'.join(parts)
+
+
+def entry_info(name: str, date_time=(1980, 1, 1, 0, 0, 0)
+               ) -> zipfile.ZipInfo:
+    """The entry *name* of the inner archive, packed at its level.
+
+    DP-8650. An archive's own level is not used for an entry that is given as
+    a ``ZipInfo``: every file was packed at level 6, three times slower."""
+    info = zipfile.ZipInfo(name, date_time=date_time)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    # Python 3.13 gave the attribute a public name.
+    setattr(info, 'compress_level' if hasattr(info, 'compress_level')
+            else '_compresslevel', _COMPRESS_LEVEL)
+    info.external_attr = 0o644 << 16
+    return info
 
 
 # --------------------------------------------------------------------------- #
@@ -230,10 +247,7 @@ class FoamMeshFileWriter:
             raise FoamMeshFileError(
                 'duplicate_entry', f'The entry {name} was written twice.')
         self._names.append(name)
-        info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_DEFLATED
-        info.external_attr = 0o644 << 16
-        return info
+        return entry_info(name)
 
     def add_bytes(self, name: str, data: bytes) -> None:
         info = self._entry(name)
@@ -244,12 +258,24 @@ class FoamMeshFileWriter:
         self.add_bytes(name, (json.dumps(document, indent=2, sort_keys=False)
                               + '\n').encode('utf-8'))
 
-    def add_file(self, name: str, source) -> None:
-        """Copy the file at *source* in, a block at a time."""
+    def add_file(self, name: str, source, *, check=None) -> None:
+        """Copy the file at *source* in, a block at a time.
+
+        DP-7747. *check* is called before each block; what it raises ends
+        the writing.
+        """
         info = self._entry(name)
         with open(source, 'rb') as origin, \
                 self._zip.open(info, 'w', force_zip64=True) as target:
-            shutil.copyfileobj(origin, target, _COPY_BYTES)
+            if check is None:
+                shutil.copyfileobj(origin, target, _COPY_BYTES)
+                return
+            while True:
+                check()
+                block = origin.read(_COPY_BYTES)
+                if not block:
+                    return
+                target.write(block)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -266,7 +292,7 @@ class FoamMeshFileWriter:
             self._stream.flush()
             os.fsync(self._stream.fileno())
             self._stream.close()
-            os.replace(self._temporary, self.path)
+            replace_retrying(self._temporary, self.path)
         except BaseException:
             self._abandon()
             raise

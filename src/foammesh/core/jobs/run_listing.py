@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 from pathlib import Path
 
 from foammesh.core.naming import EXACT_NAMES
+from foammesh.support.utils import replace_retrying
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def _write(root: Path, document: dict) -> Path:
     temporary = target.with_suffix('.tmp')
     temporary.write_text(json.dumps(document, indent=1, sort_keys=True),
                          encoding='utf-8')
-    os.replace(temporary, target)
+    replace_retrying(temporary, target)
     _prune(root)
     return target
 
@@ -159,13 +159,30 @@ RUN_NAMES = {engine: f'{EXACT_NAMES[engine]} mesh run'
 #: words its stage and session-action rows use. ``accepted`` is the quality
 #: gate's word for a kept mesh -- read as "accepted, not yet run" it said a
 #: finished run had not ended -- so it stays, as ``disposition``, beside it.
-RUN_STATUS = {'accepted': 'done', 'rejected': 'done', 'failed': 'failed',
+RUN_STATUS = {'accepted': 'done', 'rejected': 'done', 'discarded': 'done',
+              'failed': 'failed',
               'cancelled': 'cancelled', 'publication_interrupted': 'failed',
               'incomplete': 'incomplete'}
 
 
-def _from_gmsh_manifest(document: dict, case_path=None) -> dict:
-    """One row of a run manifest (either engine; the manifest is Gmsh's)."""
+def _going(items, jobs, case_path) -> str:
+    """DP-7764. The run going now although no job of it runs: the newest one
+    begun, while the case has a run between two of its programs."""
+    from foammesh.core.jobs.pipeline_cancel import current
+
+    if jobs is None or current(case_path) is None:
+        return ''
+    begun = [(str(item.get('started_at') or item.get('created_at') or ''),
+              str(item.get('run_id') or '')) for item in items]
+    return max(begun, default=('', ''))[1]
+
+
+def _from_gmsh_manifest(document: dict, case_path=None, jobs=None,
+                        going: str = '') -> dict:
+    """One row of a run manifest (either engine; the manifest is Gmsh's).
+
+    *jobs* is the case's job manager: with it a Gmsh run that goes is listed
+    as running, with the job that can be watched and cancelled (DP-7764)."""
     from foammesh.core.jobs.run_log import active
 
     engine_id = str(document.get('engine_id') or 'gmsh')
@@ -180,6 +197,11 @@ def _from_gmsh_manifest(document: dict, case_path=None) -> dict:
                             or str(document.get('status') or ''))
     if status == 'incomplete' and log_path and active(log_path):
         status = 'running'
+    job_id = document.get('job_id') or None
+    if status == 'incomplete' and jobs is not None:
+        writing = jobs.job_writing(log_path) if log_path else None
+        if writing or (run_id and run_id == going):
+            status, job_id = 'running', writing or run_id
     publication = document.get('publication')
     publication_status = (str(publication.get('status') or '')
                           if isinstance(publication, dict) else '')
@@ -198,7 +220,7 @@ def _from_gmsh_manifest(document: dict, case_path=None) -> dict:
         'disposition': disposition,
         'run_status': str(document.get('status') or ''),
         'publication_status': publication_status,
-        'job_id': document.get('job_id') or None,
+        'job_id': job_id,
         'log_path': str(log_path) if log_path else None,
         'started_at': document.get('started_at')
         or document.get('created_at', ''),
@@ -207,23 +229,26 @@ def _from_gmsh_manifest(document: dict, case_path=None) -> dict:
     }
 
 
-def run_row(case_path, run_id: str) -> dict | None:
+def run_row(case_path, run_id: str, jobs=None) -> dict | None:
     """DP-2856. The listing's row of one mesh run, or ``None``."""
     from foammesh.core.gmsh.manifest import list_runs as gmsh_runs
 
-    for item in gmsh_runs(case_path):
+    items = list(gmsh_runs(case_path))
+    for item in items:
         if item.get('run_id') == run_id and item.get('engine_id'):
-            return _from_gmsh_manifest(item, case_path)
+            return _from_gmsh_manifest(item, case_path, jobs,
+                                       _going(items, jobs, case_path))
     return None
 
 
-def list_runs(case_path) -> list[dict]:
+def list_runs(case_path, jobs=None) -> list[dict]:
     """Every run of the case, both engines, oldest first."""
     from foammesh.core.gmsh.manifest import list_runs as gmsh_runs
 
-    rows = [_from_gmsh_manifest(item, case_path)
-            for item in gmsh_runs(case_path)
-            if item.get('engine_id')]
+    items = list(gmsh_runs(case_path))
+    going = _going(items, jobs, case_path)
+    rows = [_from_gmsh_manifest(item, case_path, jobs, going)
+            for item in items if item.get('engine_id')]
     rows += list_entries(case_path)
     return sorted(rows, key=lambda row: (str(row.get('started_at') or ''),
                                          str(row.get('run_id') or '')))

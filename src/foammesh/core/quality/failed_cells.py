@@ -20,6 +20,8 @@ import re
 import gzip
 from pathlib import Path
 
+from foammesh.support.stoppable_read import go_on
+
 
 def parse_set_ids(text: str) -> list[int]:
     """Extract the integer id list from an OpenFOAM set file body."""
@@ -35,8 +37,9 @@ def parse_set_ids(text: str) -> list[int]:
     return [int(tok) for tok in re.findall(r'-?\d+', body)]
 
 
-def _binary_labels(path: Path) -> list[int] | None:
-    """The labels of a member written ``format binary``, else None.
+def _binary_labels(path: Path, raw: bytes) -> list[int] | None:
+    """The labels of a member written ``format binary``, else None. *raw* is
+    what the file holds.
 
     Plan 50 IP15 (DP-6421). A set or ``owner`` in a binary working case is
     ``N`` then ``(`` then raw little-endian labels: the text reads below took
@@ -47,9 +50,8 @@ def _binary_labels(path: Path) -> list[int] | None:
     """
     from foammesh.core.mesh import poly_mesh_binary as binary
     from foammesh.core.mesh.poly_mesh_boundary import (
-        PolyMeshReadError, _FOAMFILE, _parse_header, _read_bytes)
+        PolyMeshReadError, _FOAMFILE, _parse_header)
     try:
-        raw = _read_bytes(path)
         if _FOAMFILE.search(raw[:65536]) is None:
             return None
         header = _parse_header(raw[:65536], path)
@@ -102,15 +104,21 @@ def _text_labels(raw: bytes, path: Path) -> list[int] | None:
     return values.tolist() if values.size == count else None
 
 
+def _raw(path: Path) -> bytes:
+    go_on()             # DP-8162: thousands of sets take most of a minute
+    with (gzip.open if path.suffix == '.gz' else open)(path, 'rb') as source:
+        return source.read()
+
+
+def _labels_of(path: Path, raw: bytes) -> list[int]:
+    decoded = _binary_labels(path, raw)
+    return (parse_set_ids(raw.decode('utf-8', 'ignore'))
+            if decoded is None else decoded)
+
+
 def read_set_file(path) -> list[int]:
     path = Path(path)
-    decoded = _binary_labels(path)
-    if decoded is not None:
-        return decoded
-    if path.suffix == '.gz':
-        with gzip.open(path, 'rt', encoding='utf-8', errors='ignore') as source:
-            return parse_set_ids(source.read())
-    return parse_set_ids(path.read_text(encoding='utf-8', errors='ignore'))
+    return _labels_of(path, _raw(path))
 
 
 def set_entity_kind(path) -> str:
@@ -120,13 +128,12 @@ def set_entity_kind(path) -> str:
     point sets need a different source dataset, so callers must not accidentally
     render their ids as cells.
     """
-    path = Path(path)
-    if path.suffix == '.gz':
-        with gzip.open(path, 'rt', encoding='utf-8', errors='ignore') as source:
-            text = source.read()
-    else:
-        text = path.read_text(encoding='utf-8', errors='ignore')
-    match = re.search(r'\bclass\s+([A-Za-z][A-Za-z0-9_]*)\s*;', text)
+    return _kind_of(_raw(Path(path)))
+
+
+def _kind_of(raw: bytes) -> str:
+    match = re.search(r'\bclass\s+([A-Za-z][A-Za-z0-9_]*)\s*;',
+                      raw.decode('utf-8', 'ignore'))
     return match.group(1) if match else 'cellSet'
 
 
@@ -179,17 +186,22 @@ def discover_cell_set_files(case_path) -> dict[str, list[int]]:
     becomes the set of cells that own its faces -- exactly the cells a user
     means when they ask to see where the mesh failed. Without a readable
     ``owner`` the faceSets are skipped, as before.
+
+    DP-8116. Every file is opened once. A mesh in thousands of loose pieces
+    has a set of each, so the window calls this on a worker thread.
     """
     directory = Path(case_path) / 'constant' / 'polyMesh' / 'sets'
     if not directory.is_dir():
         return {}
-    files = [path for path in sorted(directory.iterdir()) if path.is_file()]
-    kinds = {path: set_entity_kind(path) for path in files}
-    discovered = {
-        path.name.removesuffix('.gz'): read_set_file(path)
-        for path in files if kinds[path] == 'cellSet'
-    }
-    face_sets = [path for path in files if kinds[path] == 'faceSet']
+    discovered, face_sets = {}, {}
+    for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
+        raw = _raw(path)
+        kind = _kind_of(raw)
+        if kind in ('cellSet', 'faceSet'):
+            (discovered if kind == 'cellSet' else face_sets)[
+                path.name.removesuffix('.gz')] = _labels_of(path, raw)
     if not face_sets:
         return discovered
     import numpy as np
@@ -199,18 +211,30 @@ def discover_cell_set_files(case_path) -> dict[str, list[int]]:
     if not owner.size:
         return discovered
     limit = owner.size
-    for path in face_sets:
-        name = path.name.removesuffix('.gz')
+    for name, labels in face_sets.items():
         if name in discovered:
             # A cellSet of the same name is already the answer; a faceSet
             # cannot improve on it and must not silently replace it.
             continue
-        faces = np.asarray(read_set_file(path), dtype=np.int64)
+        faces = np.asarray(labels, dtype=np.int64)
         faces = faces[(faces >= 0) & (faces < limit)]
         cells = np.unique(owner[faces]).tolist()
         if cells:
             discovered[name] = cells
     return discovered
+
+
+def mesh_stamp(case_path) -> tuple | None:
+    """DP-8040. What tells the mesh in the case from the one before it, for
+    its cell numbers: the ``owner`` file as it stands. None without a mesh."""
+    polymesh = Path(case_path) / 'constant' / 'polyMesh'
+    for name in ('owner', 'owner.gz'):
+        try:
+            stat = (polymesh / name).stat()
+        except OSError:
+            continue
+        return name, stat.st_size, stat.st_mtime_ns
+    return None
 
 
 def sets_of_this_mesh(case_path) -> dict[str, list[int]]:
@@ -275,11 +299,11 @@ def discover_set_details(case_path) -> list[dict]:
     for path in sorted(directory.iterdir()):
         if not path.is_file():
             continue
-        ids = read_set_file(path)
+        raw = _raw(path)
         details.append({
             'name': path.name.removesuffix('.gz'),
-            'kind': set_entity_kind(path),
-            'count': len(ids),
+            'kind': _kind_of(raw),
+            'count': len(_labels_of(path, raw)),
             'path': str(path),
         })
     return details

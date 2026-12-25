@@ -22,7 +22,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .staging import _safe, read_stl_solids
+from .features import unique_rows
+from .staging import _safe, staged_solids, staged_groups
 
 #: Source formats whose prepared surface was cut from CAD curves.
 CAD_FORMATS = frozenset({'step', 'stp', 'iges', 'igs', 'brep', 'brp'})
@@ -60,14 +61,18 @@ def _group_names(group) -> list:
     return [_safe(name) for name in names if name]
 
 
-def _group_triangles(group, staged, cache) -> np.ndarray | None:
-    wanted = set(_group_names(group))
+def _group_triangles(group, staged, cache, known=None) -> np.ndarray | None:
+    # DP-7990. By the boundary each staged surface is part of, where that is
+    # known: two files both hold a ``face0``.
+    wanted = {name for name, own in (known or {}).items()
+              if own.get('patch_uuid') == group.get('patch_uuid')} \
+        or set(_group_names(group))
     parts = []
     for item in staged:
         if item.name in wanted:
             if item.name not in cache:
                 cache[item.name] = np.concatenate(
-                    [t for _, t in read_stl_solids(item.path)])
+                    [t for _, t in staged_solids(item.path)])
             parts.append(cache[item.name])
     return np.concatenate(parts) if parts else None
 
@@ -76,7 +81,7 @@ def _group_triangles(group, staged, cache) -> np.ndarray | None:
 
 def _vertex_ids(triangles: np.ndarray, tolerance: float):
     flat = np.round(triangles.reshape(-1, 3) / tolerance).astype(np.int64)
-    _, inverse = np.unique(flat, axis=0, return_inverse=True)
+    _, inverse = unique_rows(flat)
     return inverse.reshape(-1, 3)
 
 
@@ -218,7 +223,8 @@ def read_structure(case_path, staged, corner_degrees=CORNER_DEGREES
         for record in manifest.get('sources', ())}
     cache = {}
     by_uuid = {g.get('patch_uuid'): g for g in groups.get('groups', ())}
-    triangles = {uuid: _group_triangles(g, staged, cache)
+    known = staged_groups(case_path)
+    triangles = {uuid: _group_triangles(g, staged, cache, known)
                  for uuid, g in by_uuid.items()}
     cad = [uuid for uuid, g in by_uuid.items()
            if formats.get(g.get('geometry_id')) in CAD_FORMATS

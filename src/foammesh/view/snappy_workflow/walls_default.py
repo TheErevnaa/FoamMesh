@@ -14,13 +14,19 @@ angle is read (see ``core/facade/feature_angle.py``).
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from foammesh.core.facade import feature_angle as angles
 from foammesh.core.meshing import walls_default as model
-from foammesh.view.facade_client import query, submit
+from foammesh.view.facade_client import (
+    in_open_step, keeps_still, query, submit)
 
 GROUP_NAME = model.GROUP_NAME
 DEFAULTED_FIELD = 'meshing.castellation.defaulted'
 REFINEMENT_COLLECTION = 'meshing.castellation.surface_refinements'
+
+#: Stands for the group that is about to be made.
+NEW_GROUP = 'new'
 
 _building: set = set()
 
@@ -62,11 +68,12 @@ def ensure_walls_group(client, then=None) -> bool:
     The decision is ``core/meshing/walls_default.plan_walls_group``, the one
     the run path asks (DP-6063): nothing without a surface to bind, nothing
     after the case has had its say, and only the mark over a group already
-    present. The page writes through the facade so the group and its
-    bindings arrive as the person's own edits would.
+    present, and nothing while the case stands where an Undo or
+    a Restore put it. The group, its bindings and the mark are one command
+    and one step of the history (DP-8265), written as the run path writes them.
     """
     key = id(client)
-    if key in _building:
+    if key in _building or keeps_still(client):            # DP-8254
         return False
     configuration = _configuration(client)
     if model.was_defaulted(configuration):
@@ -75,13 +82,21 @@ def ensure_walls_group(client, then=None) -> bool:
     if plan is None:
         return False
     if plan.mark_only:
-        submit(client, 'configuration.patch',
-               {'patch': {DEFAULTED_FIELD: True}})
+        # DP-8429. While the group is being written, the mark is part of it.
+        with in_open_step(client):
+            submit(client, 'configuration.patch',
+                   {'patch': {DEFAULTED_FIELD: True}})
         return False
-    rows = list(plan.rows)
-    from .refinement_membership import (
-        RefinementMembership, SURFACE, _patch_bindings)
+    from .refinement_membership import RefinementMembership, SURFACE
 
+    # The rows the picker binds for the plan: a merged boundary is bound
+    # whole.
+    picker = RefinementMembership(client, SURFACE)
+    picker.load(None)
+    picker.setChecked(list(plan.rows))
+    data = client.checkout()
+    model.apply_walls_group(data, replace(
+        plan, rows=tuple(sorted(picker.pending(NEW_GROUP), key=model._order))))
     _building.add(key)
 
     def finish(*_args) -> None:
@@ -89,28 +104,11 @@ def ensure_walls_group(client, then=None) -> bool:
         if then is not None:
             then()
 
-    def created(result) -> None:
-        if getattr(result, 'status', 'accepted') != 'accepted':
-            finish()
-            return
-        group = str((getattr(result, 'payload', None) or {}).get('entity_id'))
-        picker = RefinementMembership(client, SURFACE)
-        picker.load(None)
-        picker.setChecked(rows)
-        changes = picker.pending(group)
-
-        def bound() -> None:
-            submit(client, 'configuration.patch',
-                   {'patch': {DEFAULTED_FIELD: True}}, then=finish)
-
-        _patch_bindings(client, changes, bound)
-
-    submit(client, REFINEMENT_COLLECTION + '.create', {'fields': {
-        'group_name': GROUP_NAME,
-        'surface_refinement.minimum_level': plan.minimum_level,
-        'surface_refinement.maximum_level': plan.maximum_level,
-        'feature_edge_refinement_level': plan.feature_level,
-        'included_angle': plan.included_angle}}, then=created)
+    submit(client, 'configuration.commit_working_copy', {
+        'working_copy': data, 'action': 'default walls group',
+        'target': model.REFINEMENTS,
+        'reason': 'proposed: no surface refinement group was set'},
+        then=finish)
     return True
 
 
@@ -125,8 +123,9 @@ def apply_project_angle(client, included: float, then=None) -> None:
     """Set the project feature angle from an included angle and fan it out.
 
     One configuration write for the project angle and the places stored in
-    the configuration, then one write per refinement group for its included
-    angle (a group that already holds it is not written). The project angle is
+    the configuration, which writes the angle of every refinement group with
+    it (DP-7141); then one write per group that still holds another, so that
+    the change is one step of the history (DP-7864). The project angle is
     left alone when it is unchanged, so re-entering the included angle to fix
     a disagreement between groups does not overwrite a resolve angle the user
     typed.
@@ -134,13 +133,15 @@ def apply_project_angle(client, included: float, then=None) -> None:
     configuration = _configuration(client)
     target = angles.project_angle_from_included(included)
     current = angles.project_angle(configuration)
-    pending = [
-        entity_id for entity_id, group in refinement_groups(client).items()
-        if _angle_of(group) is None
-        or abs(_angle_of(group) - angles.included_angle(target)) >= 1e-9]
     value = angles.included_angle(target)
 
-    def write_groups(index: int = 0) -> None:
+    def write_groups(pending=None, index: int = 0) -> None:
+        if pending is None:
+            pending = [
+                entity_id
+                for entity_id, group in refinement_groups(client).items()
+                if _angle_of(group) is None
+                or abs(_angle_of(group) - value) >= 1e-9]
         if index >= len(pending):
             if then is not None:
                 then(True)
@@ -151,7 +152,7 @@ def apply_project_angle(client, included: float, then=None) -> None:
                 if then is not None:
                     then(result)
                 return
-            write_groups(index + 1)
+            write_groups(pending, index + 1)
 
         submit(client, REFINEMENT_COLLECTION + '.patch',
                {'entity_id': pending[index],

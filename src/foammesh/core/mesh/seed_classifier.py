@@ -16,7 +16,8 @@ The rules follow the launch gate so the two cannot disagree about an ordinary
 case. A point is *inside* when the assembled surface encloses it, or when any
 single closed component does -- the second reading is what keeps the inner
 region of a nested multiregion case inside (DP-391's ``jacketed_pipe``, where
-the assembly counts two crossings and calls the point outside). A point within
+the assembly counts two crossings and calls the point outside). A shell inside
+another one in the same file is such a component too (DP-8119). A point within
 a hair of the surface is *on_surface*. A surface whose regions share a face
 (DP-924's ``jacketed_pipe.stl``: fluid and jacket in one file, the inner wall
 used by both) is read as the regions it bounds, each shell closed on its own,
@@ -89,7 +90,7 @@ def _shared_face_shells(cleaned) -> list:
     coordinates = [tuple(point) for point in
                    vtk_to_numpy(cleaned.GetPoints().GetData()).tolist()]
     found = shared_face_regions([tuple(face) for face in triangles.tolist()],
-                                coordinates)
+                                coordinates, touching=True)
     if not found:
         return []
     shells = []
@@ -130,6 +131,179 @@ def _assembled(surfaces: Sequence):
     return _cleaned(append.GetOutput())
 
 
+class _OnWall:
+    """DP-8152. For a large surface, of the distance to it only whether it is
+    within *tolerance*: MEASURED with a million triangles, 0.05 s to make and
+    not the 0.45 s of the distance itself."""
+
+    def __init__(self, surface, tolerance):
+        from vtkmodules.vtkCommonDataModel import (
+            vtkGenericCell, vtkStaticCellLocator)
+
+        from foammesh.core.geometry.facets import facets_only
+
+        self._locator, self._cell = vtkStaticCellLocator(), vtkGenericCell()
+        self._locator.SetDataSet(facets_only(surface))
+        self._locator.BuildLocator()
+        self._tolerance = tolerance
+
+    def EvaluateFunction(self, point) -> float:
+        from vtkmodules.vtkCommonCore import mutable
+
+        distance2 = mutable(0.0)
+        found = self._locator.FindClosestPointWithinRadius(
+            point, self._tolerance, [0.0, 0.0, 0.0], self._cell, mutable(0),
+            mutable(0), distance2)
+        return math.sqrt(float(distance2)) if found else math.inf
+
+
+def _holds(bounds, point) -> bool:
+    return all(bounds[2 * axis] <= point[axis] <= bounds[2 * axis + 1]
+               for axis in range(3))
+
+
+class _Pieces:
+    """The connected pieces of a cleaned surface, found on the first question.
+
+    DP-8119. Shells one inside the other are one surface with an even number
+    of walls round the inner space, so counting walls calls it outside. Only
+    a piece whose bounds hold the point is cut out and tested, once.
+    """
+
+    def __init__(self, surface, tolerance):
+        self._surface, self._tolerance = surface, tolerance
+        self._found, self._testers, self._points = None, {}, None
+
+    def found(self) -> tuple:
+        """The points, ``[(bounds, triangles)]`` and, of the pieces that are
+        large, ``{number: shells}``, for another process (DP-8152)."""
+        from .seed_work import LARGE_TRIANGLES
+
+        if self._found is None:
+            self._find()
+        return self._points, self._found, {
+            index: [shell for _made, shell in self._tester(index)]
+            for index, (_bounds, triangles) in enumerate(self._found)
+            if len(triangles) >= LARGE_TRIANGLES}
+
+    def know(self, points, found, shells) -> None:
+        self._points, self._found = points, list(found)
+        self._testers = {
+            index: [_tester(shell, self._tolerance) for shell in held]
+            for index, held in shells.items()}
+
+    def _find(self):
+        import numpy as np
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+
+        self._found = []
+        connected = vtkPolyDataConnectivityFilter()
+        connected.SetInputData(self._surface)
+        connected.SetExtractionModeToAllRegions()
+        connected.ColorRegionsOn()
+        connected.Update()
+        coloured = connected.GetOutput()
+        polys = coloured.GetPolys()
+        # One piece alone has been judged as the whole surface.
+        if (connected.GetNumberOfExtractedRegions() < 2 or polys is None
+                or not polys.GetNumberOfCells()):
+            return
+        corners = vtk_to_numpy(polys.GetConnectivityArray()).reshape(-1, 3)
+        colours = vtk_to_numpy(
+            coloured.GetPointData().GetArray('RegionId'))[corners[:, 0]]
+        order = np.argsort(colours, kind='stable')
+        starts = np.flatnonzero(np.diff(colours[order], prepend=-1))
+        self._points = coloured.GetPoints()
+        places = vtk_to_numpy(self._points.GetData())[corners[order]]
+        low = np.minimum.reduceat(places.min(axis=1), starts, axis=0)
+        high = np.maximum.reduceat(places.max(axis=1), starts, axis=0)
+        self._found = [
+            (tuple(np.stack([a, b], axis=1).ravel().tolist()), triangles)
+            for a, b, triangles in zip(
+                low, high, np.split(corners[order], starts[1:]))]
+
+    def _tester(self, index):
+        if index not in self._testers:
+            import numpy as np
+            from vtkmodules.util.numpy_support import numpy_to_vtkIdTypeArray
+            from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+
+            triangles = self._found[index][1]
+            cells = vtkCellArray()
+            cells.SetData(3, numpy_to_vtkIdTypeArray(
+                np.ascontiguousarray(triangles, dtype=np.int64).ravel(),
+                deep=True))
+            piece = vtkPolyData()
+            piece.SetPoints(self._points)
+            piece.SetPolys(cells)
+            piece = _cleaned(piece)
+            shells = ([piece] if _open_edge_count(piece) == 0
+                      else _shared_face_shells(piece))
+            self._testers[index] = [
+                _tester(shell, self._tolerance) for shell in shells]
+        return self._testers[index]
+
+    def enclose(self, point) -> bool:
+        if not _holds(self._surface.GetBounds(), point):
+            return False
+        if self._found is None:
+            self._find()
+        return any(tester.IsInsideSurface(*point)
+                   for index, (bounds, _triangles) in enumerate(self._found)
+                   if _holds(bounds, point)
+                   for tester, _shell in self._tester(index))
+
+
+def _tester(surface, tolerance):
+    """``(tester, surface)``: the tester keeps its own locator over the
+    surface; holding the surface as well keeps it alive for as long."""
+    from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
+
+    tester = vtkSelectEnclosedPoints()
+    tester.SetTolerance(tolerance)
+    tester.Initialize(surface)
+    return tester, surface
+
+
+def probe_seed(assembled, parts, point) -> dict:
+    """`validate_fluid_seed` of *point*, for bodies inside one another too.
+
+    DP-8119: the one reading behind the check of a point, the suggestion and
+    the launch, and the same as `SeedClassifier`'s in the window. *assembled*
+    is every surface of the case, *parts* are its files, or a function giving
+    them: they are read only when the assembly does not enclose the point.
+    """
+    from .sizing import validate_fluid_seed
+
+    probe = validate_fluid_seed(assembled, point)
+    point = tuple(float(value) for value in point)
+    if (probe['valid'] or probe['on_surface']
+            or not _holds(assembled.GetBounds(), point)):
+        return probe
+    parts = list(parts() if callable(parts) else parts)
+    inside, whole = False, None
+    for part in parts if len(parts) > 1 else ():
+        if not part.GetNumberOfCells() or not _holds(part.GetBounds(), point):
+            continue
+        one = validate_fluid_seed(part, point)
+        if one['on_surface']:
+            return one
+        if one['valid'] and not inside:
+            if _open_edge_count(_cleaned(part)):
+                # A patch of a closed assembly has no inside of its own; a
+                # body with a small hole is still taken as one.
+                if whole is None:
+                    whole = _open_edge_count(_cleaned(assembled)) == 0
+                if whole:
+                    continue
+            inside = True
+    if not inside and SeedClassifier(
+            parts or [assembled]).classify(point) != INSIDE:
+        return probe
+    return dict(probe, valid=True, inside=True, reason='')
+
+
 class SeedClassifier:
     """Answer inside / outside / on_surface / unknown for any point, cheaply.
 
@@ -140,9 +314,6 @@ class SeedClassifier:
     """
 
     def __init__(self, components: Iterable):
-        from foammesh.core.geometry.facets import distance_to
-        from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
-
         surfaces = [surface for surface in components
                     if surface is not None and surface.GetNumberOfCells() > 0]
         self._testers = []
@@ -178,16 +349,57 @@ class SeedClassifier:
         for surface in unclosed:
             closed.extend(_shared_face_shells(surface))
 
-        for surface in closed:
-            tester = vtkSelectEnclosedPoints()
-            tester.SetTolerance(self._tolerance)
-            tester.Initialize(surface)
-            # The tester keeps its own locator over the surface; holding the
-            # surface as well keeps it alive for as long as the tester is.
-            self._testers.append((tester, surface))
+        self._judge_by(assembled, closed)
 
-        self._distance = distance_to(assembled)
+    @classmethod
+    def of(cls, assembled, closed, tolerance, pieces=None) -> 'SeedClassifier':
+        """DP-8152. The classifier whose surfaces another process found, and
+        its *pieces*, as :meth:`_Pieces.found` tells them."""
+        made = cls(())
+        made._tolerance = float(tolerance)
+        made._judge_by(assembled, closed,
+                       lambda surface: _OnWall(surface, made._tolerance))
+        if pieces is not None:
+            made._pieces.know(*pieces)
+        return made
+
+    def _judge_by(self, assembled, closed, distance=None) -> None:
+        from foammesh.core.geometry.facets import distance_to
+
+        self._testers = [_tester(surface, self._tolerance)
+                         for surface in closed]
+        self._pieces = _Pieces(assembled, self._tolerance)
+
+        self._distance = (distance or distance_to)(assembled)
         self._assembled = assembled
+
+    @property
+    def tolerance(self) -> float:
+        return self._tolerance
+
+    @property
+    def pieces(self) -> _Pieces:
+        return self._pieces
+
+    def surfaces(self) -> tuple:
+        """The surfaces points are judged by, the assembly first, and which
+        of them are closed, by their numbers."""
+        if self._distance is None:
+            return (), []
+        held, closed = [self._assembled], []
+        for _tester, surface in self._testers:
+            if surface is not self._assembled:
+                held.append(surface)
+            closed.append(len(held) - 1 if surface is not self._assembled
+                          else 0)
+        return tuple(held), closed
+
+    def ready(self) -> 'SeedClassifier':
+        """This, with its first answer given: that one takes the longest."""
+        if self._distance is not None:
+            low = self._assembled.GetBounds()
+            self.classify([low[0], low[2], low[4]])
+        return self
 
     @property
     def judges(self) -> bool:
@@ -207,16 +419,16 @@ class SeedClassifier:
         if abs(float(self._distance.EvaluateFunction((x, y, z)))) \
                 <= self._tolerance:
             return ON_SURFACE
-        if not self._testers:
-            return UNKNOWN
         for tester, _surface in self._testers:
             if tester.IsInsideSurface(x, y, z):
                 return INSIDE
-        return OUTSIDE
+        if self._pieces.enclose((x, y, z)):
+            return INSIDE
+        return OUTSIDE if self._testers else UNKNOWN
 
 
 def seed_components(surfaces, geometries=None, *, bounding_hex6=None,
-                    relations=None):
+                    relations=None, known=None):
     """The closed parts a seed is judged against, with a cache key.
 
     Plan 36 RP5. The one surface choice shared by the viewport's classifier
@@ -228,7 +440,8 @@ def seed_components(surfaces, geometries=None, *, bounding_hex6=None,
     Surfaces are grouped by the volume they belong to, so a modelled solid or
     an imported file counts as one part. Left out: the bounding box (its
     inside is the whole domain, not the fluid), open planes, disks and plates,
-    and refinement-only surfaces unless nothing else is left.
+    and unless nothing else is left the refinement-only surfaces and the
+    drawn shapes nobody said to be a boundary (DP-8321).
 
     DP-6110. *relations* are the ``surfaceRelations`` rows. A conformal
     interface is one surface both its regions are bounded by, but its tree
@@ -239,9 +452,11 @@ def seed_components(surfaces, geometries=None, *, bounding_hex6=None,
 
     Returns ``(components, key)``: one polydata per part, in group order, and
     a tuple that changes whenever a chosen surface is added, removed or
-    modified.
+    modified. DP-8152: with that tuple as *known* nothing is put together for
+    it again, and the parts are ``None``.
     """
     from foammesh.db.configurations_schema import CFDType, Shape
+    from foammesh.db.surface_intent import drawn_wall
 
     open_shapes = (Shape.PLANE.value, Shape.DISK.value, Shape.PLATE.value)
     geometries = geometries or {}
@@ -276,9 +491,16 @@ def seed_components(surfaces, geometries=None, *, bounding_hex6=None,
         # tubes as soon as the cut made its neighbours cell zones.
         primitive = value(parent, 'shape') not in (
             None, Shape.TRI_SURFACE_MESH.value)
-        target = (refinement if value(geometry, 'cfdType') == none
-                  or (primitive and value(parent, 'cfdType') == none)
-                  else groups)
+        # DP-8321. A drawn shape counts as the mesher has it: a wall when it
+        # was said to be a boundary, and otherwise no part of the geometry.
+        if primitive:
+            counts = drawn_wall(
+                {'gType': 'surface', **{key: value(geometry, key) for key in (
+                    'shape', 'surfaceRole', 'intentState', 'intentOrigin')}},
+                {key: value(parent, key) for key in ('shape', 'cfdType')})
+        else:
+            counts = value(geometry, 'cfdType') != none
+        target = groups if counts else refinement
         target.setdefault(group, []).append((str(gId), data))
         for other in shared.get(str(gId), ()):
             if other != group and other in geometries:
@@ -287,6 +509,8 @@ def seed_components(surfaces, geometries=None, *, bounding_hex6=None,
     key = tuple(sorted(
         (group, gId, id(data), int(data.GetMTime()))
         for group, members in chosen.items() for gId, data in members))
+    if key == known:
+        return None, key
     components = []
     for group in sorted(chosen):
         members = [data for _gId, data in chosen[group]]

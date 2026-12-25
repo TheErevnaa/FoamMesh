@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,7 @@ from pathlib import Path
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError,
 )
+from foammesh.core.facade.file_names import named_to_write
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult, measured, unavailable
@@ -137,7 +139,9 @@ class WindowGmshActions:
         File > Save as picture: the current viewport view, written in the
         format of ``rendering.image_formats`` (PNG, JPEG, SVG, PDF, EPS, PS,
         GIF, PPM, BMP, YUV, XPM, TEX, PGF, TIKZ). ``options`` may carry
-        ``width``, ``height`` and ``transparent``.
+        ``width``, ``height`` and ``transparent``. ``saved_image``, awaited
+        with the same arguments, is preferred: the window goes on while a
+        large drawing is written (DP-8740).
     ``record_movie(path, options)``
         Record: an MP4 of the turntable or of the animation the window shows.
         ``options`` may carry ``fps``, ``frames`` and ``quality``.
@@ -180,6 +184,27 @@ def window_actions(case_session):
 
 
 def _window_call(session, method: str, *args):
+    function = _window_function(session, method)
+    try:
+        result = function(*args)
+    except ValueError as error:
+        raise ValidationFailedError(str(error)) from error
+    return dict(result or {})
+
+
+async def _window_answer(session, method: str, *args):
+    """:func:`_window_call` of something the window takes its time for."""
+    function = _window_function(session, method)
+    try:
+        result = function(*args)
+        if inspect.isawaitable(result):
+            result = await result
+    except ValueError as error:
+        raise ValidationFailedError(str(error)) from error
+    return dict(result or {})
+
+
+def _window_function(session, method: str):
     actions = window_actions(session)
     if actions is None:
         raise PreconditionFailedError(
@@ -190,11 +215,7 @@ def _window_call(session, method: str, *args):
     if not callable(function):
         raise PreconditionFailedError(
             f'the window did not register {method}', details={'needs': method})
-    try:
-        result = function(*args)
-    except ValueError as error:
-        raise ValidationFailedError(str(error)) from error
-    return dict(result or {})
+    return function
 
 
 def _controller(session):
@@ -227,6 +248,7 @@ def _host_path(parameters, key: str, suffix: tuple = ()) -> str:
 
 
 def _save_target(parameters, key: str, suffix: tuple) -> str:
+    named_to_write((parameters or {}).get(key), key)
     raw = _host_path(parameters, key, suffix)
     if not Path(raw).parent.is_dir():
         raise ValidationFailedError(
@@ -237,6 +259,7 @@ def _save_target(parameters, key: str, suffix: tuple) -> str:
 
 def _open(session, command, mode: str):
     from foammesh.core.gmsh import import_formats as formats
+    from foammesh.core.gmsh.session import GmshSessionError
 
     parameters = command.parameters or {}
     path = _host_path(parameters, 'path')
@@ -248,20 +271,34 @@ def _open(session, command, mode: str):
     def work():
         try:
             return controller.open_model(path, mode, **options)
-        except formats.ImportRefusal as error:
+        except (formats.ImportRefusal, GmshSessionError) as error:
             raise ValidationFailedError(str(error)) from error
 
     return work
 
 
+async def _read_file(session, command, mode: str):
+    """DP-8682. The open window says and draws it as after its button."""
+    from .ag_gmsh_routes import run_import_action
+
+    return await run_import_action(session, 'open',
+                                   _open(session, command, mode))
+
+
+def _read_answer(mode: str, result) -> dict:
+    """The answer, with what a run will not mesh in ``note`` (DP-8659)."""
+    note = result.get('note') if isinstance(result, dict) else ''
+    return {'mode': mode, 'result': result, **({'note': note} if note else {})}
+
+
 async def _model_open(session, command):
-    result = await asyncio.to_thread(_open(session, command, 'open'))
-    return _done(session, command, {'mode': 'open', 'result': result})
+    result = await _read_file(session, command, 'open')
+    return _done(session, command, _read_answer('open', result))
 
 
 async def _model_merge(session, command):
-    result = await asyncio.to_thread(_open(session, command, 'merge'))
-    return _done(session, command, {'mode': 'merge', 'result': result})
+    result = await _read_file(session, command, 'merge')
+    return _done(session, command, _read_answer('merge', result))
 
 
 def _forget_model(controller) -> None:
@@ -285,19 +322,39 @@ async def _model_clear(session, command):
 
     def work():
         with controller._lock:
+            said = getattr(controller, 'said_of_a_clear', lambda: '')()
             own = getattr(controller, 'clear_model', None)
             if callable(own):
                 # Plan 48 merge: the controller clears the session and its
                 # own caches in one call (GenerateController.clear_model).
-                return own()
+                return own(), said
             state = held.call('session.clear_model')
             _forget_model(controller)
-        return state
+        return state, said
 
-    return _done(session, command, {'state': await asyncio.to_thread(work)})
+    state, said = await asyncio.to_thread(work)
+    from .pa2_routes import ENTITY_ATTRIBUTE, window_api
+
+    shown = window_api(session, ENTITY_ATTRIBUTE)
+    if shown is not None:
+        await asyncio.to_thread(shown.model_gone)
+    return _done(session, command, {
+        'state': state, **({'note': said} if said else {})})
 
 
 _POS_MEASURES = ('elementary', 'element', 'sicn', 'sige', 'gamma', 'disto')
+
+
+def _saved(held, path, operation, **values):
+    """*operation* writes its file beside *path*, which is replaced when it
+    is whole (DP-7971)."""
+    from foammesh.support.whole_files import full_disk, whole
+
+    with whole(path) as part:
+        answer = held.call(operation, held.runtime_path(part.path), **values)
+        if full_disk(part.folder):
+            raise OSError('the disk is full; the file was not written')
+        return part.named(answer, held.runtime_path)
 
 
 async def _statistics_save(session, command):
@@ -311,8 +368,8 @@ async def _statistics_save(session, command):
 
     def work():
         with controller._lock:
-            return held.call('session.save_mesh_statistics',
-                             held.runtime_path(path), **measures)
+            return _saved(held, path, 'session.save_mesh_statistics',
+                          **measures)
 
     try:
         result = await asyncio.to_thread(work)
@@ -327,8 +384,7 @@ async def _visibility_save(session, command):
 
     def work():
         with controller._lock:
-            return held.call('session.save_visibility',
-                             held.runtime_path(path))
+            return _saved(held, path, 'session.save_visibility')
 
     try:
         result = await asyncio.to_thread(work)
@@ -342,7 +398,7 @@ def _reason(error) -> str:
     return text or error.__class__.__name__
 
 
-def _image_save(session, command):
+async def _image_save(session, command):
     from foammesh.rendering import image_formats as imf
 
     parameters = command.parameters or {}
@@ -360,23 +416,31 @@ def _image_save(session, command):
     options = parameters.get('options') or {}
     if not isinstance(options, dict):
         raise ValidationFailedError('options must be an object')
-    result = _window_call(session, 'save_image', path, item.id, options)
+    # DP-8712. All of the view is drawn before its picture is taken.
+    if callable(getattr(window_actions(session), 'drawn', None)):
+        await _window_answer(session, 'drawn')
+    # DP-8740. The window goes on while a large drawing is written.
+    later = callable(getattr(window_actions(session), 'saved_image', None))
+    result = await _window_answer(
+        session, 'saved_image' if later else 'save_image', path, item.id,
+        options)
     return _done(session, command, {'format': item.id, 'result': result},
                  files=(path,))
 
 
-def _movie_record(session, command):
+async def _movie_record(session, command):
     from foammesh.rendering import image_formats as imf
 
     parameters = command.parameters or {}
     path = _save_target(parameters, 'path', ('.mp4',))
-    reason = imf.movie_refusal()
+    reason = await asyncio.to_thread(imf.movie_refusal)
     if reason:
         raise PreconditionFailedError(reason, details={'format': 'MP4'})
     options = parameters.get('options') or {}
     if not isinstance(options, dict):
         raise ValidationFailedError('options must be an object')
-    result = _window_call(session, 'record_movie', path, options)
+    # DP-8015. The window draws it frame by frame and answers meanwhile.
+    result = await _window_answer(session, 'record_movie', path, options)
     return _done(session, command, {'result': result}, files=(path,))
 
 
@@ -515,25 +579,22 @@ def _controls_list(session, command):
 def _facade_patch(session, command, values: dict):
     """``configuration.patch`` / ``configuration.dry_run`` for *values*.
 
-    The facade's own functions run on a stand-in that carries only what they
-    read (``fields``, ``_normalize_patch`` and the validator), so a size
-    control changes by exactly the rules any other field does: read-only
-    refusal, field claims, locked-task refusal, change-set, invalidation and
-    staled stages.
+    The facade's own functions run on a facade that is not started (no
+    sessions, no jobs), so a size control changes by exactly the rules any
+    other field does: read-only refusal, field claims, locked-task refusal,
+    change-set, invalidation and staled stages.
+
+    DP-8945. It was a class with a list of the functions they call; a function
+    added to the facade and not to the list made every call fail.
     """
     from foammesh.core.facade.facade import FoamMeshFacade
     from foammesh.core.facade.fields import REGISTRY
 
-    class _Patcher:
+    class _Patcher(FoamMeshFacade):
         fields = REGISTRY
-        _normalize_patch = FoamMeshFacade._normalize_patch
-        _validate_configuration_patch = staticmethod(
-            FoamMeshFacade._validate_configuration_patch)
-        # DP-7141: a feature-angle patch carries the angles that follow it
-        # here too, exactly as configuration.patch does.
-        _with_project_angle = staticmethod(FoamMeshFacade._with_project_angle)
-        _follow_project_angle = staticmethod(
-            FoamMeshFacade._follow_project_angle)
+
+        def __init__(self):
+            """Nothing is started: a patch needs only the methods."""
 
     patched = dataclasses.replace(
         command, parameters={**(command.parameters or {}), 'patch': values})
@@ -611,7 +672,7 @@ def _choose_run(session, run_id: str = ''):
         if run_disposition(document) in _KEPT:
             return root, document
     for root, document in runs:
-        if document.get('finished_at'):
+        if document.get('finished_at') and not document.get('discarded'):
             return root, document
     return None
 
@@ -798,7 +859,9 @@ async def _results_counts(session, command):
 
 def _quality(session, ctx) -> dict:
     from foammesh.core.gmsh.quality import REPORT_PATH as NATIVE_REPORT
+    from foammesh.core.gmsh.quality import gate_verdict_dict
     from foammesh.core.quality import summary as summary_module
+    from foammesh.core.quality.level import with_level
     from foammesh.core.quality.checkmesh_service import (
         NATIVE_CHECK, SU2_READINESS_CHECK, MeshCheckService,
     )
@@ -841,6 +904,8 @@ def _quality(session, ctx) -> dict:
         projected = verdict_from_report(report)
         checks[check] = measured({
             'verdict': projected.get('verdict'),
+            'level': projected.get('level'),
+            'level_line': projected.get('levelLine'),
             'source': projected.get('source'),
             'metrics': projected.get('metrics'),
             'failed_checks': projected.get('failedChecks'),
@@ -850,13 +915,25 @@ def _quality(session, ctx) -> dict:
             'stale': projected.get('stale'),
             'checked_at': projected.get('checkedAt')},
             source=f'foammesh/quality/{check}')
+        judged_mesh = ((document or {}).get('evidence') or {}).get(
+            'subject_mesh_fingerprint')
+        if (report.stale and judged_mesh
+                and judged_mesh == report.mesh_fingerprint):
+            # DP-7832. The document says what was true when it was composed;
+            # an Undo or a restore since then put another mesh in the case.
+            summary['value'].update(stale=True, stale_reason=(
+                'the summary is of another mesh than the one now in the '
+                'case; run the quality checks again'))
     native = _read_json(case / NATIVE_REPORT)
     if native is None:
         gmsh_gate = unavailable(
             'no Gmsh element quality report: it is written by a Gmsh run')
     else:
+        judged = with_level(gate_verdict_dict(native))
         gmsh_gate = measured({
             'verdict': native.get('gate_verdict') or native.get('verdict'),
+            'level': judged.get('level'),
+            'level_line': judged.get('levelLine'),
             'metrics': native.get('metrics'),
             'measure': native.get('measure'),
             'below_threshold': native.get('below_threshold'),
@@ -1179,7 +1256,11 @@ OPERATIONS = (
     OperationDescriptor(
         'gmsh.model.clear', 'Clear the Gmsh session', 'case',
         ImpactClass.DESTRUCTIVE,
-        summary='Empty the Gmsh model, as the Gmsh Clear command does.'),
+        summary='Empty the model in the Gmsh session, as the Gmsh Clear '
+                'command does. The geometry of the case and the commands of '
+                'Build solid stay: they are in the model again when it is '
+                'next shown, built on or meshed. gmsh.geometry.remove_last '
+                'takes a command out of the case.'),
     OperationDescriptor(
         'gmsh.statistics.save', 'Save the mesh statistics as .pos', 'case',
         ImpactClass.FILE_PRODUCING,

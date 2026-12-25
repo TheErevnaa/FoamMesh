@@ -55,6 +55,16 @@ import subprocess
 import sys
 import tempfile
 
+import numpy as np
+
+try:
+    from quantities import names_text
+    from round_patches import keep_borders
+except ImportError:         # this file is also loaded alone, by its path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from quantities import names_text
+    from round_patches import keep_borders
+
 #: The native High-order tools window (``highOrderToolsWindow.cpp``): the
 #: ranges of its fields, and which fields each algorithm leaves active
 #: (``chooseopti_cb``). ``None`` as the method means the API has no call.
@@ -127,6 +137,58 @@ def _ints(tags):
     return [int(t) for t in (tags or [])]
 
 
+# -- partitions ------------------------------------------------------------- #
+
+def is_ghost(gmsh, dim, tag) -> bool:
+    """DP-7817. Whether the entity holds the ghost copies of a partition."""
+    read = getattr(gmsh.model, 'getType', None)
+    return read is not None and str(read(int(dim), int(tag))).startswith(
+        'Ghost')
+
+
+def _parents(gmsh) -> dict:
+    """``{partition entity: the entity it is a part of}``, of one dimension."""
+    found = {}
+    for dim, tag in gmsh.model.getEntities():
+        above, parent = gmsh.model.getParent(dim, tag)
+        if int(above) == int(dim) and int(parent) > 0:
+            found[(int(dim), int(tag))] = int(parent)
+    return found
+
+
+def keeping_groups(gmsh, change):
+    """Run *change*, a partition call, and keep every physical group.
+
+    DP-7811. MEASURED (4.15.2): a second ``partition`` and ``unpartition``
+    drop the group of a volume that has one, and the writers then leave its
+    cells out of every file.
+    """
+    parents = _parents(gmsh)
+    kept = []
+    for dim, group in gmsh.model.getPhysicalGroups():
+        members = [int(tag) for tag in
+                   gmsh.model.getEntitiesForPhysicalGroup(dim, group)]
+        kept.append((int(dim), int(group),
+                     gmsh.model.getPhysicalName(dim, group),
+                     {parents.get((int(dim), abs(tag)), abs(tag))
+                      for tag in members}))
+    answer = change()
+    parents = _parents(gmsh)
+    present = {(int(dim), int(tag)) for dim, tag in gmsh.model.getEntities()}
+    groups = {(int(dim), int(tag)) for dim, tag
+              in gmsh.model.getPhysicalGroups()}
+    for dim, group, name, own in kept:
+        members = sorted({tag for tag in own if (dim, tag) in present}
+                         | {tag for (of, tag), parent in parents.items()
+                            if of == dim and parent in own})
+        if members and (dim, group) not in groups:
+            # MEASURED: a model of the built-in kernel still lists the group
+            # in the kernel, and refuses the number as taken.
+            gmsh.model.removePhysicalGroups([(dim, group)])
+            gmsh.model.addPhysicalGroup(dim, members, group, name)
+    return answer
+
+
 # -- order and quality ------------------------------------------------------ #
 
 def mesh_order(gmsh) -> int:
@@ -137,6 +199,40 @@ def mesh_order(gmsh) -> int:
             order = max(order, int(
                 gmsh.model.mesh.getElementProperties(int(etype))[2]))
     return order
+
+
+def _orders(gmsh) -> set:
+    """The orders of the elements in the model, its points left out."""
+    found = (gmsh.model.mesh.getElementProperties(int(etype))
+             for etype in gmsh.model.mesh.getElementTypes())
+    return {int(row[2]) for row in found if int(row[1])}
+
+
+def optimize_in_order(gmsh, optimise):
+    """DP-8018. *optimise* the mesh and leave it of the order it had.
+
+    MEASURED (Gmsh 4.15.2, the duct of the examples at order 2): the Netgen
+    optimiser makes the tetrahedra first order again and leaves the surfaces
+    at order 2, so the middle nodes of the walls belong to no cell. The run
+    raises the order after its passes (``GmshRun.raise_element_order``).
+    """
+    before = max(_orders(gmsh), default=1)
+    answer = optimise()
+    if before > 1 and min(_orders(gmsh), default=before) < before:
+        gmsh.model.mesh.setOrder(before)
+        from stages.bent_cells import unfold
+        said = unfold(gmsh)                                 # DP-8555
+        if said and not (answer or {}).get('note'):
+            return {**(answer or {}), 'note': said}
+    return answer
+
+
+def refuse_endless_elastic(gmsh, method) -> None:
+    """DP-7730. The elastic smoother on a volume mesh above order 2."""
+    if method == 'HighOrderElastic' and any(
+            len(tags) for tags in gmsh.model.mesh.getElements(3)[1]):
+        from stages.threads import refuse_endless_smoothing
+        refuse_endless_smoothing(mesh_order(gmsh))
 
 
 def _volume_quality(gmsh, measure='minSICN'):
@@ -182,6 +278,7 @@ def regularize(gmsh, algorithm='optimization', options=None, force=False,
         raise MeshActionError(
             'there are no high-order elements to regularise; set the '
             'element order to 2 or more first')
+    refuse_endless_elastic(gmsh, method)
     missing = [n for n in options if n in HIGH_ORDER_PATCH_OPTIONS
                and not has_option(gmsh, n)]
     if missing:
@@ -191,6 +288,8 @@ def regularize(gmsh, algorithm='optimization', options=None, force=False,
             "High-order tools window need FoamMesh's own Gmsh build (Set up "
             "FoamMesh's Gmsh); the stock wheel runs with the window's "
             'defaults')
+    from stages.threads import forget_errors
+    forget_errors(gmsh)                                     # DP-8336
     before = _volume_quality(gmsh)
     for name, value in options.items():
         gmsh.option.setNumber(name, float(value))
@@ -319,6 +418,78 @@ def _element_count(gmsh, dim, tag) -> int:
     return sum(len(g) for g in gmsh.model.mesh.getElements(dim, tag)[1])
 
 
+def _on_facets(gmsh) -> bool:
+    """Whether the shape is made of triangles that were read, not of CAD."""
+    return any(gmsh.model.getType(*pair).startswith('Discrete')
+               for dim in (1, 2) for pair in gmsh.model.getEntities(dim))
+
+
+def empty_mesh(gmsh) -> None:
+    """Delete the whole mesh; the model can be meshed again (DP-8326).
+
+    The shape Gmsh gives read triangles stands on the nodes of its points, and
+    ``mesh.clear`` with nothing named frees them. MEASURED (Gmsh 4.15.2, a
+    cube, two touching cubes): the next surface pass never ended, ended the
+    process (signal 11) or was "unable to find" a node. Those nodes stay here,
+    without an element.
+    """
+    if not _on_facets(gmsh):
+        gmsh.model.mesh.clear()
+        return
+    gmsh.model.mesh.clear([pair for dim in (3, 2, 1)
+                           for pair in gmsh.model.getEntities(dim)])
+    for pair in gmsh.model.getEntities(0):
+        gmsh.model.mesh.removeElements(*pair, [])
+
+
+def node_count(gmsh) -> int:
+    """The nodes of the mesh; none where only those of :func:`empty_mesh`
+    are left."""
+    count = len(gmsh.model.mesh.getNodes()[0])
+    if not count or any(_element_count(gmsh, *pair)
+                        for pair in gmsh.model.getEntities()):
+        return count
+    left = sum(len(gmsh.model.mesh.getNodes(*pair)[0])
+               for pair in gmsh.model.getEntities(0))
+    return 0 if left == count and _on_facets(gmsh) else count
+
+
+def put_nodes(gmsh, dim, tag, nodes, coordinates, parameters) -> None:
+    """``addNodes`` on a mesh :func:`empty_mesh` emptied."""
+    if not len(nodes):
+        return
+    if int(dim) == 0:
+        held = gmsh.model.mesh.getNodes(dim, tag)[0]
+        if len(held):
+            if list(held) == list(nodes):
+                return
+            gmsh.model.mesh.clear([(dim, tag)])
+    gmsh.model.mesh.addNodes(dim, tag, nodes, coordinates, parameters)
+
+
+def clear_mesh(gmsh, entities) -> None:
+    """DP-8227. ``mesh.clear`` that frees no node another entity stands on.
+
+    A mesh read from a file may keep the nodes between two volumes, or those
+    of a surface, in one of them. MEASURED (Gmsh 4.15.2, a pipe with layers
+    read back): clearing that one frees them, and the next write or pass ends
+    the process. There the elements alone are removed. An entity that bounds
+    a meshed one Gmsh leaves alone itself.
+    """
+    mesh, entities = gmsh.model.mesh, _pairs(entities)
+    others = [np.concatenate(nodes) for pair in gmsh.model.getEntities()
+              if tuple(pair) not in set(entities)
+              for nodes in [mesh.getElements(*pair)[2]] if len(nodes)]
+    used = np.unique(np.concatenate(others)) if others else []
+    for dim, tag in entities:
+        above = gmsh.model.getAdjacencies(dim, tag)[0] if dim < 3 else ()
+        if not any(_element_count(gmsh, dim + 1, up) for up in above) \
+                and np.isin(mesh.getNodes(dim, tag)[0], used).any():
+            mesh.removeElements(dim, tag, [])
+        else:
+            mesh.clear([(dim, tag)])
+
+
 def delete_entity_mesh(gmsh, entities) -> dict:
     """Mesh > Delete > Curves / Surfaces / Volumes.
 
@@ -330,14 +501,14 @@ def delete_entity_mesh(gmsh, entities) -> dict:
     if not entities:
         raise MeshActionError('give the curves, surfaces or volumes whose '
                               'mesh is to be deleted')
-    removed = {}
-    for dim, tag in sorted(entities, key=lambda e: -e[0]):
-        before = _element_count(gmsh, dim, tag)
-        if before:
-            gmsh.model.mesh.clear([(dim, tag)])
-            if _element_count(gmsh, dim, tag):
-                gmsh.model.mesh.removeElements(dim, tag, [])
-        removed[f'{dim}:{tag}'] = before - _element_count(gmsh, dim, tag)
+    removed, before = {}, {
+        pair: _element_count(gmsh, *pair) for pair in sorted(
+            entities, key=lambda e: -e[0])}
+    clear_mesh(gmsh, [pair for pair, count in before.items() if count])
+    for (dim, tag), count in before.items():
+        if count and _element_count(gmsh, dim, tag):
+            gmsh.model.mesh.removeElements(dim, tag, [])
+        removed[f'{dim}:{tag}'] = count - _element_count(gmsh, dim, tag)
     return {'removed': removed}
 
 
@@ -392,8 +563,9 @@ def _edge_table(gmsh, subset_tags=None):
     return elements, position, normals, edges, math
 
 
-def _feature_edges(edges, normals, angle, boundary, math):
-    """Edges whose two elements meet at more than *angle* degrees."""
+def _feature_edges(edges, normals, angle, boundary, math, surface=None):
+    """Edges whose two elements meet at more than *angle* degrees, or are of
+    two surfaces (*surface*: element -> its surface; DP-8968)."""
     limit = math.cos(math.radians(angle))
     found = set()
     for key, owners in edges.items():
@@ -404,7 +576,9 @@ def _feature_edges(edges, normals, angle, boundary, math):
             found.add(key)
         else:
             n1, n2 = normals[owners[0]], normals[owners[1]]
-            if n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] < limit:
+            if surface and surface[owners[0]] != surface[owners[1]]:
+                found.add(key)
+            elif n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] < limit:
                 found.add(key)
     return found
 
@@ -417,12 +591,23 @@ def reclassify_edges(gmsh, angle=40.0, elements=None, boundary=True,
     if not table:
         raise MeshActionError('there are no surface elements to classify')
     found = sorted(_feature_edges(edges, normals, float(angle), boundary,
-                                  math))
+                                  math, {e[0]: e[3] for e in table}))
     cut = found[:int(limit)]
     return {'count': len(found), 'truncated': len(found) > len(cut),
             'edges': [[list(position[a]), list(position[b])]
                       for a, b in cut],
             'nodes': [[a, b] for a, b in cut]}
+
+
+#: DP-8337. The patches of a subset are triangles without a shape.
+VOLUME_TAKEN = (
+    'the model has no volume any more: Gmsh cannot build one on surfaces that '
+    'were cut up in part. To mesh the volume, run 2D and then 3D: 2D starts '
+    'from the imported geometry again')
+CAD_SUBSET = (
+    'a part of the surfaces can be classified only where they are triangles '
+    'that were read, and these are CAD faces. Pick no surface, element or '
+    'edge to classify all of them; the model is as it was')
 
 
 def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
@@ -434,15 +619,19 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
     The subset is *elements* (tags) and/or the surfaces *entities*; neither
     means all. Elements are cut into patches along the edges whose neighbours
     differ by more than *angle* (and, with *boundary*, along the subset's own
-    border), minus the edges in *delete_edges* (node pairs the person took
-    out of the selection). Each patch becomes a discrete surface; the
-    elements outside the subset keep their surfaces.
+    border) and where two surfaces meet, minus the edges in *delete_edges*
+    (node pairs the person took out of the selection). Each patch becomes
+    a discrete surface; the elements outside the subset keep their surfaces.
 
     With no subset and no edge taken out the work is Gmsh's own
     ``classifySurfaces`` (what the native button calls), which also makes the
     curves. A subset has no such call; its patches are built here, the nodes
     are handed to them (``reclassifyNodes``, before the old surfaces go) and
     ``createTopology`` makes the curves and points between them.
+
+    DP-8337. ``classifySurfaces`` hands the new surfaces to the volumes, which
+    mesh as before; a subset has to drop them. MEASURED (Gmsh 4.15.2): on CAD
+    faces ``createTopology`` ends with "Unknown GEO curve" after that.
     """
     wanted = set(_ints(elements))
     pairs = set(_pairs(entities))
@@ -452,9 +641,6 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
                 'the model has a volume mesh; Reclassify 2D changes the '
                 'surfaces that mesh rests on. Delete the volume mesh '
                 '(Delete mesh, volumes) first')
-    empty = [(d, t) for d, t in gmsh.model.getEntities(3)]
-    if empty:
-        gmsh.model.removeEntities(empty)
     table, _position, normals, edges, math = _edge_table(gmsh, None)
     if not table:
         raise MeshActionError('there are no surface elements to classify; '
@@ -464,6 +650,7 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
         # one the native Reclassify 2D button makes.
         import math as _m
         before = len(gmsh.model.getEntities(2))
+        keep_borders(gmsh, float(angle))
         gmsh.model.mesh.classifySurfaces(
             _m.radians(float(angle)), bool(boundary), bool(create_geometry),
             _m.radians(float(curve_angle)), bool(export_discrete))
@@ -480,11 +667,17 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
               or e[0] in wanted or (2, e[3]) in pairs}
     if not chosen:
         raise MeshActionError('the subset holds no surface element')
+    if not all(gmsh.model.getType(2, tag).startswith('Discrete')
+               for _dim, tag in gmsh.model.getEntities(2)):
+        raise MeshActionError(CAD_SUBSET)
+    volumes = gmsh.model.getEntities(3)
+    if volumes:
+        gmsh.model.removeEntities(volumes)
     held = [e for e in table if e[0] not in chosen]
     inside = [e for e in table if e[0] in chosen]
     _t, _p, sub_normals, sub_edges, _m = _edge_table(gmsh, chosen)
     feature = _feature_edges(sub_edges, sub_normals, float(angle), boundary,
-                             math)
+                             math, {e[0]: e[3] for e in inside})
     removed = {tuple(sorted((int(a), int(b)))) for a, b in
                (delete_edges or [])}
     feature -= removed
@@ -535,7 +728,7 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
         if left:
             raise MeshActionError(
                 'Gmsh would not remove the old surfaces '
-                + ', '.join(f'{d}:{t}' for d, t in left)
+                + names_text(f'{d}:{t}' for d, t in left)
                 + ', so the classification cannot be kept')
     curves_before = len(gmsh.model.getEntities(1))
     gmsh.model.mesh.createTopology()
@@ -550,6 +743,7 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
             'surfaces_after': len(gmsh.model.getEntities(2)),
             'curves': len(gmsh.model.getEntities(1)),
             'curves_made': made_curves, 'method': 'patches',
+            **({'note': VOLUME_TAKEN} if volumes else {}),
             'feature_edges': len(feature), 'deleted_edges': len(removed)}
 
 
@@ -560,7 +754,10 @@ def reclassify_subset(gmsh, angle=40.0, elements=None, entities=None,
 #: leaves no view: the layout is written to ``<model>_QLayoutResults.pos``
 #: (and a dozen debug files) in the working folder, the scratch folder.
 _CROSS_CHILD = r'''
-import os, shutil, sys, gmsh
+import ctypes, os, shutil, sys
+if sys.platform.startswith("linux"):    # DP-8996: it ends with the session
+    ctypes.CDLL(None).prctl(1, 9)
+import gmsh
 gmsh.initialize(["", "-noenv", "-pc_type", "jacobi"], readConfigFiles=False,
                 run=False)
 gmsh.option.setNumber("General.Terminal", 0)
@@ -613,7 +810,8 @@ def _quad_layout_in(raw, folder, mesh_file, views_file, timeout, python):
         return {'refused': f'the cross field was not computed in '
                            f'{timeout:g} s and was stopped'}
     tail = [line for line in (done.stdout + done.stderr).splitlines()
-            if line.strip()]
+            if line.strip()
+            and 'Skipping unknown option' not in line]           # DP-8979
     last = tail[-1].strip() if tail else ''
     if done.returncode != 0 or not os.path.exists(views_file):
         return {'refused': (
@@ -673,10 +871,18 @@ def apply_job_action(gmsh, action, values):
     """Play one job action; the runner part calls this after the last pass."""
     values = dict(values or {})
     if action == 'set_order':
+        from stages.threads import forget_errors, refuse_bent_compound
         for name, value in (values.get('options') or {}).items():
             gmsh.option.setNumber(name, float(value))
-        gmsh.model.mesh.setOrder(int(values.get('order', 2)))
-        return {'order': mesh_order(gmsh)}
+        order = int(values.get('order', 2))
+        refuse_bent_compound(gmsh, order)
+        from stages.orders import refuse
+        refuse(gmsh, order)                                 # DP-4115
+        forget_errors(gmsh)                                 # DP-8336
+        gmsh.model.mesh.setOrder(order)
+        from stages.bent_cells import unfold
+        said = unfold(gmsh)                                 # DP-8555
+        return {'order': mesh_order(gmsh), **({'note': said} if said else {})}
     if action == 'regularize':
         return regularize(gmsh, values.get('algorithm', 'optimization'),
                           values.get('options'), values.get('force', False),
@@ -694,7 +900,19 @@ def apply_job_action(gmsh, action, values):
     if action in ('optimize_quad_topology', 'untangle_geometry'):
         method = ('QuadQuasiStructured' if action == 'optimize_quad_topology'
                   else 'UntangleMeshGeometry')
-        gmsh.model.mesh.optimize(method, False, int(values.get('niter', 1)),
-                                 [])
-        return {'method': method}
+
+        def act():
+            gmsh.model.mesh.optimize(method, False,
+                                     int(values.get('niter', 1)), [])
+
+        def optimise():
+            if action != 'untangle_geometry':
+                return act()
+            from stages import untangle
+            return untangle.optimize(gmsh, act)             # DP-8106
+
+        from stages.threads import forget_errors, told_if_unchanged
+        forget_errors(gmsh)                                 # DP-8336
+        return {'method': method,
+                **(told_if_unchanged(gmsh, optimise) or {})}
     raise MeshActionError(f'"{action}" is not a mesh action of a job')

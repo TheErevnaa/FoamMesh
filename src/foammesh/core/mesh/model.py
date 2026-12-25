@@ -10,13 +10,14 @@ from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 from types import MappingProxyType
 from typing import Mapping
 
 import numpy as np
+
+from foammesh.support.utils import replace_retrying
 
 
 class CanonicalMeshError(ValueError):
@@ -225,7 +226,7 @@ class CanonicalMeshStore:
             manifest['arrays_sha256'] = _sha256(arrays_path)
             _write_json(temporary / self.MANIFEST_NAME, manifest)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary, destination)
+            replace_retrying(temporary, destination)
             return manifest
         except Exception:
             if temporary.exists():

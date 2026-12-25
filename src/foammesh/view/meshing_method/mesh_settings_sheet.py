@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
     QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.meshing_method import resources as machine
 from foammesh.view.widgets.limited_inputs import LimitedNumber
 
@@ -171,6 +172,9 @@ class StartMeshSettingsRows(QWidget):
         self._physics.addItem(self.tr('None'), 'none')
         for key, title in preset_titles().items():
             self._physics.addItem(title, key)
+        self._physics.setToolTip(self.tr(
+            'Fills in the settings for this kind of problem when the project '
+            'is created. Every one of them can be changed on its step.'))
         form.insertRow(row, self.tr('Mesh size'), self._size)
         form.insertRow(row + 1, self.tr('Physics preset'), self._physics)
         # Mode and cores: the machine's values, filled from the last
@@ -208,11 +212,15 @@ class StartMeshSettingsRows(QWidget):
 
 
 async def apply_start_settings(client, values: dict | None,
-                               settings=None) -> str:
+                               settings=None, *, told=None) -> str:
     """Write the start sheet's choices once the case exists; '' or why not.
 
     Mesh size and physics preset are the case's (``configuration.patch``);
-    mode and cores are this machine's (the app settings).
+    mode and cores are this machine's (the app settings). DP-7645 (user,
+    2026-12-23): the preset chosen for a new project fills its settings in,
+    as Apply preset does; a refusal leaves the choice stored and is said.
+    DP-7878: *told*, a dict, gets ``physics_preset`` with what was filled in
+    or why not, as ``POST /cases:create`` answers it.
     """
     if not values:
         return ''
@@ -226,10 +234,30 @@ async def apply_start_settings(client, values: dict | None,
         patch[PHYSICS_FIELD] = str(values['physics_preset'])
     if not patch or client is None:
         return ''
+    preset = {'preset': patch.get(PHYSICS_FIELD), 'filled': {}, 'refusal': ''}
+    if told is not None and preset['preset']:
+        told['physics_preset'] = preset
     try:
         await client.run('configuration.patch', {'patch': patch})
     except Exception as error:                               # noqa: BLE001
+        preset['refusal'] = str(error)
         return f'The mesh size could not be set: {error}'
+    if PHYSICS_FIELD not in patch:
+        return ''
+    from foammesh.core.presets import plan_for_case, preset_titles
+    key = patch[PHYSICS_FIELD]
+    try:
+        plan = plan_for_case(
+            key, client.field_values,
+            lambda field_id: client.descriptor(field_id).default)
+        if plan.fill:
+            await client.run('configuration.patch',
+                             {'patch': dict(plan.fill)})
+        preset['filled'] = dict(plan.fill)
+    except Exception as error:                               # noqa: BLE001
+        preset['refusal'] = str(error)
+        return (f'The settings of the preset {preset_titles()[key]} could '
+                f'not be filled in: {error}')
     return ''
 
 
@@ -287,11 +315,17 @@ class MeshSettingsSheet(QDialog):
 
     #: Change mesher… was answered: ``(engine_id, target_solver)``.
     changeMesherRequested = Signal(str, str)
+    #: DP-7799. Change mesher… was pressed when it cannot be done: why.
+    changeRefused = Signal(str)
     statusMessage = Signal(str)
 
-    def __init__(self, client, parent=None, *, settings=None, probe=None):
+    def __init__(self, client, parent=None, *, settings=None, probe=None,
+                 refusal=None):
+        """``refusal()`` answers why the mesher cannot be changed at this
+        moment, or ''."""
         super().__init__(parent)
         self._client = client
+        self._refusal = refusal
         self._settings = settings
         self._probe = probe
         self._route = {'engine_id': '', 'target_solver': '',
@@ -318,6 +352,7 @@ class MeshSettingsSheet(QDialog):
         self._change = QPushButton(self.tr('Change mesher…'), body)
         self._change.setObjectName('meshSettingsChangeMesher')
         self._change.setAutoDefault(False)
+        self._change.edited_fields = ('mesh.engine', 'mesh.target_solver')
         self._change.setToolTip(self.tr(
             'Change the target or the mesher. In a project the change is '
             'made in a new version; the settings both meshers share are '
@@ -350,7 +385,7 @@ class MeshSettingsSheet(QDialog):
         self._advancedHeader.setContents(self._advanced)
         layout.addWidget(self._advancedHeader)
         self._advancedHeader.toggled.connect(
-            lambda _open: QTimer.singleShot(0, self.fitToContents))
+            lambda _open: QTimer.singleShot(0, self, weak_slot(self.fitToContents)))
         layout.addWidget(self._advanced)
 
         self._showOnOpen = QCheckBox(
@@ -469,6 +504,12 @@ class MeshSettingsSheet(QDialog):
         the pair to the window. The dialog is opened, not run (Plan 50
         IP19: no nested event loop). With *route* given (the local API)
         nothing is asked and the pair is handed over at once."""
+        refused = str(self._refusal() or '') if self._refusal else ''
+        if refused:
+            if route is not None:
+                raise LookupError(refused)
+            self.changeRefused.emit(refused)
+            return False
         if route is not None:
             return self._handOver(route)
         dialog = RouteDialog(
@@ -493,10 +534,21 @@ class MeshSettingsSheet(QDialog):
             target = chosen.get('target_solver')
         else:
             engine, target = chosen.engine_id, chosen.target_solver
+        from foammesh.core.case import route as routes
+        named = str(engine or '')
         engine = str(engine or self._route.get('engine_id') or '')
         target = str(target or self._route.get('target_solver') or '')
+        reason = routes.refusal(engine, target)
+        if reason and named:
+            raise ValueError(reason)
+        if reason:      # SU2 alone takes the mesher that serves it
+            engine = routes.resolve(None, target).engine_id
         if (engine == self._route.get('engine_id')
                 and target == self._route.get('target_solver')):
+            self.statusMessage.emit(self.tr(
+                'The target is already {0} and the mesher {1}. Nothing '
+                'changes.').format(routes.target_name(target),
+                                   routes.display_name(engine)))
             return False
         self.changeMesherRequested.emit(engine, target)
         return True

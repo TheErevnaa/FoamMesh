@@ -188,6 +188,10 @@ def domainBoxActor(bounds, colour: str | None = None, blocks=None):
     prop.SetColor(*tint)
     prop.SetLineWidth(1.5)
     prop.SetLighting(False)
+    # DP-8464. An unlit line still has these two, and those of the surface it
+    # was made as showed it at half its colour.
+    prop.SetAmbient(0.0)
+    prop.SetDiffuse(1.0)
     edges.PickableOff()
 
     box = vtkAssembly()

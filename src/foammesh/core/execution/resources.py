@@ -326,7 +326,7 @@ def record_stage_execution(case_path, stage: str, record: dict):
     temporary = target.with_suffix('.tmp')
     temporary.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n',
                          encoding='utf-8')
-    os.replace(temporary, target)
+    replace_retrying(temporary, target)
     return target
 
 
@@ -352,6 +352,8 @@ def record_stage_execution(case_path, stage: str, record: dict):
 import threading  # noqa: E402
 import time  # noqa: E402
 from dataclasses import asdict  # noqa: E402
+
+from foammesh.support.utils import replace_retrying
 
 #: Cores Auto leaves free for the window, the WSL relay and the OS.
 AUTO_HEADROOM_CORES = 1

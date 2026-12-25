@@ -63,6 +63,9 @@ import math
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from foammesh.core import display_unit
+from foammesh.core.quantities import places_for
+from foammesh.rendering import label_pass
 from foammesh.rendering.pick_alone import drawing_only
 
 #: How long the arrows are on screen, at any zoom.
@@ -755,14 +758,22 @@ class SeedGizmo(QObject):
         return self._readout.GetInput() or ''
 
     @staticmethod
-    def readoutFor(point) -> str:
-        x, y, z = point
-        return f'x {x:.4f} \u00b7 y {y:.4f} \u00b7 z {z:.4f} m'
+    def readoutFor(point, size: float = 0.0) -> str:
+        """*point* in the project's unit (DP-7249), to a tenth of a millimetre
+        or finer: *size*, the longest side of the box, needs more when small."""
+        places = max(0, 4 + round(math.log10(display_unit.metres_per_unit())),
+                     places_for(display_unit.to_display(size)))
+        x, y, z = (f'{display_unit.to_display(value):z.{places}f}'
+                   for value in point)
+        return f'x {x} \u00b7 y {y} \u00b7 z {z} {display_unit.current()}'
 
     def readoutLabel(self, point) -> str:
         """What this handle's readout says at *point*; an exclude point's
         says so first (Plan 37 UF16)."""
-        text = self.readoutFor(point)
+        b = self._bounds
+        size = 0.0 if b is None else max(
+            b[2 * axis + 1] - b[2 * axis] for axis in range(3))
+        text = self.readoutFor(point, size)
         return f'Exclude \u00b7 {text}' if self._role == EXCLUDE else text
 
     def _beforeSceneRender(self, *_args) -> None:
@@ -962,7 +973,10 @@ class SeedGizmo(QObject):
         if self._renderer is None:
             return
         self._syncCamera()
-        scale = ARROW_PIXELS * self._worldPerPixel()
+        # DP-8366: a tile of a picture is seen by a narrower camera, and the
+        # handle was sized for it, a third as large; it keeps its size.
+        scale = (self._scaleValue if label_pass.capturing()
+                 else ARROW_PIXELS * self._worldPerPixel())
         if not math.isfinite(scale) or scale <= 0:
             scale = self._scaleValue
         self._scaleValue = scale
@@ -1185,7 +1199,8 @@ class SeedGizmo(QObject):
         target = self._onPlane(self.guard(self.clamp(target)), self._dragStart)
         if self._readout is not None:
             # Set before the frame is drawn, so the frame is drawn once.
-            self._readout.SetInput(self.readoutFor(target))
+            # DP-7249. With the word that tells an exclude point from a seed.
+            self._readout.SetInput(self.readoutLabel(target))
             self._readout.SetDisplayPosition(int(x) + _READOUT_OFFSET[0],
                                              int(y) + _READOUT_OFFSET[1])
         self._moveTo(target)

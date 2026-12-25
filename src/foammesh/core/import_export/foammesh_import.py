@@ -24,6 +24,8 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
+from foammesh.core.quantities import names_text
+
 from . import foammesh_export
 from .foammesh_export import FoamMeshExportError
 
@@ -43,6 +45,18 @@ def describe_handoff(path) -> dict:
             f'{path.name} is a FoamMesh project file, not a mesh hand-off. '
             f'Open it with File → Open.')
     document = foammesh_export.read_manifest(path)
+    places = [region.get('meshPath') for region
+              in document.get('regions') or () if region.get('meshPath')]
+    if places and 'constant/polyMesh' not in places:
+        # DP-8896. Else the folder it is unpacked into was named, which is
+        # gone by then.
+        names = [str(region.get('name')) for region in document['regions']]
+        raise FoamMeshExportError(
+            'mesh_of_regions',
+            f'{path.name} holds a mesh for each of its regions '
+            f'({names_text(names)}), and FoamMesh imports the mesh of one '
+            f'region only. Load the folder {places[0].rpartition("/")[0]} of '
+            f'the OpenFOAM case the file was made from.')
     return {'target': document.get('target'),
             'route': document.get('route'), 'manifest': document}
 
@@ -70,7 +84,8 @@ def import_handoff(path, case_path, *, service=None) -> tuple[dict, object]:
     staging.mkdir(parents=True)
     try:
         manifest = foammesh_export.unpack_openfoam(path, staging)
-        result = service.import_from_case(staging, case_path)
+        result = service.import_from_case(
+            staging, case_path, source_file=str(path))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return manifest, result

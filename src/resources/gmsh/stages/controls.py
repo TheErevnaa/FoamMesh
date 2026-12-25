@@ -13,7 +13,9 @@ _HERE = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 if _HERE not in _sys.path:
     _sys.path.insert(0, _HERE)
 
-from quantities import count_text
+from quantities import count_text, names_text
+
+from .left_out import bounds_of
 
 
 class ControlsStage:
@@ -55,7 +57,7 @@ class ControlsStage:
                 self.warnings.append(
                     f'curve control {row["name"]!r} sets a local size, which '
                     'Gmsh reads only while "From points" is ticked on the '
-                    'Global sizing page; it is off, so the row was skipped')
+                    'Sizing page; it is off, so the row was skipped')
                 self.ledger.record(f'curveControl:{row["name"]}', 'size',
                                    None, applied=False,
                                    note='"From points" is off, so Gmsh '
@@ -283,7 +285,7 @@ class ControlsStage:
         if loose:
             return ('every bounding curve needs a node count before the '
                     'surface can be structured, and '
-                    + ', '.join(str(curve) for curve in sorted(loose))
+                    + names_text(str(curve) for curve in sorted(loose))
                     + ' has none')
         if named:
             sides = self.transfinite_sides(curves, ends, named)
@@ -368,6 +370,7 @@ class ControlsStage:
                             [(2, int(tag))], oriented=False))
                 self.transfinite_surfaces[int(tag)] = {
                     'control': name, 'nodes': sides, 'corners': list(corners),
+                    'arrangement': arrangement,
                 }
                 accepted += 1
             except Exception as error:                       # noqa: BLE001
@@ -412,7 +415,7 @@ class ControlsStage:
                     'that volume.')
         return (f'volume control {name!r} was skipped: the volume it is '
                 'scoped to is not in the imported geometry. Choose its volume '
-                'again on the Volume controls page, or remove the control.')
+                'again on the Structure page, or remove the control.')
 
     def apply_volume_controls(self):
         """Per-volume sizing, structure and exclusion.
@@ -442,9 +445,15 @@ class ControlsStage:
                 continue
 
             if not row.get('included', True):
+                self.left_out_bounds |= bounds_of(gmsh, volumes)
                 gmsh.model.occ.remove([(3, tag) for tag in volumes],
                                       recursive=False)
                 gmsh.model.occ.synchronize()
+                # DP-8331. The volume of an STL is not in that kernel:
+                # MEASURED, a run said "removed" and meshed it.
+                held = gmsh.model.getEntities(3)
+                self.remove_entities([(3, tag) for tag in volumes
+                                      if (3, tag) in held])
                 # C31-04. Removing a volume is a topology change like any
                 # other: the identities it carried are gone and the scope maps
                 # every later control reads have to say so.
@@ -464,6 +473,7 @@ class ControlsStage:
                 field.setNumbers(constant, 'VolumesList',
                                  [float(tag) for tag in volumes])
                 self.background_fields.append(constant)
+                self.field_names[int(constant)] = ('volumeControl', str(name))
                 self.background_sizes.append((str(name), float(size)))
                 applied['sized'] += 1
                 self.ledger.record(f'volumeControl:{name}.targetSize', size,

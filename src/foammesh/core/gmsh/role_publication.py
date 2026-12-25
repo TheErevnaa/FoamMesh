@@ -24,11 +24,14 @@ roles add to it:
 """
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+
+from foammesh.core.quantities import names_text
 
 #: meshPatchType -> the prepared category the writer types it from.
 _CATEGORY_FOR_TYPE = {'wall': 'wall', 'patch': 'patch',
@@ -151,6 +154,30 @@ def _region_name(mesh, region_id) -> str:
                       or f'region_{region_id}')
 
 
+def _rows_by_position(points) -> dict:
+    """``{(x, y, z): [mesh points there]}``.
+
+    DP-7356. The nodes of a baffle's edge are doubled, so two mesh points can
+    share a position, and an internal face that ends on that edge has only one
+    of them. Reading the last one lost the faces along the edge.
+    """
+    rows: dict[tuple, list[int]] = {}
+    for index, point in enumerate(points.tolist()):
+        rows.setdefault(tuple(point), []).append(index)
+    return rows
+
+
+def _face_keys(position, document, nodes) -> list[tuple]:
+    """Every sorted vertex row the MSH face *nodes* can be in the mesh.
+
+    One row, or several where a node's position is shared; at most one of
+    them is a face of the mesh.
+    """
+    return [tuple(sorted(rows)) for rows in itertools.product(*(
+        position.get(tuple(document.points[
+            document.node_index[node]].tolist()), ()) for node in nodes))]
+
+
 def internal_face_keys(mesh, document, names) -> set:
     """Sorted vertex rows of every mesh face the *names* surfaces hold.
 
@@ -163,18 +190,14 @@ def internal_face_keys(mesh, document, names) -> set:
               if dim == 2 and str(name) in set(names)}
     if not wanted:
         return set()
-    position = {tuple(point): index
-                for index, point in enumerate(mesh.points.tolist())}
+    position = _rows_by_position(mesh.points)
     keys = set()
     # Plan 50 IP14: the surface rows only, not a row for every cell.
     for element_type, physical, nodes in document.iter_elements(SURFACE_TYPES):
         if int(physical) not in wanted:
             continue
         _kind, size = SURFACE_TYPES[element_type]
-        rows = [position.get(tuple(document.points[
-            document.node_index[node]].tolist())) for node in nodes[:size]]
-        if None not in rows:
-            keys.add(tuple(sorted(rows)))
+        keys.update(_face_keys(position, document, nodes[:size]))
     return keys
 
 
@@ -194,8 +217,7 @@ def internal_face_zones(mesh, document, names, topology=None) -> list[dict]:
               if dim == 2 and str(name) in set(names)}
     if not wanted:
         return []
-    position = {tuple(point): index
-                for index, point in enumerate(mesh.points.tolist())}
+    position = _rows_by_position(mesh.points)
     if topology is None:
         topology = _foam_topology(mesh)
     internal = int(topology.internal_count)
@@ -212,16 +234,17 @@ def internal_face_zones(mesh, document, names, topology=None) -> list[dict]:
         if int(physical) not in wanted:
             continue
         _kind, size = SURFACE_TYPES[element_type]
-        rows = [position.get(tuple(document.points[
-            document.node_index[node]].tolist())) for node in nodes[:size]]
         entry = found[wanted[int(physical)]]
-        label = None if None in rows else keys.get(tuple(sorted(rows)))
+        label = next((keys[key] for key in _face_keys(
+            position, document, nodes[:size]) if key in keys), None)
         if label is None:
             entry['missed'] += 1
             continue
         face = [int(value) for value in topology.faces[label][:size]]
-        element_normal = np.cross(points[rows[1]] - points[rows[0]],
-                                  points[rows[2]] - points[rows[0]])
+        corners = [document.points[document.node_index[node]]
+                   for node in nodes[:3]]
+        element_normal = np.cross(corners[1] - corners[0],
+                                  corners[2] - corners[0])
         face_normal = np.cross(points[face[1]] - points[face[0]],
                                points[face[2]] - points[face[0]])
         entry['labels'].append(label)
@@ -315,7 +338,7 @@ def non_conformal_couplings(mesh, pairs, topology=None) -> list[dict]:
         selected = owners[patch_ids == patch_id]
         side_regions[name] = {int(value) for value in regions[selected]}
     if len({int(value) for value in regions}) < 2:
-        names = ', '.join(repr(str(pair.get('name'))) for pair in pairs)
+        names = names_text(repr(str(pair.get('name'))) for pair in pairs)
         raise RolePublicationError(
             f'the non-conformal region interface {names} joins two regions, '
             'and this mesh has one: both sides were meshed into one cell '

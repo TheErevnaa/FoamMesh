@@ -161,7 +161,7 @@ def parse_cells(text, ranks: int) -> tuple[int, int, int]:
         raise DecompositionError(
             f'the decomposition {parsed[0]}×{parsed[1]}×{parsed[2]} makes '
             f'{product} subdomains but the run uses {int(ranks)}; '
-            'decomposePar requires them to be equal')
+            'the two must be equal')
     return parsed                                        # type: ignore[return-value]
 
 

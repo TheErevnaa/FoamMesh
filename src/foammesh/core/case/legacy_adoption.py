@@ -210,7 +210,7 @@ def _adopt_sidecar(case_path: Path) -> RecordAdoption:
         'mesh_origin': document.get('mesh_origin'),
         'mesh_fingerprint': document.get('mesh_fingerprint'),
         'target': document.get('target'),
-        'has_mesh': (case_path / 'constant' / 'polyMesh' / 'owner').is_file(),
+        'has_mesh': _has_owner(case_path / 'constant' / 'polyMesh'),
     }
     reasons = []
     disposition = CURRENT
@@ -718,11 +718,17 @@ def _poly_mesh_fingerprint(case_path: Path) -> str:
 
 # -- the case --------------------------------------------------------------- #
 
+def _has_owner(poly_mesh: Path) -> bool:
+    """DP-7426. A compressed list is the same list."""
+    return ((poly_mesh / 'owner').is_file()
+            or (poly_mesh / 'owner.gz').is_file())
+
+
 def _preserved_paths(case_path: Path) -> list:
     """Everything whose loss would lose a result."""
     preserved = []
     poly_mesh = case_path / 'constant' / 'polyMesh'
-    if (poly_mesh / 'owner').is_file():
+    if _has_owner(poly_mesh):
         preserved.append(str(poly_mesh))
     runs = case_path / 'foammesh' / 'runs'
     for run in sorted(runs.glob('*')) if runs.is_dir() else ():

@@ -14,7 +14,7 @@ shape.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from foammesh.support.simple_db.simple_schema import (
@@ -27,7 +27,8 @@ from .field_help import (
     FIELD_HELP, diagram_for, keyword_for, manual_url, two_lines,
 )
 from .field_metadata import (
-    DEFAULT_INVALIDATION, FIELD_OVERRIDES, GROUP_METADATA, MASTER_CLAUSES,
+    CHOICE_CLAUSES, DEFAULT_INVALIDATION, FIELD_OVERRIDES, GROUP_METADATA,
+    MASTER_CLAUSES,
 )
 
 
@@ -107,6 +108,10 @@ LEAF_ALIASES = {
 # Top-level storage keys that are internal bookkeeping, not editable fields.
 INTERNAL_KEYS = {
     'version',
+    # DP-7411. What the default layer group was last written with.
+    'defaultLayerPattern',
+    # DP-8118. What the surfaces were to the default refinement group.
+    'defaultWallsGroup',
     # Plan 49 SR8. `surfaceRelations` and `surfaceIntent` were held here by
     # SR1 until the local API exposed them on purpose. They are now the
     # read-only collection `geometry.surface_relations` and the read-only
@@ -209,6 +214,11 @@ class FieldDescriptor:
         """Essential, Common or Expert (Plan 40 UXD4)."""
         from .field_tiers import tier_of
         return tier_of(self.id)
+
+    def as_length(self) -> 'FieldDescriptor':
+        """The same field held as a length in metres (DP-8100): one that is
+        a length or a plain share by another setting names no unit here."""
+        return replace(self, unit='m')
 
     def invalidates_for(self, engine_id=None) -> tuple[str, ...]:
         """What an edit stales on ``engine_id``'s route (Plan 37 UF15)."""
@@ -313,7 +323,8 @@ def _build_descriptor(path: str, primitive: PrimitiveType) -> FieldDescriptor:
     applies_when = tuple(override.get(
         'applies_when', group_meta.get('applies_when', _applicability(path))))
     # Plan 40 UXB6. A dependant also waits on its master checkbox.
-    applies_when += tuple(clause for clause in MASTER_CLAUSES.get(field_id, ())
+    applies_when += tuple(clause for clause in (
+        *MASTER_CLAUSES.get(field_id, ()), *CHOICE_CLAUSES.get(field_id, ()))
                           if clause not in applies_when)
     read_only = override.get('read_only', path in STANDALONE_SEMANTIC)
 

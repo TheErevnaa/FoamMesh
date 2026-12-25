@@ -39,6 +39,7 @@ region.
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,10 +50,10 @@ from pathlib import Path
 # that names a file does not put its directory on the path, so the import is
 # guarded the way the runner guards its own.
 try:
-    from quantities import agreeing, count_text
+    from quantities import agreeing, count_text, names_text
 except ImportError:  # pragma: no cover - exercised only by the module loader
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from quantities import agreeing, count_text
+    from quantities import agreeing, count_text, names_text
 
 CALCULATION_VERSION = 'gmsh.shellTopology.v1'
 
@@ -302,7 +303,17 @@ def _split_by_welds(members, triangles):
     return tuple(sorted(tuple(sorted(group)) for group in parts.values()))
 
 
-def split_conjugate_assembly(members, triangles, sources=None):
+def _apart(members, triangles):
+    """The closed shells *members* fall into, or *members* as one."""
+    parts = _split_by_welds(members, triangles) if len(members) > 1 else ()
+    if len(parts) > 1 and all(not free_edges(
+            [face for tag in part for face in triangles.get(tag, ())])
+            for part in parts):
+        return parts
+    return (tuple(members),)
+
+
+def split_conjugate_assembly(members, triangles, sources=None, bodies=None):
     """Bodies meeting face to face, told apart from one damaged shell.
 
     DP-456. :func:`group_by_connectivity` unions two surfaces that share an
@@ -341,6 +352,11 @@ def split_conjugate_assembly(members, triangles, sources=None):
     correct assembly. The source reading places it, because the patch came out
     of the same file as the body.
 
+    DP-8447. The bodies of one file have no source to tell them apart, so
+    *bodies* says of a surface which closed body of the import it is of
+    (:func:`body_of_each`). MEASURED on two boxes side by side in one STL of
+    two solids: refused as one shell that does not close.
+
     Returns the parts, or ``None`` when this group is not an assembly.
     """
     if len(members) < 2:
@@ -350,6 +366,7 @@ def split_conjugate_assembly(members, triangles, sources=None):
         return None
 
     for candidate in (_split_by_source(members, triangles, sources),
+                      _split_by_source(members, triangles, bodies),
                       _split_by_welds(members, triangles)):
         if candidate and _every_part_closes(candidate, triangles):
             return candidate
@@ -369,7 +386,68 @@ def _open_rim(triples) -> dict:
     return {edge: directed[edge] for edge, used in uses.items() if used == 1}
 
 
-def plan_interface_sheets(triangles: dict, groups: dict | None = None) -> dict:
+def _closing_sheets(left, sheets, rims, used=()) -> dict | None:
+    """``{sheet: turn}`` of the *sheets* that close an open rim, or None."""
+    if not left:
+        return dict(used)
+    taken = {sheet for sheet, _turn in used}
+    choices = min(([sheet for sheet in sheets
+                    if edge in rims[sheet] and sheet not in taken]
+                   for edge in left), key=len)
+    for sheet in choices:
+        common = left.keys() & rims[sheet].keys()
+        turns = {1 if rims[sheet][edge] == left[edge][::-1] else -1
+                 for edge in common}
+        if len(turns) != 1:
+            continue
+        turn = turns.pop()
+        rest = {edge: way for edge, way in left.items() if edge not in common}
+        rest.update((edge, way[::turn]) for edge, way in rims[sheet].items()
+                    if edge not in common)
+        found = _closing_sheets(rest, sheets, rims, (*used, (sheet, turn)))
+        if found is not None:
+            return found
+    return None
+
+
+def _sheets_that_meet(rims, triangles, coordinates) -> dict:
+    """:func:`plan_interface_sheets` where the faces of a body meet.
+
+    DP-8191. A body that touches a second one beside a third has lost two
+    walls with an edge in common. That edge is on the rim of both faces and
+    not of the body, so neither rim is found on it whole. The faces are the
+    smallest pieces with which every other piece closes, each used by two of
+    them, once as it is wound and once reversed, with neither inside out.
+    """
+    pieces = sorted((tag for tag, rim in rims.items() if rim),
+                    key=lambda tag: (len(triangles[tag]), tag))
+    sizes = {tag: signed_volume(triangles[tag], coordinates)
+             for tag in pieces}
+    for count in range(1, len(pieces) - 1):
+        sheets = pieces[:count]
+        owners: dict = {sheet: {} for sheet in sheets}
+        wound = 0.0
+        for body in pieces[count:]:
+            closing = _closing_sheets(rims[body], sheets, rims)
+            if closing is None or any(turn in owners[sheet]
+                                      for sheet, turn in closing.items()):
+                break
+            for sheet, turn in closing.items():
+                owners[sheet][turn] = body
+            volume = sizes[body] + sum(turn * sizes[sheet]
+                                       for sheet, turn in closing.items())
+            wound = wound or volume
+            if volume * wound <= 0.0:
+                break
+        else:
+            if all(len(held) == 2 for held in owners.values()):
+                return {sheet: (held[1], held[-1])
+                        for sheet, held in owners.items()}
+    return {}
+
+
+def plan_interface_sheets(triangles: dict, groups: dict | None = None,
+                          coordinates=None, barred=frozenset()) -> dict:
     """Which imported sheets are the face two imported bodies share.
 
     DP-6056. The Split tab hands an assembly over in the other form from
@@ -401,6 +479,13 @@ def plan_interface_sheets(triangles: dict, groups: dict | None = None) -> dict:
     circles -- so the rims are then measured per body, and a body is named
     in the answer by its lowest tag.
 
+    DP-8191. *coordinates* settles which of three pieces with one rim is the
+    face. MEASURED on a duct in a duct whose walls are four squares: the two
+    end caps of the core are fewer triangles than the wall between the ducts
+    and were read as the face, so the outer body held the core as well. Read
+    so, one of the two bodies is inside out; that face is *barred*, and the
+    question asked again.
+
     Returns ``{sheet: (first, second)}``, the first being the body the sheet
     is wound outward from.
     """
@@ -412,7 +497,7 @@ def plan_interface_sheets(triangles: dict, groups: dict | None = None) -> dict:
             merged = {min(tags): [triple for tag in sorted(tags)
                                   for triple in triangles[tag]]
                       for tags in members.values()}
-            found = plan_interface_sheets(merged)
+            found = plan_interface_sheets(merged, coordinates=coordinates)
             answer = {}
             for sheet, owners in found.items():
                 key = groups.get(sheet, ('tag', sheet))
@@ -424,7 +509,7 @@ def plan_interface_sheets(triangles: dict, groups: dict | None = None) -> dict:
     bodies: set = set()
     for sheet in sorted(rims, key=lambda tag: (len(triangles[tag]), tag)):
         rim = rims[sheet]
-        if not rim or sheet in bodies:
+        if not rim or sheet in bodies or sheet in barred:
             continue
         holders = [tag for tag in sorted(rims)
                    if tag != sheet and tag not in pairs
@@ -452,8 +537,25 @@ def plan_interface_sheets(triangles: dict, groups: dict | None = None) -> dict:
             covered.setdefault(owner, set()).update(rims[sheet])
     closed = {owner for owner, edges in covered.items()
               if owner not in pairs and edges == set(rims[owner])}
-    return {sheet: owners for sheet, owners in pairs.items()
-            if set(owners) <= closed}
+    found = {sheet: owners for sheet, owners in pairs.items()
+             if set(owners) <= closed}
+    if coordinates is None:
+        return found
+    if any(rim and tag not in found and tag not in closed
+           for tag, rim in rims.items()):
+        return _sheets_that_meet(rims, triangles, coordinates) or found
+    volumes: dict = {}
+    for sheet, owners in found.items():
+        size = signed_volume(triangles[sheet], coordinates)
+        for owner, turn in zip(owners, (1.0, -1.0)):
+            if owner not in volumes:
+                volumes[owner] = signed_volume(triangles[owner], coordinates)
+            volumes[owner] += turn * size
+    for sheet, (first, second) in found.items():
+        if volumes[first] * volumes[second] < 0.0:
+            return plan_interface_sheets(triangles, coordinates=coordinates,
+                                         barred=barred | {sheet})
+    return found
 
 
 # --------------------------------------------------------------------------- #
@@ -537,6 +639,306 @@ def _box_within(inner, outer, margin):
         if inner[axis + 3] > outer[axis + 3] + margin:
             return False
     return True
+
+
+# --------------------------------------------------------------------------- #
+# A body that stands on the wall of the body around it
+# --------------------------------------------------------------------------- #
+
+#: How many triangles of a body are asked whether another one goes round them.
+ASKED = 12
+
+
+def _parts(faces):
+    """The faces ``[(tag, triangle)]`` in groups joined by the edges that two
+    of them use."""
+    held: dict = {}
+    for at, (_tag, face) in enumerate(faces):
+        for index in range(3):
+            edge = face[index], face[(index + 1) % 3]
+            held.setdefault(tuple(sorted(edge)), []).append(at)
+    parent = list(range(len(faces)))
+
+    def find(at):
+        while parent[at] != at:
+            parent[at] = parent[parent[at]]
+            at = parent[at]
+        return at
+
+    for users in held.values():
+        if len(users) == 2:
+            parent[find(users[1])] = find(users[0])
+    groups: dict = {}
+    for at, face in enumerate(faces):
+        groups.setdefault(find(at), []).append(face)
+    return list(groups.values())
+
+
+def _closes(faces) -> bool:
+    rim: dict = {}
+    for _tag, face in faces:
+        for index in range(3):
+            first, second = face[index], face[(index + 1) % 3]
+            key, step = (((first, second), 1) if first < second
+                         else ((second, first), -1))
+            rim[key] = rim.get(key, 0) + step
+    return not any(rim.values())
+
+
+def _closed_bodies(triangles, files) -> list:
+    """The closed bodies of the import as ``[(tag, triangle)]`` each: of a
+    file, else of each solid in it, else the file as a whole."""
+    by_file: dict = {}
+    for tag in sorted(triangles):
+        by_file.setdefault(str((files or {}).get(tag, tag)), []).append(tag)
+    bodies = []
+    for tags in by_file.values():
+        solids = [[(tag, face) for face in triangles[tag]] for tag in tags]
+        whole = [face for solid in solids for face in solid]
+        for split in (_parts(whole),
+                      [part for solid in solids for part in _parts(solid)],
+                      solids,
+                      [[whole[at] for at in run] for run in
+                       closed_runs([face for _tag, face in whole])]
+                      or [whole], [whole]):
+            if all(map(_closes, split)):
+                bodies.extend(split)
+                break
+    return bodies
+
+
+def closed_runs(faces) -> list:
+    """The indices of *faces* body by body, or ``[]``.
+
+    DP-8448. Two bodies that share whole edges, equal boxes side by side, use
+    those edges four times, and no walk over the edges tells whose is whose.
+    A file draws one body after the other, so a body ends where all that was
+    drawn since the last one closes: each edge used once each way. ``[]``
+    when that leaves a rest, for one body, for a triangle drawn twice in a
+    body, and for the same body drawn twice.
+    """
+    runs, start, rim, whole, drawn = [], 0, {}, set(), set()
+    for at, face in enumerate(faces):
+        key = tuple(sorted(face))
+        if key in drawn:
+            return []
+        drawn.add(key)
+        for index in range(3):
+            edge = face[index], face[(index + 1) % 3]
+            if edge in rim or edge in whole:
+                return []
+            if rim.pop(edge[::-1], None):
+                whole.update((edge, edge[::-1]))
+            else:
+                rim[edge] = True
+        if not rim:
+            runs.append((frozenset(drawn), range(start, at + 1)))
+            start, whole, drawn = at + 1, set(), set()
+    if rim or len({faces for faces, _run in runs}) != len(runs):
+        return []
+    return [run for _faces, run in runs] if len(runs) > 1 else []
+
+
+def body_of_each(bodies) -> dict:
+    """``{surface: body}`` of :meth:`BodiesWithin.all`, for the surfaces that
+    are of one body only."""
+    found: dict = {}
+    for at, (_size, _faces, _box, tags) in enumerate(bodies):
+        for tag in tags:
+            found.setdefault(tag, []).append(f'body {at + 1}')
+    return {tag: held[0] for tag, held in found.items() if len(held) == 1}
+
+
+def bodies_of_a_solid(faces) -> list:
+    """The closed bodies one solid of an STL draws, or ``[]`` for one."""
+    parts = _parts([(0, face) for face in faces])
+    if len(parts) > 1 and all(map(_closes, parts)):
+        return [[face for _tag, face in part] for part in parts]
+    return [[faces[at] for at in run] for run in closed_runs(faces)]
+
+
+class BodiesWithin:
+    """Whether a body of one surface lies in a body of another (DP-8410).
+
+    A wall of one that lies on a wall of the other and faces the same way is
+    a wall both have only then: the end faces of a bar and of the sleeve round
+    it lie in one plane too. Asked a little way in from the faces of the
+    smaller body, so that one whose round wall has other facets is within as
+    well. Nothing is read before the first question.
+    """
+
+    def __init__(self, triangles, coordinates, files=None):
+        self.triangles, self.coordinates = dict(triangles), coordinates
+        self.files = files
+        self.bodies, self.known = None, {}
+
+    def all(self) -> list:
+        """``[(volume, triangles, box, tags)]`` of the closed bodies."""
+        if self.bodies is None:
+            self.bodies = []
+            for body in _closed_bodies(self.triangles, self.files):
+                faces = [face for _tag, face in body]
+                self.bodies.append((
+                    signed_volume(faces, self.coordinates), faces,
+                    bounding_box(faces, self.coordinates),
+                    {tag for tag, _face in body}))
+        return self.bodies
+
+    def __call__(self, one, two) -> bool:
+        self.all()
+        return any(self._within(first, second)
+                   for first, body in enumerate(self.bodies) if one in body[3]
+                   for second, other in enumerate(self.bodies)
+                   if first != second and two in other[3])
+
+    def _within(self, first, second):
+        inner, outer = sorted((first, second),
+                              key=lambda at: abs(self.bodies[at][0]))
+        if (inner, outer) not in self.known:
+            self.known[inner, outer] = self._asked(self.bodies[inner],
+                                                   self.bodies[outer])
+        return self.known[inner, outer]
+
+    def _asked(self, inner, outer) -> bool:
+        size, faces, box, _tags = inner
+        scale = math.dist(box[:3], box[3:]) or 1.0
+        reach = max(math.dist(outer[2][:3], outer[2][3:]), scale)
+        answers = set()
+        for face in faces[::max(1, len(faces) // ASKED)]:
+            a, b, c = (self.coordinates[node] for node in face)
+            normal = _cross(_subtract(b, a), _subtract(c, a))
+            length = math.sqrt(_dot(normal, normal))
+            if not length:
+                continue
+            turn = (-1.0 if size > 0.0 else 1.0) / length
+            step = 0.02 * scale
+            for _halved in range(6):
+                point = tuple((a[axis] + b[axis] + c[axis]) / 3.0
+                              + step * turn * normal[axis]
+                              for axis in range(3))
+                if point_in_shell(point, faces, self.coordinates, box=box,
+                                  length_scale=scale):
+                    answers.add(point_in_shell(
+                        point, outer[1], self.coordinates, box=outer[2],
+                        length_scale=reach))
+                    break
+                step *= 0.5
+        return True in answers and False not in answers
+
+
+def _turned(face):
+    """A triangle from its smallest node on, its winding kept."""
+    at = face.index(min(face))
+    return face[at:] + face[:at]
+
+
+def cut_out_flush_bodies(triangles, coordinates, files=None) -> dict | None:
+    """Give the walls a body stands on, from the inside, to that body alone.
+
+    DP-8410. A bed from wall to wall of a hall, or a block on its floor, is
+    drawn closed, and so is the hall: the two draw the area it stands on both,
+    facing the same way. The two walls crossed each other and the mesher
+    refused them. What is meshed around the body is the hall without it, which
+    is bounded by the rest of the hall's walls and by the body's other faces
+    from their other side.
+
+    *triangles* is ``{tag: [(a, b, c)]}`` where the common area is drawn alike
+    (:mod:`common_walls`), *files* the file of each tag. Returns ``None``
+    where no body stands on another's wall, or a dict:
+
+    ``triangles``
+        ``{tag: [(a, b, c)]}`` of the surfaces that lost some;
+    ``between``
+        ``{(tag, tag): [(a, b, c)]}``: the faces of the inner body, in its
+        winding, that bound the space around it as well, which is of the body
+        with the second tag;
+    ``flush``
+        ``{(tag, (tag, ...)): [(a, b, c)]}``: the area stood on, of the body
+        with the first tag, that the surfaces of the others were on too;
+    ``bodies``
+        the tags of every body something was cut out of.
+    """
+    tags_of: dict = {}
+    for tag in triangles:
+        for face in triangles[tag]:
+            tags_of.setdefault(_turned(tuple(face)), set()).add(tag)
+    if not any(len(tags) > 1 for tags in tags_of.values()):
+        return None
+    bodies = []
+    for faces in _closed_bodies(triangles, files):
+        size = signed_volume([face for _tag, face in faces], coordinates)
+        if size > 0.0:
+            bodies.append((size, {_turned(tuple(face)): tag
+                                  for tag, face in faces}))
+    bodies = [held for _size, held in sorted(
+        bodies, key=lambda item: item[0])]              # the smallest first
+    holders: dict = {}
+    for at, held in enumerate(bodies):
+        for face in held:
+            holders.setdefault(face, []).append(at)
+    touching: dict = {}
+    for face, held in holders.items():
+        for one in held:
+            for other in (*held, *holders.get(_turned(face[::-1]), ())):
+                if one != other:
+                    touching.setdefault(one, set()).add(other)
+
+    def group(start):
+        found, todo = {start}, [start]
+        while todo:
+            for other in touching.get(todo.pop(), ()):
+                if other not in found:
+                    found.add(other)
+                    todo.append(other)
+        return found
+
+    def goes_round(outer, inner):
+        around = bodies[outer]
+        box = bounding_box(list(around), coordinates)
+        scale = max(box[axis + 3] - box[axis] for axis in range(3)) or 1.0
+        own = [face for face in bodies[inner] if face not in around
+               and _turned(face[::-1]) not in around]
+        answers = set()
+        for face in own[::max(1, len(own) // ASKED)]:
+            centre = tuple(sum(coordinates[node][axis] for node in face) / 3.0
+                           for axis in range(3))
+            answers.add(point_in_shell(centre, list(around), coordinates,
+                                       box=box, length_scale=scale))
+        return answers == {True}
+
+    parent = {}
+    for at in sorted(touching):
+        parent[at] = next((outer for outer in sorted(group(at)) if outer > at
+                           and goes_round(outer, at)), None)
+    cut = {parent[at] for held in holders.values() for at in held[:-1]
+           if parent.get(at) in held}
+    if not cut:
+        return None
+    gone, between, flush = set(), {}, {}
+    for face, held in holders.items():
+        inner = held[0]
+        if not all(parent[one] == other for one, other in zip(held, held[1:])
+                   ) or (len(held) > 1 and not set(held[1:]) <= cut):
+            continue                # not one inside the other: left as drawn
+        tag = bodies[inner][face]
+        around = parent.get(held[-1])
+        met = holders.get(_turned(face[::-1]))
+        if len(held) > 1:
+            gone.update((bodies[at][face], face) for at in held[1:])
+        if around in cut and not met:
+            outer = bodies[around]
+            between.setdefault((tag, min(outer.values())), []).append(face)
+            gone.add((tag, face))
+        elif len(held) > 1 and not met:
+            flush.setdefault((tag, tuple(sorted(
+                {bodies[at][face] for at in held[1:]}))), []).append(face)
+            gone.add((tag, face))
+    lost = {tag for tag, _face in gone}
+    return {'triangles': {tag: [tuple(face) for face in triangles[tag]
+                                if (tag, _turned(tuple(face))) not in gone]
+                          for tag in lost},
+            'between': between, 'flush': flush,
+            'bodies': [frozenset(bodies[at].values()) for at in sorted(cut)]}
 
 
 # --------------------------------------------------------------------------- #
@@ -649,7 +1051,7 @@ def _shell_names(groups, sources):
     return names, [source for _label, source in labels]
 
 
-def build_shells(surfaces, triangles, coordinates, sources=None):
+def build_shells(surfaces, triangles, coordinates, sources=None, bodies=None):
     """Split the triangulation into shells and measure each one."""
     sources = dict(sources or {})
     surfaces = [tag for tag in surfaces]
@@ -657,8 +1059,11 @@ def build_shells(surfaces, triangles, coordinates, sources=None):
     # DP-456. A conformal assembly arrives here as one group; put it back.
     groups = [part for members in groups
               for part in (split_conjugate_assembly(members, triangles,
-                                                    sources)
+                                                    sources, bodies)
                            or (tuple(members),))]
+    # DP-8410. What a bed from wall to wall leaves of a hall is two shells,
+    # and the bed between them made the three one group.
+    groups = [piece for part in groups for piece in _apart(part, triangles)]
 
     measured = []
     for members in groups:
@@ -842,8 +1247,10 @@ def nest_shells(shells, owned_triangles, coordinates):
                     f'cannot decide whether shell {inner.name!r} from '
                     f'{inner.source or "the import"} lies inside shell '
                     f'{outer.name!r} from {outer.source or "the import"}: the '
-                    'two surfaces touch or intersect. Separate them, or merge '
-                    'them into one shell.')
+                    'two surfaces touch or intersect. Where they touch, draw '
+                    'the wall they share with the same triangles in both, or '
+                    'import the bodies as solids of one STEP file; where they '
+                    'cut into each other, move them apart.')
             if verdict:
                 containers[inner.name].append(outer)
 
@@ -869,17 +1276,52 @@ def nest_shells(shells, owned_triangles, coordinates):
     return shells
 
 
+def _own_shells(shells, name) -> list:
+    """The shells of the source file *name* with no other of its shells
+    around them (a file of several is numbered ``name#1``, ``name#2``)."""
+    own = {shell.name: shell for shell in shells
+           if shell.name == name or shell.name.startswith(f'{name}#')}
+    by_name = {shell.name: shell for shell in shells}
+
+    def enclosed(shell):
+        while shell.parent:
+            if shell.parent in own:
+                return True
+            shell = by_name[shell.parent]
+        return False
+    return [shell for shell in own.values() if not enclosed(shell)]
+
+
+def _nesting_roles(shells, zones=()):
+    """The role each shell has by where it lies, outermost first.
+
+    DP-8034. A body that is a cell zone (*zones*: its shells) is meshed, so
+    what lies in it is a hole, as in the fluid around it. MEASURED: with the
+    roles alternating by depth alone the rotor inside a zone was meshed as a
+    volume of its own.
+    """
+    roles: dict = {}
+    for shell in sorted(shells, key=lambda item: item.depth):
+        hole = roles.get(shell.parent) == FLUID and shell.name not in zones
+        roles[shell.name] = VOID if hole else FLUID
+    return roles
+
+
 def apply_roles(shells, roles=None, seed=None, owned_triangles=None,
-                coordinates=None):
+                coordinates=None, zones=()):
     """Give every shell a role, and say where the role came from.
 
     Without any job input the roles alternate with depth, which reproduces the
     behaviour a single closed shell always had. A seed names the domain, and a
-    declared role overrules both.
+    declared role overrules both. *zones* names the source files that are a
+    cell zone of the volume around them: every outermost shell of one is.
     """
     warnings = []
+    zones = {str(name): _own_shells(shells, str(name)) for name in zones or ()}
+    held = {shell.name for own in zones.values() for shell in own}
+    nested = _nesting_roles(shells, held)
     for shell in shells:
-        shell.role = FLUID if shell.depth % 2 == 0 else VOID
+        shell.role = nested[shell.name]
         shell.role_source = 'nesting'
 
     domain = ''
@@ -916,16 +1358,21 @@ def apply_roles(shells, roles=None, seed=None, owned_triangles=None,
             raise ShellTopologyError(
                 f'shell role {role!r} for {name!r} is not one of '
                 + ', '.join(ROLES))
-        for shell in shells:
-            if shell.name == name:
+        if zones.get(name):
+            for shell in zones[name]:
                 shell.role = role
                 shell.role_source = 'declared'
-                break
-        else:
+            continue
+        named = ([shell for shell in shells if shell.name == name]
+                 or _own_shells(shells, name))
+        for shell in named:
+            shell.role = role
+            shell.role_source = 'declared'
+        if not named:
             warnings.append(
                 f'shellRoles names {name!r}, which is not a shell of this '
                 'geometry; the shells are '
-                + ', '.join(repr(item.name) for item in shells))
+                + names_text(repr(item.name) for item in shells))
     return tuple(warnings), domain
 
 
@@ -952,7 +1399,8 @@ def plan_volumes(shells):
 
 
 def resolve_topology(surfaces, triangles, coordinates, sources=None,
-                     roles=None, seed=None) -> Topology:
+                     roles=None, seed=None, zones=(),
+                     bodies=None) -> Topology:
     """Shells, their nesting, their roles, and the volumes to build.
 
     ``triangles`` maps a surface tag to its oriented node triples and
@@ -961,12 +1409,14 @@ def resolve_topology(surfaces, triangles, coordinates, sources=None,
     and both are equally easy to read straight out of an STL, which is how the
     classification is tested without a Gmsh runtime.
     """
-    shells, owned = build_shells(surfaces, triangles, coordinates, sources)
+    shells, owned = build_shells(surfaces, triangles, coordinates, sources,
+                                 bodies)
     if not shells:
         raise ShellTopologyError(
             'the tessellated import produced no triangles to classify')
     nest_shells(shells, owned, coordinates)
-    warnings, domain = apply_roles(shells, roles, seed, owned, coordinates)
+    warnings, domain = apply_roles(shells, roles, seed, owned, coordinates,
+                                   zones)
     plans = plan_volumes(shells)
     return Topology(shells=tuple(shells), volumes=tuple(plans), domain=domain,
                     warnings=warnings)

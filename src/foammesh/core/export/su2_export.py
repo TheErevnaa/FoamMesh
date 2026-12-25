@@ -57,14 +57,19 @@ producing a file whose defect only shows up in the solver.
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.export.patch_faces import (
+    CHUNK, NO_NODE, block_cells, marker_face_problems, patch_face_nodes)
+from foammesh.core.export.source_mesh import mesh_problems
 from foammesh.core.mesh.census import SU2_ADVICE, SU2_READER
 from foammesh.core.mesh.model import CanonicalMesh, CellType
 from foammesh.core.quantities import count_text
+from foammesh.support.utils import replace_retrying
 
 #: VTK type codes, which SU2 adopts verbatim.
 VTK_TYPE = {
@@ -75,6 +80,8 @@ VTK_TYPE = {
     CellType.PRISM: 13,
     CellType.PYRAMID: 14,
 }
+#: Nodes per type code: a volume row ends with its own number after them.
+_NODES = {5: 3, 9: 4, 10: 4, 12: 8, 13: 6, 14: 5}
 
 
 class Su2ExportError(ValueError):
@@ -152,14 +159,22 @@ def write_su2(mesh: CanonicalMesh, destination: str | Path) -> Su2ExportReport:
         index = 0
         for block in mesh.cell_blocks:
             code = VTK_TYPE[block.cell_type]
-            for row in block.connectivity:
-                nodes = ' '.join(str(int(value)) for value in row)
-                stream.write(f'{code} {nodes} {index}\n')
-                index += 1
+            # DP-7355. SU2 turns the first triangle of a prism the other way
+            # than the canonical mesh and Gmsh do: it was written inside out.
+            order = (0, 2, 1, 3, 5, 4) if code == 13 else slice(None)
+            for start in range(0, block.count, CHUNK):
+                rows = block.connectivity[start:start + CHUNK][:, order]
+                stream.writelines(
+                    f'{code} {" ".join(map(str, row))} {position}\n'
+                    for position, row in enumerate(rows.tolist(), index))
+                index += len(rows)
 
         stream.write(f'NPOIN= {mesh.point_count}\n')
-        for position, (x, y, z) in enumerate(mesh.points):
-            stream.write(f'{x:.17g} {y:.17g} {z:.17g} {position}\n')
+        for start in range(0, mesh.point_count, CHUNK):
+            stream.writelines(
+                f'{x:.17g} {y:.17g} {z:.17g} {position}\n'
+                for position, (x, y, z) in enumerate(
+                    mesh.points[start:start + CHUNK].tolist(), start))
 
         stream.write(f'NMARK= {len(markers)}\n')
         for patch_id in sorted(markers, key=lambda key: _marker_name(mesh, key)):
@@ -171,11 +186,12 @@ def write_su2(mesh: CanonicalMesh, destination: str | Path) -> Su2ExportReport:
             stream.write(f'MARKER_TAG= {name}\n')
             stream.write(f'MARKER_ELEMS= {count}\n')
             for code, rows in groups:
-                for row in rows:
-                    nodes = ' '.join(str(int(value)) for value in row)
-                    stream.write(f'{code} {nodes}\n')
+                for start in range(0, len(rows), CHUNK):
+                    stream.writelines(
+                        f'{code} {" ".join(map(str, row))}\n'
+                        for row in rows[start:start + CHUNK].tolist())
 
-    temporary.replace(destination)
+    replace_retrying(temporary, destination)
     return Su2ExportReport(
         destination=str(destination), dimensions=3, points=mesh.point_count,
         elements=element_count, markers=tuple(marker_names),
@@ -196,47 +212,112 @@ def read_su2_summary(path: str | Path) -> dict:
     Reading the file independently is the point: comparing an exporter's own
     report against itself proves nothing.
     """
-    path = Path(path)
     summary = {'dimensions': 0, 'elements': 0, 'points': 0,
                'markers': [], 'markerElements': 0}
     element_rows = point_rows = 0
     marker_rows = 0
     expect = None
-    for raw in path.read_text(encoding='ascii').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('%'):
-            continue
-        if line.startswith('NDIME='):
-            summary['dimensions'] = int(line.split('=', 1)[1])
-        elif line.startswith('NELEM='):
-            summary['elements'] = int(line.split('=', 1)[1])
-            expect = 'element'
-        elif line.startswith('NPOIN='):
-            summary['points'] = int(line.split('=', 1)[1])
-            expect = 'point'
-        elif line.startswith('NMARK='):
-            expect = None
-        elif line.startswith('MARKER_TAG='):
-            summary['markers'].append(line.split('=', 1)[1].strip())
-            expect = None
-        elif line.startswith('MARKER_ELEMS='):
-            summary['markerElements'] += int(line.split('=', 1)[1])
-            expect = 'marker'
-        elif expect == 'element':
-            element_rows += 1
-        elif expect == 'point':
-            point_rows += 1
-        elif expect == 'marker':
-            marker_rows += 1
+    # Line by line: the file of a large mesh is not held in memory.
+    with Path(path).open(encoding='ascii') as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line or line.startswith('%'):
+                continue
+            if line.startswith('NDIME='):
+                summary['dimensions'] = int(line.split('=', 1)[1])
+            elif line.startswith('NELEM='):
+                summary['elements'] = int(line.split('=', 1)[1])
+                expect = 'element'
+            elif line.startswith('NPOIN='):
+                summary['points'] = int(line.split('=', 1)[1])
+                expect = 'point'
+            elif line.startswith('NMARK='):
+                expect = None
+            elif line.startswith('MARKER_TAG='):
+                summary['markers'].append(line.split('=', 1)[1].strip())
+                expect = None
+            elif line.startswith('MARKER_ELEMS='):
+                summary['markerElements'] += int(line.split('=', 1)[1])
+                expect = 'marker'
+            elif expect == 'element':
+                element_rows += 1
+            elif expect == 'point':
+                point_rows += 1
+            elif expect == 'marker':
+                marker_rows += 1
     summary['elementRows'] = element_rows
     summary['pointRows'] = point_rows
     summary['markerRows'] = marker_rows
     return summary
 
 
+def _su2_geometry(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """``(points, the type of each element)`` as the file has them."""
+    points, kinds = array('d'), array('B')
+    expect, width = None, 3
+    with Path(path).open(encoding='ascii') as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line or line.startswith('%'):
+                continue
+            if '=' in line:
+                key, value = (part.strip() for part in line.split('=', 1))
+                expect = {'NELEM': 'cell', 'NPOIN': 'point'}.get(key)
+                if key == 'NDIME':
+                    width = int(value)
+            elif expect == 'point':
+                points.extend(float(v) for v in line.split()[:width])
+            elif expect == 'cell':
+                kinds.append(int(line.split(None, 1)[0]))
+    return (np.frombuffer(points, dtype=np.float64).reshape(-1, width),
+            np.frombuffer(kinds, dtype=np.uint8))
+
+
+def read_su2_faces(path: str | Path) -> tuple[dict, list]:
+    """``({VTK type: rows of node numbers}, [(marker, faces)])``.
+
+    DP-7273. The connectivity :func:`read_su2_summary` only counts, in the
+    form :func:`~foammesh.core.export.patch_faces.marker_face_problems` takes.
+    """
+    cells: dict = {}
+    markers: list = []
+    expect = None
+    with Path(path).open(encoding='ascii') as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line or line.startswith('%'):
+                continue
+            if '=' in line:
+                key, value = line.split('=', 1)
+                expect = {'NELEM': 'cell', 'MARKER_ELEMS': 'face'}.get(
+                    key.strip())
+                if key.strip() == 'MARKER_TAG':
+                    markers.append((value.strip(), array('q')))
+                continue
+            if expect is None:
+                continue
+            kind, *nodes = (int(value) for value in line.split())
+            nodes = nodes[:_NODES.get(kind, len(nodes))]
+            if expect == 'cell':
+                if kind not in cells:
+                    cells[kind] = array('q')
+                cells[kind].extend(nodes)
+            else:
+                markers[-1][1].extend(nodes + [NO_NODE] * (4 - len(nodes)))
+    return ({kind: np.frombuffer(nodes, dtype=np.int64).reshape(
+                -1, _NODES[kind]) for kind, nodes in cells.items()},
+            [(name, np.frombuffer(faces, dtype=np.int64).reshape(-1, 4))
+             for name, faces in markers])
+
+
 def validate_against(path: str | Path, *, points: int, cells: int,
-                     boundary_faces: int) -> tuple[bool, tuple[str, ...]]:
-    """Check a written SU2 file against the mesh it claims to represent."""
+                     boundary_faces: int, case: str | Path | None = None
+                     ) -> tuple[bool, tuple[str, ...]]:
+    """Check a written SU2 file against the mesh it claims to represent.
+
+    With *case*, also against its polyMesh: every coordinate, and the sign
+    and size of every cell's volume (DP-7485).
+    """
     summary = read_su2_summary(path)
     problems = []
     if summary['dimensions'] != 3:
@@ -258,6 +339,14 @@ def validate_against(path: str | Path, *, points: int, cells: int,
         problems.append(
             f'declares {summary["markerElements"]} marker elements but wrote '
             f'{summary["markerRows"]} rows')
+    if not problems:
+        # DP-7273. The counts were right with both sides of a baffle named
+        # on one of them: each marker face has to be a face of one cell.
+        held, markers = read_su2_faces(path)
+        problems.extend(marker_face_problems(held, markers))
+        if case is not None:
+            written, types = _su2_geometry(path)
+            problems.extend(mesh_problems(case, written, held, types))
     return not problems, tuple(problems)
 
 
@@ -363,14 +452,13 @@ def _write_from_vtk(interior, patches, destination: Path, *,
     """Write SU2 from VTK blocks, mapping patch points onto interior ones.
 
     Patch blocks carry their own point arrays while SU2 indexes one global
-    list, so patch points are matched back to interior points by coordinate.
-    A face that cannot be matched aborts the export: half a marker is worse
-    than no file.
+    list, so patch points are matched back to interior points
+    (:mod:`~foammesh.core.export.patch_faces`). A face that cannot be matched
+    aborts the export: half a marker is worse than no file.
     """
-    points = np.asarray(
-        [interior.GetPoint(index) for index in range(interior.GetNumberOfPoints())],
-        dtype=np.float64)
-    lookup = {tuple(np.round(row, 12)): index for index, row in enumerate(points)}
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    points = vtk_to_numpy(interior.GetPoints().GetData())
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix(destination.suffix + '.tmp')
@@ -380,52 +468,46 @@ def _write_from_vtk(interior, patches, destination: Path, *,
         stream.write('%\n% FoamMesh SU2 export\n%\n')
         stream.write('NDIME= 3\n')
         stream.write(f'NELEM= {interior.GetNumberOfCells()}\n')
-        for index in range(interior.GetNumberOfCells()):
-            ids = interior.GetCell(index).GetPointIds()
-            nodes = ' '.join(
-                str(ids.GetId(position)) for position in range(ids.GetNumberOfIds()))
-            stream.write(f'{interior.GetCellType(index)} {nodes} {index}\n')
+        types, offsets, nodes = block_cells(interior)
+        for start in range(0, len(types), CHUNK):
+            ends = offsets[start:start + CHUNK + 1]
+            row = list(map(str, nodes[ends[0]:ends[-1]].tolist()))
+            ends = (ends - ends[0]).tolist()
+            stream.writelines(
+                f'{kind} {" ".join(row[ends[at]:ends[at + 1]])} {start + at}\n'
+                for at, kind in enumerate(types[start:start + CHUNK].tolist()))
 
         stream.write(f'NPOIN= {len(points)}\n')
-        for position, (x, y, z) in enumerate(points):
-            stream.write(f'{x:.17g} {y:.17g} {z:.17g} {position}\n')
+        for start in range(0, len(points), CHUNK):
+            stream.writelines(
+                f'{x:.17g} {y:.17g} {z:.17g} {position}\n'
+                for position, (x, y, z) in enumerate(
+                    points[start:start + CHUNK].tolist(), start))
 
         rendered = []
-        for name, block in patches:
-            rows = []
-            for index in range(block.GetNumberOfCells()):
-                ids = block.GetCell(index).GetPointIds()
-                mapped = []
-                for position in range(ids.GetNumberOfIds()):
-                    key = tuple(np.round(block.GetPoint(ids.GetId(position)), 12))
-                    target = lookup.get(key)
-                    if target is None:
-                        mapped = []
-                        break
-                    mapped.append(target)
-                if mapped:
-                    rows.append((block.GetCellType(index), mapped))
-                else:
-                    unmatched += 1
-            if rows:
-                rendered.append((str(name).replace(' ', '_'), rows))
+        for name, faces, missed in patch_face_nodes(points, patches):
+            unmatched += missed
+            if len(faces):
+                rendered.append((str(name).replace(' ', '_'), faces))
 
         stream.write(f'NMARK= {len(rendered)}\n')
-        for name, rows in rendered:
+        for name, faces in rendered:
             marker_names.append(name)
-            marker_total += len(rows)
+            marker_total += len(faces)
             stream.write(f'MARKER_TAG= {name}\n')
-            stream.write(f'MARKER_ELEMS= {len(rows)}\n')
-            for code, mapped in rows:
-                stream.write(
-                    f'{code} ' + ' '.join(str(value) for value in mapped) + '\n')
+            stream.write(f'MARKER_ELEMS= {len(faces)}\n')
+            for start in range(0, len(faces), CHUNK):
+                stream.writelines(
+                    f'5 {a} {b} {c}\n' if d == NO_NODE
+                    else f'9 {a} {b} {c} {d}\n'
+                    for a, b, c, d in faces[start:start + CHUNK].tolist())
 
     if unmatched:
         temporary.unlink(missing_ok=True)
         raise Su2ExportError(
             f'{count_text(unmatched, "boundary face")} could not be matched '
             'to an interior point; the exported markers would be incomplete')
-    temporary.replace(destination)
+    replace_retrying(temporary, destination)
     return Su2ExportReport(
         destination=str(destination), dimensions=3, points=len(points),
         elements=interior.GetNumberOfCells(), markers=tuple(marker_names),

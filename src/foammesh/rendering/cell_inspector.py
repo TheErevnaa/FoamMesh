@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 
+from foammesh.rendering import click_turn
+
 logger = logging.getLogger(__name__)
 
 _PRIORITY = 1.5
@@ -76,8 +78,8 @@ class CellInspector:
         interactor = self._interactor()
         if interactor is None or not hasattr(interactor, 'AddObserver'):
             return
-        self._observers.append((interactor, interactor.AddObserver(
-            'LeftButtonPressEvent', self._pressed, _PRIORITY)))
+        self._observers += [(interactor, tag) for tag in click_turn.hear_press(
+            interactor, self._pressed, _PRIORITY)]
 
     def _detach(self) -> None:
         for subject, tag in self._observers:

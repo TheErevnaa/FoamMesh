@@ -130,6 +130,14 @@ class ContextMenu(QMenu):
         self.noCutActionTriggered.emit(not self._properties.cutEnabled)
 
 
+class _MeshNews(QObject):
+    """DP-8750. Says that the mesh on screen is another one (True), or went
+    (False): what is drawn from a mesh, and is no part of the list, goes on
+    this. Apart, for a new mesh is put in with the control's signals held."""
+
+    changed = Signal(bool)
+
+
 class DisplayControl(QObject):
     selectedActorsChanged = Signal(list)
     #: (shown, total) for the parts chip, so isolation is never invisible.
@@ -154,6 +162,10 @@ class DisplayControl(QObject):
         self._cutTool = CutTool(ui)
         self._meshQualityInfo = MeshQualityInfo(ui)
         self._menu = ContextMenu(self._list)
+        self._meshNews = _MeshNews(self)
+        self.meshChanged = self._meshNews.changed
+        self.meshChanged.connect(self._meshQualityInfo.meshChanged)
+        self.meshChanged.connect(self._cutTool.meshChanged)
         self._elements = self._makeElementDisplay(ui)
 
         self._items: dict[str, DisplayItem] = {}
@@ -189,6 +201,7 @@ class DisplayControl(QObject):
         panel.setLegendSink(self.addLegend, self.removeLegend)
         panel.attachSection(self._cutTool)
         self.partsChanged.connect(panel.sceneChanged)
+        self.meshChanged.connect(panel.meshChanged)
         try:
             ui.elementDisplayPanel = panel
         except AttributeError:
@@ -320,6 +333,46 @@ class DisplayControl(QObject):
         for prop in item.actorInfo().renderProps():
             self._view.removeActor(prop)
         del item
+        self.partsChanged.emit()
+
+    def removeAll(self, actorInfos):
+        """Take the parts of a scene that is going away out in one step.
+
+        DP-7662. One at a time, each part left the tree, the view and every
+        listener's list on its own: MEASURED, 0.8 s of the window's thread to
+        close a mesh of 1,000 patches. Nothing is painted in between, and the
+        change is announced once.
+        """
+        going = {}
+        for actorInfo in actorInfos:
+            key = str(actorInfo.id())
+            if key in self._items:
+                going[key] = self._items.pop(key)
+        if not going:
+            return
+
+        painted = self._list.updatesEnabled()
+        self._list.setUpdatesEnabled(False)
+        try:
+            if self._items:
+                for item in going.values():
+                    parent = item.parent()
+                    if parent is not None:
+                        parent.removeChild(item)
+                        continue
+                    index = self._list.indexOfTopLevelItem(item)
+                    if index > -1:
+                        self._list.takeTopLevelItem(index)
+            else:
+                self._list.clear()
+                self._groups = {}
+                self._selectedItems = []
+        finally:
+            self._list.setUpdatesEnabled(painted)
+        for item in going.values():
+            for prop in item.actorInfo().renderProps():
+                self._view.removeActor(prop)
+        going.clear()
         self.partsChanged.emit()
 
     def hide(self, actorInfo):
@@ -461,7 +514,9 @@ class DisplayControl(QObject):
     def clear(self):
         self._ui.rendering.setChecked(True)
         self._cutTool.hide()
+        self._cutTool.forgetModel()
         self._meshQualityInfo.hide()
+        self._meshQualityInfo.forgetLimits()
         self._list.clear()
         self._view.clear()
         self._items = {}
@@ -702,6 +757,10 @@ class DisplayControl(QObject):
     def showAll(self):
         for item in self._items.values():
             item.setActorVisible(True)
+        forget = getattr(getattr(app.window, 'meshManager', None),
+                         'forgetHidden', None)
+        if callable(forget):
+            forget()                                            # DP-8786
         self._isolated = False
         self._visibilityChanged()
 
@@ -898,7 +957,14 @@ class DisplayControl(QObject):
 
     def _visibilityChanged(self):
         self.visibilityChanged.emit(*self.visibilitySummary())
+        self.followShownParts()
         self._view.refresh()
+
+    def followShownParts(self):
+        """DP-8736. The cut faces of the section go and come with the parts."""
+        follow = getattr(self._cutTool, 'shownPartsChanged', None)
+        if follow is not None:
+            follow()
 
     def refreshTransparency(self):
         """Re-decide depth peeling after a caller changed an actor's opacity.
@@ -948,6 +1014,7 @@ class DisplayControl(QObject):
                 item.setCutEnabled(enabled)
                 item.actorInfo().slice(planes)
 
+        self.followShownParts()
         self._view.refresh()
 
     def _displayWireframe(self):

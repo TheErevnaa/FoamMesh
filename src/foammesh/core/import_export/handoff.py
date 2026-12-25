@@ -37,12 +37,18 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 from typing import Iterable, Mapping
 
-from foammesh.core.quality import patch_identity as pid
+from foammesh.core.import_export import placement
+from foammesh.core.mesh import mesh_stage, moved_pairs, transform_record
+from foammesh.core.quality import asked_for, patch_identity as pid
+from foammesh.core.quantities import names_text
+from foammesh.db.surface_intent import REGION_EACH_SIDE
+from foammesh.support.foam_word import (
+    WORD, WORD_BYTES, named_dictionaries)
+from foammesh.support.utils import replace_retrying
 
 SCHEMA_ID = 'foammesh-handoff'
 SCHEMA_VERSION = 1
@@ -186,6 +192,9 @@ JSON_SCHEMA = {
                                     'identityVersion': _INT}},
         'route': {'enum': ['snappy', 'gmsh', 'unknown']},
         'target': {'enum': ['openfoam', 'su2']},
+        #: DP-8889. The dictionaries of the export's own steps, by path, with
+        #: their sha256: the next export here tells a person's from them.
+        'dictionaries': {'type': 'object', 'additionalProperties': _STR},
         'mesh': {
             'type': 'object', 'required': ['format', 'lengthUnit', 'files',
                                            'revision'],
@@ -434,33 +443,15 @@ def parse_boundary(text: str) -> list[dict]:
     if open_list < 0:
         return []
     patches = []
-    depth, index, word_start = 0, open_list + 1, None
-    name = ''
-    while index < len(body):
-        char = body[index]
-        if char == '{':
-            if depth == 0:
-                name = body[word_start:index].split()[-1] \
-                    if word_start is not None else ''
-                body_start = index + 1
-            depth += 1
-        elif char == '}':
-            depth -= 1
-            if depth == 0:
-                entry = _statements(body[body_start:index])
-                record = {'name': name, **entry}
-                for key in ('nFaces', 'startFace'):
-                    try:
-                        record[key] = int(entry.get(key, ''))
-                    except ValueError:
-                        record[key] = None
-                patches.append(record)
-                word_start = index + 1
-        elif char == ')' and depth == 0:
-            break
-        elif depth == 0 and word_start is None and not char.isspace():
-            word_start = index
-        index += 1
+    for name, _at, begins, ends in named_dictionaries(body, open_list + 1):
+        entry = _statements(body[begins:ends])
+        record = {'name': name, **entry}
+        for key in ('nFaces', 'startFace'):
+            try:
+                record[key] = int(entry.get(key, ''))
+            except ValueError:
+                record[key] = None
+        patches.append(record)
     return patches
 
 
@@ -471,6 +462,17 @@ def read_boundary(poly_mesh: Path) -> list[dict]:
     return parse_boundary(_read_bytes(path).decode('utf-8', 'replace'))
 
 
+def _patches_stated(poly_mesh: Path) -> int | None:
+    """How many patches the boundary file says it holds, if it says so."""
+    path = _existing(Path(poly_mesh) / 'boundary')
+    if path is None:
+        return None
+    body = _after_header(_strip_comments(
+        _read_bytes(path).decode('utf-8', 'replace')))
+    found = re.match(r'\s*(\d+)\s*\(', body)
+    return int(found.group(1)) if found else None
+
+
 def parse_region_properties(text: str) -> dict[str, str]:
     """``{region: 'fluid' | 'solid' | <other list name>}``, in file order."""
     body = _after_header(_strip_comments(text))
@@ -478,7 +480,8 @@ def parse_region_properties(text: str) -> dict[str, str]:
     if not match:
         return {}
     result: dict[str, str] = {}
-    for kind, names in re.findall(r'(\w+)\s*\(([^()]*)\)', match.group(1)):
+    for kind, names in re.findall(
+            rf'(\w+)\s*\(((?:\s|{WORD})*)\)', match.group(1)):
         for name in names.split():
             result[name] = kind
     return result
@@ -490,7 +493,7 @@ def parse_region_properties(text: str) -> dict[str, str]:
 #: snappyHexMesh made for an internal face was read as no zone at all
 #: (DP-6067).
 _ZONE = re.compile(
-    rb'(?m)^[ \t]*([^\s{}();/]+)[ \t]*\r?\n[ \t]*\{[ \t]*\r?\n[ \t]*'
+    rb'(?m)^[ \t]*(' + WORD_BYTES + rb')[ \t]*\r?\n[ \t]*\{[ \t]*\r?\n[ \t]*'
     rb'(?:type[ \t]+(faceZone|cellZone|pointZone)[ \t]*;'
     rb'|(?:face|cell|point)Labels\b)')
 _ZONE_SIZE = re.compile(rb'(?:faceLabels|cellLabels|pointLabels)\s+'
@@ -631,6 +634,10 @@ class ProjectSnapshot:
     document: dict = field(default_factory=dict)
     regions: dict = field(default_factory=dict)
     validation: list | None = None
+    #: DP-7807. What the export says of steps that have not run on the mesh.
+    unfinished: str = ''
+    #: DP-8173. ``[name, patch]`` of every drawn shape set as a wall.
+    drawn: list = field(default_factory=list)
 
 
 def snapshot_project(db) -> ProjectSnapshot:
@@ -638,7 +645,20 @@ def snapshot_project(db) -> ProjectSnapshot:
     if isinstance(db, ProjectSnapshot):
         return db
     return ProjectSnapshot(project_document(db), _region_records(db),
-                           shared_validation(db))
+                           shared_validation(db), drawn=_drawn_walls(db))
+
+
+def _drawn_walls(db) -> list[list[str]]:
+    """DP-8173. ``[name, patch]`` of the drawn shapes a snappyHexMesh mesh is
+    to have as walls, as the check of the mesh reads them."""
+    if isinstance(db, ProjectSnapshot):
+        return db.drawn
+    from foammesh.core.engine.snappy import SnappyMeshingEngine
+
+    try:
+        return [list(row) for row in SnappyMeshingEngine.drawn_walls(db)]
+    except Exception:  # noqa: BLE001 - a db with no shapes that can be read
+        return []
 
 
 def project_document(db) -> dict:
@@ -684,10 +704,14 @@ def shared_validation(db) -> list[dict] | None:
 
 def _region_records(db) -> dict[str, dict]:
     """``{region name: {'id', 'type'}}`` of the regions the export split by:
-    the project's region table, or on Gmsh its typed solids (DP-6058)."""
+    the project's region table, or on Gmsh its typed solids (DP-6058).
+
+    DP-7743. The key is the word the region is written under; ``displayName``
+    is the name a person gave it, where that is another one."""
     if isinstance(db, ProjectSnapshot):
         return db.regions
-    from foammesh.core.import_export.export_regions import export_regions
+    from foammesh.core.import_export.export_regions import (
+        display_name, export_regions)
     try:
         elements = export_regions(db)
     except Exception:  # noqa: BLE001
@@ -711,7 +735,17 @@ def _region_records(db) -> dict[str, dict]:
                 bodies = _body_inside_points(db)
             point = bodies.get(_solid_body(db, key))
         result[name] = {'id': str(key), 'type': kind, 'insidePoint': point}
+        if display_name(element) != name:
+            result[name]['displayName'] = display_name(element)
     return result
+
+
+def written_words(region_table) -> dict[str, str]:
+    """DP-7743. ``{the name a person gave a region: its word in the mesh}``
+    for the regions of :func:`_region_records` whose two names differ."""
+    return {record['displayName']: name
+            for name, record in (region_table or {}).items()
+            if (record or {}).get('displayName')}
 
 
 def _field(row, name):
@@ -796,8 +830,9 @@ def _intent_by_uuid(document, identity) -> dict[str, dict]:
         return {}
 
 
-def _with_zone_only_surfaces(identity, source_case, document):
-    """*identity* plus the internal faces the mesher made a face zone of.
+def _with_surfaces_without_a_patch(identity, source_case, document,
+                                   route=''):
+    """*identity* plus the surfaces the mesher was given and wrote no patch of.
 
     DP-6067. The patch-identity sidecar joins the mesher's *patches* to the
     prepared groups; a surface authored ``internalFace`` becomes no patch
@@ -810,6 +845,11 @@ def _with_zone_only_surfaces(identity, source_case, document):
     the sidecar does not, and that are authored ``internalFace``, are added
     here, in memory only (the sidecar on disk is the fidelity check's and
     stays a list of patches).
+
+    DP-8090. So are the external boundaries of a snappyHexMesh mesh: it
+    drops a patch with no faces unless Keep patches is on, and a surface
+    that was asked for and is not in the mesh was neither said nor refused.
+    A blocking baffle likewise (DP-8173).
     """
     if identity is None or source_case is None or not document:
         return identity
@@ -847,9 +887,12 @@ def _with_zone_only_surfaces(identity, source_case, document):
     except Exception:  # noqa: BLE001 - unreadable intent adds nothing
         return identity
     # DP-6678 (R19): a jump surface is meshed as an internal face is.
+    wanted = {INTERNAL, JUMP}
+    if (route or _route(source_case, identity)) == 'snappy':
+        wanted |= {EXTERNAL, BAFFLE}
     added = tuple(item for item in candidates
                   if (intent.get(item.patch_uuid) or {}).get('role')
-                  in (INTERNAL, JUMP))
+                  in wanted)
     if not added:
         return identity
     import dataclasses
@@ -868,7 +911,7 @@ def _with_jump_surfaces(identity, jumps):
 
     DP-6678 (R19). A jump surface is no patch of the mesher's, so the
     patch-identity sidecar may not list it (see
-    :func:`_with_zone_only_surfaces`). The export's own record of the pair
+    :func:`_with_surfaces_without_a_patch`). The export's own record of the pair
     names the surface, its patch uuid and its face zone.
     """
     if identity is None or not jumps:
@@ -971,17 +1014,19 @@ def _foam_word(name) -> str:
 
 
 def _region_name_for(document, reference: str, regions: Iterable[str],
-                     bodies=None) -> str:
+                     bodies=None, words=None) -> str:
     """The exported region a relation's ``geometry:<key>`` side names, or
     the one its ``region:<name>`` side is (DP-6062).
 
     *bodies* is :func:`foammesh.core.geometry.body_regions.body_regions`:
-    a body whose name is not a region's is matched by the region it holds."""
+    a body whose name is not a region's is matched by the region it holds.
+    *words* is :func:`written_words`: the region a name was written as."""
     reference = _text(reference)
     regions = list(regions)
+    words = words or {}
     if reference.startswith('region:'):
         name = reference[len('region:'):]
-        for candidate in (name, _foam_word(name),
+        for candidate in (words.get(name), name, _foam_word(name),
                           re.sub(r'[^A-Za-z0-9_]', '_', name)):
             if candidate and candidate in regions:
                 return candidate
@@ -994,11 +1039,12 @@ def _region_name_for(document, reference: str, regions: Iterable[str],
         return ''
     name = _text(row.get('name'))
     regions = list(regions)
-    for candidate in (name, _foam_word(name),
+    for candidate in (words.get(name), name, _foam_word(name),
                       re.sub(r'[^A-Za-z0-9_]', '_', name)):
         if candidate and candidate in regions:
             return candidate
     found = (bodies or {}).get(reference[len('geometry:'):])
+    found = words.get(found, found)
     return found if found in regions else ''
 
 
@@ -1044,9 +1090,32 @@ def _route(source_case, identity) -> str:
     return engine if engine in ('gmsh', 'snappy') else 'unknown'
 
 
+def mesh_frame(source_case):
+    """What the mesh of the case was moved by since it was made (4x4)."""
+    return (transform_record.identity() if source_case is None
+            else transform_record.load(source_case))
+
+
+def inside_points(source_case, region_table) -> dict[str, list]:
+    """DP-7740. ``{region: inside point}`` where the mesh of the case is."""
+    frame = mesh_frame(source_case)
+    return {name: transform_record.moved_point(frame, record['insidePoint'])
+            for name, record in region_table.items()
+            if record.get('insidePoint')}
+
+
+def imported_mesh(source_case) -> bool:
+    """DP-7508. Whether the mesh of the meshing case was imported."""
+    if source_case is None:
+        return False
+    from foammesh.core.import_export.service import _poly_mesh_producer
+    return _poly_mesh_producer(Path(source_case)) == 'external'
+
+
 def build_openfoam_document(case_root, *, source_case=None, db=None,
                             couplings=None, route: str = '',
-                            mesh_layout: dict | None = None) -> dict:
+                            mesh_layout: dict | None = None,
+                            extrusion=()) -> dict:
     """The sidecar document for the exported OpenFOAM case at *case_root*.
 
     *source_case* is the meshing case (its patch-identity sidecar and run
@@ -1054,13 +1123,16 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     what the export coupled after the split. Each may be ``None``: the
     sidecar then describes the patches as they are, and says what it could
     not check. *mesh_layout* (DP-7074) is the run's layout as information,
-    under ``meshLayout``; with ``None`` there is no such key.
+    under ``meshLayout``; with ``None`` there is no such key. *extrusion*
+    (DP-7502) says which surfaces a 2D export made its two sides of
+    (:func:`extrusion_sides`).
     """
     case_root = Path(case_root)
     identity = (pid.read_case_identity(source_case)
                 if source_case is not None else None)
     document = project_document(db) if db is not None else {}
-    identity = _with_zone_only_surfaces(identity, source_case, document)
+    identity = _with_surfaces_without_a_patch(
+        identity, source_case, document, route)
     # DP-6678 (R19). The pairs of patches the export made of jump surfaces.
     jumps = _jump_records(couplings)
     identity = _with_jump_surfaces(identity, jumps)
@@ -1099,7 +1171,13 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
             'meshPath': poly_mesh.relative_to(case_root).as_posix(),
             'cells': _cell_count(poly_mesh)})
         seen: set[str] = set()
-        for entry in read_boundary(poly_mesh):
+        entries = read_boundary(poly_mesh)
+        stated = _patches_stated(poly_mesh)
+        if stated is not None and stated != len(entries):
+            fail('boundary_not_read', f'The boundary file of region {name} '
+                 f'says it holds {stated} patches, and {len(entries)} could '
+                 'be read.', region=name)
+        for entry in entries:
             patch_name = entry['name']
             if patch_name in seen:
                 fail('duplicate_patch', f'Region {name} names patch '
@@ -1128,6 +1206,7 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                 'sources': [_source(item) for item in found.sources],
                 'parameters': parameters,
                 '_identity': found})
+        joined = _faces_of_zone_bodies(document, identity)
         for kind_name in ('faceZones', 'cellZones'):
             for zone in read_zones(poly_mesh, kind_name):
                 sources = []
@@ -1138,6 +1217,8 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                         None)
                     if match is not None:
                         sources = [_source(match)]
+                if not sources and zone['kind'] == 'faceZone':
+                    sources = joined.get(zone['name'], [])
                 zones.append({'region': name, 'name': zone['name'],
                               'kind': zone['kind'], 'size': zone['size'],
                               'sources': sources})
@@ -1163,6 +1244,11 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
                 purpose = source.category
                 purpose_source = ('background' if source.origin == 'background'
                                   else 'prepared')
+        if patch['type'] and patch['type'] == _side_type(
+                extrusion, patch['name'], patch['region']):
+            # DP-7502. A side of a 2D mesh is no wall or symmetry, whatever
+            # its surface is in the project (``surfaces`` keeps that).
+            purpose, purpose_source = patch['type'], 'extrusion'
         patch['identity'] = (source.origin if source is not None else '')
         patch['role'] = role
         patch['purpose'] = purpose
@@ -1172,6 +1258,20 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
     by_region = {name: {p['name']: p for p in patches if p['region'] == name}
                  for name in region_names}
     _check_pairs(patches, by_region, fail)
+    if len(layout) > 1 and not extrusion:
+        # DP-7740. A region with another region's cells passed: only its
+        # name was looked at. (The section a 2D export keeps need not hold
+        # the point; its regions are held against it before it is extruded.)
+        # A Gmsh region is a solid, and its cells are the solid's: a point
+        # that is not in them says something about the point only.
+        solids = (route or _route(source_case, identity)) == 'gmsh'
+        for name, message, wrong in placement.region_faults(
+                {name: path for name, path, _kind in layout},
+                inside_points(source_case, region_table)):
+            if wrong and not solids and not imported_mesh(source_case):
+                fail(placement.REGION_ELSEWHERE, message, region=name)
+            else:
+                warnings.append(message)
 
     surfaces = _surfaces(identity, intent, patches, zones)
     bodies = {}
@@ -1184,11 +1284,64 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
             bodies = {}
     relations = _relations(document, identity, couplings or [], patches,
                            region_names, bodies,
-                           route=route or _route(source_case, identity))
+                           words=written_words(region_table),
+                           route=route or _route(source_case, identity),
+                           frame=mesh_frame(source_case))
+    # DP-7741. A pair whose sides do not meet under the transform written for
+    # it passed, and OpenFOAM stops on it.
+    for name, message, where in placement.pair_faults(
+            {name: path for name, path, _kind in layout}, relations):
+        if imported_mesh(source_case):
+            warnings.append(message)
+        else:
+            fail(placement.PAIR_APART, message, region=name, **where)
+    # DP-7742. A 2D mesh that OpenFOAM reads by the wrong angle passed.
+    for name, message, wrong in placement.flat_side_faults(
+            {name: path for name, path, _kind in layout}):
+        if wrong and not imported_mesh(source_case):
+            fail(placement.FLAT_SIDES_ASKEW, message, region=name)
+        else:
+            warnings.append(message)
     relations += _jump_relations(jumps, region_names)
     if document or identity is not None:
+        differs: list[str] = []
+        imported = imported_mesh(source_case)
+        baffles, drawn = [], {}
+        if (route or _route(source_case, identity)) == 'snappy' \
+                and not imported:
+            baffles = [item['solverName'] for item in surfaces
+                       if item.get('role') == BAFFLE]
+            drawn = {patch: name for name, patch in _drawn_walls(db)}
+        absent = {} if extrusion else _absent_as_judged(
+            surfaces, patches, intent, document, region_table, source_case,
+            route or _route(source_case, identity), [*baffles, *drawn])
+        absent.update(dict.fromkeys(
+            _never_meshed(baffles, patches, source_case), asked_for.NOT_MET))
+        nowhere = [(drawn[patch], asked_for.NOT_MET,
+                    patch in _kept_empty(patches))
+                   for patch in _never_meshed(drawn, patches, source_case)]
         _check_intent(surfaces, relations, patches, zones, by_region,
-                      couplings or [], fail, warnings)
+                      couplings or [],
+                      # DP-7508. An imported mesh was not made from the
+                      # surfaces of the project, so where it differs from
+                      # them it is not wrong.
+                      (lambda _code, message, **_where:
+                       differs.append(message))
+                      if imported else fail,
+                      warnings, extrusion, absent, nowhere,
+                      one_region=(
+                          len(region_names) < 2
+                          and len((document or {}).get('region') or {}) < 2
+                          and (route or _route(source_case, identity))
+                          == 'snappy'))
+        if not imported and not extrusion:
+            _check_lost(surfaces, source_case, fail, warnings)
+        if differs:
+            warnings.append(
+                f'{_IMPORTED} It differs from the surfaces set in this '
+                'project: '
+                + ' '.join(line if line.endswith('.') else f'{line}.'
+                           for line in differs))
         _attribute_split_patches(relations, patches, surfaces, identity)
         _attach_coverage(relations, couplings or [], warnings)
     else:
@@ -1196,6 +1349,11 @@ def build_openfoam_document(case_root, *, source_case=None, db=None,
             'No patch identity and no authored intent were available, so '
             'the export was checked as a mesh only (coupled patches and '
             'their partners), not against roles and relations.')
+    unfinished = (db.unfinished if isinstance(db, ProjectSnapshot)
+                  else mesh_stage.export_note(source_case, db)
+                  if source_case is not None and db is not None else '')
+    if unfinished:
+        warnings.append(unfinished)
     unresolved = _unresolved(document)
     auxiliary = [{'region': p['region'], 'patch': p['name'],
                   'type': p['type']} for p in patches if p['auxiliary']]
@@ -1345,6 +1503,36 @@ def _check_pairs(patches, by_region, fail) -> None:
                  region=region, patch=patch['name'])
 
 
+def _faces_of_zone_bodies(document, identity) -> dict[str, list[dict]]:
+    """``{face zone: [source]}`` of the cell-zone bodies whose sides
+    snappyHexMesh made one face zone of.
+
+    DP-8034. The sides of a porous body imported as one file are internal
+    faces, and a surface file makes one face zone: ``<zone>_interface``
+    (``case_builder``). MEASURED: the export of such a body was refused,
+    each side "an internal face, but the exported mesh holds no face zone
+    for it", with all their faces in that zone.
+    """
+    if not document or identity is None:
+        return {}
+    from foammesh.core.geometry.zone_bodies import zones_of_internal_faces
+    from foammesh.core.import_export.zone_split import word
+
+    entries = {item.patch_uuid: item for item in identity.entries
+               if item.patch_uuid}
+    found: dict[str, list[dict]] = {}
+    for key, name in zones_of_internal_faces(document).items():
+        sides = [entries[token] for token in (
+            _text(row.get('patchUuid'))
+            for row in document['geometry'].values()
+            if isinstance(row, dict) and str(row.get('volume')) == key)
+            if token in entries]
+        if len(sides) > 1:
+            found[word(f'{name}_interface')] = [_source(item)
+                                                for item in sides]
+    return found
+
+
 def _surfaces(identity, intent, patches, zones) -> list[dict]:
     if identity is None:
         return []
@@ -1416,7 +1604,12 @@ def _relation_form(relation, route: str = '') -> str | None:
 
 
 def _relations(document, identity, couplings, patches,
-               region_names, bodies=None, route: str = '') -> list[dict]:
+               region_names, bodies=None, route: str = '',
+               frame=None, words=None) -> list[dict]:
+    """The authored relations. *frame* is what the mesh was moved by since it
+    was made: a pair's transform is the exported mesh's (DP-7741). *words*
+    is :func:`written_words`."""
+    frame = transform_record.identity() if frame is None else frame
     result = []
     for key, relation in sorted(
             ((document or {}).get('surfaceRelations') or {}).items(),
@@ -1435,7 +1628,7 @@ def _relations(document, identity, couplings, patches,
                 'solverName': name,
                 'region': (_region_name_for(
                     document, relation.get(f'{side}Region'), region_names,
-                    bodies)
+                    bodies, words)
                     or _text(relation.get(f'{side}Region'))),
             }
         result.append({
@@ -1445,7 +1638,8 @@ def _relations(document, identity, couplings, patches,
             'state': _text(relation.get('state')) or VALID,
             'shared': bool(getattr(relation.get('sharedSurface'), 'value',
                                    relation.get('sharedSurface'))),
-            'transform': _transform(relation) if kind == PERIODIC else {},
+            'transform': (moved_pairs.moved_pair(frame, _transform(relation))
+                          if kind == PERIODIC else {}),
             'form': _relation_form(relation, route),
             'owner': sides['owner'], 'neighbour': sides['neighbour'],
             'exportedPatches': [],
@@ -1684,9 +1878,307 @@ def _check_jump(relation, record, patches, zones, fail) -> None:
             patch['relationIds'].append(relation['id'])
 
 
+def extrusion_sides(boundaries, model: str) -> tuple[dict, ...]:
+    """DP-7502. The two sides each extrusion of a 2D export makes.
+
+    *boundaries* are its ``(region, source patch, exposed patch)`` triples.
+    ``extrudeMesh`` builds the mesh from the source patch alone, one cell
+    thick: the source is ``empty`` (plane) or ``wedge`` then, and the exposed
+    patch is that too, or, in a plane mesh, part of the source patch.
+    """
+    kind = 'wedge' if str(model) == 'wedge' else 'empty'
+    return tuple({'region': region, 'source': source, 'opposite': opposite,
+                  'type': kind} for region, source, opposite in boundaries)
+
+
+def _side_type(extrusion, name: str, region: str = '') -> str:
+    """The type an extrusion gives patch *name*, or ``''``.
+
+    The region counts only when several were extruded: a mesh of one region
+    has another name for it than the project.
+    """
+    for item in extrusion or ():
+        if name in (item['source'], item['opposite']) and (
+                len(extrusion) == 1 or not region
+                or region == item['region']):
+            return item['type']
+    return ''
+
+
+_IMPORTED = 'The mesh was imported and is exported as it is.'
+#: DP-8090. How a note on surfaces with no patch, or an empty one, ends.
+_NO_PATCH = ('so the file has no patch for it.',
+             'so the file has no patch for them.')
+_NO_FACES = ('so its patch in the file has no faces.',
+             'so their patches in the file have no faces.')
+#: Why a surface has none, for one surface and for several.
+_LEFT_OUT = ('its space is left out by an exclude point',
+             'their space is left out by an exclude point')
+_ON_ZONE_FACES = ('the mesh goes through it into a cell zone',
+                  'the mesh goes through them into a cell zone')
+_ACCEPTED = ('the mesh was accepted without it',
+             'the mesh was accepted without them')
+
+
+def spoken_notes(summary) -> list[str]:
+    """The warnings of the final check that the export tells the person:
+    what a 2D mesh made of what was set (DP-7502), where an imported mesh is
+    not the one the project describes (DP-7508), which steps have not run on
+    the mesh (DP-7807), and which surfaces have no patch in it (DP-8090)."""
+    return [line for line in (summary or {}).get('warnings') or ()
+            if '2D mesh' in line or line.endswith((*_NO_PATCH, *_NO_FACES))
+            or line.startswith((_IMPORTED, mesh_stage.NOT_FINISHED))]
+
+
+def _say_extrusion(surfaces, extrusion, warnings) -> None:
+    """What a person set on a side of the 2D mesh is not dropped silently."""
+    for item in extrusion or ():
+        named = []
+        # A plane has one patch for both sides, a wedge one for each.
+        for side in dict.fromkeys((item['source'], item['opposite'])):
+            surface = next((s for s in surfaces
+                            if s['solverName'] == side), None) or {}
+            purpose = surface.get('purpose')
+            if surface.get('role') == EXTERNAL and purpose and \
+                    purpose not in ('unclassified', item['type']):
+                named.append(f'{surface.get("displayName") or side} '
+                             f'({str(purpose).replace("_", " ")})')
+        if named:
+            many = len(named) > 1
+            warnings.append(
+                f'{" and ".join(named)} '
+                f'{"are the two sides" if many else "is the front and back" if item["source"] == item["opposite"] else "is a side"} '
+                f'of this 2D mesh, so the file has {"them" if many else "it"} '
+                f'as {item["type"]}. The setting in the project is kept.')
+
+
+def _kept_empty(patches) -> set[str]:
+    """DP-8090. The names of the patches kept with no faces (Keep patches):
+    each is in the file and bounds nothing. A coupled patch has no faces of
+    its own by design, and the one it is made from is held by its couple."""
+    coupled = {str((patch.get('parameters') or {}).get('originalPatch') or '')
+               for patch in patches}
+    faces = {patch['name'] for patch in patches if patch['nFaces']}
+    return {patch['name'] for patch in patches
+            if not patch['type'].startswith('nonConformal')} - coupled - faces
+
+
+def _say_absent(absent, warnings) -> None:
+    """DP-8090. One sentence for each reason, with every surface it holds
+    for; *absent* is ``[(surface, reason, its patch is kept)]``."""
+    told: dict[tuple, list[str]] = {}
+    for label, reason, kept in absent:
+        told.setdefault((reason, kept), []).append(label)
+    for (reason, kept), names in told.items():
+        many = len(names) > 1
+        warnings.append(
+            f'{"Surfaces" if many else "Surface"} {names_text(names)}: '
+            f'{reason[many]}, {(_NO_FACES if kept else _NO_PATCH)[many]}')
+
+
+def _absent_as_judged(surfaces, patches, intent, document, region_table,
+                      source_case, route, apart=()) -> dict[str, tuple]:
+    """DP-8035. ``{solver name: why}`` of the external boundaries
+    that rightly have no patch in a snappyHexMesh mesh.
+
+    The export refused a mesh for the surface of a body left out by an
+    exclude point, which the check passes. It judges as the check does
+    (`core/quality/asked_for`): a surface that bounds only a space left out,
+    or a wall no meshed region borders, is said and not refused. So is one
+    the check found missing when the person accepted the mesh (DP-8090).
+    *apart* are the patches of the baffles and the drawn walls (DP-8181).
+    """
+    if source_case is None or route == 'gmsh':
+        return {}
+    there = {patch['name'] for patch in patches} - _kept_empty(patches)
+    asked = [item for item in surfaces if item.get('role') == EXTERNAL
+             and item.get('state') in (None, VALID)]
+    if all(item['solverName'] in there for item in asked):
+        return {}
+    from foammesh.core.quality import left_out
+
+    # DP-8943. Another surface makes the faces there.
+    through = left_out.on_zone_faces(source_case)
+    told = {item['solverName']: _ON_ZONE_FACES for item in asked
+            if item['patchUuid'] in through
+            and item['solverName'] not in there}
+    asked = [item for item in asked if item['solverName'] not in told]
+    if all(item['solverName'] in there for item in asked):
+        return told
+    try:
+        rows = document.get('geometry') or {}
+        seeds = [record['insidePoint'] for record in region_table.values()
+                 if record.get('insidePoint')]
+        excludes = [
+            [float(row['point'][axis]) for axis in 'xyz'] for row in
+            ((document.get('castellation') or {}).get('excludePoints')
+             or {}).values()]
+        held = left_out.bodies_holding(source_case, seeds)
+        boundaries = [{
+            # The name the check of the mesh gives it.
+            'name': _text((rows.get(
+                (intent.get(item['patchUuid']) or {}).get('surface')) or {}
+                ).get('name')) or item['displayName'] or item['solverName'],
+            'patch': item['solverName'], 'patch_uuid': item['patchUuid'],
+            'wall': (item.get('purpose') or 'wall') in ('wall', 'unassigned'),
+            # A body that is not known is held to have a region.
+            'holds_region': not seeds or _text((rows.get(
+                (intent.get(item['patchUuid']) or {}).get('surface')) or {}
+                ).get('geometryId')) in held | {''}} for item in asked]
+        missing, unused, meant, _nothing = asked_for.absent(
+            [*boundaries, *({'patch': name, 'apart': True}
+                            for name in apart)],
+            there, lambda: left_out.patches(
+                source_case, boundaries, seeds=seeds, excludes=excludes))
+    except Exception:  # noqa: BLE001 - not told, so refused as before
+        return told
+    said = {**told, **{
+        row['patch']: _LEFT_OUT
+        for row in boundaries if row['patch'] in meant}}
+    said.update((row['patch'], asked_for.UNUSED)
+                for row in unused)
+    if any(row['patch'] not in said for row in missing):
+        accepted = _accepted_without(source_case)
+        said.update((row['patch'], _ACCEPTED) for row in missing
+                    if row['patch'] not in said and row['name'] in accepted)
+    return said
+
+
+def gmsh_lost_boundaries(source_case) -> list[str]:
+    """DP-8190. The boundaries asked for that the Gmsh mesh of the case has
+    no face of, in its polyMesh or, without one, in the SU2 file of the run."""
+    from foammesh.core.gmsh.manifest import boundaries_without_faces
+    from foammesh.core.import_export.service import ImportExportService
+
+    if source_case is None:
+        return []
+    try:
+        if (Path(source_case) / 'constant' / 'polyMesh').is_dir():
+            return boundaries_without_faces(source_case)
+        native = ImportExportService.native_su2_artifact(source_case)
+        return [] if native is None else boundaries_without_faces(
+            source_case, native.get('run_manifest') or {})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def gmsh_lacks_outer_domain(source_case) -> bool:
+    """DP-8364. The same of the outer domain that was asked for."""
+    from foammesh.core.gmsh.manifest import lacks_outer_domain
+
+    return bool(_of_its_run(source_case, lacks_outer_domain))
+
+
+def gmsh_size_too_large(source_case) -> str:
+    """DP-9015. The same of a size too large for the model."""
+    from foammesh.core.gmsh.manifest import size_too_large
+
+    return _of_its_run(source_case, size_too_large) or ''
+
+
+def _of_its_run(source_case, asked):
+    """What *asked* says of the Gmsh run that made the mesh of the case."""
+    from foammesh.core.import_export.service import ImportExportService
+
+    if source_case is None:
+        return None
+    try:
+        if (Path(source_case) / 'constant' / 'polyMesh').is_dir():
+            return asked(source_case)
+        native = ImportExportService.native_su2_artifact(source_case)
+        return None if native is None else asked(
+            source_case, native.get('run_manifest') or {})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def su2_missing_boundaries(source_case) -> tuple[str, str]:
+    """DP-8190. ``(why the SU2 export is refused, what it says)`` for the
+    boundaries asked for that the mesh has no face of; the second when the
+    person accepted the mesh without them."""
+    lost = gmsh_lost_boundaries(source_case)
+    accepted = _accepted_without(source_case) if lost else set()
+    said: list[str] = []
+    _say_absent([(name, _ACCEPTED, False) for name in lost
+                 if name in accepted], said)
+    missing = [name for name in lost if name not in accepted]
+    many = len(missing) > 1
+    return ((f'the mesh has no faces of {names_text(missing)}, asked for as '
+             f'{"boundaries" if many else "a boundary"}. Correct the geometry '
+             'and mesh again, or accept the mesh after the mesh check.')
+            if missing else '',
+            ' '.join(said))
+
+
+def _check_lost(surfaces, source_case, fail, warnings) -> None:
+    """DP-8190. A Gmsh mesh writes no patch for a surface it has no face of,
+    and the patch identity lists the patches only: a mesh without the inlet
+    passed. *surfaces* are judged by `_check_intent` already."""
+    lost = gmsh_lost_boundaries(source_case)
+    judged = {item['solverName'] for item in surfaces}
+    accepted = _accepted_without(source_case) if lost else set()
+    _say_absent([(name, _ACCEPTED, False) for name in lost
+                 if name in accepted], warnings)
+    for name in lost:
+        if name not in accepted and name not in judged:
+            fail('missing_boundary',
+                 f'Surface {name}: asked for as a boundary, but the mesh has '
+                 'no faces of it. Correct the geometry and mesh again, or '
+                 'accept it after the mesh check.', patch=name)
+
+
+def _never_meshed(names, patches, source_case) -> list[str]:
+    """DP-8173. Those of the patches *names* (blocking baffles, drawn shapes)
+    that snappyHexMesh put no face on. A baffle it did put faces on, and the
+    export lost, is refused as before; so is one with a side missing."""
+    kept = _kept_empty(patches)
+    there = {patch['name'] for patch in patches} - kept
+    gone = asked_for.not_met(names, there)
+    identity = (pid.read_case_identity(source_case)
+                if gone and source_case is not None else None)
+    if identity is None:
+        return []
+    # An export of several regions, or a 2D one, does not keep what Keep
+    # patches kept in the mesh of the case.
+    empty = kept | {patch['name'] for patch in read_boundary(
+        Path(source_case) / 'constant' / 'polyMesh')
+        if not patch.get('nFaces')}
+    meshed = {item.solver_name for item in identity.entries} - empty
+    return [name for name in gone if name not in meshed]
+
+
+def _accepted_without(source_case) -> set[str]:
+    """DP-8090. The boundaries the check of this very mesh found missing, when
+    a person has accepted the mesh as it is (Accept anyway)."""
+    from foammesh.core.quality import waiver
+    from foammesh.core.quality.checkmesh_service import (
+        NATIVE_CHECK, SU2_READINESS_CHECK, MeshCheckService)
+
+    accepted: set[str] = set()
+    # DP-8190. A mesh made for SU2 is judged by its own check.
+    for check in (NATIVE_CHECK, SU2_READINESS_CHECK):
+        try:
+            report = MeshCheckService.load_report(source_case, check)
+            if report is None or report.stale or not report.mesh_fingerprint \
+                    or all(item.report_fingerprint != report.mesh_fingerprint
+                           for item in waiver.load_all(source_case)):
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        accepted.update(line[len(asked_for.BOUNDARY_PREFIX):]
+                        for line in report.result.blocking_findings
+                        if line.startswith(asked_for.BOUNDARY_PREFIX))
+    return accepted
+
+
 def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
-                  fail, warnings) -> None:
-    """Hold the exported mesh against the authored roles and relations."""
+                  fail, warnings, extrusion=(), absent=None,
+                  nowhere=(), *, one_region=False) -> None:
+    """Hold the exported mesh against the authored roles and relations.
+
+    *one_region* says that the case was meshed as one region because it has
+    no more of them (DP-8995).
+    """
     # DP-6678. What the export stage made of each cell-zone interface.
     zone_records = {
         _text(item.get('relationId')): item for item in couplings
@@ -1699,9 +2191,13 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
         if _text(item.get('kind')) == JUMP_RELATION}
     jump_surfaces = {_text(item.get('patch_uuid'))
                      for item in jump_records.values()}
+    _say_extrusion(surfaces, extrusion, warnings)
+    kept = _kept_empty(patches)
+    nowhere = list(nowhere)
     names_anywhere: dict[str, list[dict]] = {}
     for patch in patches:
-        names_anywhere.setdefault(patch['name'], []).append(patch)
+        if patch['name'] not in kept:
+            names_anywhere.setdefault(patch['name'], []).append(patch)
     periodic_sides = set()
     for relation in relations:
         if relation['kind'] == PERIODIC:
@@ -1715,16 +2211,32 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
         name = surface['solverName']
         label = surface['displayName'] or name
         found = names_anywhere.get(name, [])
+        side = _side_type(extrusion, name)
         if role == EXTERNAL:
+            if not found and extrusion:
+                # DP-7502. The mesh was made again from one patch: a surface
+                # that does not touch it has no face in a 2D mesh.
+                if not side:
+                    warnings.append(
+                        f'Surface {label} does not meet the surface this '
+                        '2D mesh is made from, so the file has no patch for '
+                        'it.')
+                continue
+            if not found and name in (absent or {}):
+                nowhere.append((label, absent[name], name in kept))
+                continue
             if not found:
                 fail('missing_boundary',
-                     f'Surface {label}: an external boundary, but the '
-                     f'exported mesh holds no patch {name}.',
+                     f'Surface {label}: an external boundary, but '
+                     + (f'its patch {name} has no faces in the exported mesh.'
+                        if name in kept else
+                        f'the exported mesh holds no patch {name}.'),
                      surface=surface['patchUuid'], patch=name)
                 continue
             expected = surface.get('meshPatchType')
             if not expected and (surface.get('purpose') == 'wall'):
                 expected = 'wall'
+            expected = side or expected
             if expected and surface['patchUuid'] not in periodic_sides:
                 wrong = [p for p in found if p['type'] != expected]
                 for patch in wrong:
@@ -1736,6 +2248,9 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                          region=patch['region'])
         elif role == BAFFLE:
             second = names_anywhere.get(f'{name}_slave', [])
+            if not found and not second and name in (absent or {}):
+                nowhere.append((label, absent[name], name in kept))
+                continue
             regions = {p['region'] for p in found} & \
                 {p['region'] for p in second}
             if not found or not second or not regions:
@@ -1773,6 +2288,7 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                      f'Surface {label}: a jump surface, but the export '
                      'did not split its faces into a pair of patches.',
                      surface=surface['patchUuid'])
+    _say_absent(nowhere, warnings)
 
     all_regions = list(by_region)
     for relation in relations:
@@ -1782,6 +2298,16 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
         owner = relation['owner']['solverName']
         neighbour = relation['neighbour']['solverName']
         label = (f'{_relation_kind_word(kind)} {relation["name"]}')
+        sided = [bool(_side_type(extrusion, name))
+                 for name in (owner, neighbour)]
+        if kind == PERIODIC and any(sided) and all(
+                is_side or name not in names_anywhere
+                for name, is_side in zip((owner, neighbour), sided)):
+            warnings.append(
+                f'{label[0].upper()}{label[1:]}: its two surfaces are the '
+                'two sides of this 2D mesh, so the file does not couple '
+                'them.')
+            continue
         if kind == JUMP_RELATION:
             _check_jump(relation, jump_records.get(relation['id']) or {},
                         patches, zones, fail)
@@ -1856,7 +2382,7 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                      + (f'only the region {next(iter(wanted))}'
                         if wanted else 'no exported region')
                      + ', and the exported mesh couples '
-                     + ', '.join(sorted(' and '.join(sorted(pair))
+                     + names_text(sorted(' and '.join(sorted(pair))
                                         for pair in pairs))
                      + '. Name both regions on the relation, then export.',
                      relation=relation['id'])
@@ -1885,7 +2411,12 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
                  + (f' (sides {owner} and {neighbour})'
                     if owner or neighbour else '')
                  + '. '
-                 + ('A non-conformal pair is coupled only when OpenFOAM is the '
+                 # DP-8995. Meshed again as it is, it is refused again.
+                 + ('It joins two regions, and this mesh has only one. Unlock '
+                    f'and {REGION_EACH_SIDE}. Then mesh the case again and '
+                    'export.'
+                    if one_region and kind in (CONFORMAL, NON_CONFORMAL) else
+                    'A non-conformal pair is coupled only when OpenFOAM is the '
                     'selected target: select it, mesh the case again with the '
                     'relation in place, then export.'
                     if kind == NON_CONFORMAL else
@@ -1909,7 +2440,7 @@ def _check_intent(surfaces, relations, patches, zones, by_region, couplings,
         if missing:
             fail('coupling_patch_missing',
                  f'Coupling {name}: the exported mesh holds no '
-                 f'{types[0]} patch made from {", ".join(missing)}; the '
+                 f'{types[0]} patch made from {names_text(missing)}; the '
                  'coupled patches (empty by design) must be kept.',
                  coupling=name)
 
@@ -1939,9 +2470,33 @@ def _unresolved(document) -> list[dict]:
 def _write_json(path: Path, document: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(document, indent=2, sort_keys=False)
-                         + '\n', encoding='utf-8', newline='\n')
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps(document, indent=2, sort_keys=False)
+                             + '\n', encoding='utf-8', newline='\n')
+        replace_retrying(temporary, path)
+    except BaseException as error:
+        temporary.unlink(missing_ok=True)
+        if isinstance(error, PermissionError) and path.exists():
+            from foammesh.core.import_export.overwrite import in_use
+            raise in_use(path) from error                   # DP-8110
+        raise
+
+
+#: DP-8911. The code of a mesh check that did not end well.
+MESH_CHECK_STOPPED = 'mesh_check_did_not_finish'
+
+
+def note_stopped_check(document: dict, lines) -> None:
+    """DP-8911. checkMesh ended with an error, so the hand-off is not passed.
+
+    *lines* say how it ended. The export is made all the same (the mesh may be
+    wanted to look into it), but its status is never ``passed``.
+    """
+    validation = document['validation']
+    for line in dict.fromkeys(filter(None, lines or ())):
+        validation['status'] = 'failed'
+        validation['failures'].append(
+            {'code': MESH_CHECK_STOPPED, 'message': line})
 
 
 def _raise_if_failed(result: HandoffResult, what: str) -> HandoffResult:
@@ -1957,8 +2512,9 @@ def _raise_if_failed(result: HandoffResult, what: str) -> HandoffResult:
 def write_openfoam_handoff(case_root, *, source_case=None, db=None,
                            couplings=None, route: str = '',
                            raise_on_failure: bool = True,
-                           check_warnings=(),
-                           mesh_layout: dict | None = None) -> HandoffResult:
+                           check_warnings=(), check_stopped=(),
+                           mesh_layout: dict | None = None,
+                           extrusion=()) -> HandoffResult:
     """Write ``<case_root>/constant/foammesh_handoff.json`` and verify.
 
     Run once, at the very end of the OpenFOAM export, after the last utility
@@ -1969,19 +2525,25 @@ def write_openfoam_handoff(case_root, *, source_case=None, db=None,
     DP-6678. *check_warnings* are sentences about the Quality step's
     checkMesh (``foammesh_records.stored_extra_check_warnings``), listed in
     the validation warnings: this export runs no check of its own.
+    *check_stopped* says how that check ended when it did not end well
+    (:func:`note_stopped_check`); it refuses nothing.
     """
     case_root = Path(case_root)
     document = build_openfoam_document(
         case_root, source_case=source_case, db=db, couplings=couplings,
-        route=route, mesh_layout=mesh_layout)
+        route=route, mesh_layout=mesh_layout, extrusion=extrusion)
     listed = document['validation']['warnings']
     listed.extend(line for line in dict.fromkeys(check_warnings or ())
                   if line and line not in listed)
+    refused = bool(document['validation']['failures'])
+    note_stopped_check(document, check_stopped)
+    from foammesh.core.import_export.overwrite import written_dictionaries
+    document['dictionaries'] = written_dictionaries(case_root)  # DP-8889
     path = case_root / 'constant' / OPENFOAM_SIDECAR
     _write_json(path, document)
     result = HandoffResult(path, document, f'constant/{OPENFOAM_SIDECAR}')
     return _raise_if_failed(result, 'exported mesh') \
-        if raise_on_failure else result
+        if raise_on_failure and refused else result
 
 
 # --------------------------------------------------------------------------- #
@@ -1998,8 +2560,8 @@ def su2_markers(path: Path) -> list[tuple[str, int]]:
     return [(name, int(count)) for name, count in _MARKER.findall(text)]
 
 
-def run_surface_intent(run: Mapping | None) -> dict:
-    """The ``surfaceIntent`` block of a kept Gmsh run's own ``job.json``."""
+def _run_job(run: Mapping | None) -> dict:
+    """A kept Gmsh run's own ``job.json``, or ``{}``."""
     if not run:
         return {}
     root = Path(str(run.get('run_path') or ''))
@@ -2007,9 +2569,51 @@ def run_surface_intent(run: Mapping | None) -> dict:
         job = json.loads((root / 'job.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
-    block = ((job.get('intent') or {}).get('surfaceIntent') or {}) \
-        if isinstance(job, dict) else {}
+    return job if isinstance(job, dict) else {}
+
+
+def run_surface_intent(run: Mapping | None) -> dict:
+    """The ``surfaceIntent`` block of a kept Gmsh run's own ``job.json``."""
+    block = (_run_job(run).get('intent') or {}).get('surfaceIntent') or {}
     return block if isinstance(block, dict) else {}
+
+
+def su2_mesh_refusal(run: Mapping | None, own_file: bool) -> str:
+    """Why the mesh of the run is none for SU2, or ``''``.
+
+    DP-8892, DP-8893, DP-8894. The rules the run itself is refused by, for a
+    mesh made before there were any and for one made for OpenFOAM. *own_file*
+    is whether the run's own ``mesh.su2`` is copied: a section goes into any
+    other file as a slab, in its own plane.
+    """
+    from foammesh.core.gmsh.manifest import MANIFEST_NAME, su2_rules
+
+    job = _run_job(run)
+    if not job:
+        return ''
+    try:
+        statistics = json.loads((Path(str(run['run_path'])) / MANIFEST_NAME)
+                                .read_text(encoding='utf-8')).get(
+                                    'statistics') or {}
+    except (OSError, ValueError, AttributeError):
+        statistics = {}
+    groups = statistics.get('groups') or {}
+    solid = [str(name) for name in job.get('solidVolumes') or ()]
+    meshed = groups.get('volumeGroupNames')
+    if meshed is None:
+        # An older run counted its volumes and did not name them.
+        others = int(groups.get('volumes') or 0) - len(solid)
+        meshed = [*solid, *(f'volume {one}' for one in range(others))] \
+            if others > 0 else []
+    refusal = su2_rules().solid_problem(solid, meshed)
+    section = (job.get('intent') or {}).get('dimensionality') or {}
+    if refusal or not own_file or not section.get('planar'):
+        return refusal
+    # What was built on the geometry after the import is not in its box.
+    box = [] if job.get('geometry_build') else (
+        statistics.get('import') or {}).get('boundingBox')
+    return su2_rules().section_problem(
+        box or [0.0] * 6, section.get('mode'), section.get('wedgeAxis'))
 
 
 def su2_intent_refusal(case_path, run: Mapping | None) -> str:
@@ -2020,6 +2624,11 @@ def su2_intent_refusal(case_path, run: Mapping | None) -> str:
     so the export is refused and the reason names each one. A periodic pair
     and a blocking baffle are not refused: their markers are written and the
     coupling is the SU2 configuration's (:func:`su2_notes`).
+
+    DP-7272. *case_path* is the case whose polyMesh the file is written from,
+    and the interfaces recorded with that polyMesh count then. It is ``None``
+    when the run's own ``mesh.su2`` is copied: that record may be an earlier
+    mesh's.
     """
     block = run_surface_intent(run)
     named = []
@@ -2051,7 +2660,7 @@ def su2_intent_refusal(case_path, run: Mapping | None) -> str:
     if not named:
         return ''
     return ('SU2 cannot express what this mesh was authored with: '
-            + ', '.join(dict.fromkeys(named))
+            + names_text(dict.fromkeys(named))
             + '. An SU2 file is one zone of boundary markers; a region '
               'interface needs one zone per region and an internal face is '
               'not a boundary, so writing markers for them would drop the '
@@ -2082,8 +2691,19 @@ def su2_jumps(run: Mapping | None) -> list[dict]:
     return found
 
 
-def su2_notes(run: Mapping | None) -> list[str]:
-    """What an SU2 export result says beside its markers."""
+def _su2_relations(run: Mapping | None, frame=None) -> list[dict]:
+    """The relations the run was made with, their pairs where *frame* took
+    the mesh the file is written from (DP-7741)."""
+    frame = transform_record.identity() if frame is None else frame
+    return [moved_pairs.moved_pair(frame, relation)
+            if relation.get('kind') == PERIODIC else relation
+            for relation in run_surface_intent(run).get('relations') or ()
+            if isinstance(relation, dict)]
+
+
+def su2_notes(run: Mapping | None, frame=None) -> list[str]:
+    """What an SU2 export result says beside its markers. *frame* is what the
+    exported mesh was moved by since the run made it."""
     notes = [MARKERS_ARE_NOT_COUPLING]
     for jump in su2_jumps(run):
         first, second = jump['sides']
@@ -2094,8 +2714,8 @@ def su2_notes(run: Mapping | None) -> list[str]:
             f'sides as the markers {first} and {second}, on duplicated '
             'nodes, not the jump across them. Set the jump in the SU2 '
             'configuration on those two markers.')
-    for relation in run_surface_intent(run).get('relations') or ():
-        if not isinstance(relation, dict) or relation.get('kind') != PERIODIC:
+    for relation in _su2_relations(run, frame):
+        if relation.get('kind') != PERIODIC:
             continue
         name = relation.get('name') or relation.get('relationId')
         owner = relation.get('ownerName') or relation.get('ownerScope')
@@ -2119,14 +2739,65 @@ def su2_notes(run: Mapping | None) -> list[str]:
     return notes
 
 
+def _ordinary_su2_roles(run: Mapping | None, db) -> dict[str, dict]:
+    """DP-7392. The external boundaries the user set, by marker name.
+
+    The run's job lists only the surfaces the mesher treats specially, so an
+    inlet, outlet or wall of the ordinary patch type is not in it. The purpose
+    is the project's; the job says which prepared surface became which marker.
+    A marker of several surfaces has a purpose when all of them say the same.
+    """
+    job = _run_job(run)
+    document = project_document(db) if db is not None else {}
+    scopes = (job.get('scopeEntities') or {}).get('surfaces') or {}
+    names = (job.get('entityNames') or {}).get('surfaces') or {}
+    if not document or not scopes or not names:
+        return {}
+    markers = {str(token): sorted({str(names[entity]) for entity in entities
+                                   if names.get(entity)})
+               for token, entities in scopes.items()}
+    from foammesh.db import surface_intent as si
+    intent = si.prepared_surface_intent(document, [
+        {'geometry_id': '', 'patches': [
+            {'patch_uuid': token, 'name': found[0] if found else ''}]}
+        for token, found in markers.items()])
+    stated: dict[str, list] = {}
+    for token, found in markers.items():
+        surface = intent.get(token) or {}
+        origin = surface.get('origin')
+        said = (surface.get('boundary_category'), origin) \
+            if (surface.get('role') == si.EXTERNAL
+                and origin in si.STATED_ORIGINS) else (None, None)
+        for marker in found:
+            stated.setdefault(marker, []).append(said)
+    return {marker: {'role': si.EXTERNAL, 'boundaryCategory': said[0][0],
+                     'origin': said[0][1]}
+            for marker, said in stated.items()
+            if said[0][0] and len({category for category, _ in said}) == 1}
+
+
 def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
-                      notes: Iterable[str] = ()) -> HandoffResult:
-    """Write ``<stem>.foammesh_handoff.json`` beside an exported ``.su2``."""
+                      notes: Iterable[str] = (), db=None,
+                      frame=None) -> HandoffResult:
+    """Write ``<stem>.foammesh_handoff.json`` beside an exported ``.su2``.
+
+    *db* is the project, or a :func:`snapshot_project` of it: the purposes
+    the user gave the surfaces are read from it (DP-7392). *frame* is what
+    the exported mesh was moved by since the run made it (DP-7741).
+    """
     su2_path = Path(su2_path)
     identity = pid.read_case_identity(case_path) if case_path else None
     block = run_surface_intent(run)
     roles = {str(item.get('name')): item for item in block.get('surfaces')
              or () if isinstance(item, dict)}
+    ordinary = _ordinary_su2_roles(run, db)
+    # The two sides of a periodic pair are joined to each other: whatever
+    # their rows say, they are no wall, inlet or outlet to the solver.
+    for relation in block.get('relations') or ():
+        if isinstance(relation, dict) and relation.get('kind') == PERIODIC:
+            for side in ('ownerName', 'neighbourName'):
+                if relation.get(side) in ordinary:
+                    ordinary[relation[side]] = {'role': EXTERNAL}
     patches, failures = [], []
     names = set()
     # DP-6710. Each side of a cracked jump surface: its surface and side.
@@ -2142,8 +2813,19 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
             found = pid.ExportedIdentity(
                 base.generator, base.sources,
                 side=('first', 'second')[index], based_on=jump['name'])
+        # DP-7408. A blocking baffle is two markers as well, and only the
+        # first has the surface's own name.
+        base_name = marker.removesuffix('_slave')
+        if (base_name != marker and not found.sources
+                and marker not in roles and marker not in ordinary
+                and (roles.get(base_name) or {}).get('role') == BAFFLE):
+            base = pid.exported_identity(identity, base_name)
+            found = pid.ExportedIdentity(
+                pid.EXPORT_BAFFLE_SECOND_SIDE, base.sources,
+                side='second', based_on=base_name)
         source = found.sources[0] if found.sources else None
-        authored = roles.get(marker) or roles.get(found.based_on) or {}
+        authored = (roles.get(marker) or roles.get(found.based_on)
+                    or ordinary.get(marker) or {})
         if jump_side is not None:
             authored = {**authored, 'role': JUMP}
         if marker in names:
@@ -2162,7 +2844,8 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
             'purpose': (authored.get('boundaryCategory')
                         or (source.category if source is not None else '')
                         or None),
-            'purposeSource': ('authored' if authored.get('boundaryCategory')
+            'purposeSource': (authored.get('origin') or 'authored'
+                              if authored.get('boundaryCategory')
                               else 'prepared' if source is not None
                               else None),
             'relationIds': [], 'parameters': {}})
@@ -2222,9 +2905,7 @@ def write_su2_handoff(su2_path, *, case_path=None, run: Mapping | None = None,
                         'An SU2 file is one zone; volume (region) identity '
                         'is not carried.'})
     relations = []
-    for relation in block.get('relations') or ():
-        if not isinstance(relation, dict):
-            continue
+    for relation in _su2_relations(run, frame):
         relations.append({
             'id': str(relation.get('relationId') or ''),
             'name': str(relation.get('name') or ''),

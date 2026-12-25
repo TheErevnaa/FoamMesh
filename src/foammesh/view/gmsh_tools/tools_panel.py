@@ -18,6 +18,7 @@ sits in the list.  The plane offset of Place points is labelled.
 from __future__ import annotations
 
 import re
+import weakref
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
@@ -29,7 +30,10 @@ from foammesh.view.gmsh_tools import point_placement as placing
 from foammesh.view.theming.metrics import (
     CompactDoubleSpinBox, FORM_MARGIN, GAP, GAP_TIGHT,
 )
+from foammesh.view.widgets.answer_label import AnswerLabel
 from foammesh.view.widgets.folder_header import FolderHeader
+from foammesh.view.workflow_controls.length_box import (
+    ModelLengthBox, length_cell)
 
 #: The hosted sections, in the order they are drawn: ``(key, title)``.
 HOSTED = (
@@ -73,6 +77,8 @@ HELP_ELEMENT_PICK = (
 
 
 def _scrollTo(scroll, box) -> None:
+    if scroll is None or box is None:
+        return
     try:
         scroll.ensureWidgetVisible(box, 0, 8)
     except RuntimeError:
@@ -103,7 +109,7 @@ class GmshToolsPanel(QWidget):
         layout.addWidget(self._placementGroup())
         layout.addWidget(self._previewGroup())
         layout.addWidget(self._partitionGroup())
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshToolsStatus')
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
@@ -192,6 +198,12 @@ class GmshToolsPanel(QWidget):
             return None
         return widget
 
+    def waitsForPick(self) -> bool:
+        """DP-8837. The Entities section has a pick open: its clicks are made
+        in the view, and the panel stays for them."""
+        panel = self.hosted('entities')
+        return panel is not None and panel.pickIsOpen()
+
     def showSection(self, key: str) -> bool:
         """Open section *key* and scroll it into view; False when empty."""
         if self.hosted(key) is None:
@@ -202,7 +214,9 @@ class GmshToolsPanel(QWidget):
         while scroll is not None and not isinstance(scroll, QScrollArea):
             scroll = scroll.parentWidget()
         if scroll is not None:
-            QTimer.singleShot(0, lambda: _scrollTo(scroll, box))
+            # Weakly: Qt keeps the call of a context deleted before it.
+            view, shown = weakref.ref(scroll), weakref.ref(box)
+            QTimer.singleShot(0, scroll, lambda: _scrollTo(view(), shown()))
         return True
 
     def hideSection(self, key: str) -> None:
@@ -343,37 +357,32 @@ class GmshToolsPanel(QWidget):
         for name in placing.PLANES:
             self._plane.addItem(self.tr('%s plane') % name, name)
         self._plane.currentIndexChanged.connect(self._planeChanged)
-        self._offset = CompactDoubleSpinBox(self)
+        # DP-7926. The three lengths of placing, in the project's unit.
+        self._offset = ModelLengthBox(self, minimum=-1e9, maximum=1e9)
         self._offset.setObjectName('gmshToolsPlaneOffset')
-        self._offset.setRange(-1e9, 1e9)
-        self._offset.setDecimals(6)
         self._offset.setToolTip(self.tr('Where the work plane cuts its axis'))
-        self._offset.valueChanged.connect(self._planeChanged)
+        self._offset.modelValueChanged.connect(self._planeChanged)
         plane.addWidget(self._plane, 1)
         # DP-6604. The number beside the plane is its offset: say so.
         offsetLabel = QLabel(self.tr('Offset'), self)
         offsetLabel.setBuddy(self._offset)
         plane.addWidget(offsetLabel)
-        plane.addWidget(self._offset, 1)
+        plane.addWidget(length_cell(self._offset), 1)
         inner.addLayout(plane)
         grid = QHBoxLayout()
         grid.addWidget(QLabel(self.tr('Snap'), self))
-        self._grid = CompactDoubleSpinBox(self)
+        self._grid = ModelLengthBox(self, maximum=1e9)
         self._grid.setObjectName('gmshToolsSnap')
-        self._grid.setRange(0.0, 1e9)
-        self._grid.setDecimals(6)
         self._grid.setToolTip(self.tr('Round each coordinate to a multiple '
                                       'of this step; 0 is off'))
-        self._grid.valueChanged.connect(self._gridChanged)
-        grid.addWidget(self._grid)
+        self._grid.modelValueChanged.connect(self._gridChanged)
+        grid.addWidget(length_cell(self._grid))
         grid.addWidget(QLabel(self.tr('Size'), self))
-        self._size = CompactDoubleSpinBox(self)
+        self._size = ModelLengthBox(self, maximum=1e9)
         self._size.setObjectName('gmshToolsPointSize')
-        self._size.setRange(0.0, 1e9)
-        self._size.setDecimals(6)
         self._size.setToolTip(self.tr('Mesh size at each new point; 0 is none'))
-        self._size.valueChanged.connect(self._sizeChanged)
-        grid.addWidget(self._size)
+        self._size.modelValueChanged.connect(self._sizeChanged)
+        grid.addWidget(length_cell(self._size))
         inner.addLayout(grid)
         return box
 
@@ -396,7 +405,7 @@ class GmshToolsPanel(QWidget):
         if self._building:
             return
         self._dock.placement.placement.set_plane(
-            self._plane.currentData(), self._offset.value())
+            self._plane.currentData(), self._offset.modelValue())
 
     def _gridChanged(self, value: float) -> None:
         if not self._building:
@@ -453,6 +462,17 @@ class GmshToolsPanel(QWidget):
 
     # -- state -------------------------------------------------------------- #
 
+    def forgetCase(self) -> None:
+        """DP-8168. The work plane, the frozen axes, the snap and the size
+        were for the model that closed."""
+        self._dock.placement.placement = placing.Placement()
+        self.refresh()
+
+    def showEvent(self, event) -> None:
+        # DP-8168. Ghost cells are the project's: the tick said the last one's.
+        super().showEvent(event)
+        self.refresh()
+
     def refresh(self) -> None:
         """Show the dock's state in the controls."""
         dock = self._dock
@@ -466,10 +486,11 @@ class GmshToolsPanel(QWidget):
             index = self._plane.findData(placement.plane)
             if index >= 0:
                 self._plane.setCurrentIndex(index)
-            self._offset.setValue(placement.offset)
-            self._grid.setValue(placement.grid)
-            self._size.setValue(placement.size)
+            self._offset.setModelValue(placement.offset)
+            self._grid.setModelValue(placement.grid)
+            self._size.setModelValue(placement.size)
             self._partition.setChecked(dock.partition_colour())
+            self._ghost.setChecked(dock.ghost_cells())
             self._previewNote.setText(self.tr(
                 'Sweep: %d segments. Transfinite: %d entities. '
                 'Reclassify: %d edges.') % (

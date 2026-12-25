@@ -53,15 +53,19 @@ class SectionPopover(QFrame):
     pinnedChanged = Signal(bool)
 
     def __init__(self, panel: QWidget, view: QWidget,
-                 anchor: Optional[QWidget] = None, clearRect=None):
+                 anchor: Optional[QWidget] = None, clearRect=None,
+                 keepOff=None):
         """*panel*: the `SectionPanel`; *view*: the viewport the popover
         floats over; *anchor*: the button it hangs from; *clearRect*: a
-        callable giving the view's clear area (the whole view without)."""
+        callable giving the view's clear area (the whole view without);
+        *keepOff*: a callable giving the bar along the bottom of the view
+        while it is out, which the popover ends above (DP-7891)."""
         super().__init__(view)
         self._view = view
         self._panel = panel
         self._anchor = anchor
         self._clearRect = clearRect
+        self._keepOff = keepOff
         #: Where a floating popover was dropped, in the view's pixels.
         self._floatPos: Optional[QPoint] = None
         self._dragFrom: Optional[QPoint] = None
@@ -249,6 +253,11 @@ class SectionPopover(QFrame):
             point = self.dockedPosition(size)
         clear = self.clearRect()
         room = clear.bottom() - point.y() - EDGE_INSET + 1
+        bar = self._keepOff() if callable(self._keepOff) else None
+        if (bar is not None and bar.top() > point.y()
+                and bar.right() >= point.x()
+                and bar.left() < point.x() + size.width()):
+            room = min(room, bar.top() - point.y() - EDGE_INSET)
         height = max(min(size.height(), room), min(MIN_HEIGHT, size.height()))
         self.setGeometry(QRect(point, QSize(size.width(), height)))
 

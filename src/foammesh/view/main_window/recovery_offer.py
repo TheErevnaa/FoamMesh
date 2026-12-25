@@ -27,6 +27,8 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
                                QLabel, QPlainTextEdit, QPushButton, QVBoxLayout)
 
+from foammesh.core.facade.left_work import DISCARD, typed_offer
+from foammesh.core.project import typed_file
 from foammesh.core.quantities import count_text
 from foammesh.view.theming.metrics import GAP, apply_bar_metrics
 
@@ -130,8 +132,9 @@ class RecoveryOfferBar(_Bar):
         self.setAccessibleName(self.tr('Unsaved changes'))
         self._autosave = autosave
         self._dialog: ChangesDialog | None = None
-        offer = autosave.pending_recovery()
-        count = offer.count if offer is not None else 0
+        #: DP-7916. What a button did with the changes, None before that.
+        self.answered: dict | None = None
+        count = self._count()
         self._text.setText(self.tr(
             'FoamMesh stopped before this case was saved. {0} kept.').format(
                 count_text(count, 'unsaved change was', 'unsaved changes were')))
@@ -144,20 +147,34 @@ class RecoveryOfferBar(_Bar):
         self.showButton = self._button(
             self.tr('Show what changed'), 'recoveryShow', self.showChanges)
 
+    def _count(self) -> int:
+        """The changes on offer, a value typed and not stored counted as
+        one (DP-7949); 0 once a button was pressed."""
+        if self.answered is not None:
+            return 0
+        offer = self._autosave.pending_recovery()
+        return (offer.count if offer is not None else 0) + len(
+            typed_file.entries(typed_offer(self._autosave)))
+
     def changesText(self) -> str:
         """What [Show what changed] lists, or '' once the offer is settled."""
-        offer = self._autosave.pending_recovery()
-        if offer is None:
+        if not self._count():
             return ''
-        return changes_body(offer.describe(), offer.dropped_records)
+        offer = self._autosave.pending_recovery()
+        typed = typed_file.lines(typed_offer(self._autosave))
+        return '\n\n'.join(part for part in (
+            changes_body(offer.describe(), offer.dropped_records)
+            if offer is not None else '',
+            '\n'.join([self.tr('Typed and not stored:'), *typed])
+            if typed else '') if part)
 
     def readout(self) -> dict:
         """The bar as it reads now (Plan 48 PA5)."""
         offer = self._autosave.pending_recovery()
         return {
-            'offered': offer is not None and not self.isHidden(),
+            'offered': bool(self._count()) and not self.isHidden(),
             'text': self.text(),
-            'count': offer.count if offer is not None else 0,
+            'count': self._count(),
             'dropped': offer.dropped_records if offer is not None else 0,
             'restore': {'text': self.restoreButton.text(),
                         'enabled': self.restoreButton.isEnabled()},
@@ -168,39 +185,94 @@ class RecoveryOfferBar(_Bar):
             'changes_text': self.changesText()}
 
     def showChanges(self) -> ChangesDialog | None:
-        offer = self._autosave.pending_recovery()
-        if offer is None:
+        text = self.changesText()
+        if not text:
             return None
         if self._dialog is None:
-            self._dialog = ChangesDialog(offer.describe(), offer.dropped_records,
-                                         self.window())
+            self._dialog = ChangesDialog([], 0, self.window())
+            self._dialog.text.setPlainText(text)
         self._dialog.show()
         self._dialog.raise_()
         return self._dialog
 
     def _restore(self) -> None:
-        offer = self._autosave.pending_recovery()
+        offer, count = self._autosave.pending_recovery(), self._count()
         if offer is None:
+            if count:               # typed values only: the window puts them
+                self.answered = {'state': 'recovered', 'changes': count}
             self._finish()
+            if count:               # back on their pages (DP-7949)
+                self.restored.emit(count, False)
             return
+        if self._dialog is not None:
+            self._dialog.close()
+            self._dialog = None
         files = any(record.payload.get('files') for record in offer.records)
         try:
-            count = self._autosave.restore()
+            self._autosave.restore()
         except Exception as error:  # noqa: BLE001 - say it; keep the offer
             logger.exception('restoring unsaved changes failed')
             self._text.setText(self.tr(
                 'The unsaved changes could not be restored: {0}').format(error))
             return
-        self._finish()
+        self.answered = {'state': 'recovered', 'changes': count}
+        if offer.left_out:
+            self._sayLeftOut(offer.left_out)
+        else:
+            self._finish()
         self.restored.emit(count, files)
 
+    def _sayLeftOut(self, paths: list[str]) -> None:
+        """DP-7231. Stay up to say which recovered values a later edit kept out."""
+        self._text.setText(self.tr(
+            'The unsaved changes were restored. {0} left out, because you '
+            'changed the same setting after opening the case.').format(
+                count_text(len(paths), 'recovered value was',
+                           'recovered values were')))
+        shown = paths[:20]
+        if len(paths) > len(shown):
+            shown = [*shown, '…']
+        self._text.setToolTip('\n'.join(shown))
+        self.restoreButton.hide()
+        self.showButton.hide()
+        self.discardButton.setText(self.tr('Close'))
+
     def _discard(self) -> None:
+        count = self._count()
+        if not count:
+            self._finish()
+            return
+        self.answered = {'state': 'discarded', 'changes': count}
         try:
             self._autosave.discard_recovery()
+            if typed_offer(self._autosave):
+                self._autosave.typed.settle()
         except Exception:  # noqa: BLE001
             logger.exception('dropping unsaved changes failed')
         self._finish()
         self.discarded.emit()
+
+    def answer(self, choice: str | None, note: dict | None = None):
+        """DP-7877. Press the button of *choice* (recover, discard; None: the
+        offer waits) and say what became of the changes, added to *note*, as
+        ``left_work.answer`` does without a window."""
+        offer, count = self._autosave.pending_recovery(), self._count()
+        if not count:
+            return note
+        note = note or {}
+        if choice == DISCARD:
+            self._discard()
+            return {**note, 'state': 'discarded', 'changes': count}
+        if choice is not None:
+            self._restore()
+            if self._autosave.pending_recovery() is None:
+                found = {**note, 'state': 'recovered',
+                         'changes': count + note.get('changes', 0)}
+                if offer is not None and offer.left_out:
+                    found['left_out'] = list(offer.left_out)
+                return found
+            note = {**note, 'refusal': self.text()}
+        return {**note, 'state': 'waiting', 'changes': count}
 
     def _finish(self) -> None:
         if self._dialog is not None:
@@ -284,12 +356,14 @@ class AutosaveBars:
 def offer_recovery(window, autosave, *, layout=None,
                    on_restored: Callable[[int, bool], None] | None = None,
                    on_save: Callable[[], None] | None = None,
-                   on_save_as: Callable[[], None] | None = None) -> AutosaveBars | None:
+                   on_save_as: Callable[[], None] | None = None,
+                   ask_typed: bool = True) -> AutosaveBars | None:
     """Put up the recovery offer (if one is pending) and the protection bar.
 
     *layout* is a box layout the bars go at the top of; the window's central
     widget layout when it is not given. Returns ``None`` when there is no
-    autosave to speak for.
+    autosave to speak for. *ask_typed* False: the person has just said Yes, so
+    typed values alone are no question any more (DP-7949).
     """
     if autosave is None:
         return None
@@ -303,7 +377,8 @@ def offer_recovery(window, autosave, *, layout=None,
     if on_save_as is not None:
         protection.saveAsRequested.connect(on_save_as)
     offer = None
-    if autosave.pending_recovery() is not None:
+    if autosave.pending_recovery() is not None or (
+            ask_typed and typed_offer(autosave)):
         offer = RecoveryOfferBar(autosave, parent)
         if on_restored is not None:
             offer.restored.connect(on_restored)

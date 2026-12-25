@@ -39,7 +39,7 @@ class SnapshotOptions:
     """Everything the popover can set."""
 
     name: str = ''
-    #: ``None`` means the case's ``captures`` folder, with its sidecar.
+    #: ``None`` means ``core.capture.captures_dir``, with the sidecar.
     directory: str | None = None
     format: str = 'PNG'
     scale: int = DEFAULT_SCALE
@@ -88,6 +88,19 @@ def suggest_stem(case_name: str = '', scalar: str = '') -> str:
                     ) or 'view'
 
 
+def _being_written(directory: Path) -> set:
+    """DP-8124. The names of the files that are still being written, each in
+    a folder of its own beside its place."""
+    from foammesh.support.whole_files import PREFIX
+    names = set()
+    for folder in directory.glob(PREFIX + '*'):
+        try:
+            names.update(item.name for item in folder.iterdir())
+        except OSError:                              # just put in place
+            continue
+    return names
+
+
 def numbered_name(directory: Path | str, stem: str, fmt: str,
                   day: date | None = None) -> str:
     """``pipe_skewness_2026-10-12_01.png``: the first number not yet used.
@@ -99,7 +112,9 @@ def numbered_name(directory: Path | str, stem: str, fmt: str,
     stamp = (day or date.today()).isoformat()
     suffix = SUFFIX[str(fmt).upper()]
     stem = _slug(stem)
-    taken = {path.stem for path in directory.glob(f'{stem}_{stamp}_*.*')}
+    # What is being written first: it may be put in place meanwhile.
+    taken = {Path(name).stem for name in _being_written(directory)}
+    taken |= {path.stem for path in directory.glob(f'{stem}_{stamp}_*.*')}
     number = 1
     while f'{stem}_{stamp}_{number:02d}' in taken:
         number += 1
@@ -111,7 +126,8 @@ def unique_path(directory: Path | str, name: str) -> Path:
     directory = Path(directory)
     path = directory / Path(name).name
     base, suffix, count = path.stem, path.suffix, 1
-    while path.exists():
+    writing = _being_written(directory)
+    while path.name in writing or path.exists():
         count += 1
         path = directory / f'{base}_{count}{suffix}'
     return path

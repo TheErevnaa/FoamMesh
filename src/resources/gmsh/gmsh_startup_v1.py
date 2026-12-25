@@ -59,6 +59,55 @@ def initialize(gmsh, argv=None):
     gmsh.initialize(arguments, readConfigFiles=False, run=False)
 
 
+#: Files Gmsh gives to its script parser, unless they open with the ``$`` of
+#: one of its own formats.
+SCRIPT_EXTENSIONS = ('.geo', '.geo_unrolled', '.opt', '.pos', '.msh', '')
+
+
+def _is_script(path) -> bool:
+    if os.path.splitext(str(path))[1].lower() not in SCRIPT_EXTENSIONS:
+        return False
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(1) != b'$'
+    except OSError:
+        return False
+
+
+def read_file(gmsh, path, how='merge'):
+    """``gmsh.merge`` (or ``gmsh.open``) that a faulty script cannot spoil.
+
+    DP-7821. The API stops at the first error (General.AbortOnError 2), also
+    in the middle of a script. MEASURED (4.15.2): the rest of the faulty text
+    then stays in the parser, and the next script is read as its tail. The
+    parser is left to end by itself, and the error is raised afterwards.
+    """
+    if not _is_script(path):
+        return getattr(gmsh, how)(path)
+    abort = gmsh.option.getNumber('General.AbortOnError')
+    gmsh.option.setNumber('General.AbortOnError', 0)
+    gmsh.logger.start()
+    try:
+        result = getattr(gmsh, how)(path)
+        errors = [line.split(':', 1)[1].strip() for line in gmsh.logger.get()
+                  if line.startswith('Error')]
+    finally:
+        gmsh.logger.stop()
+        gmsh.option.setNumber('General.AbortOnError', abort)
+        # DP-7900. Also of a faulty one: what could be read was set.
+        from stages.threads import note_script
+        note_script(gmsh, path)
+        import session_outlives_v1
+        session_outlives_v1.note_script(path)                    # DP-8467
+    if errors:
+        # Of an operation that failed, the second error names the line.
+        placed = next((item for item in errors if ', line ' in item),
+                      errors[0])
+        raise RuntimeError(placed if placed == errors[0]
+                           else f'{errors[0]}; {placed}')
+    return result
+
+
 def absolute(path, origin):
     """*path* as an absolute path, a relative one taken from *origin*."""
     text = str(path)

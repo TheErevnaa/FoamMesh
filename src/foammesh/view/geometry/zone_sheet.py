@@ -30,22 +30,22 @@ from foammesh.core import display_unit
 from foammesh.view import inline_error
 from foammesh.view.facade_client import query, submit
 from foammesh.view.theming.metrics import unit_cell
-from foammesh.view.widgets.commit_guard import commit_guard
+from foammesh.view.widgets.commit_guard import busy_refusal, commit_guard
 from foammesh.view.widgets.limited_inputs import LimitedNumber, VectorRow
 from foammesh.view.widgets.info_hint import InfoHint, with_hint
 
 #: What each kind makes, said under the choice.
 KIND_NOTES = {
-    'mrf': 'The solid becomes a cell zone and its surfaces internal faces: '
-           'the mesh is continuous across them, and the solver turns the '
-           'frame of reference inside the zone.',
+    'mrf': 'The solid becomes a cell zone and its surfaces inside the mesh '
+           'internal faces: the mesh is continuous across them, and the '
+           'solver turns the frame of reference inside the zone.',
     'sliding': 'The solid becomes a cell zone and its surface a '
                'non-conformal interface between the zone and the region '
                'around it. The export makes the coupled pair of patches the '
                'zone slides on.',
-    'porous': 'The solid becomes a cell zone and its surfaces internal '
-              'faces: the mesh is continuous across them, and the solver '
-              'sets the resistance inside the zone.',
+    'porous': 'The solid becomes a cell zone and its surfaces inside the '
+              'mesh internal faces: the mesh is continuous across them, and '
+              'the solver sets the resistance inside the zone.',
 }
 
 #: The label of each new shape, and of its two points.
@@ -100,12 +100,12 @@ class ZoneSheet(QDialog):
         shapeForm.addRow(self.tr('Name'), self._name)
         unit = display_unit.current()
         self._point1 = VectorRow(self._shapeBox, unit=unit,
-                                 decimals=_DECIMALS)
+                                 decimals=_DECIMALS, grows=True)
         self._point1.setObjectName('zonePoint1')
         self._point1Label = QLabel(self._shapeBox)
         shapeForm.addRow(self._point1Label, self._point1)
         self._point2 = VectorRow(self._shapeBox, unit=unit,
-                                 decimals=_DECIMALS)
+                                 decimals=_DECIMALS, grows=True)
         self._point2.setObjectName('zonePoint2')
         self._point2Label = QLabel(self._shapeBox)
         shapeForm.addRow(self._point2Label, self._point2)
@@ -231,19 +231,21 @@ class ZoneSheet(QDialog):
             low, high = tuple(bounds[:3]), tuple(bounds[3:])
         centre = tuple((a + b) / 2 for a, b in zip(low, high))
         span = max(max(b - a for a, b in zip(low, high)), 1e-9)
-        show = display_unit.to_display
+        def show(*values):                              # DP-8478
+            unit = display_unit.to_display
+            return list(display_unit.rounded(
+                map(unit, values), [unit(v) for v in low],
+                [unit(v) for v in high]))
         if shape == 'hex':
-            self._point1.setValue([show(c - span / 4) for c in centre])
-            self._point2.setValue([show(c + span / 4) for c in centre])
+            self._point1.setValue(show(*(c - span / 4 for c in centre)))
+            self._point2.setValue(show(*(c + span / 4 for c in centre)))
         elif shape == 'cylinder':
-            self._point1.setValue([show(centre[0]), show(centre[1]),
-                                   show(centre[2] - span / 4)])
-            self._point2.setValue([show(centre[0]), show(centre[1]),
-                                   show(centre[2] + span / 4)])
-            self._radius.setValue(show(span / 4))
+            self._point1.setValue(show(*centre[:2], centre[2] - span / 4))
+            self._point2.setValue(show(*centre[:2], centre[2] + span / 4))
+            self._radius.setValue(*show(span / 4))
         else:
-            self._point1.setValue([show(c) for c in centre])
-            self._radius.setValue(show(span / 4))
+            self._point1.setValue(show(*centre))
+            self._radius.setValue(*show(span / 4))
 
     # -- what OK would send --------------------------------------------------- #
 
@@ -323,6 +325,10 @@ class ZoneSheet(QDialog):
         if self.problem():
             return
         inline_error.clear(self)
+        busy = busy_refusal()
+        if busy:
+            inline_error.show(self, busy)
+            return
         guard = commit_guard(self._ok)
         guard.__enter__()
 

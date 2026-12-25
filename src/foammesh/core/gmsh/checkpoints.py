@@ -58,8 +58,18 @@ def bind(builder, case_path):
         return builder
     builder._kernel_case = Path(case_path)
     saved = load_kernel(case_path)
-    if saved != builder.kernel:
-        builder.set_kernel(saved, confirm=True)
+    if builder.stored:
+        pass        # the kernel its steps were built with (DP-8058)
+    elif saved != builder.kernel:
+        try:
+            builder.set_kernel(saved, confirm=True)
+        except Exception as error:                         # noqa: BLE001
+            if getattr(error, 'code', '') != 'task_locked':
+                raise
+            # DP-7902. Steps built before the choice was read, and meshed
+            # since: they keep the kernel they were built with.
+            if not builder.steps:
+                builder._kernel = saved
     original = builder.set_kernel
 
     def set_kernel(kernel, confirm=False, reimport=True):
@@ -121,8 +131,5 @@ def guarded(builder, name: str = 'guard'):
         try:
             session.call('session.checkpoint_restore', name)
         finally:
-            for step in builder.steps[start:]:
-                if step.parameter:
-                    builder.parameters.remove(step.parameter)
-            del builder.steps[start:]
+            builder.drop_steps(start)
         raise

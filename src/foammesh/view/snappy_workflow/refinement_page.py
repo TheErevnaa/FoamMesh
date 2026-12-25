@@ -51,22 +51,16 @@ SNAPPING_FOLD_TOOLTIP = (
 def _embed(page: QWidget, host) -> None:
     """Strip ``page`` of the scroller and filter box the host now provides.
 
-    The page's body is lifted out of its ``QScrollArea`` into the page's own
-    layout, so the page is as tall as its settings and the host's scroller
-    moves it. The filter row -- the filter box and the lock chip -- goes
-    into a hidden holder: the host's box types into it
+    The page's body is in the page's own layout from the start
+    (``carriesPages`` on the area the page is made in), so the page is as
+    tall as its settings and the host's scroller moves it. The filter row --
+    the filter box and the lock chip -- goes into a hidden holder: the host's
+    box types into it
     (``SnappyRefinementPage._forward_filter``), and the host's chip is the
     row's one lock, because a row unlocks from its first task (DP-6382). The
     body's own top and bottom inset goes too: the host's body has one.
     """
-    scroll = page._scroll
     outer = page.layout()
-    index = outer.indexOf(scroll)
-    body = scroll.takeWidget()
-    outer.removeWidget(scroll)
-    scroll.hide()
-    outer.insertWidget(max(0, index), body, 1)
-    body.show()
     holder = QWidget(page)
     holder.setObjectName('embeddedFilterHolder')
     holder.hide()
@@ -89,32 +83,58 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
     #: ``(stage, root)`` -- draw the kept mesh of ``stage`` from ``root``.
     stageMeshRequested = Signal(str, str)
 
-    def __init__(self, facade_client, parent=None, *, engine_id=None):
+    #: DP-7663. What is still to be made of this page, one call each.
+    _partsLeft: tuple = ()
+
+    def __init__(self, facade_client, parent=None, *, engine_id=None,
+                 in_turns=False):
         self._hosted: dict = {}
         super().__init__(facade_client, parent, engine_id=engine_id)
         # After the base constructor: its `guard_cards` and first `refresh`
         # are this page's business, and the embedded pages run their own.
-        area = self._hostedArea
-        layout = area.layout()
         engine = engine_id or self.engine_id
-        castellation = SnappyCastellationPage(
-            self._client, area, engine_id=engine)
-        snap = SnappySnapPage(self._client, area, engine_id=engine)
-        for task_id, page in (('snappy.castellation', castellation),
-                              ('snappy.snap', snap)):
-            _embed(page, self)
-            # DP-7052. The tasks this step runs together.
-            page._sameStepTasks = (self.task_id, *self.hosted_task_ids)
-            page.setObjectName(f'refinementHosted_{task_id.split(".")[-1]}')
-            page.dirtyChanged.connect(self._on_hosted_dirty)
-            self._hosted[task_id] = page
-            self._followLock(page)
-        layout.addWidget(castellation)
-        layout.addWidget(snap)
+        self._partsLeft = (
+            lambda: self._carry('snappy.castellation',
+                                SnappyCastellationPage, engine),
+            lambda: self._carry('snappy.snap', SnappySnapPage, engine),
+            self._joinCarried)
+        if not in_turns:
+            while self.makeNextPart():
+                pass
+
+    def makeNextPart(self) -> bool:
+        """Make the next part of this page; False when nothing is left.
+
+        DP-7663. Three tasks' pages in one call held the window for most of a
+        second, so whoever builds this page ahead of need
+        (``in_turns=True``) makes one part per event-loop turn.
+        """
+        if not self._partsLeft:
+            return False
+        part, self._partsLeft = self._partsLeft[0], self._partsLeft[1:]
+        part()
+        return True
+
+    def _carry(self, task_id: str, page_class, engine: str) -> None:
+        area = self._hostedArea
+        page = page_class(self._client, area, engine_id=engine)
+        _embed(page, self)
+        # DP-7052. The tasks this step runs together.
+        page._sameStepTasks = (self.task_id, *self.hosted_task_ids)
+        page.setObjectName(f'refinementHosted_{task_id.split(".")[-1]}')
+        page.dirtyChanged.connect(self._on_hosted_dirty)
+        self._hosted[task_id] = page
+        self._followLock(page)
+        area.layout().addWidget(page)
+
+    def _joinCarried(self) -> None:
+        """Fold, align and filter the carried pages as one page."""
+        castellation = self._hosted['snappy.castellation']
+        snap = self._hosted['snappy.snap']
         self._refinementControlsFold = self._fold_guided(castellation)
         self._snappingFold = fold_behind(
-            layout, snap, self.tr('Snapping'), 'snappingFold',
-            tooltip=self.tr(SNAPPING_FOLD_TOOLTIP))
+            self._hostedArea.layout(), snap, self.tr('Snapping'),
+            'snappingFold', tooltip=self.tr(SNAPPING_FOLD_TOOLTIP))
         open_on_filter(self, self._snappingFold)
         open_on_filter(castellation, self._refinementControlsFold)
         for page in self._hosted.values():
@@ -144,6 +164,7 @@ class SnappyRefinementPage(SnappySurfaceFeaturesPage):
         super().build_sections(layout)
         area = QWidget(self._body)
         area.setObjectName('refinementHostedSections')
+        area.carriesPages = True
         inner = QVBoxLayout(area)
         inner.setContentsMargins(0, 0, 0, 0)
         self._hostedArea = area

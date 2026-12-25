@@ -17,11 +17,18 @@ What it does, once per window:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import weakref
+from functools import partial
 
 from PySide6.QtCore import QObject, QTimer
 
+from foammesh.core.facade.domain_operations import TaskLockedError
+from foammesh.core.gmsh.session_generate import watch_openings
+from foammesh.support.being_drawn import when_drawn
+from foammesh.support.tasks import spawn
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.gmsh_tools import (
     build_setup, console_actions, dialogs, engine_switch, recent_files,
     panel_events, panels_api, registry, tool_keys, tools_api,
@@ -113,6 +120,10 @@ def _unbound(entry_id):
     return refuse
 
 
+def _stop(watching, *_destroyed) -> None:
+    watching()
+
+
 def _client():
     from foammesh.app import app
     return getattr(app, 'facadeClient', None)
@@ -139,6 +150,9 @@ class GmshToolsMount(QObject):
         self.window = window
         self.engine = engine or engine_switch.context()
         self.recent = recent_files.RecentModelFiles()
+        # DP-8753. Heard from the first file on, whichever page opened it.
+        self.destroyed.connect(partial(
+            _stop, watch_openings(self.recent.remember)))
         self.on_gmsh = False
         register_builtin_entries()
         register_cvt_entries()
@@ -148,8 +162,13 @@ class GmshToolsMount(QObject):
             source=self._pick_source, display=self._display_panel,
             client=_client, elements=lambda: getattr(
                 window._ui, 'elementDisplayPanel', None))
+        elements = getattr(window._ui, 'elementDisplayPanel', None)
+        if elements is not None:                              # DP-8776
+            elements.changed.connect(
+                weak_slot(self.dock.bounding.meshChanged))
         self.dock.after_build = self._after_build
-        self.actions = WindowGmshActions(lambda: view, self.controller, self)
+        self.actions = WindowGmshActions(lambda: view, self.controller, self,
+                                         self._tell)
         self.panel = GmshToolsPanel(self.dock, self._links(), None)
         self._addRailTool()
         self._mountRegistryPanels()
@@ -180,7 +199,6 @@ class GmshToolsMount(QObject):
             controller = sharedGenerateController(client)
         except Exception:                             # noqa: BLE001
             return None
-        recent_files.track(controller, self.recent)
         return controller
 
     def _pick_source(self):
@@ -266,6 +284,9 @@ class GmshToolsMount(QObject):
             controller=self.controller, viewport=lambda: view,
             picker=SharedPick('gmsh.cvt_remesh', parent=panel))
         panel.meshEdited.connect(self._after_build)
+        display = getattr(self.window, '_displayControl', None)
+        if display is not None:                               # DP-9006
+            display.meshChanged.connect(weak_slot(panel.meshShown))
         panel._gm11bContext = True
         return 1
 
@@ -324,11 +345,22 @@ class GmshToolsMount(QObject):
                 return
             try:
                 result.append(act(answer))
-            except ValueError as error:
-                self.dock._say(str(error))
+            except (ValueError, TaskLockedError) as error:
+                self._tell(str(error))
 
         ask(self.window, then=answered)
         return result[0] if result else None
+
+    def _tell(self, text: str) -> None:
+        """In the Gmsh tools and on the window's status line."""
+        self.dock._say(text)
+        self.window.statusBar().showMessage(text, 15000)
+
+    def _tellWritten(self, answer: dict) -> dict:
+        said = self.window.tr('Wrote {0} ({1:,} bytes).').format(
+            answer['path'], answer['bytes'])
+        self._tell(' '.join(filter(None, (said, answer.get('note')))))
+        return answer
 
     def ask_watch(self) -> dict | None:
         return self._act(dialogs.ask_watch,
@@ -336,11 +368,41 @@ class GmshToolsMount(QObject):
 
     def ask_save_picture(self) -> dict | None:
         return self._act(dialogs.ask_picture,
-                         lambda answer: self.actions.save_image(*answer, {}))
+                         lambda answer: when_drawn(
+                             lambda: self._savePicture(answer)))
 
-    def ask_record(self) -> dict | None:
-        return self._act(dialogs.ask_movie,
-                         lambda path: self.actions.record_movie(path, {}))
+    def _savePicture(self, answer) -> dict | None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            spawn(self._savePictureLater(answer),
+                  what=self.window.tr('Save as picture'))
+            return None
+        try:
+            return self._tellWritten(self.actions.save_image(*answer, {}))
+        except ValueError as error:
+            self._tell(str(error))
+            return None
+
+    async def _savePictureLater(self, answer) -> None:
+        """DP-8740. The window goes on while a large drawing is written."""
+        try:
+            await self.actions.saved_image(*answer, {})
+        except ValueError:
+            pass                                    # it has said why
+
+    def ask_record(self) -> None:
+        self._act(dialogs.ask_movie, lambda path: spawn(
+            self._record(path), what=self.window.tr('Record movie')))
+
+    async def _record(self, path) -> None:
+        """DP-8015. Record, and say where the movie is or why it is not."""
+        try:
+            self._tellWritten(await self.actions.record_movie(path, {}))
+        except (ValueError, OSError) as error:
+            self._tell(str(error))
 
     def open_generate_action(self, action_id: str) -> bool:
         """A Mesh menu entry: the Generate panel, on that action."""
@@ -361,14 +423,13 @@ class GmshToolsMount(QObject):
         name = self.recent.next_to_last()
         controller = self.controller()
         if not name or controller is None:
-            self.dock._say('There is no earlier file to open.')
+            self._tell(self.window.tr(                           # DP-8753
+                'There is no earlier Gmsh file to open again.')
+                if not name else self.window.tr('Open a project first.'))
             return ''
-        try:
-            controller.open_model(name, 'open')
-        except Exception as error:                    # noqa: BLE001
-            self.dock._say(str(error))
+        if not self._read(controller, name):
             return ''
-        self.dock._say('Opened %s.' % name)
+        self._tell(self.window.tr('Opened %s.') % name)
         return name
 
     def show_manipulator(self) -> bool:
@@ -430,12 +491,20 @@ class GmshToolsMount(QObject):
 
     def _open(self, name: str) -> None:
         controller = self.controller()
-        if controller is None:
-            return
+        if controller is not None:
+            self._read(controller, name)
+
+    def _read(self, controller, name: str) -> bool:
+        from foammesh.view.gmsh_workflow.shared_pick import follow_model
+
         try:
             controller.open_model(name, 'open')
         except Exception as error:                    # noqa: BLE001
-            self.dock._say(str(error))
+            self._tell(str(error))
+            return False
+        finally:
+            follow_model()                                        # DP-8589
+        return True
 
     # -- the engine -------------------------------------------------------- #
 
@@ -467,13 +536,33 @@ class GmshToolsMount(QObject):
             GmshGeometryBuildPanel)
         from foammesh.view.gmsh_workflow.structure_panel import StructurePanel
 
-        found = self._mountRegistryPanels() + self.give_cvt_context()
         window = self.window
         previewing = (window.findChildren(GmshGeometryBuildPanel)
                       + window.findChildren(StructurePanel))
-        found += self.dock.connect_previews(*previewing)
-        for panel in window.findChildren(GmshGeneratePanel):
-            found += self._connectGenerate(panel)
+        found = self._each(
+            self._mountRegistryPanels, self.give_cvt_context,
+            *(partial(self.dock.connect_previews, panel)
+              for panel in previewing),
+            *(partial(self._connectGenerate, panel)
+              for panel in window.findChildren(GmshGeneratePanel)))
+        draw = getattr(getattr(window, '_stepManager', None),
+                       'drawBuiltModel', None)
+        if callable(draw):
+            self._each(draw)                                     # DP-8131
+        return found
+
+    @staticmethod
+    def _each(*steps) -> int:
+        """Take every one of *steps*; the sum of what they answer.
+
+        DP-8731. One that fails is written to the log as an error and does
+        not keep the panels after it from being connected."""
+        found = 0
+        for step in steps:
+            try:
+                found += step() or 0
+            except Exception:                         # noqa: BLE001
+                logger.exception('a Gmsh tool was not connected')
         return found
 
     def connect_panel(self, panel) -> int:
@@ -533,7 +622,7 @@ class GmshToolsMount(QObject):
         if self._pendingScheduled:
             return
         self._pendingScheduled = True
-        QTimer.singleShot(delay_ms, self, self._connectPending)
+        QTimer.singleShot(delay_ms, self, weak_slot(self._connectPending))
 
     def _connectPending(self) -> int:
         from shiboken6 import isValid
@@ -602,13 +691,17 @@ class GmshToolsMount(QObject):
     def case_opened(self) -> None:
         self.register_with_api()
         self.dock.bounding.setShown(False)
-        QTimer.singleShot(0, self.connect_panels)
+        QTimer.singleShot(0, self, weak_slot(self.connect_panels))
 
     def case_closed(self) -> None:
         self.unregister_from_api()
         self.dock.stop_placement()
         self.dock.bounding.setShown(False)
         self.dock.clear_previews()
+        # DP-9008. No panel of the rail stands over the start screen.
+        rail = self.window._viewportRail
+        for key in rail.openKeys():
+            rail.close(key)
 
 
 def mount(window):

@@ -297,6 +297,14 @@ class ShortcutRegistry:
             return self._overrides[command_id]
         return self.default(command_id)
 
+    def startsSomething(self, sequence: QKeySequence) -> bool:
+        """DP-8952. Whether *sequence* saves the project or runs a tool of a
+        step: those read what is typed on the page; the others only show."""
+        key = normalise(sequence)
+        return any(key in self.keys(command.id) for command in COMMANDS
+                   if command.id in ('file.save', 'file.saveAs')
+                   or command.group in (GROUP_REGIONS, GROUP_GMSH))
+
     def isChanged(self, command_id: str) -> bool:
         return command_id in self._overrides
 
@@ -518,11 +526,13 @@ class ShortcutRegistry:
 
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
-        printer.setOutputFileName(str(path))
         printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
         document = QTextDocument()
         document.setHtml(self.sheet_html())
-        document.print_(printer)
+        from foammesh.support.whole_files import whole
+        with whole(path) as part:                            # DP-7971
+            printer.setOutputFileName(str(part.path))
+            document.print_(printer)
         return True
 
 

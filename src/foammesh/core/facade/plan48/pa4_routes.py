@@ -34,6 +34,7 @@ from pathlib import Path
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError,
 )
+from foammesh.core.facade.file_names import named_to_write
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
@@ -248,11 +249,18 @@ def _window_api(session, attribute):
     return api
 
 
+def locked_refusal(session, error) -> None:
+    from foammesh.core.facade.plan48 import gm5_routes
+
+    gm5_routes.locked_refusal(session, error)
+
+
 def _call(session, attribute, method, *args, **kwargs) -> dict:
     api = _window_api(session, attribute)
     try:
         return dict(getattr(api, method)(*args, **kwargs) or {})
     except ValueError as error:
+        locked_refusal(session, error)
         raise ValidationFailedError(str(error)) from error
 
 
@@ -266,6 +274,7 @@ async def _call_waiting(session, attribute, method, *args, **kwargs) -> dict:
     try:
         return await asyncio.to_thread(work)
     except ValueError as error:
+        locked_refusal(session, error)                           # DP-8329
         raise ValidationFailedError(str(error)) from error
 
 
@@ -284,7 +293,7 @@ def _given_or_stored(session, parameters) -> dict:
 def _opt_write(session, command) -> OperationResult:
     from foammesh.core.gmsh import option_catalogue as catalogue
 
-    path = str(command.parameters['path'])
+    path = str(named_to_write(command.parameters['path']))
     mapping = _given_or_stored(session, command.parameters)
     try:
         catalogue.write_opt_file(path, mapping)
@@ -298,9 +307,12 @@ def _defaults_save(session, command) -> OperationResult:
     from foammesh.core.gmsh import option_catalogue as catalogue
 
     mapping = _given_or_stored(session, command.parameters)
+    # DP-8918. Every project starts with these: one that Gmsh does not have,
+    # or cannot take, stopped the meshing of all of them.
     try:
+        catalogue.resolve_overrides(mapping)
         path = catalogue.save_defaults(mapping)
-    except OSError as error:
+    except (catalogue.OptionRefusal, OSError) as error:
         raise ValidationFailedError(str(error)) from error
     return _result(session, command, {'path': str(path), 'options': mapping})
 
@@ -336,6 +348,7 @@ def _handlers_panels() -> dict:
             **_plain_params(command, 'language', 'refresh')))
 
     async def script_save(session, command):
+        named_to_write((command.parameters or {}).get('path'))
         return _result(session, command, _call(
             session, PANELS_ATTRIBUTE, 'script_save',
             **_plain_params(command, 'path', 'language')))
@@ -391,7 +404,8 @@ def _handlers_panels() -> dict:
 
     async def plugins_run(session, command):
         p = dict(command.parameters or {})
-        return _result(session, command, _call(
+        # DP-4309: the window goes on, and its Cancel can stop the plugin.
+        return _result(session, command, await _call_waiting(
             session, PANELS_ATTRIBUTE, 'plugins_run', p['name'],
             options=p.get('options'), view=p.get('view')))
 
@@ -430,11 +444,12 @@ def _save_export_options(session, command) -> OperationResult:
         ExportRefused, MeshExporter)
 
     p = command.parameters
+    named_to_write(p['path'])
     try:
         target = MeshExporter.write_options_file(
             p['path'], str(p['writer']), dict(p.get('options') or {}))
-    except (ExportRefused, catalogue.OptionRefusal, ValueError, KeyError
-            ) as error:
+    except (ExportRefused, catalogue.OptionRefusal, ValueError, KeyError,
+            OSError) as error:
         raise ValidationFailedError(str(error)) from error
     return _result(session, command, {
         'path': str(target), 'writer': str(p['writer']),

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.view.main_window.flow_layout import FlowLayout
 
 from foammesh.view.gmsh_run_readout import GmshOptionsTier, GmshRunReadout
@@ -57,6 +58,10 @@ class QualityItems:
     #: The footer button's wording, when the engine words it itself.
     run_stage_label = ''
 
+    #: Names of the page's widgets this engine adds that check or show and
+    #: change nothing: they work on a locked step (DP-7866).
+    live_when_locked: tuple[str, ...] = ()
+
     def __init__(self, page) -> None:
         self.page = page
 
@@ -83,6 +88,9 @@ class QualityItems:
 
     def checkmesh_availability(self) -> tuple[bool, str]:
         """``(can run, why not)`` for checkMesh on this engine's mesh."""
+        if self.page.meshIsMissing():
+            return False, self.page.tr(
+                'This case has no constant/polyMesh.')
         return True, ''
 
     def findings_check(self) -> str:
@@ -186,6 +194,14 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         return (self._items.renders_field(field_id)
                 and super().renders_field(field_id))
 
+    def _unlock_ask(self) -> tuple:
+        """DP-9002. A finished mesh was given up for one report limit, which
+        needs no unlock."""
+        short, whole = super()._unlock_ask()
+        return short, f'{whole} ' + self.tr(
+            'The checkMesh report thresholds need no unlock: change them as '
+            'they are, then press Run checkMesh.')
+
     def stays_editable_when_locked(self, field_id: str) -> bool:
         """DP-7215. The checkMesh report thresholds and switches judge the
         mesh you have and never change it (they are checkMesh's command line
@@ -195,6 +211,15 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
 
         return field_id in CHECK_MESH_FIELDS
 
+    def _stays_live_when_locked(self, widget) -> bool:
+        """DP-7866. What checks the mesh and shows what it found works on the
+        step the mesh locks, which is every Quality step once it is checked.
+        Naming only the threshold editors left Run checkMesh held."""
+        return (any(widget is getattr(self, name, None) for name in (
+                    '_runCheckMesh', '_findings', '_highlights',
+                    *self._items.live_when_locked))
+                or super()._stays_live_when_locked(widget))
+
     def aligned_forms(self):
         group = getattr(self, '_check', None)
         form = getattr(group, 'form_layout', None)
@@ -202,13 +227,6 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
 
     def refresh(self) -> None:
         super().refresh()
-        group = getattr(self, '_check', None)
-        if group is not None and hasattr(group, 'reload'):
-            # DP-339. A refresh keeps an uncommitted edit.
-            group.reload(discard_pending=False)
-            # DP-156. The panel's reload aligns its own unit column alone;
-            # the page puts it back in the page's one column after it.
-            self._align_field_columns()
         self._moveProseBehindHelp()
         self._describeCheck()
         self._align_field_columns()
@@ -226,6 +244,20 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             if panel is not None:
                 panel.refresh()
         self._items.refresh()
+        self._sayAvailability()
+
+    def meshIsMissing(self) -> bool:
+        """DP-7719. Whether the case has no polyMesh, which is what checkMesh
+        reads: an unlock takes it, and the check could then only fail."""
+        from foammesh.core.facade.domain_operations import holds_a_mesh
+
+        from foammesh.view.facade_client import NoOpenCaseError
+
+        try:
+            path = getattr(getattr(self, '_client', None), 'case_path', None)
+        except NoOpenCaseError:
+            return False
+        return path is not None and not holds_a_mesh(path)
 
     def _moveProseBehindHelp(self) -> None:
         """Say the rest of it through the control DP-230 already built."""
@@ -237,6 +269,12 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             described = (described + ' ' + detail).strip()
             self._description.setText(described)
         self._help.setDetail(described, self._prerequisites.text())
+
+    def sayLimits(self, payload) -> None:
+        """DP-7716. Say when a check could not judge by the mesher's limits."""
+        note = str((payload or {}).get('limits_note') or '')
+        self._qaNote.setText(display_unit.in_text(note))
+        self._qaNote.setVisible(bool(note))
 
     # -- the one checkMesh action ------------------------------------------ #
 
@@ -250,6 +288,8 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         """
         if self._checkRunning:
             return
+        from foammesh.core.facade.errors import was_cancelled
+        from foammesh.view.main_window.run_follower import _cancelled
         from foammesh.view.mesh_check_action import run_mesh_check
 
         self._checkRunning = True
@@ -260,11 +300,15 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
             payload = getattr(result, 'payload', None) or {}
             verdict = (isinstance(payload.get('parsed'), dict)
                        or isinstance(payload.get('readiness'), dict))
-            if getattr(result, 'status', '') == 'accepted' or verdict:
+            if _cancelled(payload) or was_cancelled(
+                    getattr(result, 'error', None)):            # DP-8986
+                self._qaNote.setText(self.tr('The check was cancelled.'))
+                self._qaNote.setVisible(True)
+            elif getattr(result, 'status', '') == 'accepted' or verdict:
                 # A verdict on the mesh, drawn by the panel below.
-                self._qaNote.setVisible(False)
+                self.sayLimits(payload)
             else:
-                self._qaNote.setText(str(
+                self._qaNote.setText(display_unit.in_text(
                     getattr(result, 'message', '') or payload.get('reason')
                     or self.tr('The check could not run.')))
                 self._qaNote.setVisible(True)
@@ -316,6 +360,13 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
 
         Availability follows the mesh, never the target.
         """
+        if getattr(self, '_runCheckMesh', None) is None:
+            return
+        self._sayAvailability()
+        self._findings.refresh()
+        self._items.refresh()
+
+    def _sayAvailability(self) -> None:
         checkmesh = getattr(self, '_runCheckMesh', None)
         if checkmesh is None:
             return
@@ -327,5 +378,3 @@ class QualityPage(GmshRunReadout, GmshOptionsTier, EngineTaskPage):
         if self._items.run_stage_label:
             self.setRunStageLabel(self.tr(self._items.run_stage_label))
             self.setRunStageAvailable(True)
-        self._findings.refresh()
-        self._items.refresh()

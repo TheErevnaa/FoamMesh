@@ -20,7 +20,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from foammesh.core import display_unit
+
 from .cell_fields import rank_cells
+from .inspector import shown_as
 
 #: How many values are written on the model (Plan 43 section 7, item 6: not a
 #: setting).
@@ -75,14 +78,27 @@ def format_value(value: float) -> str:
     return text
 
 
-def format_signed_mm(value: float) -> str:
-    """``+0.429 mm`` or ``−0.442 mm``: the sign says inside or outside."""
+def element_text(element: dict) -> str:
+    """The value of a listed cell; a volume in the project's unit."""
+    factor, unit = shown_as(element.get('metric'))
+    return f'{format_value(float(element["value"]) * factor)} {unit}'.rstrip()
+
+
+def format_deviation(value: float) -> str:
+    """``+0.429 mm`` or ``−0.442 mm``: the sign says inside or outside.
+
+    *value* is in mm; it is said in the project's unit (DP-8121).
+    """
     sign = '+' if value >= 0 else MINUS
-    return f'{sign}{abs(value):.3f} mm'
+    unit = display_unit.current()
+    size = abs(value) * display_unit.per_mm()
+    text = (f'{size:.3f}' if unit == 'mm'
+            else display_unit.significant(size, 3))
+    return f'{sign}{text} {unit}'
 
 
 def label_for(pick: Pick, *, deviation: bool) -> str:
-    return (format_signed_mm(pick.value) if deviation
+    return (format_deviation(pick.value) if deviation
             else format_value(pick.value))
 
 
@@ -156,34 +172,43 @@ def label_size(text: str, font_pixels: float) -> tuple:
 
 # -- the statistics caption ---------------------------------------------------- #
 
+def _shown_row(metric: dict) -> tuple:
+    """``(factor, unit text)`` of a report row (DP-7718)."""
+    factor, unit = shown_as('cellVolume' if metric.get('units') == 'm3'
+                            else '')
+    return factor, f' {unit}' if unit else ''
+
+
 def _count(value) -> str:
     return f'{int(value):,}'
 
 
 def quality_caption(*, case: str, metric_label: str, values,
                     worst_is_high: bool = True, limit=None,
-                    source: str = 'checkMesh report',
+                    source: str = '',
                     scale_name: str = '', version: str = '',
-                    stamp: str = '', kind: str = 'cells') -> tuple:
-    """Two lines for a quality colouring.
+                    stamp: str = '', kind: str = 'cells',
+                    unit: str = '') -> tuple:
+    """Two lines for a quality colouring; *unit* is what *values* are in.
 
     ``pipe · Cell quality: Skewness · worst 4.60 · 2 of 13,412 cells over 4.00
-    · mean 0.81`` then ``checkMesh report · Rainbow (Jet) · FoamMesh 1.1.0 ·
-    12 Oct 2026``.
+    · mean 0.81`` then ``Gmsh · Rainbow (Jet) · FoamMesh 1.1.0 ·
+    12 Oct 2026``; *source* is who measured the values.
     """
     array = np.asarray(values, dtype=np.float64)
     finite = array[np.isfinite(array)]
+    unit = f' {unit}' if unit else ''
     first = [case or 'mesh', f'Cell quality: {metric_label}']
     if finite.size:
         worst = float(finite.max() if worst_is_high else finite.min())
-        first.append(f'worst {format_value(worst)}')
+        first.append(f'worst {format_value(worst)}{unit}')
         if limit is not None:
             over = int((finite > limit).sum() if worst_is_high
                        else (finite < limit).sum())
             word = 'over' if worst_is_high else 'under'
             first.append(f'{_count(over)} of {_count(finite.size)} {kind} '
-                         f'{word} {format_value(float(limit))}')
-        first.append(f'mean {format_value(float(finite.mean()))}')
+                         f'{word} {format_value(float(limit))}{unit}')
+        first.append(f'mean {format_value(float(finite.mean()))}{unit}')
     else:
         first.append('not measured')
     return (' · '.join(first), _second_line(source, scale_name, version,
@@ -196,6 +221,12 @@ def _number(value):
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _worst_is_high(row: dict) -> bool:
+    """Whether the high end of a metric row is its bad one. A Gmsh element
+    limit is a least value, and its row names no kind (DP-7604)."""
+    return str(row.get('criticalKind') or 'min') == 'max'
 
 
 def headline_metric(metrics):
@@ -216,34 +247,70 @@ def headline_metric(metrics):
                         _number(row.get('requestedMinimum')))
         if worst is None or not limit:
             continue
-        ratio = worst / limit
+        if _worst_is_high(row):
+            ratio = worst / limit
+        else:
+            ratio = limit / worst if worst > 0 else math.inf
         if best_ratio is None or ratio > best_ratio:
             best, best_ratio = row, ratio
     return best or rows[0]
 
 
+def view_caption(views, *, case: str, scale_name: str = '', version: str = '',
+                 stamp: str = '') -> tuple:
+    """DP-8742. Two lines for the Gmsh views that colour the model, the one
+    in front first: ``pipe · Gmsh view: ICN · 0.250 to 0.750 · mean 0.500``."""
+    first = [case or 'mesh']
+    for view in views:
+        low, high = view.lowest[0], view.highest[0]
+        span = (format_value(low) if low == high else
+                f'{format_value(low)} to {format_value(high)}')
+        first += [f'Gmsh view: {view.name}', span]
+        if low != high:
+            first.append(f'mean {format_value(view.mean)}')
+    return (' · '.join(first),
+            _second_line('Gmsh', scale_name, version, stamp))
+
+
+def plain_caption(*, case: str, shown: str, scale_name: str = '',
+                  version: str = '', stamp: str = '') -> tuple:
+    """DP-8782. Two lines for a model without a mesh, coloured by *shown*."""
+    return (' · '.join(filter(None, (case, shown))),
+            _second_line('', scale_name, version, stamp))
+
+
 def verdict_caption(*, case: str, metric: dict, source: str = 'checkMesh',
                     scale_name: str = '', version: str = '',
-                    stamp: str = '', kind: str = 'cells') -> tuple:
+                    stamp: str = '', kind: str = 'cells',
+                    shown: str = '') -> tuple:
     """Two lines for a mesh shown plainly: what the checkMesh report filed
     for one metric (its worst value, its mean, how many cells are beyond the
-    limit), worded like :func:`quality_caption`."""
-    first = [case or 'mesh',
-             f"Cell quality: {metric.get('measure') or 'metric'}"]
+    limit), worded like :func:`quality_caption`.
+
+    DP-8690. The picture is not coloured by it, so the caption names what is
+    *shown* first and calls the figures the check's."""
+    first = [case or 'mesh', *([shown] if shown else []),
+             f"Mesh check: {metric.get('measure') or 'metric'}"]
     worst = _number(metric.get('achievedMinimum'))
     limit = _number(metric.get('requestedMinimum'))
     below = _number(metric.get('belowThreshold'))
     total = _number(metric.get('total'))
     mean = _number(metric.get('achievedMean'))
+    if metric.get('layerCells'):                             # DP-8153
+        kind += ' outside the boundary layers'
+    factor, unit = _shown_row(metric)
+    worst, limit, mean = (None if value is None else value * factor
+                          for value in (worst, limit, mean))
     if worst is not None:
-        first.append(f'worst {format_value(worst)}')
+        first.append(f'worst {format_value(worst)}{unit}')
     if below is not None and total and limit is not None:
-        first.append(f'{_count(below)} of {_count(total)} {kind} over '
-                     f'{format_value(limit)}')
+        word = 'over' if _worst_is_high(metric) else 'under'
+        first.append(f'{_count(below)} of {_count(total)} {kind} {word} '
+                     f'{format_value(limit)}{unit}')
     elif limit is not None:
-        first.append(f'limit {format_value(limit)}')
+        first.append(f'limit {format_value(limit)}{unit}')
     if mean is not None:
-        first.append(f'mean {format_value(mean)}')
+        first.append(f'mean {format_value(mean)}{unit}')
     if worst is None and mean is None:
         first.append('not reported')
     return (' · '.join(first), _second_line(source, scale_name, version,

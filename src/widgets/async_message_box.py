@@ -2,14 +2,18 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import os
 
 from widgets.async_dialog import openLater
+
+import shiboken6
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import (
     QBoxLayout, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel, QMessageBox,
     QSizePolicy, QWidget,
 )
+from widgets.layout_widgets import form_widgets
 
 
 # --------------------------------------------------------------------------- #
@@ -78,9 +82,7 @@ def labelGrid(form: QFormLayout) -> None:
     form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     form.setHorizontalSpacing(SHEET_GAP)
     form.setVerticalSpacing(SHEET_GAP)
-    for row in range(form.rowCount()):
-        item = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
-        label = None if item is None else item.widget()
+    for label in form_widgets(form, QFormLayout.ItemRole.LabelRole):
         if isinstance(label, QLabel):
             # At least the column; never less than the words, or an explicit
             # minimum would let the form squeeze a long label below its text.
@@ -110,6 +112,20 @@ def makeSheet(dialog: QDialog, title: str | None = None) -> QLabel | None:
     return label
 
 
+def _letGo(items) -> None:
+    """Forget the cells read from a grid that Qt takes apart by itself.
+
+    DP-7775. Qt makes a message box's grid anew whenever a text, the icon or
+    the style changes, and deletes the old cells without PySide hearing of
+    it. PySide went on taking their addresses for them, so a widget made at
+    one of those addresses reached Python as a ``QSpacerItem``: the house
+    style refused it, and the program ended in an access violation.
+    """
+    for item in items:
+        if item is not None and shiboken6.isValid(item):
+            shiboken6.invalidate(item)
+
+
 #: D1 (DP-2662). The narrowest a sheet message box is drawn.
 SHEET_BOX_MINIMUM = 460
 
@@ -124,10 +140,20 @@ class SheetMessageBox(QMessageBox):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._sheetTitle = None
+        self.setText(self.text())
         # D1 (DP-2662). A box as wide as its sentence put "Show Details..." and OK
         # in the left half of a 218 px sheet; the sheet is never narrower than
         # this, so its buttons stand on the right.
         makeSheet(self)
+
+    def setText(self, text: str) -> None:                  # noqa: N802
+        """The sentence, its lengths in the project's unit (DP-7926)."""
+        from foammesh.core import display_unit
+        super().setText(display_unit.in_text(text))
+
+    def setInformativeText(self, text: str) -> None:       # noqa: N802
+        from foammesh.core import display_unit
+        super().setInformativeText(display_unit.in_text(text))
 
     def sheetTitle(self) -> QLabel:
         if self._sheetTitle is None:
@@ -166,6 +192,7 @@ class SheetMessageBox(QMessageBox):
             cells.append((grid.getItemPosition(index), grid.takeAt(index)))
         for (row, column, rows, columns), item in cells:
             grid.addItem(item, row + 1, column, rows, columns, item.alignment())
+        _letGo(item for _place, item in cells)
         grid.addWidget(title, 0, 0, 1, max(1, grid.columnCount()))
         orderButtons(self)
         # D1 (DP-2662). The button row is not centred in the sheet: it hangs
@@ -299,8 +326,8 @@ class SheetMessageBox(QMessageBox):
             return False
         changed = False
         textColumn = None
-        for index in range(grid.count()):
-            item = grid.itemAt(index)
+        items = [grid.itemAt(index) for index in range(grid.count())]
+        for index, item in enumerate(items):
             row, column, _rows, columns = grid.getItemPosition(index)
             spacer = item.spacerItem()
             if spacer is not None and columns == 1:
@@ -316,6 +343,7 @@ class SheetMessageBox(QMessageBox):
                 textColumn = column
                 widget.setAlignment(Qt.AlignmentFlag.AlignLeft
                                     | Qt.AlignmentFlag.AlignTop)
+        _letGo(items)
         if textColumn is not None:
             for column in range(grid.columnCount()):
                 stretch = 1 if column == textColumn else 0
@@ -388,6 +416,11 @@ class _WindowCloseWatch(QObject):
     leaves it visible, so that is read after the event) or is destroyed
     takes its notices with it: one left over would sit on screen over the
     next window, which never showed it.
+
+    DP-7856: with its notice closed the watch lets go of the window. It used
+    to stay on it, and when Python freed a closed window later, the window's
+    ``destroyed`` reached a watch already half taken away ("Slot
+    '_WindowCloseWatch::' not found", raised in whatever ran just then).
     """
 
     def __init__(self, box: QMessageBox, window: QWidget):
@@ -396,6 +429,17 @@ class _WindowCloseWatch(QObject):
         self._window = window
         window.installEventFilter(self)
         window.destroyed.connect(self._closeBox)
+        box.finished.connect(self._letGo)
+
+    def _letGo(self, *_):
+        window, self._window = self._window, None
+        if window is None:
+            return
+        try:
+            window.removeEventFilter(self)
+            window.destroyed.disconnect(self._closeBox)
+        except RuntimeError:                 # the window's C++ side is gone
+            pass
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Type.Close, QEvent.Type.Hide):
@@ -403,6 +447,8 @@ class _WindowCloseWatch(QObject):
         return False
 
     def _closeIfGone(self):
+        if self._window is None:
+            return
         try:
             gone = not self._window.isVisible() and not self._window.isMinimized()
         except RuntimeError:                 # the window's C++ side is gone
@@ -426,6 +472,25 @@ def closeWithWindow(box: QMessageBox, parent) -> None:
     if window is None or window is box:
         return
     _WindowCloseWatch(box, window)
+
+
+def closeNotices(window, titles=None) -> None:
+    """Close the notices standing over *window* (DP-7604).
+
+    A question is left alone: somebody waits for its answer. *titles*: only
+    the notices of those names (DP-9007).
+    """
+    if not isinstance(window, QWidget):
+        return
+    try:
+        boxes = window.findChildren(SheetMessageBox)
+    except RuntimeError:        # a window Qt has already taken away
+        return
+    for box in boxes:
+        if (box.isVisible()
+                and box.windowModality() == Qt.WindowModality.NonModal
+                and (titles is None or box.windowTitle() in titles)):
+            box.close()
 
 
 class AsyncMessageBox:
@@ -463,12 +528,18 @@ class AsyncMessageBox:
     async def confirm(self, parent, title, text, defaultButton=QMessageBox.StandardButton.NoButton):
         return await self.question(parent, title, text, defaultButton=defaultButton) == QMessageBox.StandardButton.Yes
 
+    def answer(self, button) -> None:
+        """Press *button* (a ``StandardButton``) of the box on screen."""
+        self._mbox.button(button).click()
+
     def _showMessageBox(self, parent, icon, title, text, buttons, defaultButton,
                         informativeText='', detailedText=''):
-        self._messageBoxes.add(self)
-
         loop = asyncio.get_running_loop()
         self._future = loop.create_future()
+        if _ofClosedCase(title, text):
+            self._future.set_result(_notAsked(buttons))
+            return self._future
+        self._messageBoxes.add(self)
 
         self._mbox = SheetMessageBox(icon, title, text, buttons=buttons, parent=parent)
         # Plan 40 UXC7: only a decision takes the window; a notice (OK only,
@@ -534,6 +605,23 @@ _NO_BUTTON = QMessageBox.StandardButton.NoButton
 _noticeBoxes = set()    # a shown notice is kept alive until the user closes it
 
 
+def _ofClosedCase(title, text) -> bool:
+    """DP-8104. A box about a case closed meanwhile is logged, not shown."""
+    from foammesh.view import closed_case
+    return closed_case.silenced(title, text)
+
+
+def _notAsked(buttons):
+    """The answer that changes nothing, for a box that was not shown."""
+    for button in (QMessageBox.StandardButton.Cancel,
+                   QMessageBox.StandardButton.No,
+                   QMessageBox.StandardButton.Close,
+                   QMessageBox.StandardButton.Ok):
+        if buttons & button:
+            return button
+    return QMessageBox.StandardButton.NoButton
+
+
 def isNotice(buttons) -> bool:
     """True for a box that only says something: just an OK button."""
     return buttons == _OK
@@ -595,6 +683,9 @@ def ask(icon, parent, title, text, buttons, defaultButton=_NO_BUTTON, *, then,
     the unit tests answer the box that way -- it is asked instead and
     ``then`` is called at once.
     """
+    if _ofClosedCase(title, text):
+        then(_notAsked(buttons))
+        return None
     kind = _KIND.get(icon)
     # This module's own functions are the seam the app's tests answer
     # decisions through (``monkeypatch.setattr(messages, 'question', ...)``).
@@ -625,7 +716,10 @@ def openBox(mbox, then):
     Application-modal unless the box says otherwise, with no nested loop.
     A test that answers the box through a patched ``exec`` is asked instead.
     """
-    from widgets.async_dialog import _answeredByTest
+    if _ofClosedCase(mbox.windowTitle(), mbox.text()):
+        then(None)
+        return mbox
+    from widgets.async_dialog import _answeredByTest, answerOnce
     if _answeredByTest(mbox):
         mbox.exec()
         then(mbox.clickedButton())
@@ -638,7 +732,7 @@ def openBox(mbox, then):
         _decisionBoxes.discard(mbox)
         then(mbox.clickedButton())
 
-    mbox.finished.connect(finished)
+    answerOnce(mbox, finished)                         # DP-7710
     mbox.show()
     return mbox
 
@@ -718,6 +812,8 @@ def question(parent, title, text, buttons=_YES_NO, defaultButton=_NO_BUTTON):
 
 def showNotice(icon, parent, title, text, *, informativeText='', detailedText=''):
     """Show a notice without blocking: not modal, no nested event loop."""
+    if _ofClosedCase(title, text):
+        return _OK
     mbox = SheetMessageBox(icon, title, text, _OK, parent)
     mbox.setObjectName('noticeBox')
     mbox.setWindowModality(Qt.WindowModality.NonModal)
@@ -776,8 +872,24 @@ def reasonOf(error, what: str):
     message is already a sentence for the reader.
     """
     if isinstance(error, OSError):
-        return what, str(error)
+        said = getattr(error, 'message', None)
+        # DP-8388: one that has its own sentence is not hidden.
+        return (f'{what} {said}', '') if said else (what, str(error))
     return str(error), ''
+
+
+def wordsOf(error) -> str:
+    """DP-8388. A caught *error* as a sentence for a box that has nothing else
+    to say: its own, or the system's reason with the name of the file, without
+    the error number and the long paths of the hidden working folder."""
+    said = getattr(error, 'message', None)
+    if said:
+        return str(said)
+    if isinstance(error, OSError) and error.strerror:
+        why = str(error.strerror).rstrip('.')
+        name = os.path.basename(str(error.filename2 or error.filename or ''))
+        return f'{name} could not be written: {why}.' if name else f'{why}.'
+    return str(error)
 
 
 def error(parent, what, *, why='', todo='', exception=None, title=None):

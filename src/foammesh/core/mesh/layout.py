@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
+
+from foammesh.support.utils import replace_retrying
 
 
 MESH_STATE_SCHEMA_VERSION = 1
@@ -125,7 +126,7 @@ class MeshStateStore:
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, self.path)
+        replace_retrying(temporary, self.path)
 
     def load(self, *, validate: bool = True) -> MeshArtifactRef | None:
         if not self.path.is_file():
@@ -149,7 +150,7 @@ class MeshStateStore:
             runtime_fingerprint=reference.runtime_fingerprint,
             decomposition_fingerprint=reference.decomposition_fingerprint)
         if inspected.fingerprint != reference.fingerprint:
-            raise MeshStateError('published mesh layout is missing, incomplete, or stale')
+            raise MeshStateError('published mesh layout is missing, incomplete or out of date')
 
 
 def _fingerprint_roots(case: Path, roots: list[Path], layout: MeshLayout) -> str:

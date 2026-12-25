@@ -292,6 +292,9 @@ class ProjectRouteRows(QObject):
 
     def _sync(self):
         """Enable what the target allows and write each status line."""
+        from shiboken6 import isValid
+        if not isValid(self._targetCell):
+            return                      # the box is gone (DP-7228)
         for target, button in self._targetButtons.items():
             usable = any(not self._routes.refusal(mesher, target)
                          for mesher in self._offered)
@@ -375,7 +378,9 @@ class ProjectRouteRows(QObject):
             threading.Thread(target=work, args=(mesher,),
                              name=f'ProjectRouteRows probe {mesher}',
                              daemon=True).start()
-        QTimer.singleShot(int(self.PROBE_LIMIT_SECONDS * 1000),
+        # Owned by these rows, so a box closed before the limit takes its
+        # timer with it (DP-7228).
+        QTimer.singleShot(int(self.PROBE_LIMIT_SECONDS * 1000), self,
                           lambda: self._probeTimedOut(token))
 
     def reprobe(self, engine_id=None) -> None:

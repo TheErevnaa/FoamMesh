@@ -28,18 +28,17 @@ as it is unless the person changes it.
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QValidator
 from shiboken6 import isValid
 from PySide6.QtWidgets import (  # noqa: F401 (tests patch QMessageBox)
     QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QSizePolicy, QWidget)
 
 from widgets import async_message_box as messages
+from widgets.typed_number import NumberValidator, read_number
 
 from foammesh.support.simple_db.simple_schema import ValidationError
 
@@ -59,6 +58,7 @@ from foammesh.view.quality_tier_note import TierNote, tier_tag
 from foammesh.view import inline_error
 from foammesh.view.theming.metrics import GAP, GAP_SECTION, place_unit
 from .mesh_quality_parameters_dialog_ui import Ui_MeshQualityParametersDialog
+from widgets.layout_widgets import form_widgets
 
 #: The narrowest one number box of the table is drawn. The real width is
 #: measured from the font and the theme's box padding (`_box_width`).
@@ -226,39 +226,16 @@ def limit_range(name: str, relaxed: bool = False) -> LimitRange:
         low_open, high_open, integer, off, off_below, off_at_or_below)
 
 
-_NUMBER_PREFIX = re.compile(r'^[+-]?(\d+\.?\d*|\.\d*)?([eE][+-]?\d*)?$')
-_INTEGER_PREFIX = re.compile(r'^\+?\d*$')
-
-
-class _NumberValidator(QValidator):
-    """Lets a person type only a number (or the start of one)."""
-
-    def __init__(self, integer: bool, parent=None):
-        super().__init__(parent)
-        self._integer = integer
-
-    def validate(self, text, pos):  # noqa: D401 (Qt name)
-        stripped = text.strip()
-        pattern = _INTEGER_PREFIX if self._integer else _NUMBER_PREFIX
-        if not pattern.match(stripped):
-            return QValidator.State.Invalid, text, pos
-        try:
-            float(stripped)
-        except ValueError:
-            return QValidator.State.Intermediate, text, pos
-        return QValidator.State.Acceptable, text, pos
-
-
 #: One validator per kind, shared by every box (a line edit does not own the
 #: validator it is given). A box each was 29 Python objects per dialog, and
 #: the extra garbage-collection passes showed in the CP10 build p95.
 _VALIDATORS: dict = {}
 
 
-def _number_validator(integer: bool) -> _NumberValidator:
+def _number_validator(integer: bool) -> NumberValidator:
     validator = _VALIDATORS.get(integer)
     if validator is None or not isValid(validator):
-        validator = _VALIDATORS[integer] = _NumberValidator(integer)
+        validator = _VALIDATORS[integer] = NumberValidator(whole=integer)
     return validator
 
 
@@ -285,13 +262,35 @@ class LimitEdit(QLineEdit):
         self.setValidator(_number_validator(limit.integer))
         self.setFixedWidth(width)
 
+    def number(self) -> float:
+        """What is typed (DP-8926); ``ValueError`` when it is no number."""
+        return float(read_number(self.text(), self.limit.integer))
+
+    def plainText(self) -> str:  # noqa: N802
+        """The text as the record keeps it: a number with a point."""
+        return self.validator().fixup(self.text())
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._write_plain()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._write_plain()
+        super().keyPressEvent(event)
+
+    def _write_plain(self) -> None:
+        plain = self.plainText()
+        if plain != self.text():
+            self.setText(plain)
+
     def kept(self) -> bool:
         """The saved value, untouched: written back as it was."""
         return bool(self.loaded) and self.text().strip() == self.loaded.strip()
 
     def out_of_range(self) -> bool:
         try:
-            value = float(self.text().strip())
+            value = self.number()
         except ValueError:
             return False
         return not self.limit.contains(value)
@@ -305,8 +304,10 @@ class LimitEdit(QLineEdit):
         if self.kept():
             return ''
         try:
-            value = float(text)
-        except ValueError:
+            value = self.number()
+        except ValueError as error:
+            if ',' in text:
+                return str(error)           # 1,500: write 1.5 or 1500
             return f'enter {self.limit.describe(self.off_tick)}'
         if not self.limit.contains(value):
             if self.limit.off_edge_hidden() and value <= self.limit.low:
@@ -398,7 +399,7 @@ class LimitCell(QWidget):
             if self._offLoaded and self._loadedOffText:
                 return self._loadedOffText
             return self.edit.limit.off or ''
-        return self.edit.text()
+        return self.edit.plainText()
 
     def setText(self, text) -> None:  # noqa: N802
         text = '' if text is None else str(text)
@@ -441,7 +442,7 @@ class LimitCell(QWidget):
         """What the record gets: a string, or ``None`` for "not set"."""
         if self.isOff():
             return None if self.edit.limit.off is None else self.text()
-        text = self.edit.text().strip()
+        text = self.edit.plainText().strip()
         return text or None
 
     # -- what a person sees ------------------------------------------------ #
@@ -686,9 +687,7 @@ class MeshQualityParametersDialog(QDialog):
         widest = self.fontMetrics().averageCharWidth() * LABEL_CHARS
         labels = []
         for form in self._forms:
-            for row in range(form.rowCount()):
-                item = form.itemAt(row, QFormLayout.ItemRole.LabelRole)
-                label = None if item is None else item.widget()
+            for label in form_widgets(form, QFormLayout.ItemRole.LabelRole):
                 if isinstance(label, QLabel):
                     label.setWordWrap(True)
                     label.setMaximumWidth(widest)

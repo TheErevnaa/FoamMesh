@@ -6,7 +6,8 @@ from typing import Mapping
 
 import numpy as np
 
-from foammesh.core.mesh.connectivity import signed_cell_volumes
+from foammesh.core.mesh.connectivity import (
+    flat_volume_limits, signed_cell_volumes)
 from foammesh.core.mesh.model import CanonicalMesh, CellType
 
 
@@ -18,17 +19,14 @@ QUALITY_POLICIES = {
     'coarse': {
         'minimum_surface_angle': 8.0, 'maximum_surface_aspect': 30.0,
         'minimum_scaled_jacobian': 0.02, 'maximum_volume_aspect': 50.0,
-        'minimum_volume': 1.0e-20,
     },
     'balanced': {
         'minimum_surface_angle': 15.0, 'maximum_surface_aspect': 15.0,
         'minimum_scaled_jacobian': 0.08, 'maximum_volume_aspect': 25.0,
-        'minimum_volume': 1.0e-18,
     },
     'strict': {
         'minimum_surface_angle': 22.0, 'maximum_surface_aspect': 8.0,
         'minimum_scaled_jacobian': 0.18, 'maximum_volume_aspect': 12.0,
-        'minimum_volume': 1.0e-16,
     },
 }
 
@@ -117,9 +115,10 @@ def evaluate_volume(mesh: CanonicalMesh, *, policy: str = 'balanced') -> VolumeQ
     jacobians = np.concatenate(all_jacobians)
     ids = np.concatenate(all_ids)
     failed = []
-    _append_failure(failed, 'signed_volume', ids, volumes,
-                    thresholds['minimum_volume'], 'less_equal',
-                    volumes <= thresholds['minimum_volume'])
+    # DP-7681. No volume, or inside out, by the size of the cell itself.
+    _append_failure(failed, 'signed_volume', ids, volumes, 0.0, 'less_equal',
+                    volumes <= flat_volume_limits(
+                        mesh.points, mesh.cell_blocks, volumes))
     _append_failure(failed, 'scaled_jacobian', ids, jacobians,
                     thresholds['minimum_scaled_jacobian'], 'less_than',
                     jacobians < thresholds['minimum_scaled_jacobian'])

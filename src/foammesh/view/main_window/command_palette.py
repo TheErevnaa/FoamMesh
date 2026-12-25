@@ -18,6 +18,7 @@ timed on every keystroke (``lastSearchMs``) because the budget is 50 ms.
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -30,8 +31,11 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QScrollArea, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QVBoxLayout, QWidget)
 from foammesh.core.naming import humanise_option
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming.metrics import FORM_MARGIN
 from foammesh.view.theming.status_colors import style_palette_flash
+
+logger = logging.getLogger(__name__)
 
 KIND_ACTION = 'action'
 KIND_STEP = 'step'
@@ -306,6 +310,9 @@ _MESH_SETTINGS = frozenset((
 _SIZING_FIELDS = frozenset(('mesh.size_preset', 'mesh.physics_preset'))
 _SIZING_TOKENS = ('engine_task:snappy.base_grid',
                   'engine_task:gmsh.global_sizing')
+#: DP-8795. The structured meshing of the whole model is asked on Structure;
+#: the registry has it on Sizing.
+_STRUCTURE_PREFIX = 'gmsh.volume_controls.'
 _PREPARATION = frozenset((
     'workflow.geometry_repair', 'workflow.reference_readiness'))
 #: Plan 49 SR8. The surface-role model's document values belong to the
@@ -376,6 +383,8 @@ def route_for_location(location: str, tokens, field_id: str = ''):
     if location in _GEOMETRY:
         return ('step', 'geometry')
     prefix = 'engine_task:'
+    if field_id.startswith(_STRUCTURE_PREFIX):
+        location = 'workflow.gmsh.volume_controls'
     rest = location[len('workflow.'):] if location.startswith(
         'workflow.') else location
     if location == 'workflow.gmsh':
@@ -394,14 +403,21 @@ def route_for_location(location: str, tokens, field_id: str = ''):
                       prefix + 'gmsh.global_sizing']
     else:
         candidates = [prefix + 'snappy.' + rest]
+    from .meshing_method_branch import LEGACY_TOKEN_ALIASES
     for candidate in candidates:
-        if candidate in tokens:
-            return ('token', candidate)
+        # DP-7760. Castellation and Snap are bands of the Refinement row, and
+        # the size fields one of the Gmsh Sizing row.
+        for token in (candidate, LEGACY_TOKEN_ALIASES.get(candidate)):
+            if token in tokens:
+                return ('token', token)
     return None
 
 
-def field_entries(registry, *, go_to=None, tokens=()) -> list:
+def field_entries(registry, *, go_to=None, tokens=(), shown=None) -> list:
     """One entry per registry field.
+
+    DP-8795. ``shown(descriptor)`` answers whether the window can show the
+    field in this case; one it cannot is left out.
 
     Once an engine's rows are in the outline, a field whose page this
     engine does not have is left out; before the choice every field stays.
@@ -418,6 +434,10 @@ def field_entries(registry, *, go_to=None, tokens=()) -> list:
         if not reachable and engine_rows:
             # Plan 42 SG19: the palette never lists the other mesher's rows.
             continue
+        if reachable and shown is not None and not shown(descriptor):
+            continue
+        if descriptor.id.startswith(_STRUCTURE_PREFIX):
+            where = location_label('workflow.gmsh.volume_controls')
         if (reachable and reachable[0] == 'token'
                 and descriptor.id in _SIZING_FIELDS):
             where = 'Sizing'
@@ -450,10 +470,28 @@ def _scroll_area_of(widget):
     return None
 
 
+def _open_folds_over(editor) -> bool:
+    """DP-7760. Open every fold ``editor`` is behind, whichever page made
+    it: a fold header holds the widget it hides. The row's own widgets are
+    asked: the ``FieldEditor`` stays a child of the page that made it."""
+    from foammesh.view.widgets.folder_header import FolderHeader
+    over = [editor.editor, *_ancestors(editor.editor)]
+    opened = False
+    for header in editor.window().findChildren(FolderHeader):
+        # A header the page has put away offers nothing: Advanced of Mesh
+        # settings outside Parallel mode.
+        if (header._contents in over and not header.isChecked()
+                and not header.isHidden()):
+            header.setChecked(True)
+            opened = True
+    return opened
+
+
 def _open_fold(widget) -> bool:
     for name in ('_advancedHeader', '_commonHeader'):
         header = getattr(widget, name, None)
-        if header is not None and hasattr(header, 'isChecked')                 and not header.isChecked():
+        if header is not None and hasattr(header, 'isChecked') \
+                and not header.isChecked() and not header.isHidden():
             if hasattr(widget, '_commonTouched'):
                 widget._commonTouched = True
             header.setChecked(True)
@@ -477,6 +515,7 @@ def reveal_editor(editor, root) -> None:
             expert_visibility().setShown(True)
         if editor.editor.isVisibleTo(root):
             return
+        _open_folds_over(editor)
         for ancestor in _ancestors(editor):
             _open_fold(ancestor)
     except Exception:                                      # noqa: BLE001
@@ -495,14 +534,104 @@ def flash(widget, milliseconds: int = 900) -> QFrame | None:
     overlay.setGeometry(widget.rect())
     overlay.raise_()
     overlay.show()
-    QTimer.singleShot(milliseconds, overlay.deleteLater)
+    QTimer.singleShot(milliseconds, overlay, weak_slot(overlay.deleteLater))
     return overlay
+
+
+def field_editors(root: QWidget) -> list:
+    """Every field's editor under ``root``: the generated rows, and the
+    Feature angle control of Preparation, which is its own (DP-7855)."""
+    from foammesh.view.geometry.feature_angle_panel import FeatureAnglePanel
+    from foammesh.view.workflow_controls.field_widgets import FieldEditor
+    return [*root.findChildren(FieldEditor),
+            *root.findChildren(FeatureAnglePanel)]
+
+
+class _HandMade:
+    """A control a page made itself, answering to a field as an editor does."""
+
+    tier = ''
+
+    def __init__(self, field_id: str, widget: QWidget):
+        self.field_id, self.editor = field_id, widget
+
+    def parentWidget(self):
+        return self.editor.parentWidget()
+
+    def window(self):
+        return self.editor.window()
+
+
+def hand_made(root: QWidget) -> list:
+    """The controls under ``root`` that are no generated rows: they name
+    their fields themselves (``edited_fields``; none while they are empty),
+    or carry the registry's record for the Help pane (``help_descriptor``)."""
+    from foammesh.core.facade.fields import FieldDescriptor
+    found = []
+    for widget in root.findChildren(QWidget):
+        known = widget.__dict__ if hasattr(widget, '__dict__') else {}
+        own = getattr(widget, 'edited_fields', None)
+        if own is not None:
+            found.extend(_HandMade(field_id, widget) for field_id in own)
+            continue
+        record = known.get('help_descriptor')
+        if isinstance(record, FieldDescriptor):
+            found.append(_HandMade(record.id, widget))
+    return found
+
+
+class ShownFields:
+    """DP-8795. Which fields this window can show in the open case.
+
+    The palette offered every field of the registry whose step exists: a
+    field with no control, one of the other mesher, or one the case does not
+    use opened a page that did not hold it.
+    """
+
+    def __init__(self, window):
+        from foammesh.core.facade.fields import REGISTRY
+        from foammesh.view.workflow_controls.conditional_fields import (
+            refresh_applicability)
+        sheet = getattr(window, 'meshSettingsSheet', None)
+        sheet = sheet() if callable(sheet) else None
+        if sheet is not None and not sheet.isVisible():
+            sheet.refresh()                 # it is read when it is opened
+        self._applies: dict[str, bool] = {}
+        made = {}
+        rows = field_editors(window)
+        boxes = {id(row.editor) for row in rows}
+        for place in hand_made(window):
+            if id(place.editor) not in boxes and place.field_id in REGISTRY.ids():
+                place.descriptor = REGISTRY.get(place.field_id)
+                place.setApplicability = lambda *_verdict: None
+                made[place.field_id] = place
+        for row in rows:
+            if any(getattr(parent, 'never_drawn', False)
+                   for parent in _ancestors(row.editor)):
+                continue                    # a store behind another control
+            applies = getattr(row, 'applies', None)
+            self._applies[row.field_id] = (
+                self._applies.get(row.field_id, False)
+                or not callable(applies) or bool(applies()))
+        from foammesh.app import app
+        unused = refresh_applicability(
+            getattr(app, 'facadeClient', None), made)
+        for field_id in made:
+            if field_id not in unused:
+                self._applies[field_id] = True
+        # A page not made yet has not said what it holds.
+        branch = getattr(getattr(getattr(window, '_stepManager', None),
+                                 '_methodBranch', None), '_branch', None)
+        pending = getattr(getattr(branch, '_pages', None), 'pending', None)
+        self._all_made = callable(pending) and not pending()
+
+    def __call__(self, descriptor) -> bool:
+        return self._applies.get(descriptor.id, not self._all_made)
 
 
 def find_editor(root: QWidget, field_id: str):
     """The visible editor of ``field_id`` under ``root``, or ``None``."""
-    from foammesh.view.workflow_controls.field_widgets import FieldEditor
-    for editor in root.findChildren(FieldEditor):
+    for editor in field_editors(root):
         if editor.field_id == field_id and editor.editor.isVisibleTo(root):
             return editor
     return None
@@ -510,9 +639,8 @@ def find_editor(root: QWidget, field_id: str):
 
 def reveal_field(root: QWidget, field_id: str) -> bool:
     """Scroll to ``field_id`` on the page now showing, focus and flash it."""
-    from foammesh.view.workflow_controls.field_widgets import FieldEditor
     editor = None
-    for candidate in root.findChildren(FieldEditor):
+    for candidate in [*field_editors(root), *hand_made(root)]:
         if candidate.field_id != field_id:
             continue
         reveal_editor(candidate, root)
@@ -521,9 +649,10 @@ def reveal_field(root: QWidget, field_id: str) -> bool:
             break
     if editor is None:
         return False
-    area = _scroll_area_of(editor)
+    # The page puts the box in a row of its own: the box is what is shown.
+    area = _scroll_area_of(editor.editor)
     if area is not None:
-        area.ensureWidgetVisible(editor)
+        area.ensureWidgetVisible(editor.editor)
     editor.editor.setFocus(Qt.FocusReason.ShortcutFocusReason)
     flash(editor.editor)
     return True
@@ -560,6 +689,9 @@ class _FieldNavigator(QObject):
             return False
         kind, target = route
         self._sheet = None
+        self._timer.stop()
+        if self._lit_off_the_pages(descriptor.id):
+            return True
         if kind == 'sheet':
             show = getattr(self._window, 'showMeshSettings', None)
             self._sheet = show() if callable(show) else None
@@ -581,8 +713,23 @@ class _FieldNavigator(QObject):
         self._field = descriptor.id
         self._left = 20
         self._timer.start()
-        QTimer.singleShot(0, self._look)
+        QTimer.singleShot(0, self, weak_slot(self._look))
         return True
+
+    def _lit_off_the_pages(self, field_id: str) -> bool:
+        """A control that is always on the screen (Cores, in the title bar)
+        is lit where it is."""
+        content = getattr(getattr(self._window, '_ui', None), 'content', None)
+        for place in hand_made(self._window):
+            box = place.editor
+            if (place.field_id == field_id and box.window() is self._window
+                    and box.isVisible()
+                    and not (content is not None
+                             and content.isAncestorOf(box))):
+                box.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                flash(box)
+                return True
+        return False
 
     def _look(self) -> None:
         root = self._window
@@ -767,7 +914,8 @@ class CommandPalette(QDialog):
             return False
         self.chosen = entry
         self.accept()
-        QTimer.singleShot(0, entry.run)
+        QTimer.singleShot(0, self.parentWidget() or self,
+                          weak_slot(entry.run))
         return True
 
     def eventFilter(self, watched, event):
@@ -825,6 +973,12 @@ class PaletteController(QObject):
         self._viewKeys = install_view_shortcuts(window)
         self._syncKeys = lambda *_: sync_window_shortcuts(
             window, self._gmshKeys)
+        # DP-7910. Timers of this object: one that outlived a closed window
+        # asked the window for its pages.
+        self._later = [QTimer(self, singleShot=True, interval=wait)
+                       for wait in (0, 500)]
+        for timer in self._later:
+            timer.timeout.connect(self._syncKeys)
         try:
             from foammesh.view.engine_context import engine_context
             engine_context().engineChanged.connect(self._resync)
@@ -834,8 +988,8 @@ class PaletteController(QObject):
     def _resync(self, *_engine) -> None:
         # The Gmsh pages are built after the engine is chosen.
         self._syncKeys()
-        QTimer.singleShot(0, self._syncKeys)
-        QTimer.singleShot(500, self._syncKeys)
+        for timer in self._later:
+            timer.start()
 
     def buildIndex(self) -> CommandIndex:
         from foammesh.core.facade.fields import REGISTRY
@@ -849,11 +1003,19 @@ class PaletteController(QObject):
         index.add(action_entries(menubar))
         index.add(step_entries(navigation))
         index.add(field_entries(
-            REGISTRY, go_to=self._navigator.go, tokens=tokens))
+            REGISTRY, go_to=self._navigator.go, tokens=tokens,
+            shown=self._shownFields()))
         # Plan 41 GN18 (I-05). Every Gmsh action, found by name.
         from foammesh.view.gmsh_workflow.command_entries import window_entries
         index.add(window_entries(window))
         return index
+
+    def _shownFields(self):
+        try:
+            return ShownFields(self._window)
+        except Exception:                                    # noqa: BLE001
+            logger.exception('the fields on the pages were not read')
+            return None
 
     def show(self) -> CommandPalette:
         if self._open is not None:

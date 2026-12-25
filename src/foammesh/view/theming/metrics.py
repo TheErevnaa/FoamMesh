@@ -1,12 +1,17 @@
 """Shared non-colour visual metrics for custom widgets."""
+import math
+from contextlib import contextmanager
+
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QFontMetricsF
+from PySide6.QtGui import QFontMetricsF, QValidator
 from PySide6.QtWidgets import (
     QDoubleSpinBox, QHBoxLayout, QLabel, QProxyStyle, QSizePolicy, QSpinBox,
     QStyle, QTableView, QWidget,
 )
 
 from . import appearance
+from widgets.layout_widgets import Cell, form_rows, form_widgets
+from widgets.typed_number import NotTaken, TypedNumber
 
 FOCUS_WIDTH = 2
 #: The 1 px painted frame a floating control (the segmented control, the
@@ -442,12 +447,12 @@ class _FormWrapWatcher(QObject):
         layout = self._layout
         spacing = max(0, layout.horizontalSpacing())
         need = 0
-        for row in range(layout.rowCount()):
+        for row in form_rows(layout):
             widths = []
             for role in (QFormLayout.ItemRole.LabelRole,
                          QFormLayout.ItemRole.FieldRole,
                          QFormLayout.ItemRole.SpanningRole):
-                item = layout.itemAt(row, role)
+                item = Cell(row.get(role)).item()
                 if item is not None and not item.isEmpty():
                     widths.append(item.minimumSize().width())
             if widths:
@@ -506,11 +511,7 @@ def align_form_columns(layouts) -> int:
     for layout in layouts:
         if layout is None:
             continue
-        for row in range(layout.rowCount()):
-            item = layout.itemAt(row, QFormLayout.ItemRole.LabelRole)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                labels.append(widget)
+        labels.extend(form_widgets(layout, QFormLayout.ItemRole.LabelRole))
     if not labels:
         return 0
     for label in labels:
@@ -585,11 +586,7 @@ def align_unit_column(layouts) -> int:
     for layout in layouts:
         if layout is None:
             continue
-        for row in range(layout.rowCount()):
-            item = layout.itemAt(row, QFormLayout.ItemRole.FieldRole)
-            cell = item.widget() if item is not None else None
-            if cell is None:
-                continue
+        for cell in form_widgets(layout, QFormLayout.ItemRole.FieldRole):
             units.extend(
                 child for child in cell.findChildren(QLabel)
                 if child.objectName() == UNIT_LABEL_NAME)
@@ -766,6 +763,8 @@ def _value_sized_hint(box, hint):
     by a narrower number.
     """
     metrics = box.fontMetrics()
+    # DP-7242: called at rest (`ExactNumber.atRest`), so a box asks for the
+    # same width with and without the focus.
     endpoints = max(metrics.horizontalAdvance(box.textFromValue(box.minimum())),
                     metrics.horizontalAdvance(box.textFromValue(box.maximum())))
     wanted = max(metrics.horizontalAdvance(box.textFromValue(box.value())),
@@ -786,7 +785,205 @@ def _value_sized_hint(box, hint):
 NUMBER_FIELD_MAX_WIDTH = 150
 
 
-class CompactDoubleSpinBox(QDoubleSpinBox):
+#: Figures a number is written out to while its box has the focus. Every
+#: number a person types comes back whole, and the last bits of a sum
+#: (0.30000000000000004) do not show.
+FULL_FIGURES = 15
+#: Below this a number is arithmetic dust and is written ``0``.
+_DUST = 1e-15
+#: Qt's own ceiling for decimals: at it a double is stored as it is.
+_EVERY_DECIMAL = 323
+
+
+def plain_number(value: float, decimals: int = 0, figures: int = 0) -> str:
+    """*value* written out, never with an exponent (DP-7240).
+
+    At most *decimals* places, or as many more as *figures* significant
+    figures need; trailing zeros are dropped. The whole part is never cut.
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        return str(number)
+    if abs(number) < _DUST:
+        return '0'
+    places = max(0, decimals)
+    if figures:
+        places = max(places, figures - 1 - math.floor(math.log10(abs(number))))
+    text = f'{number:.{places}f}'
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    return '0' if text == '-0' else text
+
+
+class ExactNumber(TypedNumber):
+    """Text the person has not changed gives back the exact value that was set.
+
+    DP-7240/7241/7242/7246. A number box shows a shortened number and Qt
+    reads that text back as the value on Enter, so 500123.456 became 500123
+    and -5412345.5, shown as ``-5.41235e6`` and refused by the box's own
+    check, became 0. Qt also rounds what is set to ``decimals()``, which made
+    a tolerance of 4e-9 a 0. A mixin before `QDoubleSpinBox`:
+
+    * The value is held whole. ``decimals()`` says how many places are shown
+      and stepped to, and 0 still means whole numbers only.
+    * ``restText`` is the short text at rest and ``fullText`` every digit,
+      shown while the box has the focus.
+    * ``valueFromText`` and ``validate`` first ask whether the text is the one
+      the box wrote; only a changed text goes to ``_typedValue`` and
+      ``_typedState``, which is what a subclass with its own reading overrides.
+      Both get it in point form (`TypedNumber`, DP-8926).
+    """
+
+    _places = 2             # Qt's own default
+    _focused = False
+    #: The text the box last wrote and the value it stands for.
+    _written = (None, 0.0)
+
+    # -- what a subclass says ------------------------------------------------ #
+
+    def restText(self, value: float) -> str:         # noqa: N802
+        return self._pointed(plain_number(value, self.decimals()))
+
+    def fullText(self, value: float) -> str:         # noqa: N802
+        return self._pointed(plain_number(value, 0, FULL_FIGURES))
+
+    def _typedValue(self, text: str) -> float:       # noqa: N802
+        return self._numberValue(text)
+
+    def _typedState(self, text: str, position: int):  # noqa: N802
+        return self._numberState(text, position)
+
+    def _pointed(self, text: str) -> str:
+        """The locale's decimal point, which Qt's own check asks for."""
+        return text.replace('.', self.locale().decimalPoint())
+
+    # -- the value, whole ---------------------------------------------------- #
+
+    def decimals(self) -> int:
+        return self._places
+
+    def setDecimals(self, decimals: int) -> None:    # noqa: N802
+        self._places = max(0, int(decimals))
+        super().setDecimals(_EVERY_DECIMAL if self._places else 0)
+
+    def setValue(self, value: float) -> None:        # noqa: N802
+        super().setValue(value)
+        self._remember()
+
+    def stepBy(self, steps: int) -> None:            # noqa: N802
+        """One step from the value shown, on the places the box shows."""
+        text = self.lineEdit().text()
+        value = self.value()
+        if self.validate(text, len(text))[0] == QValidator.State.Acceptable:
+            value = self.valueFromText(text)
+        target = value + steps * self.singleStep()
+        rounded = round(target, self._places)
+        self.setValue(target if rounded == value else rounded)
+        self._over('')
+        self.selectAll()
+
+    # -- the text ------------------------------------------------------------ #
+
+    def textFromValue(self, value: float) -> str:    # noqa: N802
+        return self.fullText(value) if self._focused else self.restText(value)
+
+    def valueFromText(self, text: str) -> float:     # noqa: N802
+        exact = self._unchanged(text)
+        if exact is not None:
+            return exact
+        try:
+            return self._typedValue(self._plain(text))
+        except NotTaken:
+            return self.value()
+
+    def validate(self, text: str, position: int):
+        if self._unchanged(text) is not None:
+            return QValidator.State.Acceptable, text, position
+        try:
+            plain = self._plain(text)
+        except NotTaken:
+            return QValidator.State.Intermediate, text, position
+        answer = self._typedState(plain, position)[0], text, position
+        # A word stands on the minimum (Auto, No limit). A number between it
+        # and the next one the box shows is neither; Qt used to round it away.
+        if (self.specialValueText() and self._places
+                and answer[0] == QValidator.State.Acceptable):
+            above = self._typedValue(plain) - self.minimum()
+            if 0 < above < 10 ** -self._places * (1 - 1e-6):
+                return QValidator.State.Intermediate, text, position
+        return answer
+
+    def _unchanged(self, text: str):
+        """The exact value *text* was written for, or None: it was typed."""
+        written, value = self._written
+        if text == written and self.minimum() <= value <= self.maximum():
+            return value
+        value = self.value()
+        return value if text == self._textOf(value) else None
+
+    def _remember(self) -> None:
+        if not self._focused:
+            # DP-7606. A text one pixel too wide is scrolled to the cursor,
+            # which stood at the end: 500123.46 was shown without its 5.
+            self.lineEdit().setCursorPosition(0)
+        self._written = (self.lineEdit().text(), self.value())
+
+    def _show(self, focused: bool) -> None:
+        """Every digit with the focus, the short text without it."""
+        untouched = self._unchanged(self.lineEdit().text()) is not None
+        self._focused = focused
+        if untouched:
+            self._rewrite()
+
+    def _rewrite(self) -> None:
+        edit = self.lineEdit()
+        text = self._textOf(self.value())
+        if edit.text() != text:
+            blocked = edit.blockSignals(True)
+            edit.setText(text)
+            edit.blockSignals(blocked)
+        self._remember()
+
+    @contextmanager
+    def atRest(self):                                # noqa: N802
+        """The texts of a box without the focus, for measuring it."""
+        focused, self._focused = self._focused, False
+        try:
+            yield
+        finally:
+            self._focused = focused
+
+    # -- the person ---------------------------------------------------------- #
+
+    def focusInEvent(self, event) -> None:           # noqa: N802
+        self._show(True)                 # before Qt selects or places the cursor
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:          # noqa: N802
+        super().focusOutEvent(event)
+        # A menu or another window takes the focus for a moment: the text and
+        # its selection stay, or Copy would have nothing to copy.
+        if event.reason() not in (Qt.FocusReason.PopupFocusReason,
+                                  Qt.FocusReason.ActiveWindowFocusReason):
+            self._focused = False        # Qt has taken what was typed
+            self._rewrite()
+
+    def keyPressEvent(self, event) -> None:          # noqa: N802
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            super().keyPressEvent(event)
+            return
+        # Qt announces the value on every Enter while keyboard tracking is on,
+        # and a page counts that as an edit. Typing has announced it already.
+        tracking = self.keyboardTracking()
+        self.setKeyboardTracking(False)
+        try:
+            super().keyPressEvent(event)
+        finally:
+            self.setKeyboardTracking(tracking)
+        self._remember()
+
+
+class CompactDoubleSpinBox(ExactNumber, QDoubleSpinBox):
     """A number box that keeps nine decimals and does not display nine.
 
     DP-101. Every number field on every task page of both pipelines is built
@@ -795,9 +992,8 @@ class CompactDoubleSpinBox(QDoubleSpinBox):
     `0.000000000`, and a page of five such fields read as a column of noise
     in which the one number the user had changed was indistinguishable from
     the four they had not. The precision is worth keeping; printing it is
-    not. `textFromValue` trims the zeros the value does not need, and
-    `valueFromText` is inherited unchanged, so the box still accepts and
-    stores all nine.
+    not. `restText` trims the zeros the value does not need, and the value
+    itself is held whole (`ExactNumber`).
 
     DP-164. "Every number field on every task page" was true and was not the
     whole app: thirteen boxes in the geometry pages, the refinement dialogs,
@@ -812,27 +1008,29 @@ class CompactDoubleSpinBox(QDoubleSpinBox):
         self.setMaximumWidth(NUMBER_FIELD_MAX_WIDTH)
         # DP-130. The hint below depends on the value, so the layout has to
         # be told when the value moves.
+        self.setDecimals(self.decimals())
         self.valueChanged.connect(self._reHint)
 
-    def textFromValue(self, value: float) -> str:
-        text = super().textFromValue(value)
-        point = self.locale().decimalPoint()
-        if point not in text:
-            return text
-        text = text.rstrip('0')
-        return text[:-1] if text.endswith(point) else text
+    def restText(self, value: float) -> str:         # noqa: N802
+        # DP-7246: a value smaller than the last place shown is not a 0.
+        text = plain_number(value, self.decimals())
+        if text == '0':
+            text = plain_number(value, self.decimals(), 3)
+        return self._pointed(text)
 
     def _reHint(self, _value) -> None:
         self.updateGeometry()
 
     def sizeHint(self):
-        return _value_sized_hint(self, super().sizeHint())
+        with self.atRest():
+            return _value_sized_hint(self, super().sizeHint())
 
     def minimumSizeHint(self):
-        return _value_sized_hint(self, super().minimumSizeHint())
+        with self.atRest():
+            return _value_sized_hint(self, super().minimumSizeHint())
 
 
-class CompactSpinBox(QSpinBox):
+class CompactSpinBox(TypedNumber, QSpinBox):
     """A whole-number box that is not as wide as the int32 it could hold.
 
     DP-130. See `_value_sized_hint`: an unbounded integer field is the widest
@@ -987,6 +1185,15 @@ class HouseStyle(QProxyStyle):
         value = _HOUSE_METRICS.get(metric)
         if value is not None:
             return value
+        if (metric == QStyle.PixelMetric.PM_MenuButtonIndicator
+                and widget is not None and widget.font().pointSize() <= 0):
+            # DP-8198. The Windows 11 style sizes the arrow of a menu button
+            # by the points of its font. A font set in pixels has none (-1):
+            # Qt said so at every start and kept room for a larger arrow.
+            font = widget.font()
+            font.setPointSizeF(max(font.pixelSize(), 1) * 0.75)
+            widget = QWidget()
+            widget.setFont(font)
         return super().pixelMetric(metric, option, widget)
 
     def polish(self, subject):
@@ -1072,12 +1279,10 @@ def _layout_holding(editor):
 def _search_layout(layout, editor):
     if layout.indexOf(editor) >= 0:
         return layout
-    for index in range(layout.count()):
-        child = layout.itemAt(index).layout()
-        if child is not None:
-            found = _search_layout(child, editor)
-            if found is not None:
-                return found
+    for child in layout.children():             # the layouts nested in it
+        found = _search_layout(child, editor)
+        if found is not None:
+            return found
     return None
 
 

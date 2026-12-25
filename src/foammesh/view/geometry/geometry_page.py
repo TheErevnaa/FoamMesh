@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+from contextlib import contextmanager
+from functools import wraps
 import logging
 
 import qasync
@@ -11,15 +13,18 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QMenu, QPushButton, QSizePolicy,
                                QSpacerItem, QWidget)
-from PySide6.QtCore import QEvent, QObject, Signal
+from PySide6.QtCore import QEvent, QObject, QTimer, Signal
 
 from foammesh.app import app
 from foammesh.view.outside_task import modal
-from foammesh.core.quantities import count_text
+from foammesh.core.project import Event
+from foammesh.core.quantities import count_text, names_text
 from foammesh.db.configurations_schema import CFDType, Shape, GeometryType
 from foammesh.support.weak_slot import weak_slot
 from foammesh.view.step_page import StepPage
 from widgets.async_message_box import AsyncMessageBox
+from .entry_pieces import _composeEntry, _patchIdentities, _solidIdentities
+from .entry_pieces import _volumesFromBodies  # noqa: F401 - read from here
 from .geometry import RESERVED_NAMES
 from .geometry_add_dialog import GeometryAddDialog
 from .geometry_import_dialog import ImportDialog, parseFeatureAngle
@@ -30,7 +35,26 @@ from .surface_dialog import SurfaceDialog
 from .volume_dialog import VolumeDialog
 from foammesh.view.configuration_read import configuration_view
 from widgets import async_message_box as messages
+from widgets.layout_widgets import cells, widgets_in
+from widgets.progress_dialog import ProgressDialog
 from widgets.async_dialog import popupMenu
+
+
+def one_tessellation(work):
+    """DP-8360. New triangles for the CAD bodies are made by one press at a
+    time: a second one did the work again, and Cancel ended one of the two."""
+    @wraps(work)
+    async def alone(page, *args):
+        if page._tessellating:
+            return
+        page._tessellating = True
+        page._holdTessellation(True)
+        try:
+            await work(page, *args)
+        finally:
+            page._tessellating = False
+            page._holdTessellation(False)
+    return alone
 
 
 class ContextMenu(QMenu):
@@ -74,59 +98,15 @@ class ContextMenu(QMenu):
         self._removeAction.setVisible(False)
 
 
-def _volumesFromBodies(entry, pieces):
-    """One volume per CAD body, from the records the import already wrote.
-
-    DP-419. `identifyVolumes` composes a volume out of surfaces that close,
-    and for a store-written artifact every patch is its own solid, so a
-    multi-body STEP gives it ten open faces and it hands all ten back loose.
-    MEASURED on `coaxial_ducts`: ten surface rows, every one `volume: None`,
-    against the two volume rows the same model's STL gets. So the Gmsh branch
-    has no volume to type a CellZone on and no name to give a cell zone, and
-    published `Part_1_solid_1_11ff99c5` where snappy published
-    `coaxial_ducts_core` -- two stores, and only one of them reachable from
-    the tree.
-
-    Nothing has to be inferred to fix that. The CAD kernel already said which
-    faces bound which body and the store wrote it down, one region record per
-    body, and this reads it. Only where it reads cleanly: two or more bodies,
-    every face claimed by exactly one of them, and every body claiming at
-    least one face. Anything else is left to `identifyVolumes`, which is what
-    happens for every single-body import and every STL.
-    """
-    records = [item for item in (entry.get('regions') or ())
-               if isinstance(item, dict) and item.get('region_uuid')]
-    if len(records) < 2:
-        return None
-    owner = {}
-    for record in records:
-        for value in record.get('boundary_patch_uuids') or ():
-            token = str(value or '').strip()
-            if not token or token in owner:
-                # A face two bodies both claim is a shared boundary the tree
-                # cannot show under one parent. Leave it alone rather than
-                # pick one.
-                return None
-            owner[token] = record
-    grouped = {}
-    for piece in pieces:
-        record = owner.get(str(getattr(piece, 'patchUuid', '') or ''))
-        if record is None:
-            return None
-        grouped.setdefault(record['region_uuid'], []).append(piece)
-    if len(grouped) != len(records):
-        return None
-
-    volumes = []
-    for record in records:
-        members = grouped[record['region_uuid']]
-        name = str(record.get('name') or '').strip()
-        for piece in members:
-            piece.regionUuid = str(record['region_uuid'])
-            if name:
-                piece.volumeName = name
-        volumes.append(members)
-    return volumes
+def _on_its_way(work):
+    """DP-8103. However an import ends, nothing is on its way after it."""
+    @wraps(work)
+    async def done(self, *args):
+        try:
+            return await work(self, *args)
+        finally:
+            self._endBringingIn()
+    return done
 
 
 def _volumeName(surfaces):
@@ -151,55 +131,6 @@ def _volumeName(surfaces):
 
     # Several differently named solids are parts of the file, not the file.
     return surfaces[0].fName
-
-
-def _composeEntry(importer, entry, stem):
-    """Read one store entry back as the volumes and surfaces the tree shows.
-
-    Returns ``(volumes, surfaces)`` the way ``StlImporter.identifyVolumes``
-    does. Filter work on plain polydata, safe on a worker thread (DP-2709).
-    """
-    from pathlib import Path
-
-    names, uuids = _patchIdentities(entry)
-    pieces = importer.loadNamedSolids(
-        Path(entry['artifact']), names, fileName=stem,
-        volumeName=entry.get('name') or stem,
-        geometryId=entry.get('geometry_id'), uuids=uuids)
-    # DP-419. The bodies the import recorded, where it recorded more than one;
-    # otherwise the composition that has always run.
-    bodies = _volumesFromBodies(entry, pieces)
-    if bodies is None:
-        return importer.identifyVolumes()
-    return bodies, []
-
-
-def _patchIdentities(entry) -> tuple[dict, dict]:
-    """``(solid -> patch name, patch name -> patch uuid)`` for one import.
-
-    DP-636. A multi-solid or CAD import lists its boundaries under
-    ``patches``; a single-solid STL does not -- its one boundary is the entry
-    itself, with the uuid and the written solid name on the entry. Reading
-    only ``patches`` left that surface's tree row without a ``patchUuid``, so
-    a rename in the edit dialog could not find the manifest row (the tree
-    called it ``pipe_surface``, the manifest ``pipe``) and renamed the tree
-    alone: MEASURED on the 15 September guided walk, which renamed pipe.stl's
-    surface ``pipe_wall1`` and exported the snappy boundary as ``pipe``.
-    """
-    names, uuids = {}, {}
-    rows = list(entry.get('patches') or ())
-    for row in rows:
-        reference = row.get('source_ref') or {}
-        written = reference.get('original_name')
-        if written and row.get('name'):
-            names[written] = row['name']
-        if row.get('name') and row.get('patch_uuid'):
-            uuids[row['name']] = row['patch_uuid']
-    if not rows and entry.get('patch_uuid'):
-        written = (entry.get('source_ref') or {}).get('original_name')
-        for name in {written, entry.get('name')} - {None, ''}:
-            uuids[str(name)] = entry['patch_uuid']
-    return names, uuids
 
 
 def _toMetres(volumes, surfaces, unit):
@@ -261,19 +192,54 @@ def _stepManager():
 
 
 def _taskTitle(task_id: str) -> str:
-    """The step name a task id is shown by (``snappy.domain_regions`` ->
-    Domain & regions), falling back to the id."""
+    """The tab a task id is shown by (``snappy.domain_regions`` ->
+    Regions), falling back to the id."""
     try:
         from foammesh.core.engine.registry import ENGINE_REGISTRY
+        from foammesh.core.workflow.step_tabs import tab_title
         engine = str(task_id).split('.', 1)[0]
-        return ENGINE_REGISTRY.get(engine).workflow_descriptor().task(
-            task_id).title
+        return tab_title(ENGINE_REGISTRY.get(engine).workflow_descriptor(),
+                         task_id)
     except Exception:                                        # noqa: BLE001
         return str(task_id)
 
 
+def _begun(page, source) -> None:
+    """DP-8961. *source* is no longer among the files not begun."""
+    page._toImport = [other for other in getattr(page, '_toImport', ())
+                      if other is not source]
+    page._readingFile = source                              # DP-8978
+
+
+def _named(page, said) -> str:
+    """DP-8978. *said*, with the file being read in front when it does not
+    name it: "geometry contains no readable surface cells" left it out."""
+    source = getattr(page, '_readingFile', None)
+    if source is None or source.name in said:
+        return said
+    return page.tr('{file} was not imported: {why}').format(
+        file=source.name, why=said)
+
+
+def _andSay(said, sentence) -> str:
+    """*said*, ended with a full stop if it has none, and *sentence*."""
+    said = said.rstrip()
+    return f"{said}{'' if said.endswith(('.', '!', '?')) else '.'} {sentence}"
+
+
+def _withLeftOut(page, said) -> str:
+    """DP-8961. *said*, and the files the import did not come to: they were
+    left out without a word."""
+    left = getattr(page, '_toImport', ())
+    return _andSay(said, page.tr('Not imported either: {files}.').format(
+        files=names_text(source.name for source in left))) if left else said
+
+
 class GeometryPage(StepPage):
     geometryRemoved = Signal()
+
+    #: DP-8360. The CAD bodies are getting new triangles.
+    _tessellating = False
 
     def __init__(self, ui):
         super().__init__(ui, ui.geometryPage)
@@ -332,13 +298,207 @@ class GeometryPage(StepPage):
         #: show the geometry, so leaving the page can draw it again.
         self._meshPutAside = False
         self._meshRestore = None
+        #: DP-8127. That mesh is the one of the Gmsh session, not the case's.
+        self._sessionPutAside = False
         _LeftPageWatcher(self._widget, self._pageLeft)   # parented to the widget
 
         self._mountListEmptyState()
         self._connectSignalsSlots()
 
+    #: DP-8103. An import began (True), or its geometry is in the list and the
+    #: view, or it failed (False).
+    bringingIn = Signal(bool)
+
+    def isBringingIn(self) -> bool:
+        return bool(getattr(self, '_bringing', None))
+
+    def _beginBringingIn(self, what='import') -> None:
+        """DP-8103. The page says that geometry is on its way. *what*: an
+        import of this window, 'program', one a connected program runs, or
+        'adopt', what one brought.
+
+        MEASURED with two million triangles: the import ended after 110 s,
+        and the page said "No geometry yet" for 80 s more, with Proceed
+        ready.
+        """
+        before = self.isBringingIn()
+        self._bringing = getattr(self, '_bringing', frozenset()) | {what}
+        if before:
+            return
+        self._showBringingIn(True)
+        self._showPlacing(what == 'adopt')
+        self._jobSigns = [
+            app.events.subscribe(event, self._importJob)
+            for event in (Event.JOB_STARTED, Event.JOB_FINISHED)]
+        self.bringingIn.emit(True)
+
+    def _importJob(self, *, event='', name='', **_payload) -> None:
+        """The import job shows itself; from its end on the page does."""
+        if name == 'geometry.import':
+            self._showPlacing(event == Event.JOB_FINISHED)
+
+    @contextmanager
+    def adoptingGeometry(self):
+        """DP-8103. The geometry a connected program brought is on its way."""
+        self._beginBringingIn('adopt')
+        try:
+            yield
+        finally:
+            self._endBringingIn('adopt')
+
+    def _endBringingIn(self, what='import') -> None:
+        if not self.isBringingIn():
+            return
+        self._bringing -= {what}
+        if not self._bringing:
+            while self._jobSigns:
+                self._jobSigns.pop()()
+            self._showPlacing(False)
+            self._showBringingIn(False)
+            self.bringingIn.emit(False)
+
+    def _showBringingIn(self, on: bool) -> None:
+        tree = getattr(self._ui, 'geometryList', None)
+        label = getattr(self, '_bringingLine', None)
+        if label is None and on and self._widget is not None:
+            layout = self._widget.layout()
+            if (layout is None or tree is None
+                    or layout.indexOf(tree) < 0):
+                return
+            label = QLabel(self.tr(
+                'Adding the geometry to the case… The list and the view '
+                'show it when this is done.'), self._widget)
+            label.setObjectName('geometryBringingIn')
+            label.setWordWrap(True)
+            label.setProperty('foammeshRole', 'busyState')
+            label.setAccessibleName(self.tr('Geometry is being added'))
+            layout.insertWidget(layout.indexOf(tree) + 1, label)
+            self._bringingLine = label
+        if label is None or not shiboken6.isValid(label):
+            return                          # the window has closed
+        # Build solid has its own line (DP-7075).
+        label.setVisible(on and not self.buildInProgress())
+        self._syncListEmptyState()
+
+    def _showPlacing(self, on: bool) -> None:
+        """The sign that follows the one of the import job, in the status
+        line and on the view, until the rows are there."""
+        dialog, self._placing = getattr(self, '_placing', None), None
+        if dialog is not None and shiboken6.isValid(dialog):
+            dialog.close()
+            dialog.deleteLater()
+        if on:
+            self._placing = ProgressDialog(
+                self._widget, self.tr('Import geometry'), openDelay=300,
+                onViewport=True)
+            self._placing.setLabelText(self.tr(
+                'Adding the geometry to the list and the view…'))
+            self._placing.open()
+
     def isNextStepAvailable(self):
-        return configuration_view(app.facadeClient).elementCount('geometry') > 0
+        return (configuration_view(app.facadeClient).elementCount(
+            'geometry') > 0 or GeometryPage._hasBuiltModel())
+
+    @staticmethod
+    def _hasBuiltModel() -> bool:
+        """DP-8044. Whether the Gmsh model was made here with Build solid,
+        with nothing imported: that is a geometry to go on with."""
+        from foammesh.core.gmsh.execution import has_built_model
+
+        path = getattr(getattr(app, 'project', None), 'path', None)
+        try:
+            return bool(path and GeometryPage._onGmsh()
+                        and has_built_model(path))
+        except OSError:
+            return False
+
+    #: DP-8587. The commands of Build solid in the case when last looked.
+    _builtSteps = 0
+
+    @staticmethod
+    def _countBuilt() -> int:
+        from foammesh.core.gmsh.execution import geometry_build_steps
+
+        try:
+            return sum(step['kind'] != 'parameter'
+                       for step in geometry_build_steps(app.project.path))
+        except (AttributeError, OSError):
+            return 0                                          # no case
+
+    def builtModelChanged(self) -> None:
+        """DP-8105. Build solid made or removed something."""
+        before, self._builtSteps = self._builtSteps, self._countBuilt()
+        solids = self._builtSteps - before
+        self._syncListEmptyState()
+        self._updateNextStepAvailable()
+        if self._boundaries is not None:
+            self._boundaries.refresh()
+        if self._widget.isVisible():
+            self._showFarfieldOverlay(True)        # DP-8364: round the model
+        from foammesh.core.gmsh.left_out import left_out_of_a_run
+        from foammesh.view.gmsh_workflow.shared_pick import selection_service
+
+        panel = selection_service().pick_source
+        if self._hasBuiltModel() or self._storeEntries() \
+                or left_out_of_a_run(app.project.path):       # DP-8589
+            alone = getattr(panel, 'showsBuildAlone', None)
+            if not self._hasBuiltModel() and alone is not None and alone():
+                panel.modelGone()
+            elif hasattr(panel, 'modelChanged'):
+                panel.modelChanged(solids)                        # DP-8682
+            return
+        if hasattr(panel, 'modelGone') and panel.hasModel():
+            panel.modelGone()
+        # The mesh of that model, on screen or put aside by this page.
+        aside = self._meshPutAside and self._sessionPutAside
+        away = getattr(app.window, 'discardResultsOnScreen' if aside
+                       else 'sessionMeshGone', None)
+        if away is not None:
+            away()
+
+    def _besideText(self) -> str:
+        """DP-8595. The list names what was imported or added; what Build
+        solid made is in the case as well, and in the mesh."""
+        left = self._leftOutText()
+        if not self._hasBuiltModel():
+            return left
+        from foammesh.core.gmsh.execution import (
+            build_stands_alone, is_only_a_build)
+
+        if is_only_a_build(app.project.path):
+            return left
+        said = self.tr('The case also holds a model made with Build solid. '
+                       'Open it to change it.')
+        if not build_stands_alone(app.project.path):
+            said += ' ' + self.tr('What was made on the imported bodies is '
+                                  'drawn once the geometry is prepared.')
+        return ' '.join(filter(None, (said, left)))
+
+    def _emptyListText(self) -> str:
+        left = self._leftOutText()
+        if self._hasBuiltModel():
+            return ' '.join(filter(None, (
+                self.tr('The model was made with Build solid. Open it to '
+                        'change it.'), left)))
+        return left or self.tr(
+            'No geometry yet. Import a file or add a shape.')
+
+    @staticmethod
+    def _leftOutText() -> str:
+        """DP-8781. A file merged, or a script run, is on the Gmsh model and
+        drawn: the page still said that there was no geometry."""
+        from foammesh.core.gmsh.left_out import said_in_the_list
+
+        path = getattr(getattr(app, 'project', None), 'path', None)
+        try:
+            return (said_in_the_list(path)
+                    if path and GeometryPage._onGmsh() else '')
+        except OSError:
+            return ''
+
+    def gmshModelFollowed(self) -> None:
+        """DP-8781. A file, a script or a command left another model."""
+        self._syncListEmptyState()
 
     def _pageLeft(self) -> None:
         """VA1. Draw again the mesh this page put aside.
@@ -350,14 +510,52 @@ class GeometryPage(StepPage):
         if not self._meshPutAside:
             return
         self._meshPutAside = False
+        self._sayMeshAside()
         window = getattr(app, 'window', None)
-        draw = getattr(window, 'drawStoredResult', None)
-        if draw is None:
+        if getattr(window, 'drawStoredResult', None) is None:
             return
+        drawing = self._drawAgain(window)
         try:
-            self._meshRestore = asyncio.ensure_future(draw())
+            self._meshRestore = asyncio.ensure_future(drawing)
         except RuntimeError:                        # no running event loop
+            drawing.close()
             self._meshRestore = None
+
+    async def _drawAgain(self, window) -> None:
+        """DP-8127. The mesh of the Gmsh session, where that was put aside
+        and is there yet, else what the case holds."""
+        if self._sessionPutAside:
+            again = getattr(window, 'drawSessionMesh', None)
+            if again is not None and await again():
+                return
+        await window.drawStoredResult()
+
+    def sessionMeshAside(self) -> bool:
+        """DP-8591. Whether what is put aside is the Gmsh session's mesh."""
+        return self._meshPutAside and self._sessionPutAside
+
+    def meshTakenAway(self) -> None:
+        """DP-7630. The mesh put aside was deleted: nothing to draw again."""
+        self._meshPutAside = False
+        self._sayMeshAside()
+
+    def _sayMeshAside(self) -> None:
+        """DP-8380. The line that names the run goes and comes with its mesh."""
+        overlay = getattr(getattr(app, 'window', None),
+                          '_viewportOverlay', None)
+        say = getattr(overlay, 'setMeshAside', None)
+        if callable(say):
+            say(self._meshPutAside)
+
+    def meshBroughtBack(self) -> bool:
+        """DP-7630. The case has a mesh again; whether this page is on screen
+        and draws it when it is left."""
+        if not self._widget.isVisible():
+            return False
+        self._meshPutAside = True
+        self._sessionPutAside = False
+        self._sayMeshAside()
+        return True
 
     async def show(self, isWorkingStep: bool, batchRunning: bool):
         if not self._loaded:
@@ -377,10 +575,17 @@ class GeometryPage(StepPage):
         self._updatePeriodicEntry()
 
         restore, self._meshRestore = self._meshRestore, None
-        if restore is not None:
+        # DP-8127. Back before the mesh was drawn again: it is still aside.
+        onItsWay = restore is not None and not restore.done()
+        if onItsWay:
             restore.cancel()
         meshes = app.window.meshManager
-        putAside = bool(getattr(meshes, 'isEmpty', lambda: True)() is False)
+        drawn = bool(getattr(meshes, 'isEmpty', lambda: True)() is False)
+        putAside = drawn or onItsWay
+        if drawn:
+            named = getattr(meshes, 'artifactId', None)
+            self._sessionPutAside = (
+                callable(named) and named() == 'gmsh-session')
         meshes.unload()
         if putAside:
             # A drawn mesh hides the geometry it was made from, so putting
@@ -390,7 +595,61 @@ class GeometryPage(StepPage):
             geometry = getattr(app.window, 'geometryManager', None)
             if geometry is not None:
                 geometry.show()
+            leave = getattr(app.window, 'leaveMeshView', None)
+            if leave is not None:
+                leave(comesBack=True)                          # DP-8031
+        self._sayMeshAside()
         self._showFarfieldOverlay(True)
+        self.drawBuiltModel(shown=True)
+
+    def drawBuiltModel(self, shown: bool = False) -> None:
+        """DP-8131. The model made with Build solid is held by the Gmsh
+        session alone: this page was empty after the project was opened
+        again, until a tool asked for the model. The pages after it are the
+        same while nothing is meshed (DP-8105). *shown*: this page is coming
+        on screen, and has put the mesh aside (DP-8340). An import that was
+        built on is drawn too once it is prepared (DP-8344).
+
+        DP-8731. In a window just started the engine turns to Gmsh while the
+        case is still being opened, before the window has its managers. The
+        drawing is not lost: the Gmsh tools ask again when the case is open
+        (``GmshToolsMount.case_opened``), and this page when the panel that
+        draws is built (``_attachGmshSection``)."""
+        from foammesh.view.gmsh_workflow.shared_pick import selection_service
+
+        if app.window.meshManager is None:
+            return
+        if not self._hasBuiltModel() \
+                or not (shown or self._widget.isVisible()) \
+                and self._meshIsThere():
+            return
+        panel = selection_service().pick_source
+        if self._storeEntries():
+            find = getattr(panel, '_currentController', None)
+            held = find() if callable(find) else None
+            if held is None:
+                return
+            if held.import_waits():
+                show = getattr(panel, 'showBuild', None)     # DP-8595
+                if show is not None:
+                    show()
+                return
+        if hasattr(panel, 'showModel') and not panel.hasModel() \
+                and not panel.busy():
+            panel.showModel()
+
+    @staticmethod
+    def _meshIsThere() -> bool:
+        """Whether another page shows the mesh of the case, or will.
+
+        DP-8699. An unlock of a later step deletes the mesh and leaves the
+        geometry locked to its run: that alone is no mesh to look at."""
+        from foammesh.core.facade.mesh_presence import has_engine_mesh
+        from foammesh.core.gmsh.geometry_build import is_meshed
+
+        path = app.project.path
+        return (not app.window.meshManager.isEmpty()
+                or is_meshed(path) and has_engine_mesh(path, 'gmsh'))
 
     async def hide(self):
         self._showFarfieldOverlay(False)
@@ -401,6 +660,7 @@ class GeometryPage(StepPage):
 
     def load(self):
         self._geometryManager = app.window.geometryManager
+        self._builtSteps = self._countBuilt()
         self._list.load()
         self._ensureLockBanner()
         self._ensureBoundaryActions()
@@ -476,7 +736,9 @@ class GeometryPage(StepPage):
         surfaces = getattr(manager, 'getSurfaceBounds', None)
         try:
             extent = surfaces() if surfaces is not None else None
-            size = format_size(extent.toTuple()) if extent is not None else ''
+            extent = None if extent is None else extent.toTuple()
+            extent = self._builtBounds(extent) or extent         # DP-8595
+            size = format_size(extent) if extent is not None else ''
         except Exception:                                    # noqa: BLE001
             size = ''
         return self.tr('Model size: {0}').format(size) if size else ''
@@ -699,15 +961,8 @@ class GeometryPage(StepPage):
         A manifest read, not a CAD read: it says which entries have a solid
         model and what deflection each was faceted at, without opening OCCT.
         """
-        project = getattr(app, 'project', None)
-        if project is None or getattr(project, 'path', None) is None:
-            return []
-        try:
-            from foammesh.core.geometry import GeometryArtifactStore
-            entries = GeometryArtifactStore(project.path).entries()
-        except (OSError, ValueError):
-            return []
-        return [entry for entry in entries if entry.get('cad_artifact')]
+        return [entry for entry in GeometryPage._storeEntries()
+                if entry.get('cad_artifact')]
 
     def _ensureCadPanel(self):
         """Mount the CAD tessellation controls, for cases that have CAD (F-10).
@@ -810,7 +1065,14 @@ class GeometryPage(StepPage):
         # deflection unless a person typed one.
         return dataclasses.asdict(self._cad.importParams())
 
+    def _holdTessellation(self, held: bool) -> None:
+        """The buttons that make new triangles are off while it is made."""
+        for panel in (self._cad, self._tessReadout):
+            if panel is not None and shiboken6.isValid(panel):
+                panel.setWorking(held)
+
     @qasync.asyncSlot(object)
+    @one_tessellation
     async def _retessellateCad(self, params):
         """Re-facet the CAD in the case at the deflection now on the panel.
 
@@ -825,22 +1087,24 @@ class GeometryPage(StepPage):
         # Plan 54 T4. A body with its own deflection keeps it: the panel's
         # deflection is for the bodies that have none.
         from foammesh.core.geometry.store import tessellation_override
-        ids = [entry['geometry_id'] for entry in self._cadEntries()
-               if tessellation_override(entry) is None]
+        from foammesh.core.facade.cad_tessellation import with_those_done
+        ids = {entry['geometry_id']: str(entry.get('name') or '')
+               for entry in self._cadEntries()
+               if tessellation_override(entry) is None}
         if not ids:
             return
-        settings = dataclasses.asdict(params)
+        settings, done = dataclasses.asdict(params), []
         try:
-            for geometryId in ids:
+            for geometryId, name in ids.items():
                 await app.facadeClient.run('geometry.repair.apply', {
                     'route': 'cad', 'geometry_id': geometryId,
                     'actions': [{'action': 'cad.retessellate',
                                  'params': settings}]})
+                done.append(name)
         except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-            await modal(
-                messages.warning,
-                self._widget, self.tr('Re-tessellate'), str(ex))
-            return
+            if not await self._sayRetessellateFailed(
+                    with_those_done(ex, done)):
+                return
         self._ensureCadPanel()         # reads the readout again as well
         self._reloadFromDatabase()
 
@@ -867,6 +1131,7 @@ class GeometryPage(StepPage):
             self._tessReadout.setReadout(answer.payload)
 
     @qasync.asyncSlot(list)
+    @one_tessellation
     async def _retessellateToMatch(self, ids):
         """Plan 54 T3: re-facet the sources the readout says are coarse."""
         from foammesh.core.facade.errors import FacadeError
@@ -875,16 +1140,16 @@ class GeometryPage(StepPage):
             answer = await app.facadeClient.run(
                 'geometry.cad.retessellate', {'geometry_ids': list(ids)})
         except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-            await modal(
-                messages.warning,
-                self._widget, self.tr('Re-tessellate'), str(ex))
-            return
-        if self._tessReadout is not None:
+            if not await self._sayRetessellateFailed(ex):
+                return
+            answer = None
+        if answer is not None and self._tessReadout is not None:
             self._tessReadout.setReadout((answer.payload or {}).get('readout'))
         self._ensureCadPanel()
         self._reloadFromDatabase()
 
     @qasync.asyncSlot(str, float, float)
+    @one_tessellation
     async def _setBodyDeflection(self, geometryId, linear, angular):
         """Plan 54 T4: give one body its own deflection and re-facet it."""
         await self._runBodyDeflection({
@@ -893,6 +1158,7 @@ class GeometryPage(StepPage):
             'angular_deflection_deg': float(angular)})
 
     @qasync.asyncSlot(str)
+    @one_tessellation
     async def _clearBodyDeflection(self, geometryId):
         """Plan 54 T4: drop a body's own deflection.
 
@@ -916,9 +1182,7 @@ class GeometryPage(StepPage):
             answer = await app.facadeClient.run(
                 'geometry.cad.tessellation_override', parameters)
         except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-            await modal(
-                messages.warning,
-                self._widget, self.tr('Body deflection'), str(ex))
+            await self._sayRetessellateFailed(ex, self.tr('Body deflection'))
             return
         if self._tessReadout is not None:
             self._tessReadout.setReadout((answer.payload or {}).get('readout'))
@@ -1217,16 +1481,15 @@ class GeometryPage(StepPage):
             0, 0, QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Expanding if taken
             else QSizePolicy.Policy.Minimum)
-        for index in range(layout.count()):
-            if layout.itemAt(index).spacerItem() is not None:
+        for index, cell in enumerate(cells(layout)):
+            if cell.isSpace():
                 layout.setStretch(index, 1 if taken else 0)
         layout.invalidate()
 
     def _addRow(self, layout, widget):
         """Add *widget* as the last row, above the page's spare height."""
         count = layout.count()
-        last = layout.itemAt(count - 1) if count else None
-        if last is not None and last.spacerItem() is not None:
+        if count and cells(layout)[-1].isSpace():
             layout.insertWidget(count - 1, widget)
         else:
             layout.addWidget(widget)
@@ -1244,7 +1507,6 @@ class GeometryPage(StepPage):
             # a timer parented on a deleted widget raised from the slot.
             if not shiboken6.isValid(self._widget):
                 return
-            from PySide6.QtCore import QTimer
             timer = QTimer(self._widget)
             timer.setSingleShot(True)
             timer.setInterval(0)
@@ -1262,8 +1524,10 @@ class GeometryPage(StepPage):
         if not (shiboken6.isValid(tree) and shiboken6.isValid(label)):
             return
         empty = tree.model().rowCount() == 0
-        label.setVisible(empty)
+        beside = '' if empty else self._besideText()
+        label.setVisible(bool(empty or beside) and not self.isBringingIn())
         self._setSlack(empty)
+        label.setText(self._emptyListText() if empty else beside)
         if empty:
             tree.setMinimumHeight(0)
             tree.setMaximumHeight(self.EMPTY_LIST_HEIGHT)
@@ -1341,9 +1605,8 @@ class GeometryPage(StepPage):
         # DP-6737. Tools with an icon each, not blue links.
         as_tool_action(link, self._TOOL_ICONS.get(rank, ''))
         position = 0
-        for index in range(box.count()):
-            other = box.itemAt(index).widget()
-            if other is not None and other.property('mf20Rank') is not None                     and other.property('mf20Rank') < rank:
+        for index, other in widgets_in(box):
+            if other.property('mf20Rank') is not None                     and other.property('mf20Rank') < rank:
                 position = index + 1
         box.insertWidget(position, link)
 
@@ -1358,8 +1621,11 @@ class GeometryPage(StepPage):
         if add is None or self._toolLinks is None:
             return
         box = importButton.parentWidget().layout()
+        # DP-7790. The spacers are what is no widget: a cell read here would
+        # outlive the link that moves out of the row below.
+        held = {index for index, _widget in widgets_in(box)}
         for index in reversed(range(box.count())):
-            if box.itemAt(index).spacerItem() is not None:
+            if index not in held:
                 box.takeAt(index)
         importButton.setSizePolicy(QSizePolicy.Policy.Expanding,
                                    importButton.sizePolicy().verticalPolicy())
@@ -1451,10 +1717,14 @@ class GeometryPage(StepPage):
                 count_text(len(written), 'surface file'), '\n'.join(written)))
 
     def _convertLine(self, item) -> str:
-        return self.tr('{0}: {1:,} triangles at {2:g} m chord tolerance, '
+        from foammesh.core import display_unit
+
+        # DP-7860. In the project's unit, as the CAD panel's own box is.
+        return self.tr('{0}: {1:,} triangles at {2} chord tolerance, '
                        '{3:g} degrees').format(
             item['name'], int(item['triangles']),
-            item['linear_deflection_m'], item['angular_deflection_deg'])
+            display_unit.format_length(item['linear_deflection_m']),
+            item['angular_deflection_deg'])
 
     # -- Geometry > Construct... (Plan 42 SG21, D6) ------------------------- #
 
@@ -1680,7 +1950,19 @@ class GeometryPage(StepPage):
             'Pair two surfaces that repeat. With a pair in the model the '
             'Periodic step is shown after Layers.'))
         self._periodicButton.clicked.connect(self.addPeriodicPair)
-        self._mountToolLink(button, self._periodicButton, 4)
+        if self._setupButton is None:
+            self._mountToolLink(button, self._periodicButton, 4)
+        else:
+            # DP-8045. A pair joins two prepared surfaces, and a prepared
+            # page is a locked one: among the actions a lock greys, this
+            # could not be pressed when a pair could be made. It is the first
+            # row of the column that stays live, in the same place.
+            from foammesh.view.widgets.link_button import as_tool_action
+
+            row = self._setupButton.parentWidget()
+            self._periodicButton.setParent(row)
+            as_tool_action(self._periodicButton, self._TOOL_ICONS[4])
+            row.layout().insertWidget(0, self._periodicButton)
         self._updatePeriodicEntry()
 
     def periodicButton(self):
@@ -1739,6 +2021,14 @@ class GeometryPage(StepPage):
         section.setVisible(True)
         section.setEnabled(not self._locked)
         self._updateConstructEntry()
+        # DP-8731. The page that offers the section holds the panel that
+        # draws the model. Built after this page came on screen, it was told
+        # nothing. On the next turn: that page is still being made.
+        QTimer.singleShot(0, self._widget, weak_slot(self._drawOnceBuilt))
+
+    def _drawOnceBuilt(self) -> None:
+        if getattr(app, 'project', None) is not None:
+            self.drawBuiltModel()
 
     def gmshSection(self):
         """The Gmsh picking section shown on this page, or ``None``."""
@@ -1761,10 +2051,17 @@ class GeometryPage(StepPage):
         that is merged away; here they go with the page, as its other
         edits do.
         """
-        task = self._gmshGeometryTask()
-        if task is not None and getattr(task, 'is_dirty', False):
-            return bool(await task.save())
+        if self.hasUnsavedEdits():
+            return bool(await self._gmshGeometryTask().save())
         return True
+
+    def hasUnsavedEdits(self) -> bool:
+        task = self._gmshGeometryTask()
+        return task is not None and bool(getattr(task, 'is_dirty', False))
+
+    def saveRefusal(self) -> str:
+        return str(getattr(self._gmshGeometryTask(), 'last_save_refusal', '')
+                   or '')
 
     def _updateAddEntry(self):
         """Add shape is on the page for both engines (SG22).
@@ -1815,7 +2112,11 @@ class GeometryPage(StepPage):
             return []
         try:
             from foammesh.core.geometry import GeometryArtifactStore
-            return GeometryArtifactStore(project.path).entries()
+            from foammesh.core.geometry.store import STAND_IN
+            # DP-8105. Not the solid that stands for a built model.
+            return [entry for entry
+                    in GeometryArtifactStore(project.path).entries()
+                    if not entry.get(STAND_IN)]
         except (OSError, ValueError):
             return []
 
@@ -1831,6 +2132,8 @@ class GeometryPage(StepPage):
         if self._constructDialog is None:
             work = Path(app.project.path) / 'construct'
             panel = ConstructPanel(self._storeEntries, lambda: work)
+            panel.whyNotAdded = lambda: app.facadeClient.geometry_refusal(
+                'geometry.import')
             panel.resultReady.connect(self._constructResult)
             # DP-7075. The list says it is being updated from the click on.
             panel.adding.connect(self._buildAddingChanged)
@@ -1854,7 +2157,13 @@ class GeometryPage(StepPage):
         # import and the removal of the sources are done, either way.
         self._showBuildInProgress(True)
         try:
-            await self.importFiles([Path(path)])
+            if await self.importFiles([Path(path)]) is False:
+                # DP-8363. The import has said why. It was told as done, and
+                # the geometries it was made from were removed.
+                panel._say(self.tr(
+                    'The constructed geometry could not be imported. The '
+                    'geometries it was made from are still in the case.'))
+                return
             if sourceIds:
                 await self.removeSourceGeometries(sourceIds)
         except Exception as ex:                          # noqa: BLE001
@@ -1950,11 +2259,15 @@ class GeometryPage(StepPage):
             # Isolated widget tests do not build the generated page.
             return
         if self._farfieldButton is None:
+            from .farfield_dialog import FIELDS, SEALED_CAVITIES
             # Plan 54 W4 (Q10). "Farfield…" reads Outer domain…; the
             # object name, the fields and the record keep their ids.
             self._farfieldButton = QPushButton(
                 self.tr('Outer domain\u2026'), button.parentWidget())
             self._farfieldButton.setObjectName('geometryFarfield')
+            self._farfieldButton.edited_fields = (
+                *(field_id for field_id, _leaf in FIELDS),
+                SEALED_CAVITIES)
             self._farfieldButton.clicked.connect(self._openFarfield)
             self._mountToolLink(button, self._farfieldButton, 2)
         self._updateFarfieldEntry()
@@ -1994,10 +2307,23 @@ class GeometryPage(StepPage):
         surfaces = getattr(manager, 'getSurfaceBounds', None)
         try:
             extent = surfaces() if surfaces is not None else None
-            return (None if extent is None
-                    else snappy_farfield.gmsh_bounds(extent.toTuple()))
+            extent = None if extent is None else extent.toTuple()
         except Exception:                                    # noqa: BLE001
+            extent = None
+        extent = self._builtBounds(extent) or extent
+        return (None if extent is None
+                else snappy_farfield.gmsh_bounds(extent))
+
+    @staticmethod
+    def _builtBounds(imported=None):
+        """DP-8364, DP-8367. The extent of a model Build solid made, for
+        the Gmsh route, with the *imported* parts that are meshed beside
+        it."""
+        from foammesh.core.gmsh.execution import bounds_with_build
+
+        if not GeometryPage._hasBuiltModel():
             return None
+        return bounds_with_build(app.project.path, imported)
 
     def _openFarfield(self):
         """Open the farfield editor -- unless the page is locked, which is
@@ -2134,10 +2460,13 @@ class GeometryPage(StepPage):
 
     @qasync.asyncSlot()
     async def _importClicked(self):
+        # DP-8853. Each dialog of the page is handed to what its OK starts:
+        # another one can be the page's `_dialog` by the time that runs.
         self._dialog = ImportDialog(self._widget)
-        self._dialog.accepted.connect(self._importSTL)
-        self._lendGmshImport(self._dialog)
-        self._dialog.open()
+        dialog = self._dialog
+        dialog.accepted.connect(lambda: self._importSTL(dialog))
+        self._lendGmshImport(dialog)
+        dialog.open()
 
     def _lendGmshImport(self, dialog) -> None:
         """Plan 54 W2. On Gmsh, Import file… also carries "Open or merge a
@@ -2169,6 +2498,7 @@ class GeometryPage(StepPage):
         Opening an example brings a model in without asking for a file. The
         dialog is built and filled but never shown, so the same refusals and
         the same import run as when a user chose the files themselves.
+        ``False`` when they were not imported; the page has said why.
         """
         if not self._loaded:
             self.load()
@@ -2178,8 +2508,7 @@ class GeometryPage(StepPage):
         refusal = dialog.refusal()
         if refusal:
             raise ValueError(refusal)
-        self._dialog = dialog
-        await self._importSTL()
+        return bool(await self._importSTL(dialog))
 
     def _addClicked(self):
         self._dialog = GeometryAddDialog(self._widget)
@@ -2188,17 +2517,18 @@ class GeometryPage(StepPage):
 
     def _openAddDialog(self, shape):
         def addVolume():
-            self._addVolume(self._dialog.gId())
+            self._addVolume(dialog.gId())
 
         self._dialog = self._newVolumeDialog()
-        self._dialog.setupForAdding(shape)
-        self._dialog.accepted.connect(addVolume)
-        self._dialog.open()
+        dialog = self._dialog
+        dialog.setupForAdding(shape)
+        dialog.accepted.connect(addVolume)
+        dialog.open()
 
     def _openEditDialog(self):
         def updateVolume():
-            gId = self._dialog.gId()
-            if getattr(self._dialog, 'geometryMoved', False):
+            gId = dialog.gId()
+            if getattr(dialog, 'geometryMoved', False):
                 self._reloadFromDatabase()
                 return
             db = app.facadeClient.checkout()
@@ -2215,11 +2545,11 @@ class GeometryPage(StepPage):
             # DP-6089. Automatic pairing may have cut the bodies: the rows
             # the dialog was opened on can be gone and the interface surfaces
             # are new, so the whole page is rebuilt. Re-reading the old rows left the cut out of the viewport.
-            if getattr(self._dialog, 'geometryRebuilt', False) \
-                    or getattr(self._dialog, 'geometryMoved', False):
+            if getattr(dialog, 'geometryRebuilt', False) \
+                    or getattr(dialog, 'geometryMoved', False):
                 self._reloadFromDatabase()
             else:
-                self._surfacesEdited(self._dialog.gIds())
+                self._surfacesEdited(dialog.editedIds())
 
         items = self._list.selectedItems()
         if not items:
@@ -2248,9 +2578,10 @@ class GeometryPage(StepPage):
                     sources[sId] = actorInfo.dataSet()
 
             self._dialog = self._newVolumeDialog()
-            self._dialog.setupForEdit(gId, sources)
-            self._dialog.accepted.connect(updateVolume)
-            self._dialog.open()
+            dialog = self._dialog
+            dialog.setupForEdit(gId, sources)
+            dialog.accepted.connect(updateVolume)
+            dialog.open()
         else:
             if len(items) == 1 and items[0].isSurface():
                 # R45/R146. A child surface -- which is what a split delivers,
@@ -2266,14 +2597,15 @@ class GeometryPage(StepPage):
                     sources[gId] = actorInfo.dataSet()
 
             self._dialog = SurfaceDialog(self._widget, self._ui.renderingView)
+            dialog = self._dialog
             if self._locked or not self._ui.geometryButtons.isEnabled():
-                self._dialog.disableEdit()
-                self._lockedDialogNote(self._dialog)
+                dialog.disableEdit()
+                self._lockedDialogNote(dialog)
 
-            self._dialog.setData([item.gId() for item in items], sources)
-            self._dialog.finished.connect(self._restoreActors)
-            self._dialog.accepted.connect(updateSurfaces)
-            self._dialog.open()
+            dialog.setData([item.gId() for item in items], sources)
+            dialog.finished.connect(self._restoreActors)
+            dialog.accepted.connect(updateSurfaces)
+            dialog.open()
 
     @qasync.asyncSlot()
     async def _removeGeometry(self):
@@ -2283,51 +2615,62 @@ class GeometryPage(StepPage):
 
         items = self._list.selectedItems()
 
-        volume = None
-        if len(items) == 1 and items[0].isVolume():
-            volume = str(items[0].gId())
-            surfaces = self._list.childSurfaces(volume)
-        elif not any([item.geometry().value('volume') for item in items]):
-            surfaces = {item.gId(): item.geometry() for item in items}
-        else:
+        from foammesh.core.facade.errors import FacadeError
+        from foammesh.core.geometry.rows import (
+            VolumeSurfaceError, freed_note, remove_geometry)
+
+        freed = []
+        db = app.facadeClient.checkout()
+        try:
+            # DP-7278. One rule for this menu and for `geometry.delete`.
+            removed = remove_geometry(
+                db, [item.gId() for item in items], freed)
+        except VolumeSurfaceError:
             await AsyncMessageBox().warning(self._widget, self.tr('Delete surfaces'),
                                                 self.tr('Surfaces contained in a volume cannot be deleted.'))
             return
 
-        db = app.facadeClient.checkout()
-
-        for gId, surface in surfaces.items():
-            db.removeGeometryPolyData(surface.value('path'))
-            db.removeElement('geometry', gId)
+        for gId in removed:
             self._list.remove(gId)
-        self._geometryManager.removeGeometry(surfaces)
+        self._geometryManager.removeGeometry(removed)
 
-        if volume:
-            db.removeElement('geometry', volume)
-            self._list.remove(volume)
-            self._geometryManager.removeGeometry([volume])
-
-        await app.facadeClient.commit_working_copy(db, action='update geometry')
+        try:
+            await app.facadeClient.commit_working_copy(db, action='update geometry')
+        except FacadeError as error:
+            # DP-7690. A part that cannot be taken out of its file stays.
+            self._reloadFromDatabase()
+            await AsyncMessageBox().warning(
+                self._widget, self.tr('Remove geometries'), str(error))
+            return
 
         # DP-6100. The boundary actions, the Construct table, the model size
         # and the farfield all read what the removal changed: one rebuild.
         self._reloadFromDatabase()
 
         self.geometryRemoved.emit()
+        bar = getattr(getattr(app, 'window', None), 'statusBar', None)
+        if freed and callable(bar):                                 # DP-8858
+            bar().showMessage(freed_note(freed), 10000)
 
     @qasync.asyncSlot()
-    async def _importSTL(self):
-        from foammesh.core.facade.errors import FacadeError
+    @_on_its_way
+    async def _importSTL(self, dialog):
         from foammesh.core.geometry.cad import CAD_SUFFIXES, is_available, CAD_INSTALL_HINT
-        files = self._dialog.files()
+        self._storedBefore = self._storedIds()          # DP-8860
+        # DP-9007. What was said of the import before is over.
+        messages.closeNotices(self._widget.window(), (
+            self.tr('Geometry loading error'), self.tr('Import cancelled')))
+        files = dialog.files()
         cadFiles = [f for f in files if f.suffix.lower() in CAD_SUFFIXES]
         surfaceFiles = [f for f in files if f.suffix.lower() not in CAD_SUFFIXES]
+        self._toImport = [*cadFiles, *surfaceFiles]
+        self._readingFile = None
         # DP-637. The angle is read before anything is imported: a bare
         # float() further down raised out of this slot after the CAD half of
         # a mixed selection had already gone in. The dialog refuses an
         # unreadable angle at OK; this answers any other caller the same way.
         splitAngle = None
-        angleText = self._dialog.featureAngle()
+        angleText = dialog.featureAngle()
         if surfaceFiles and angleText not in (None, ''):
             try:
                 splitAngle = parseFeatureAngle(angleText)
@@ -2343,11 +2686,7 @@ class GeometryPage(StepPage):
         # geometry database and the artifact the mesher reads must all agree,
         # and a case where they disagree about scale is worse than one that
         # is uniformly wrong.
-        unit = self._dialog.unit()
-        # Plan 40 UXB3 (Q4): the project display unit defaults to the import
-        # unit of the first geometry.
-        from foammesh.core import display_unit
-        display_unit.adopt_import_unit(unit)
+        unit = dialog.unit()
         # F-10. The deflection the CAD panel shows is the one the part is
         # faceted at. Nothing could set it before: the importer's constant
         # decided it, and the tessellation the mesher read was not even the
@@ -2360,16 +2699,19 @@ class GeometryPage(StepPage):
             # its STL files to the CAD reader as well, which failed the whole
             # import.
             if not is_available():
+                # DP-8978. The CAD files too: none of them was read.
                 await AsyncMessageBox().warning(
-                    self._widget, self.tr('CAD support'), CAD_INSTALL_HINT)
+                    self._widget, self.tr('CAD support'),
+                    _andSay(CAD_INSTALL_HINT, self.tr(
+                        'Not imported: {files}.').format(files=names_text(
+                            source.name for source in self._toImport))))
                 return
+            self._beginBringingIn()
             try:
                 volumes, surfaces = await self._importThroughStore(
                     cadFiles, unit, tessellation=tessellation)
-            except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-                await modal(
-                    messages.warning,
-                    self._widget, self.tr('Geometry loading error'), str(ex))
+            except Exception as ex:                      # noqa: BLE001
+                await self._sayImportFailed(ex)
                 return
         if surfaceFiles:
             if splitAngle is not None:
@@ -2382,7 +2724,15 @@ class GeometryPage(StepPage):
                 try:
                     await splitDialog.show()
                 except asyncio.exceptions.CancelledError:
+                    if volumes or surfaces:
+                        # DP-8860. The CAD files are stored already: listed,
+                        # or they were meshed and never shown.
+                        try:
+                            await self._writeGeometryRows(volumes, surfaces)
+                        except Exception as ex:      # noqa: BLE001
+                            await self._sayImportFailed(ex)
                     return
+                self._beginBringingIn()
                 # The dialog is where the angle and the smallest piece worth
                 # keeping are chosen. The cut itself is made by the geometry
                 # artifact store, whose pieces are what both meshers stage;
@@ -2392,10 +2742,8 @@ class GeometryPage(StepPage):
                     meshVolumes, meshSurfaces = await self._splitThroughStore(
                         surfaceFiles, unit, splitDialog.featureAngle(),
                         splitDialog.minAreaFraction())
-                except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-                    await modal(
-                        messages.warning,
-                        self._widget, self.tr('Geometry loading error'), str(ex))
+                except Exception as ex:                      # noqa: BLE001
+                    await self._sayImportFailed(ex)
                     return
             else:
                 # Plan 30 §5.2. One write per click: the surface shown is read
@@ -2403,25 +2751,107 @@ class GeometryPage(StepPage):
                 # viewport and the mesher cannot be looking at two different
                 # tessellations of the same file -- and the store's copy is
                 # already in metres, which is why nothing rescales here.
+                self._beginBringingIn()
                 try:
                     meshVolumes, meshSurfaces = await self._importThroughStore(
                         surfaceFiles, unit)
-                except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-                    await modal(
-                        messages.warning,
-                        self._widget, self.tr('Geometry loading error'), str(ex))
+                except Exception as ex:                      # noqa: BLE001
+                    await self._sayImportFailed(ex)
                     return
             volumes = [*volumes, *meshVolumes]
             surfaces = [*surfaces, *meshSurfaces]
 
         try:
             await self._writeGeometryRows(volumes, surfaces)
-        except (RuntimeError, OSError, ValueError, FacadeError) as ex:
-            # RuntimeError alone let a rejected artifact import or an
-            # unreadable file abort the import with nothing said.
-            await modal(
-                messages.warning,
-                self._widget, self.tr('Geometry loading error'), str(ex))
+        except Exception as ex:                      # noqa: BLE001
+            # DP-8860. Whatever it was: the files are in the store by now, and
+            # an error that is not told leaves them there unseen.
+            await self._sayImportFailed(ex)
+            return False
+        return True
+
+    async def _sayImportFailed(self, error) -> None:
+        """Say why nothing more was imported.
+
+        DP-8113. A Cancel is no error: it was told as "Geometry loading
+        error: geometry.import cancelled by request". Of several files, those
+        that were done before it are in the case and are shown; the meshers
+        would have taken them unseen. DP-8860: after an error too. What
+        cannot be shown is taken out of the case.
+        """
+        self._endBringingIn()       # DP-8103: this one is not on its way
+        from foammesh.core.facade.errors import was_cancelled
+
+        said = _withLeftOut(self, _named(
+            self, str(error) or error.__class__.__name__))
+        try:
+            with self.adoptingGeometry():
+                shown = await self.adoptStoreGeometry()
+            if shown:
+                said = _andSay(said, self.tr(
+                    'What was imported before it stays in the list.'))
+        except Exception:                                # noqa: BLE001
+            logging.getLogger(__name__).exception(
+                'the files imported before the failure are not shown')
+            if self._takeOutUnlisted():
+                said = _andSay(said, self.tr(
+                    'None of the files of this import is in the case.'))
+        if was_cancelled(error):
+            await modal(messages.information, self._widget,
+                        self.tr('Import cancelled'), said)
+        else:
+            await modal(messages.warning, self._widget,
+                        self.tr('Geometry loading error'), said)
+
+    #: DP-8961. The files of this import that were not begun.
+    _toImport = ()
+
+    #: DP-8978. The file of this import that is being read, or None.
+    _readingFile = None
+
+    #: DP-8860. The geometries in the case when the import began.
+    _storedBefore = None
+
+    @staticmethod
+    def _storedIds() -> set | None:
+        """The ids in the geometry store; ``None`` where there is none."""
+        from foammesh.core.geometry import GeometryArtifactStore
+
+        path = getattr(getattr(app, 'project', None), 'path', None)
+        if path is None:
+            return None
+        try:
+            return {str(entry.get('geometry_id'))
+                    for entry in GeometryArtifactStore(path).entries()}
+        except (OSError, ValueError):
+            return None
+
+    def _takeOutUnlisted(self) -> bool:
+        """DP-8860. Take what this import stored and no row shows out of the
+        case; whether there was any."""
+        from foammesh.core.geometry import GeometryArtifactStore
+
+        now = self._storedIds()
+        if now is None or self._storedBefore is None:
+            return False
+        rows = app.facadeClient.checkout().getElements('geometry').values()
+        listed = {str(row.value('geometryId') or '') for row in rows}
+        unlisted = now - self._storedBefore - listed
+        if not unlisted:
+            return False
+        GeometryArtifactStore(app.project.path).remove(unlisted)
+        return True
+
+    async def _sayRetessellateFailed(self, error, title='') -> bool:
+        """Say why the bodies were not re-tessellated; whether it was a
+        Cancel, no error (DP-8113), after which those done are shown."""
+        from foammesh.core.facade.errors import was_cancelled
+
+        stopped = was_cancelled(error)
+        await modal(messages.information if stopped else messages.warning,
+                    self._widget, title or self.tr('Re-tessellate'),
+                    str(error))
+        return stopped
 
     async def adoptStoreGeometry(self) -> int:
         """Show geometry that reached the store without this page (DP-2730).
@@ -2440,6 +2870,7 @@ class GeometryPage(StepPage):
         from pathlib import Path
 
         from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.core.geometry.store import STAND_IN
         try:
             entries = GeometryArtifactStore(project.path).entries()
         except (OSError, ValueError):
@@ -2458,6 +2889,7 @@ class GeometryPage(StepPage):
         known = {of(e) for e in db.getElements('geometry').values()}
         missing = [entry for entry in entries
                    if entry.get('artifact') and entry.get('geometry_id')
+                   and not entry.get(STAND_IN)
                    and str(entry['geometry_id']) not in known
                    and str(entry['geometry_id']) not in self._adopting]
         if not missing:
@@ -2489,6 +2921,15 @@ class GeometryPage(StepPage):
         API import (DP-2730) arrives at the same rows through
         :meth:`adoptStoreGeometry`, so both write them one way.
         """
+        # Plan 40 UXB3 (Q4): the project display unit defaults to the unit of
+        # the first geometry. DP-7721: the one the store recorded. A STEP in
+        # mm left the project in m until it was opened again, because the
+        # dialog's own answer was taken, which such a file does not use.
+        from foammesh.core import display_unit
+        project = getattr(app, 'project', None)
+        if getattr(project, 'path', None) is not None:
+            display_unit.adopt_from_store(project.path)
+
         addedVolumes = []
         addedSurfaces = []
 
@@ -2624,6 +3065,7 @@ class GeometryPage(StepPage):
         importer = StlImporter()
         volumes, surfaces = [], []
         for source in files:
+            _begun(self, source)
             parameters = {'source': str(source), 'unit': unit}
             if tessellation and source.suffix.lower() in CAD_SUFFIXES:
                 parameters['tessellation'] = dict(tessellation)
@@ -2642,6 +3084,7 @@ class GeometryPage(StepPage):
             fileVolumes, fileSurfaces = await asyncio.to_thread(compose)
             volumes.extend(fileVolumes)
             surfaces.extend(fileSurfaces)
+        self._readingFile = None
         return volumes, surfaces
 
     def _nextPaletteSlot(self, volumes, surfaces) -> int:
@@ -2670,13 +3113,15 @@ class GeometryPage(StepPage):
         importer = StlImporter()
         volumes, surfaces = [], []
         for source in files:
+            _begun(self, source)
             imported = await app.facadeClient.run(
                 'geometry.import', {'source': str(source), 'unit': unit})
             entry = imported.payload
             geometryId = entry['geometry_id']
             artifact = Path(entry['artifact'])
-            names = {}
-            uuids = {}
+            # A surface that stays as it is keeps the names it was recorded
+            # under.
+            names, uuids = _patchIdentities(entry)
             try:
                 split = await app.facadeClient.run(
                     'geometry.patches.split_by_angle',
@@ -2690,14 +3135,9 @@ class GeometryPage(StepPage):
                 payload = split.payload
                 artifact = artifact.with_name(
                     f"rev{payload['revision']}{artifact.suffix}")
-                for row in payload.get('patches') or ():
-                    if row.get('geometry_id') != geometryId:
-                        continue
-                    if row.get('name') and row.get('patch_uuid'):
-                        uuids[row['name']] = row['patch_uuid']
-                    for ref in row.get('source_refs') or ():
-                        if ref.get('original_name'):
-                            names[ref['original_name']] = row['name']
+                names, uuids = _solidIdentities(
+                    row for row in payload.get('patches') or ()
+                    if row.get('geometry_id') == geometryId)
             def compose(artifact=artifact, names=names, uuids=uuids,
                         source=source, entry=entry, geometryId=geometryId):
                 importer.loadNamedSolids(
@@ -2710,6 +3150,7 @@ class GeometryPage(StepPage):
             pieceVolumes, pieceSurfaces = await asyncio.to_thread(compose)
             volumes.extend(pieceVolumes)
             surfaces.extend(pieceSurfaces)
+        self._readingFile = None
         return volumes, surfaces
 
     def showStoredGeometry(self):
@@ -2740,6 +3181,13 @@ class GeometryPage(StepPage):
         self._ensureInterfacePairPanel()
         self._refreshBoundaries()
         self._updateNextStepAvailable()
+
+    def followStoredChoices(self) -> None:
+        """DP-8322. Something was stored: what the list says of a row can
+        hang on a choice made on another page."""
+        if self._loaded:
+            self._list.followBaseBox()
+            self._list.followRoles()
 
     def _reloadFromDatabase(self):
         """One authoritative rebuild of the tree and the scene.
@@ -2839,9 +3287,9 @@ class GeometryPage(StepPage):
         an imported surface in the edit dialog changed one label out of five.
         """
         db = app.facadeClient.checkout()
-        for gId, surface in db.getElements(
-                'geometry', lambda i, e: i in gIds).items():
-            self._list.update(gId, surface)
+        surfaces = db.getElements('geometry', lambda i, e: i in gIds)
+        self._list.updateAll(surfaces)
+        for gId, surface in surfaces.items():
             self._geometryManager.renameGeometry(gId, surface.value('name'))
             if surface.value('volume') is not None:
                 self._geometryManager.updateIndependentSurface(gId, surface)
@@ -2965,8 +3413,18 @@ class GeometryPage(StepPage):
             self._editLockedGeometry()
         return unlock
 
+    def reload(self):
+        """DP-8505. The rows stay for the same case: ``GeometryList.load``
+        builds them anew only when they are not the case's any more."""
+        self._keepsRows = True
+        try:
+            super().reload()
+        finally:
+            self._keepsRows = False
+
     def _clear(self):
-        self._list.clear()
+        if not getattr(self, '_keepsRows', False):
+            self._list.clear()
 
     def _newVolumeDialog(self):
         dialog = VolumeDialog(self._widget, self._ui.renderingView)

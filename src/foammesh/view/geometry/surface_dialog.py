@@ -11,8 +11,8 @@ from foammesh.support.simple_db.simple_schema import ValidationError
 from foammesh.core.facade.errors import FacadeError, ValidationFailedError
 from foammesh.view import inline_error
 from foammesh.view.combo_items import set_item_enabled
-from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, commit_guard,
-                                                conflict_message)
+from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, busy_refusal,
+                                                commit_guard, conflict_message)
 from widgets.async_message_box import AsyncMessageBox
 
 from foammesh.app import app
@@ -22,9 +22,10 @@ from foammesh.db import surface_authoring as authoring
 from foammesh.db import surface_intent as intent
 from foammesh.rendering.vtk_loader import polyDataToActor
 from foammesh.view.theming.vtk_theme import rgb
-from .move_rows import move_rows
+from .move_rows import CancelStopsTheWork, move_rows
 from .surface_dialog_ui import Ui_SurfaceDialog
 from .transform_widget import TransformWidget
+from foammesh.view.widgets.answer_label import make_room
 from foammesh.view.widgets.limited_inputs import tidy_number
 
 
@@ -114,7 +115,7 @@ def _patchTypeText(patchType) -> str:
     return patchType
 
 
-class SurfaceDialog(QDialog):
+class SurfaceDialog(CancelStopsTheWork, QDialog):
     def __init__(self, parent, renderingView):
         super().__init__(parent)
         self._ui = Ui_SurfaceDialog()
@@ -125,6 +126,7 @@ class SurfaceDialog(QDialog):
         self._transformWidget = TransformWidget(self)
 
         self._gIds = None
+        self._affected = []
         self._dbElement = None
 
         self._sources = None
@@ -197,6 +199,11 @@ class SurfaceDialog(QDialog):
     def gIds(self):
         return self._gIds
 
+    def editedIds(self):
+        """DP-8793. The surfaces OK wrote: the ones the dialog was opened
+        on and the other side of an interface made or let go."""
+        return list(dict.fromkeys([*self._keys(), *self._affected]))
+
     def setData(self, gIds, sources):
         self._gIds = gIds
         self._sources = sources
@@ -223,12 +230,22 @@ class SurfaceDialog(QDialog):
 
     @qasync.asyncSlot()
     async def _accept(self):
+        busy = busy_refusal()
+        if busy:
+            inline_error.show(self, busy)
+            return
         # One click, one commit: the write queue may hold this for
         # seconds on a cold machine, and a second OK in that window
         # submitted the same element twice.
         with commit_guard(self._ui.ok):
             if self._automatic():
                 await self._acceptAutomatic()
+                return
+            # DP-7606. A step typed and not applied is a change too.
+            if not self._transformWidget.applyTyped():
+                return
+            if self._takesBack():
+                await self._acceptTakingBack()
                 return
             try:
                 # Plan 49 SR2. An edit the model cannot hold is refused
@@ -239,35 +256,41 @@ class SurfaceDialog(QDialog):
                 except authoring.EditRefused as error:
                     inline_error.show(self, str(error))
                     return
-                if len(self._gIds) == 1:
-                    # The name lives in two stores - the tree row and the
-                    # artifact's patch manifest - and geometry.rename is the
-                    # only thing that moves both. Running it before the
-                    # working copy is taken keeps a refused name free: nothing
-                    # else has been written yet.
+                # DP-7864. Name, move and edit are one press of OK.
+                async with self.workOfOk() as mark:
+                    if len(self._gIds) == 1:
+                        # The name lives in two stores - the tree row and the
+                        # artifact's patch manifest - and geometry.rename is the
+                        # only thing that moves both. Running it before the
+                        # working copy is taken keeps a refused name free: nothing
+                        # else has been written yet.
+                        try:
+                            await app.facadeClient.run('geometry.rename', {
+                                'geometry_id': self._gIds[0],
+                                'name': self._ui.name.text()})
+                        except ValidationFailedError as error:
+                            inline_error.show(self, str(error))
+                            return
+
+                    if not await self._moveGeometry():
+                        return
+                    db = app.facadeClient.checkout()
+
+                    # Planned against the copy that is committed, so a rename
+                    # that just landed is what the relation labels read.
                     try:
-                        await app.facadeClient.run('geometry.rename', {
-                            'geometry_id': self._gIds[0],
-                            'name': self._ui.name.text()})
-                    except ValidationFailedError as error:
+                        plan = authoring.plan_edit(
+                            db.data(), self._gIds, self._edit())
+                    except authoring.EditRefused as error:
                         inline_error.show(self, str(error))
                         return
+                    authoring.write_plan(db, plan)
+                    self._affected = list(plan.affected)
 
-                if not await self._moveGeometry():
+                    await app.facadeClient.commit_working_copy(
+                        db, action='edit surface', since=mark)
+                if self.stopAsked:
                     return
-                db = app.facadeClient.checkout()
-
-                # Planned against the copy that is committed, so a rename
-                # that just landed is what the relation labels read.
-                try:
-                    plan = authoring.plan_edit(
-                        db.data(), self._gIds, self._edit())
-                except authoring.EditRefused as error:
-                    inline_error.show(self, str(error))
-                    return
-                authoring.write_plan(db, plan)
-
-                await app.facadeClient.commit_working_copy(db, action='edit surface')
 
                 super().accept()
             except CONFLICT_ERRORS as error:
@@ -285,18 +308,30 @@ class SurfaceDialog(QDialog):
                 inline_error.show(self, self.tr('Not saved: {0}').format(error))
 
     async def _acceptAutomatic(self):
-        """Rename if asked, then pair the touching walls (DP-6087)."""
+        """Rename if asked, then pair the touching walls (DP-6087).
+
+        DP-8951. A conformal pair cuts this surface into a new one, and the
+        name went with the old: the new one is given the typed name.
+        """
+        client = app.facadeClient
+        data, typed = client.checkout(), self._ui.name.text().strip()
+        current = (data.getElement('geometry', self._gIds[0])
+                   if len(self._gIds) == 1 else None)
+        named = current is not None and current.value('name') != typed
+        cuts = self._role() == intent.CONFORMAL
+        volumes = {str(key): str(row.value('volume') or '') for key, row
+                   in data.getElements('geometry').items()} if cuts else {}
         try:
-            if len(self._gIds) == 1:
-                current = app.facadeClient.checkout().getElement(
-                    'geometry', self._gIds[0])
-                if current is not None and \
-                        current.value('name') != self._ui.name.text():
-                    await app.facadeClient.run('geometry.rename', {
-                        'geometry_id': self._gIds[0],
-                        'name': self._ui.name.text()})
-            self._autoNote.setText(self.tr('Pairing…'))
-            await app.facadeClient.run('geometry.surface_intent.auto_pair', {
+            if named and cuts:      # refused before anything is cut
+                from foammesh.core.facade.domain_operations import (
+                    DomainOperations)
+                DomainOperations.judge_name(self._keys()[0], typed, data)
+                mark = client.history_mark()
+            elif named:
+                await client.run('geometry.rename', {
+                    'geometry_id': self._gIds[0], 'name': typed})
+            self._sayAuto(self.tr('Pairing…'))
+            result = await client.run('geometry.surface_intent.auto_pair', {
                 'surface_role': self._role(),
                 'geometry_ids': self._keys()})
         except CONFLICT_ERRORS as error:
@@ -307,9 +342,84 @@ class SurfaceDialog(QDialog):
             inline_error.show(self, self.tr('Not paired: {0}').format(error))
             return
         self.geometryRebuilt = True
+        if named and cuts:
+            try:
+                await self._nameTheCut(result.payload, typed, volumes, mark)
+            except FacadeError as error:
+                await AsyncMessageBox().warning(
+                    self, self.tr('Name not kept'),
+                    self.tr('The surfaces are paired, but not named {0}: {1}')
+                    .format(typed, error))
+        super().accept()
+
+    async def _nameTheCut(self, payload, typed, volumes, mark):
+        """Name what this surface was cut into, in one step with the cut.
+
+        A surface that touches several bodies is cut into several: the first
+        takes the name, the next ``<name>_1`` and on.
+        """
+        own = self._keys()[0]
+        bodies = {frozenset(volumes.get(key, '') for key in item['surfaces'])
+                  for item in payload.get('contacts') or ()
+                  if own in item['surfaces']}
+        made = [key for item in payload.get('interfaces') or ()
+                if frozenset((item['volume'], item['partner_volume']))
+                in bodies for key in item['added']]
+        client = app.facadeClient
+        taken = {str(row.value('name')) for row in
+                 client.checkout().getElements('geometry').values()}
+        name, number = typed, 0
+        for key in made or [own]:
+            while name in taken:
+                number += 1
+                name = f'{typed}_{number}'
+            taken.add(name)
+            await client.run('geometry.rename',
+                             {'geometry_id': key, 'name': name})
+        await client.commit_working_copy(
+            client.checkout(), action='pair touching walls', since=mark)
+
+    def _takesBack(self):
+        """DP-8492. External boundary chosen on Gmsh for an interface cut out
+        between two bodies of one file: the cut itself is taken back."""
+        if 'role' not in self._touched or self._role() != intent.EXTERNAL:
+            return False
+        from foammesh.core.facade.interface_takeback import takes_back
+        from foammesh.core.geometry import GeometryArtifactStore
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, engine_holds, read_engine)
+        db = app.facadeClient.checkout()
+        path = getattr(getattr(app, 'project', None), 'path', None)
+        return (bool(path) and engine_holds(read_engine(db), *WHEN_GMSH)
+                and bool(takes_back(
+                    db.data(), GeometryArtifactStore(path).entries(),
+                    'gmsh', self._keys())))
+
+    async def _acceptTakingBack(self):
+        edit = self._edit()
+        parameters = {'geometry_ids': self._keys(),
+                      'surface_role': intent.EXTERNAL}
+        for name, value in (('boundary_category', edit.category),
+                            ('mesh_patch_type', edit.patch_type)):
+            if value is not authoring.KEEP:
+                parameters[name] = value
+        try:
+            await app.facadeClient.run('geometry.surface_intent.edit',
+                                       parameters)
+        except CONFLICT_ERRORS as error:
+            await AsyncMessageBox().warning(
+                self, self.tr('Case changed'), self.tr(conflict_message(error)))
+            return
+        except FacadeError as error:
+            inline_error.show(self, self.tr('Not saved: {0}').format(error))
+            return
+        # The surface is gone and its bodies are whole: a new tree and scene.
+        self.geometryRebuilt = True
         super().accept()
 
     def _connectSignalsSlots(self):
+        # DP-8492. External boundary chosen again is chosen, too.
+        self._ui.role.activated.connect(lambda _index: self._touch('role'))
         self._ui.role.currentIndexChanged.connect(self._onRoleChanged)
         self._pairing.currentIndexChanged.connect(self._onPairingChanged)
         self._jumpKind.currentIndexChanged.connect(self._onJumpKindChanged)
@@ -543,7 +653,7 @@ class SurfaceDialog(QDialog):
                     sentences.append((row['reason'], row['remedy']))
         note = ' '.join(self.tr(part) for part in (sentences[0] if sentences
                                                    else ()) if part)
-        self._interfaceFormNote.setText(note)
+        self._interfaceFormNote.setText(display_unit.in_text(note))
         interface = (role in intent.INTERFACE_ROLES
                      and not self._automatic()) or (
                          role in intent.INTERFACE_ROLES
@@ -610,8 +720,8 @@ class SurfaceDialog(QDialog):
         """Say which walls Automatic would pair, before anything is written."""
         self._previewToken += 1
         token = self._previewToken
-        self._autoNote.setText(self.tr('Looking for the walls this surface '
-                                       'touches...'))
+        self._sayAuto(self.tr('Looking for the walls this surface '
+                              'touches...'))
         # OK stays off until this measure says what it would pair.
         self._autoPreview = None
         self._autoOk()
@@ -623,13 +733,13 @@ class SurfaceDialog(QDialog):
         except FacadeError as error:
             if token == self._previewToken:
                 self._autoPreview = None
-                self._autoNote.setText(str(error))
+                self._sayAuto(display_unit.in_text(error))
                 self._autoOk()
             return
         if token != self._previewToken:
             return
         self._autoPreview = dict(result.payload or {})
-        self._autoNote.setText(self._autoText(self._autoPreview))
+        self._sayAuto(self._autoText(self._autoPreview))
         self._autoOk()
 
     def _autoText(self, payload):
@@ -647,10 +757,15 @@ class SurfaceDialog(QDialog):
         for item in payload.get('skipped') or ():
             lines.append(self.tr('Not paired: {0}. {1}').format(
                 item.get('reason'), item.get('remedy')))
-        if not lines:
+        if not lines and len(self._gIds) > 1:
+            # DP-8793. Manual is for one surface: Pairing is grey here.
+            lines.append(self.tr('No surface of another body touches these. '
+                                 'To pair two surfaces by hand, edit one of '
+                                 'them alone and choose Manual.'))
+        elif not lines:
             lines.append(self.tr('No surface of another body touches this '
                                  'one. Choose Manual to pair it by hand.'))
-        return '\n'.join(lines)
+        return display_unit.in_text('\n'.join(lines))
 
     def _autoOk(self):
         if self._editable:
@@ -675,7 +790,14 @@ class SurfaceDialog(QDialog):
 
         self._loading = True
         try:
-            self._setData(self._ui.role, shared('surfaceRole'))
+            roles = {self._roleOf(row) for row in rows}
+            # DP-8249. As the list calls it; External boundary chosen here
+            # makes it one.
+            self._ui.role.setPlaceholderText(
+                self.tr('Not a boundary') if roles == {''} and rows
+                and intent._text(rows[0].get('surfaceRole')) else '')
+            self._setData(self._ui.role,
+                          roles.pop() if len(roles) == 1 else None)
             category = shared('boundaryCategory')
             self._fillPurposes(category)
             self._setData(self._ui.purpose, category)
@@ -761,11 +883,46 @@ class SurfaceDialog(QDialog):
                         if reference == intent.SURROUNDING_REGION else label)
                 combo.addItem(text, reference)
 
+    def _roleOf(self, row) -> str:
+        """The stored role of *row*, none for a drawn shape that is no
+        boundary though every new surface is stored as one (DP-8249).
+
+        DP-8914. What somebody stated of a face of a Hex6 is shown, with
+        :meth:`_hex6Note`: it holds as soon as that box is the base grid's.
+        """
+        if self._drawnAsIs(row) and intent._text(
+                row.get('intentOrigin')) not in intent.STATED_ORIGINS:
+            return ''
+        return intent._text(row.get('surfaceRole'))
+
+    def _drawnAsIs(self, row) -> bool:
+        return intent.drawn_as_is(row, ((self._document or {}).get(
+            'baseGrid') or {}).get('boundingHex6'))
+
+    def _hex6Note(self) -> str:
+        """DP-8914. Why External boundary on a face of a Hex6 that is not the
+        box of the base grid makes no boundary yet, or ``''``."""
+        if self._role() != intent.EXTERNAL or not any(
+                self._drawnAsIs(row)
+                and intent._text(row.get('shape')) in intent._HEX6_FACES
+                for row in (authoring._row(self._document, key) or {}
+                            for key in self._keys())):
+            return ''
+        from foammesh.view.engine_context import (
+            WHEN_GMSH, engine_holds, read_engine)
+        if engine_holds(read_engine(app.facadeClient.checkout()), *WHEN_GMSH):
+            return self.tr(      # that route has no Base grid step
+                'Gmsh makes no boundary of the faces of a drawn Hex6. The '
+                'role and purpose set here are kept and not used.')
+        return self.tr(
+            'The faces of a Hex6 are boundaries of the mesh only when it is '
+            'chosen in Box around geometry of the Base grid step. The role '
+            'and purpose set here are kept until then.')
+
     def _role(self):
         role = self._ui.role.currentData()
         if role is None and self._document is not None:
-            values = {intent._text((authoring._row(self._document, key) or {})
-                                   .get('surfaceRole'))
+            values = {self._roleOf(authoring._row(self._document, key) or {})
                       for key in self._keys()}
             role = values.pop() if len(values) == 1 else None
         return role or None
@@ -989,10 +1146,18 @@ class SurfaceDialog(QDialog):
 
     def _showIssues(self, found):
         """One plain line per unresolved surface: which, why, what to do."""
-        text = '\n'.join(issue.text() for issue in found)
-        self._ui.intentIssue.setText(text)
+        text = '\n'.join(filter(None, (
+            *(issue.text() for issue in found), self._hex6Note())))
+        self._ui.intentIssue.setText(display_unit.in_text(text))
         self._ui.intentIssue.setVisible(bool(text))
         self._fitToIssue()
+
+    def _sayAuto(self, text):
+        """The line under Automatic. DP-8231: the whole of it, by the way
+        :meth:`_fitToIssue` goes; "Not paired: ..." was cut off."""
+        self._autoNote.setText(text)
+        self._fitTo(self._autoNote)
+        make_room(self._autoNote)
 
     def _fitToIssue(self):
         """Grow the dialog until the whole note under the controls shows.
@@ -1002,7 +1167,9 @@ class SurfaceDialog(QDialog):
         symmetryPlane line was cut off after "and OpenFOAM" (MEASURED on the
         packaged build 2026-10-26).
         """
-        label = self._ui.intentIssue
+        self._fitTo(self._ui.intentIssue)
+
+    def _fitTo(self, label):
         # The label sits in a group box whose layout does not pass the wrap
         # height up, so it is asked for outright: the dialog then grows to
         # the label's minimum.
@@ -1018,6 +1185,7 @@ class SurfaceDialog(QDialog):
 
         for polyData in self._sources.values():
             actor = polyDataToActor(polyData)
+            self._transformWidget.place(actor)
             actor.GetProperty().SetRepresentationToSurface()
             actor.GetProperty().EdgeVisibilityOn()
             actor.GetProperty().SetLineWidth(1.0)

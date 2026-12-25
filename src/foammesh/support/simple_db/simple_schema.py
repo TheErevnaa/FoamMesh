@@ -2,11 +2,13 @@
 # -*- coding: utf-8 -*-
 
 from collections.abc import Mapping
+from decimal import Decimal
 from enum import Enum, auto
 
 from PySide6.QtCore import QObject
 
 from foammesh.support import field_complaint
+from foammesh.support.validation import readNumber
 
 
 class ErrorType(Enum):
@@ -237,7 +239,7 @@ class FloatType(PrimitiveType):
             return None
 
         try:
-            v = float(value)
+            v = readNumber(value)
         except Exception as error:
             # What the box needs is a number; the CPython message about a
             # failed conversion is for a log, not for a dialog.
@@ -258,6 +260,11 @@ class IntType(FloatType):
     def __init__(self):
         super().__init__()
         self._default = '0'
+
+    def setDefault(self, default):
+        # Named first, so ``validate`` below knows its spelling.
+        self._default = default
+        return super().setDefault(default)
 
     def _numberClause(self):
         return field_complaint.whole_number_clause()
@@ -282,6 +289,19 @@ class IntType(FloatType):
         if int(f) != f:
             raise ValidationError(
                 ErrorType.TypeError, field_complaint.whole_number_clause(), name)
+
+        # DP-7238. "1e1" and "10.0" are whole numbers, but ``int()`` cannot
+        # read them, and that is how the readers take these fields. They are
+        # kept as "10". A field's own default keeps its spelling ("1e7" for
+        # maxLocalCells, which the dictionary writer reads as a float): it is
+        # hashed into the record of every finished step, and another spelling
+        # would call every finished mesh out of date.
+        if value == self._default:
+            return value
+        try:
+            int(value)
+        except ValueError:
+            value = str(int(Decimal(value)))
 
         return value
 

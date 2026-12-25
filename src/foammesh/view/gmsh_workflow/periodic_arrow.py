@@ -118,9 +118,9 @@ def scope_normal(token: str):
 def model_centre():
     """DP-7131. The centre of the loaded model's surfaces, or ``None``."""
     try:
-        from foammesh.app import app
-        manager = getattr(app.window, 'geometryManager', None)
-        bounds = manager.getSurfaceBounds() if manager is not None else None
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+        bounds = model_bounds()
         if bounds is None:
             return None
         # DP-7196. ``getSurfaceBounds`` returns a ``Bounds``, not a sequence:
@@ -245,64 +245,64 @@ class _ArrowCanvas(QWidget):
         return axes, [(p[axes[0]], p[axes[1]]) for p in points]
 
     def paintEvent(self, _event):                       # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        palette = self.palette()
-        text = palette.color(palette.ColorRole.WindowText)
-        projected = self.projected()
-        if projected is None:
-            painter.setPen(text)
-            painter.drawText(self.rect().adjusted(8, 8, -8, -8),
-                             Qt.AlignLeft | Qt.TextWordWrap,
-                             str(self._info.get('problem') or ''))
-            return
-        _axes, (start, end, mapped) = projected
-        xs = [start[0], end[0], mapped[0]]
-        ys = [start[1], end[1], mapped[1]]
-        lo_x, hi_x, lo_y, hi_y = min(xs), max(xs), min(ys), max(ys)
-        width = max(hi_x - lo_x, 1e-12)
-        height = max(hi_y - lo_y, 1e-12)
-        pad = 18.0
-        scale = min((self.width() - 2 * pad) / width,
-                    (self.height() - 2 * pad) / height)
-        if not math.isfinite(scale) or scale <= 0:
-            scale = 1.0
-        scale = min(scale, 1e9)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            palette = self.palette()
+            text = palette.color(palette.ColorRole.WindowText)
+            projected = self.projected()
+            if projected is None:
+                painter.setPen(text)
+                painter.drawText(self.rect().adjusted(8, 8, -8, -8),
+                                 Qt.AlignLeft | Qt.TextWordWrap,
+                                 str(self._info.get('problem') or ''))
+                return
+            _axes, (start, end, mapped) = projected
+            xs = [start[0], end[0], mapped[0]]
+            ys = [start[1], end[1], mapped[1]]
+            lo_x, hi_x, lo_y, hi_y = min(xs), max(xs), min(ys), max(ys)
+            width = max(hi_x - lo_x, 1e-12)
+            height = max(hi_y - lo_y, 1e-12)
+            pad = 18.0
+            scale = min((self.width() - 2 * pad) / width,
+                        (self.height() - 2 * pad) / height)
+            if not math.isfinite(scale) or scale <= 0:
+                scale = 1.0
+            scale = min(scale, 1e9)
 
-        def at(point):
-            return QPointF(pad + (point[0] - lo_x) * scale,
-                           self.height() - pad - (point[1] - lo_y) * scale)
+            def at(point):
+                return QPointF(pad + (point[0] - lo_x) * scale,
+                               self.height() - pad - (point[1] - lo_y) * scale)
 
-        source_colour = QColor(40, 110, 200)
-        target_colour = QColor(200, 100, 30)
-        a, b, m = at(start), at(end), at(mapped)
-        pen = QPen(text)
-        pen.setWidthF(1.6)
-        painter.setPen(pen)
-        painter.drawLine(a, b)
-        # Head of the arrow, at the target end.
-        dx, dy = b.x() - a.x(), b.y() - a.y()
-        length = math.hypot(dx, dy)
-        if length > 1.0:
-            ux, uy = dx / length, dy / length
-            head = QPolygonF([
-                b, QPointF(b.x() - 9 * ux + 4 * uy, b.y() - 9 * uy - 4 * ux),
-                QPointF(b.x() - 9 * ux - 4 * uy, b.y() - 9 * uy + 4 * ux)])
-            painter.setBrush(text)
-            painter.drawPolygon(head)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(source_colour)
-        painter.drawEllipse(a, 5, 5)
-        painter.setBrush(target_colour)
-        painter.drawEllipse(b, 5, 5)
-        if math.hypot(m.x() - b.x(), m.y() - b.y()) > 3.0:
-            painter.setBrush(Qt.NoBrush)
-            miss_pen = QPen(QColor(190, 40, 40))
-            miss_pen.setWidthF(1.6)
-            miss_pen.setStyle(Qt.DashLine)
-            painter.setPen(miss_pen)
-            painter.drawEllipse(m, 6, 6)
-            painter.drawLine(b, m)
+            source_colour = QColor(40, 110, 200)
+            target_colour = QColor(200, 100, 30)
+            a, b, m = at(start), at(end), at(mapped)
+            pen = QPen(text)
+            pen.setWidthF(1.6)
+            painter.setPen(pen)
+            painter.drawLine(a, b)
+            # Head of the arrow, at the target end.
+            dx, dy = b.x() - a.x(), b.y() - a.y()
+            length = math.hypot(dx, dy)
+            if length > 1.0:
+                ux, uy = dx / length, dy / length
+                head = QPolygonF([
+                    b, QPointF(b.x() - 9 * ux + 4 * uy, b.y() - 9 * uy - 4 * ux),
+                    QPointF(b.x() - 9 * ux - 4 * uy, b.y() - 9 * uy + 4 * ux)])
+                painter.setBrush(text)
+                painter.drawPolygon(head)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(source_colour)
+            painter.drawEllipse(a, 5, 5)
+            painter.setBrush(target_colour)
+            painter.drawEllipse(b, 5, 5)
+            if math.hypot(m.x() - b.x(), m.y() - b.y()) > 3.0:
+                painter.setBrush(Qt.NoBrush)
+                miss_pen = QPen(QColor(190, 40, 40))
+                miss_pen.setWidthF(1.6)
+                miss_pen.setStyle(Qt.DashLine)
+                painter.setPen(miss_pen)
+                painter.drawEllipse(m, 6, 6)
+                painter.drawLine(b, m)
 
 
 class PeriodicArrowView(QWidget):

@@ -12,6 +12,7 @@ headless API/CLI clients.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import gzip
 import json
@@ -24,9 +25,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from foammesh.support import own_writes
+from foammesh.support.stoppable_read import go_on
+from foammesh.support.utils import replace_retrying
+
 
 SIDECAR_DIRECTORY = 'foammesh'
 CASE_METADATA_FILE = 'project.json'
+#: DP-7757. A case's settings; a case made without the window may still keep
+#: them in the case folder itself and have no ``project.json``.
+SETTINGS_FILE = 'configurations.h5'
 CASE_METADATA_VERSION = 2
 DEFAULT_OPENFOAM_TARGET = 'openfoam-foundation-v13'
 _REQUIRED_POLY_MESH_FILES = ('boundary', 'faces', 'owner', 'points')
@@ -36,6 +44,27 @@ _FINGERPRINT_POLY_MESH_FILES = ('boundary', 'faces', 'neighbour', 'owner', 'poin
 
 class CaseMetadataError(ValueError):
     """A sidecar metadata document is malformed or unsupported."""
+
+
+class CaseRecordNotWritten(OSError):
+    """DP-8388. The record of a case could not be written: said in words. It
+    was shown as "[WinError 5] Access is denied: ..." with two long paths."""
+
+    code = 'record_not_written'
+
+    def __init__(self, folder, error: OSError):
+        why = str(error.strerror or error).rstrip('.')
+        todo = ('Free some space there and try again.'
+                if error.errno == errno.ENOSPC else
+                'Close the program that has it open, or allow changes in that '
+                'folder, and try again.')
+        self.message = (f'The case record {CASE_METADATA_FILE} in {folder} '
+                        f'could not be written: {why}. {todo}')
+        super().__init__(self.message)
+        self.errno = error.errno
+
+    def __str__(self) -> str:
+        return self.message
 
 
 def _utc_now() -> str:
@@ -340,6 +369,17 @@ def _poly_mesh_path(case_path: Path) -> Path:
 _FINGERPRINT_CACHE: dict = {}
 
 
+def is_whole_poly_mesh(poly_mesh_path: str | Path) -> bool:
+    """Whether the folder holds a mesh that can be read and put back."""
+    try:
+        if _missing_poly_mesh_files(Path(poly_mesh_path)):
+            return False
+        validate_poly_mesh_headers(poly_mesh_path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def fingerprint_poly_mesh(poly_mesh_path: Path) -> MeshFingerprint:
     """Return a deterministic SHA-256 fingerprint of a complete polyMesh.
 
@@ -387,6 +427,7 @@ def fingerprint_poly_mesh(poly_mesh_path: Path) -> MeshFingerprint:
         with file_path.open('rb') as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b''):
                 digest.update(chunk)
+                go_on()                                        # DP-8162
     result = MeshFingerprint(digest=digest.hexdigest(), files=tuple(selected))
     if cache_key is not None:
         if len(_FINGERPRINT_CACHE) >= 16:
@@ -412,6 +453,20 @@ LEGACY_SIDECAR_REASON = (
     'existing mesh; the case opens as External mesh with no workflow state')
 
 
+def holds_settings(folder: Path) -> bool:
+    """Whether *folder* holds a case's settings, and not a file of that name."""
+    try:
+        with (folder / SETTINGS_FILE).open('rb') as stream:
+            return stream.read(8) == b'\x89HDF\r\n\x1a\n'
+    except OSError:
+        return False
+
+
+#: DP-7757. Such a case is completed when it is opened (``core.case.sidecar``).
+UNRECORDED_CASE_REASON = (
+    'the case was made without the window and has no project.json yet')
+
+
 def classify_case(path: str | Path) -> CaseClassification:
     """Classify a candidate case directory without changing it.
 
@@ -426,9 +481,13 @@ def classify_case(path: str | Path) -> CaseClassification:
         return CaseClassification(CaseKind.INVALID, case_path, reasons=('path is not a directory',))
 
     metadata_path = case_path / SIDECAR_DIRECTORY / CASE_METADATA_FILE
-    if metadata_path.exists():
+    recorded = metadata_path.exists()
+    if recorded or any(holds_settings(folder)
+                       for folder in (metadata_path.parent, case_path)):
+        if not recorded:
+            metadata_path = None
         try:
-            metadata = load_case_metadata(case_path)
+            metadata = load_case_metadata(case_path) if recorded else None
         except CaseMetadataError as error:
             return CaseClassification(
                 CaseKind.INVALID, case_path, metadata_path=metadata_path,
@@ -449,7 +508,9 @@ def classify_case(path: str | Path) -> CaseClassification:
                     CaseKind.INVALID, case_path, metadata_path=metadata_path,
                     reasons=(f'invalid polyMesh: {error}',))
         reasons: tuple[str, ...] = ()
-        if poly_mesh_path is not None and metadata.workflow is WorkflowMode.NONE:
+        if not recorded:
+            reasons = (UNRECORDED_CASE_REASON,)
+        elif poly_mesh_path is not None and metadata.workflow is WorkflowMode.NONE:
             reasons = (LEGACY_SIDECAR_REASON,)
         return CaseClassification(
             CaseKind.FOAMMESH_CASE, case_path, poly_mesh_path, metadata_path,
@@ -509,9 +570,18 @@ def load_case_metadata(case_path: str | Path) -> CaseMetadata:
 
 def save_case_metadata(case_path: str | Path, metadata: CaseMetadata, *,
                        failure_injector=None) -> Path:
-    """Atomically persist sidecar metadata and return its final path."""
+    """Atomically persist sidecar metadata and return its final path.
+    :class:`CaseRecordNotWritten` is raised when it cannot be written."""
     sidecar = Path(case_path) / SIDECAR_DIRECTORY
-    sidecar.mkdir(parents=True, exist_ok=True)
+    try:
+        sidecar.mkdir(parents=True, exist_ok=True)
+        return _write_case_metadata(sidecar, metadata, failure_injector)
+    except OSError as error:
+        raise CaseRecordNotWritten(sidecar, error) from error
+
+
+def _write_case_metadata(sidecar: Path, metadata: CaseMetadata,
+                         failure_injector) -> Path:
     destination = sidecar / CASE_METADATA_FILE
     temporary = destination.with_suffix(f'{destination.suffix}.tmp')
     payload = json.dumps(metadata.to_dict(), indent=2, sort_keys=True) + '\n'
@@ -525,7 +595,8 @@ def save_case_metadata(case_path: str | Path, metadata: CaseMetadata, *,
             os.fsync(output.fileno())
             inject('after_fsync')
         inject('before_replace')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
+        own_writes.record(destination)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -551,8 +622,12 @@ def resolve_workflow(metadata: CaseMetadata | None,
             return WorkflowResolution(
                 WorkflowMode.AUTHORED, metadata.mesh_origin,
                 metadata.artifact_state, 'authored mesh fingerprint matches')
+        # DP-7906. The mesh is not the one this workflow recorded, and is
+        # called stale; the steps are the case's own all the same. This said
+        # External mesh, and a project saved while a run was being cancelled
+        # opened without its Geometry to Export pages.
         return WorkflowResolution(
-            WorkflowMode.MESH_EXTERNAL, MeshOrigin.OPENED_NATIVE,
+            WorkflowMode.AUTHORED, metadata.mesh_origin,
             ArtifactState.STALE,
             'mesh fingerprint differs from authored workflow provenance')
 
@@ -587,16 +662,24 @@ def record_generated_mesh(case_path: str | Path, *,
     is the user's, and leaving it is what ``workflow.start_authored`` is for --
     it retains a recovery copy of the external mesh, which this must not skip.
 
+    DP-7744. A case made without the window has no sidecar, and its mesh was
+    recorded nowhere: moved or repaired, it passed for somebody else's, and
+    the next export left out its sliding interfaces, fans, screens and
+    periodic pairs. FoamMesh's own case is given one here. A folder FoamMesh
+    keeps nothing in is not.
+
     Returns the metadata written, or ``None`` when there is nothing to record.
     """
     case_path = Path(case_path)
-    if not (case_path / SIDECAR_DIRECTORY / CASE_METADATA_FILE).is_file():
+    if not (case_path / SIDECAR_DIRECTORY).is_dir():
         return None
     try:
         fingerprint = fingerprint_poly_mesh(_poly_mesh_path(case_path))
     except (OSError, ValueError):
         return None
-    metadata = load_case_metadata(case_path)
+    metadata = (load_case_metadata(case_path)
+                if (case_path / SIDECAR_DIRECTORY / CASE_METADATA_FILE).is_file()
+                else new_case_metadata(case_path))
     if metadata.workflow is WorkflowMode.MESH_EXTERNAL:
         return None
     if (metadata.workflow is WorkflowMode.AUTHORED
@@ -606,6 +689,51 @@ def record_generated_mesh(case_path: str | Path, *,
     updated = metadata.with_generated_mesh(fingerprint, provenance=provenance)
     save_case_metadata(case_path, updated)
     return updated
+
+
+def leave_external_mesh(case_path: str | Path) -> None:
+    """The loaded mesh of the case is replaced by one of its own (DP-7830).
+
+    Called where an Undo, a Redo or an undone unlock puts the workflow's mesh
+    back over a loaded one, before :func:`record_generated_mesh`, which leaves
+    a case of an external mesh as it is.
+    """
+    if not (Path(case_path) / SIDECAR_DIRECTORY / CASE_METADATA_FILE).is_file():
+        return
+    metadata = load_case_metadata(case_path)
+    if metadata.workflow is WorkflowMode.MESH_EXTERNAL:
+        save_case_metadata(case_path, metadata.evolve(
+            workflow=WorkflowMode.NONE, mesh_origin=MeshOrigin.NONE,
+            artifact_state=ArtifactState.ABSENT, mesh_fingerprint=None,
+            authored_workflow_suspended=False,
+            provenance=_without_mesh_frame(metadata.provenance, None)))
+
+
+def new_case_metadata(case_path: str | Path) -> CaseMetadata:
+    """The sidecar of a case that has none, with the id the case is known by.
+
+    DP-7744. Its hand-offs were written with that id (DP-7393).
+    """
+    from foammesh.core.import_export.foammesh_records import case_id
+    try:
+        return CaseMetadata(case_id=str(uuid.UUID(str(case_id(case_path)))))
+    except ValueError:
+        return CaseMetadata()
+
+
+def record_mesh_removed(case_path: str | Path) -> None:
+    """The case's mesh was taken out of it (DP-7580).
+
+    Only the record of Scale, Translate and Rotate goes: it is about that
+    mesh, and its recovery point keeps it. The rest stays as it does when a
+    mesh is deleted, so a restored mesh is recognised.
+    """
+    if not (Path(case_path) / SIDECAR_DIRECTORY / CASE_METADATA_FILE).is_file():
+        return
+    metadata = load_case_metadata(case_path)
+    if 'mesh_transform' in metadata.provenance:
+        save_case_metadata(case_path, metadata.evolve(
+            provenance=_without_mesh_frame(metadata.provenance, None)))
 
 
 def adopt_unrecorded_workflow_mesh(case_path: str | Path
@@ -631,14 +759,20 @@ def adopt_unrecorded_workflow_mesh(case_path: str | Path
     """
     case_path = Path(case_path)
     sidecar = case_path / SIDECAR_DIRECTORY
-    if not (sidecar / CASE_METADATA_FILE).is_file():
-        return None
-    try:
-        metadata = load_case_metadata(case_path)
-    except (OSError, ValueError):
-        return None
-    if metadata.workflow is not WorkflowMode.NONE:
-        return None
+    if (sidecar / CASE_METADATA_FILE).is_file():
+        try:
+            metadata = load_case_metadata(case_path)
+        except (OSError, ValueError):
+            return None
+        if metadata.workflow is not WorkflowMode.NONE:
+            return None
+    # DP-7896. A first Run to end that ended after its base grid: the file
+    # was packed, or the window closed, before the run could record that mesh.
+    from foammesh.core.mesh import mesh_stage
+    step = mesh_stage.maker_step(case_path)
+    if step:
+        return record_generated_mesh(case_path, provenance={
+            'generated_by': f'snappy:{step}'})
     try:
         state = json.loads((sidecar / 'mesh-state.json').read_text(
             encoding='utf-8'))

@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import weakref
+
 from PySide6.QtCore import QEvent, QSize
 from PySide6.QtWidgets import QCheckBox
 
@@ -16,6 +18,16 @@ from foammesh.view.theming.icons import load_themed_icon
 #: palette in both themes and in every icon mode.
 _CHEVRON_CLOSED = ':/icons/chevron-forward.svg'
 _CHEVRON_OPEN = ':/icons/chevron-down.svg'
+
+
+def open_folds_round(widget) -> None:
+    """DP-8235. Open every closed fold *widget* stands behind."""
+    while widget is not None:
+        fold = getattr(widget, 'foldHeader', None)
+        header = fold() if fold is not None else None
+        if header is not None and not header.isChecked():
+            header.setChecked(True)
+        widget = widget.parentWidget()
 
 
 class FolderHeader(QCheckBox):
@@ -74,6 +86,8 @@ class FolderHeader(QCheckBox):
 
     def setContents(self, widget):
         self._contents = widget
+        #: DP-8235. What is behind a fold can open it (``open_folds_round``).
+        widget.foldHeader = weakref.ref(self)
         self._contents.setVisible(self.isChecked())
         self.toggled.connect(self._toggled)
 

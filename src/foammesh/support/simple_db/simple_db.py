@@ -8,7 +8,7 @@ import yaml
 
 from foammesh.support import field_complaint
 from foammesh.support.simple_db.simple_schema import (
-    SimpleSchema, SchemaList, PrimitiveType, EnumType, ValidationError,
+    IntKeyList, SimpleSchema, SchemaList, PrimitiveType, EnumType, ValidationError,
     ErrorType, validateData)
 
 
@@ -147,6 +147,22 @@ def _diffLeaves(schema, baseline, content, prefix=''):
         changes[prefix] = ('set', content)
 
     return changes
+
+
+def _noteRowNumbers(schema, content, path, last):
+    """Raise *last*, ``{list path: number}``, to the highest row in *content*."""
+    if not isinstance(content, dict):
+        return
+    if isinstance(schema, SchemaList):
+        if content and isinstance(schema, IntKeyList):
+            last[path] = max(last.get(path, 0), *(int(key) for key in content))
+        for key, row in content.items():
+            _noteRowNumbers(schema.elementSchema(), row, f'{path}/{key}', last)
+    elif isinstance(schema, dict):
+        for field, part in schema.items():
+            if isinstance(part, (dict, SchemaList)):
+                _noteRowNumbers(part, content.get(field),
+                                f'{path}/{field}' if path else field, last)
 
 
 def _applyLeaf(content, path, change):
@@ -304,8 +320,9 @@ class SimpleDB(SimpleSchema):
         self._editable = False
         self._modified = False
         self._base = ''
-        #: Bumped by every commit, so a working copy can tell whether the
-        #: database it was taken from has moved on.
+        #: Bumped by everything that changes the document (a commit, an undo,
+        #: a load), so a working copy can tell whether the database it was
+        #: taken from has moved on.
         self._revision = 0
         #: What this copy was handed at checkout, kept so a commit can tell
         #: its own edits apart from someone else's.
@@ -318,6 +335,10 @@ class SimpleDB(SimpleSchema):
         #: ``addElement`` handed it must be able to find its own element
         #: afterwards rather than whatever now occupies that number.
         self._remappedKeys = {}
+        #: DP-7307. The highest row number each list has held, as ``{list path:
+        #: number}``. A row an undo or a removal took away keeps its number, so
+        #: an edit an open copy holds for it cannot land on a later row.
+        self._lastRows = {}
         #: Plan 50 IP11 (DP-6341). Set on what :meth:`view` hands out: the
         #: content is the live document, shared, and every write refuses.
         self._readOnly = False
@@ -332,9 +353,38 @@ class SimpleDB(SimpleSchema):
     def isModified(self):
         return self._modified
 
+    def _rowNumbers(self):
+        """``_lastRows`` with the rows present now counted in."""
+        last = dict(self._lastRows)
+        _noteRowNumbers(self._schema, self._content, self._base, last)
+        return last
+
+    def _taken(self, path, content, *others):
+        """What the next row number of the list at *path* must stay clear of."""
+        path = '/'.join(part for part in (self._base, path) if part)
+        last = max(db._lastRows.get(path, 0) for db in (self, *others))
+        return {**content, str(last): None} if last else content
+
+    def _givenOutSince(self, data, changed):
+        """Rows *data* added under a number held here since it was taken.
+
+        DP-7307. An undo may have removed that row again, so nothing collides,
+        but another open copy can still hold an edit for it.
+        """
+        used = set()
+        for path, change in changed.items():
+            listPath, _, key = path.rpartition('/')
+            full = '/'.join(part for part in (data._base, listPath) if part)
+            last = self._lastRows.get(full, 0)
+            if (change[0] == 'add' and last
+                    and data._lastRows.get(full, 0) < int(key) <= last):
+                used.add(path)
+        return used
+
     def createData(self):
         self._refuseIfView('createData')
         self._content = self.generateData()
+        self._revision += 1
 
     def data(self):
         if self._readOnly:
@@ -361,10 +411,16 @@ class SimpleDB(SimpleSchema):
         restored twice -- redo re-pushes what it just restored -- without the
         second restore handing back a document the first one has since been
         edited through.
+
+        DP-7233. It is a change like a commit, so it raises the revision too:
+        a working copy taken before it used to replace the document whole when
+        it was committed, which silently put the undone change back.
         """
         self._refuseIfView('restore')
+        self._lastRows = self._rowNumbers()
         self._content = copy.deepcopy(snapshot)
         self._modified = True
+        self._revision += 1
 
     def _subtree(self, path):
         """The schema and the content under ``path``, uncopied."""
@@ -395,6 +451,7 @@ class SimpleDB(SimpleSchema):
         subData._checkout_revision = self._revision
         subData._editable = True
         subData._base = f'{self._base}/{path}' if self._base else path
+        subData._lastRows = self._rowNumbers()
 
         return subData
 
@@ -466,6 +523,11 @@ class SimpleDB(SimpleSchema):
 
         return int(moved) if isinstance(key, int) else moved
 
+    def isChanged(self) -> bool:
+        """Whether committing this copy would change anything (DP-7864)."""
+        return self._baseline is None or bool(
+            _diffLeaves(self._schema, self._baseline, self._content))
+
     def commit(self, data):
         """ Replaces part of the data
 
@@ -481,6 +543,7 @@ class SimpleDB(SimpleSchema):
         if not data._modified or not data._editable:
             return {}
 
+        self._lastRows = self._rowNumbers()
         remap = {}
         if data._base == self._base:
             if (data._baseline is None
@@ -492,7 +555,14 @@ class SimpleDB(SimpleSchema):
                 remap = self._merge(data)
         else:
             path = data._base[len(self._base) + 1:] if self._base else data._base
-            schema, content, field = self._get(path)
+            try:
+                _schema, content, field = self._get(path)
+                present = field in content
+            except KeyError:
+                present = False
+            if not present:
+                # DP-7308. The row this copy is of was undone or removed.
+                raise ConcurrentEditError([path])
             if (data._baseline is None
                     or data._checkout_revision == self._revision):
                 # Nothing landed since this copy was taken, so the subtree it
@@ -542,8 +612,9 @@ class SimpleDB(SimpleSchema):
         landed = {key.lstrip('/'): change for key, change in _diffLeaves(
             data._schema, data._baseline, current).items()}
 
-        conflicts = sorted(leaf for leaf in set(changed) & set(landed)
-                           if changed[leaf] != landed[leaf])
+        conflicts = sorted({leaf for leaf in set(changed) & set(landed)
+                            if changed[leaf] != landed[leaf]}
+                           | self._givenOutSince(data, changed))
         if conflicts:
             raise ConcurrentEditError(
                 f'{path}/{leaf}' if path else leaf for leaf in conflicts)
@@ -552,6 +623,8 @@ class SimpleDB(SimpleSchema):
         for leaf in sorted(changed):
             _applyLeaf(merged, leaf, changed[leaf])
 
+        if isinstance(data._schema, SchemaList):
+            return data._schema.validate(merged)
         return validateData(merged, data._schema)
 
     def _merge(self, data):
@@ -569,8 +642,9 @@ class SimpleDB(SimpleSchema):
         if remap:
             changed = _diffLeaves(self._schema, data._baseline, data._content)
 
-        conflicts = sorted(path for path in set(changed) & set(landed)
-                           if changed[path] != landed[path])
+        conflicts = sorted({path for path in set(changed) & set(landed)
+                            if changed[path] != landed[path]}
+                           | self._givenOutSince(data, changed))
         if conflicts:
             data._content = untouched
             raise ConcurrentEditError(conflicts)
@@ -607,12 +681,13 @@ class SimpleDB(SimpleSchema):
         its referrers.
         """
         indexed = set(self.positionAddressedLists())
+        given = self._givenOutSince(data, changed)
         collided = {}
         for path, change in changed.items():
             if change[0] != 'add':
                 continue
             other = landed.get(path)
-            if other is None or other[0] != 'add':
+            if path not in given and (other is None or other[0] != 'add'):
                 continue
             listPath, _, key = path.rpartition('/')
             if listPath in indexed:
@@ -629,7 +704,8 @@ class SimpleDB(SimpleSchema):
                 continue
 
             incoming = _container(data._content, listPath) or {}
-            taken = dict.fromkeys(list(current) + list(incoming))
+            taken = dict(self._taken(
+                listPath, dict.fromkeys([*current, *incoming]), data))
             mapping = {}
             for key in sorted(keys, key=_keyOrder):
                 try:
@@ -733,7 +809,8 @@ class SimpleDB(SimpleSchema):
         if not isinstance(schema, SchemaList):
             raise TypeError
 
-        key = schema.key(key, content)
+        key = schema.key(
+            key, self._taken(path, content) if key is None else content)
         if key in content:
             raise KeyError
 
@@ -757,7 +834,8 @@ class SimpleDB(SimpleSchema):
         if not isinstance(schema, SchemaList):
             raise TypeError
 
-        key = schema.key(key, content)
+        key = schema.key(
+            key, self._taken(path, content) if key is None else content)
         if key in content:
             raise KeyError
 
@@ -945,7 +1023,9 @@ class SimpleDB(SimpleSchema):
 
     def loadYaml(self, data, fillWithDefault=False):
         self._refuseIfView('loadYaml')
+        self._lastRows = self._rowNumbers()
         self._content = self.validateData(yaml.full_load(data), fillWithDefault=fillWithDefault)
+        self._revision += 1
 
     def _get(self, path):
         if path is None:

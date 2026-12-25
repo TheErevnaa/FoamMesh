@@ -33,12 +33,13 @@ rather than silently joining to nothing.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Iterable, Mapping
+
+from foammesh.support.utils import replace_retrying
 
 IDENTITY_SCHEMA_VERSION = 1
 
@@ -86,7 +87,8 @@ class PatchIdentity:
     #: ``prepared`` when joined to the group manifest and verified;
     #: ``background`` for a face of the background block, which represents no
     #: imported surface at all; ``fabricated`` when some layer invented the
-    #: identity.
+    #: identity; ``model`` for such a face where the mesh is held against the
+    #: model it was made of (:meth:`IdentityMap.of_the_model`), never stored.
     origin: str = 'prepared'
     reason: str = ''
     #: For a background face: ``authored`` when a person named it and said
@@ -160,6 +162,16 @@ class IdentityMap:
         """The faces of the background block, which no import produced."""
         return tuple(item for item in self.entries
                      if item.origin == 'background')
+
+    def of_the_model(self) -> 'IdentityMap':
+        """DP-8559. These patches held against the model that was meshed.
+
+        A face made with Build solid is not in the prepared geometry, so its
+        identity is ``fabricated``; that model has the face all the same.
+        """
+        return replace(self, entries=tuple(
+            replace(item, origin='model') if item.origin == 'fabricated'
+            else item for item in self.entries))
 
     def get(self, solver_name: str) -> PatchIdentity | None:
         for item in self.entries:
@@ -415,7 +427,7 @@ def write(path: str | Path, identity: IdentityMap) -> Path:
     temporary.write_text(
         json.dumps(identity.to_dict(), indent=2, sort_keys=True) + '\n',
         encoding='utf-8')
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return path
 
 

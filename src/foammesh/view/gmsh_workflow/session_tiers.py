@@ -12,6 +12,8 @@ so the guided form of a row is as short as it was.
 """
 from __future__ import annotations
 
+import weakref
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 
@@ -49,12 +51,11 @@ class SessionTiers:
         client = self._client
 
         def release(*_args, controller=shared):
-            from .compute_page import _same_case
-            try:
-                if _same_case(controller, client.case_path):
-                    return
-            except Exception:                            # noqa: BLE001
-                pass
+            from .compute_page import residentGenerateController
+            carried = getattr(client, '_gmshCarried', None)
+            if (residentGenerateController(client) is controller
+                    or carried and carried[1] is controller):    # DP-7899
+                return
             controller.close()
 
         self.destroyed.connect(release)
@@ -72,8 +73,7 @@ class SessionTiers:
         header.setObjectName(f'gmsh{name}Header')
         header.setChecked(False)
         header.setAccessibleDescription(description)
-        panel.setVisible(False)
-        header.toggled.connect(panel.setVisible)
+        header.setContents(panel)
         layout.addWidget(header, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(panel)
         return header
@@ -82,17 +82,22 @@ class SessionTiers:
 
     def mountEntityTier(self, layout) -> None:
         """Pick on the model and name physical groups; then build and open."""
+        from foammesh.core.gmsh.session_generate import geometry_of
+        from foammesh.view.sizing.case_watch import CaseWatch
         from .entity_panel import GmshEntityPanel
 
         self._entityPanel = GmshEntityPanel(
             self.generateController, self.entityViewport, self,
-            store_provider=lambda: self._client.case_path)
+            store_provider=lambda: self._client.case_path,
+            geometry_provider=lambda: geometry_of(self._client.session()),
+            watch=CaseWatch(self._client, self), client=self._client)
         # Plan 42 SG13. This is the one picker; every other page asks the
         # selection service for a PickRequest and this panel serves it.
         self._entityPanel.registerAsPicker()
         # Plan 48 DK: the panel is a section of the Gmsh tool dock while a
         # window with the dock is around; a page built alone keeps the tier.
         from foammesh.view.gmsh_tools import hosting
+        hosting.shareDrawing(panel=self._entityPanel)
         if hosting.mount(hosting.ENTITIES, self._entityPanel, owner=self):
             self._entityHeader = None
             self.mountBuildTier(layout)
@@ -148,7 +153,9 @@ class SessionTiers:
         from .geometry_build_panel import GmshGeometryBuildPanel
 
         self._buildPanel = GmshGeometryBuildPanel(
-            self.generateController, self._entityPanel, self)
+            self.generateController, self._entityPanel, self,
+            client=self._client)
+        self._entityPanel.asker = weakref.ref(self._buildPanel)    # DP-8461
         self._buildHeader = self.addTier(
             layout, name='Build', title=self.tr('Build geometry'),
             description=self.tr(

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from foammesh.core.case import fingerprint_poly_mesh
 from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
+from foammesh.support.utils import replace_retrying
 
 from .checkmesh_parser import CheckMeshResult, parse_checkmesh
 from .failed_cells import discover_check_surfaces, discover_set_details
@@ -62,16 +63,13 @@ def _is_default(value, default: float) -> bool:
 def thresholds_from_command(command) -> tuple[float | None, float | None]:
     """DP-7080. The ``-nonOrthThreshold`` and ``-skewThreshold`` a checkMesh
     command line carries, ``None`` for one it does not (OpenFOAM's own)."""
-    words = [str(item) for item in (command or ())]
-    # The window's launcher wraps the utility in ``bash -c "<line>"``, so the
-    # flags may sit inside one word; split every word on blanks.
-    tokens = [token for word in words for token in word.split()]
+    from .check_artifacts import command_words
+    tokens = command_words(command)
     found = {}
-    for index, token in enumerate(tokens[:-1]):
-        key = token.strip('"\'')
+    for key, value in zip(tokens, tokens[1:]):
         if key in ('-nonOrthThreshold', '-skewThreshold'):
             try:
-                found[key] = float(tokens[index + 1].strip('"\';'))
+                found[key] = float(value)
             except ValueError:
                 continue
     return found.get('-nonOrthThreshold'), found.get('-skewThreshold')
@@ -190,6 +188,9 @@ class CheckMeshRequest:
     #: responsible for only setting it when the dictionary exists -- see
     #: :func:`checkmesh_request`.
     mesh_quality: bool = False
+    #: DP-7716. Why the check does not judge by the mesher's own limits
+    #: although the project asks for it; empty when it does or was not asked.
+    limits_note: str = ''
     #: ``-noTopology``: skip the topology checks entirely.
     skip_topology: bool = False
 
@@ -243,6 +244,46 @@ class CheckMeshRequest:
 #: disk rather than inferred from the setting alone.
 MESH_QUALITY_DICT = Path('system') / 'meshQualityDict'
 
+GMSH_HAS_NO_LIMITS = (
+    "Judge against the mesher's own limits has no effect on this mesh: those "
+    'limits are snappyHexMesh settings and Gmsh made the mesh. checkMesh used '
+    'its own limits.')
+
+
+def write_own_limits(db, case_path: str | Path) -> str:
+    """DP-7716. Put the mesher's limits where ``-meshQuality`` reads them.
+
+    The file came only with the mesher's dictionaries, so the option set on a
+    finished mesh, where the Quality page has it, did nothing and nobody was
+    told. It holds the stored limits and changes no mesh. A file FoamMesh did
+    not write is left as it is. Returns why there is none, ``''`` when there is.
+    """
+    from foammesh.core.engine.registry import configured_engine_id
+    from foammesh.core.geometry import BBox
+    from foammesh.openfoam.case_builder import CaseBuilder
+
+    target = Path(case_path) / MESH_QUALITY_DICT
+    try:
+        if configured_engine_id(db) == 'gmsh':
+            return GMSH_HAS_NO_LIMITS
+        held = target.read_text(encoding='utf-8', errors='replace') \
+            if target.is_file() else ''
+        if held and 'FoamMesh' not in held[:400]:
+            return ''
+        builder = CaseBuilder(db, BBox(0, 1, 0, 1, 0, 1))
+        builder.case_dir = Path(case_path)
+        text = builder.mesh_quality_dict()
+        if text != held:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(f'.{target.name}.tmp')
+            temporary.write_text(text, encoding='utf-8')
+            replace_retrying(temporary, target)
+    except Exception as error:                               # noqa: BLE001
+        return ("The mesh was not judged against the mesher's own limits: "
+                f'{MESH_QUALITY_DICT.as_posix()} could not be written '
+                f'({error}).')
+    return ''
+
 
 def checkmesh_request(db=None, case_path: str | Path | None = None,
                       **overrides) -> CheckMeshRequest:
@@ -257,11 +298,10 @@ def checkmesh_request(db=None, case_path: str | Path | None = None,
 
     ``mesh_quality`` is the one setting that is *not* taken at face value:
     ``-meshQuality`` reads ``system/meshQualityDict`` and OpenFOAM 13 aborts
-    the whole check if the file is absent. The case writer emits it whenever
-    the setting is on, but a project whose dictionaries were written before
-    the setting was turned on has the setting and not the file. So the flag is
-    passed only when the file is actually there, and turning the setting on
-    then regenerating the case is what makes it take effect.
+    the whole check if the file is absent. The file is written here from the
+    stored limits (DP-7716), and the flag is passed only when that worked;
+    ``limits_note`` says why when it did not. An override of ``mesh_quality``
+    is the caller's own decision and writes nothing.
     """
     def value(path: str, fallback):
         if db is None:
@@ -284,11 +324,11 @@ def checkmesh_request(db=None, case_path: str | Path | None = None,
         except (TypeError, ValueError):
             return fallback
 
-    wants_mesh_quality = flag('meshCheck/userDefinedChecks')
-    if wants_mesh_quality and case_path is not None:
-        wants_mesh_quality = (Path(case_path) / MESH_QUALITY_DICT).is_file()
-    elif wants_mesh_quality:
-        wants_mesh_quality = False
+    wants_mesh_quality = (flag('meshCheck/userDefinedChecks')
+                          and case_path is not None
+                          and 'mesh_quality' not in overrides)
+    limits_note = write_own_limits(db, case_path) \
+        if wants_mesh_quality else ''
 
     request = CheckMeshRequest(
         # Plan 37 UF18. On by default: the command line every run has always
@@ -301,7 +341,8 @@ def checkmesh_request(db=None, case_path: str | Path | None = None,
                                   DEFAULT_NON_ORTH_THRESHOLD),
         skew_threshold=number('meshCheck/skewThreshold',
                               DEFAULT_SKEW_THRESHOLD),
-        mesh_quality=wants_mesh_quality,
+        mesh_quality=wants_mesh_quality and not limits_note,
+        limits_note=limits_note,
         skip_topology=flag('meshCheck/skipTopology'))
     if overrides:
         from dataclasses import replace
@@ -405,6 +446,18 @@ def report_path(case_path: str | Path, check: str = NATIVE_CHECK) -> Path:
         check, CHECK_REPORTS[NATIVE_CHECK])
 
 
+def _layers_of(case: Path) -> dict | None:
+    """What the case's layer record says of its mesh (DP-7375)."""
+    from .verdict import layers_fact
+
+    path = case / 'foammesh' / 'quality' / 'layer-coverage.json'
+    try:
+        document = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return layers_fact(document) if isinstance(document, dict) else None
+
+
 def fingerprint_mesh_file(path: str | Path) -> str:
     """A digest of one mesh *file*, for a check that read a file not a case.
 
@@ -464,6 +517,13 @@ class QualityReport:
             result.non_orth_threshold = non_orth
         if getattr(result, 'skew_threshold', None) is None:
             result.skew_threshold = skew
+        if getattr(result, 'verdict', '') and getattr(
+                result, 'severity', '') and self.command[:1] != (
+                    'su2-readiness',):
+            # DP-7375. The sentence follows these limits, and a report stored
+            # before the level existed says it in the level's words.
+            from .checkmesh_parser import _verdict
+            result.verdict = _verdict(result)
 
     def to_dict(self) -> dict:
         return {
@@ -585,10 +645,13 @@ class MeshCheckService:
             result.incomplete = True
             result.severity = 'incomplete'
             result.recommendations.insert(0, 'Mesh check timed out; review the log and retry with a longer timeout.')
+        elif job.status is not JobStatus.DONE:
+            from .check_stopped import settle_job
+
+            settle_job(result, job)                             # DP-8911
         sets = tuple(discover_set_details(case))
-        for item in sets:
-            if item['name'] not in result.reported_sets:
-                result.reported_sets.append(item['name'])
+        result.reported_sets[:] = dict.fromkeys(
+            (*result.reported_sets, *(item['name'] for item in sets)))
         report = QualityReport(
             result=result, mesh_fingerprint=fingerprint_digest,
             checked_at=_now(), command=command, log_path=log_path, sets=sets,
@@ -620,16 +683,23 @@ class MeshCheckService:
         """
         case = Path(case_path)
         if mesh_source is None:
-            fingerprint_digest = fingerprint_poly_mesh(
-                case / 'constant' / 'polyMesh').digest
+            try:
+                fingerprint_digest = fingerprint_poly_mesh(
+                    case / 'constant' / 'polyMesh').digest
+            except ValueError:
+                if not result.stopped:
+                    raise
+                # DP-8911. Files that cannot be read are why it stopped.
+                fingerprint_digest = 'unavailable'
             source = ''
         else:
             fingerprint_digest = fingerprint_mesh_file(Path(mesh_source))
             source = str(mesh_source)
         sets = tuple(discover_set_details(case))
-        for item in sets:
-            if item['name'] not in result.reported_sets:
-                result.reported_sets.append(item['name'])
+        result.reported_sets[:] = dict.fromkeys(
+            (*result.reported_sets, *(item['name'] for item in sets)))
+        if result.layers is None:
+            result.layers = _layers_of(case)
         report = QualityReport(
             result=result, mesh_fingerprint=fingerprint_digest,
             checked_at=_now(), command=command, log_path=log_path, sets=sets,
@@ -649,7 +719,7 @@ class MeshCheckService:
                 output.write('\n')
                 output.flush()
                 os.fsync(output.fileno())
-            os.replace(temporary, path)
+            replace_retrying(temporary, path)
         finally:
             if temporary.exists():
                 temporary.unlink()
@@ -668,9 +738,16 @@ class MeshCheckService:
             document = dict(data)
             document['log_path'] = data.get('log_path') or str(default_log)
         else:  # schema-1 compatibility: the result was the whole document
+            # DP-7375. It called a pass `ok` and had no word for a log that
+            # was cut short, so a finished check read as an unfinished one.
+            finished = (bool(data.get('mesh_ok'))
+                        or data.get('failed_checks') is not None)
+            word = data.get('severity')
             document = {
                 'schema_version': 2,
-                'result': data,
+                'result': {'incomplete': not finished, **data,
+                           'severity': 'pass' if word == 'ok' else word
+                           or 'incomplete'},
                 'mesh_fingerprint': data.get('mesh_fingerprint', ''),
                 'checked_at': data.get('checked_at', ''),
                 'command': [],
@@ -695,8 +772,21 @@ class MeshCheckService:
                            case / 'constant' / 'polyMesh').digest)
             stale = current != report.mesh_fingerprint
         except (OSError, ValueError):
-            pass
+            stale = not (report.result.stopped and
+                         report.mesh_fingerprint == 'unavailable')
         return replace(report, stale=stale)
+
+    @classmethod
+    def follow_rewritten_files(cls, case_path: str | Path, before: str | None,
+                               after: str | None) -> None:
+        """The same mesh in other files (the ASCII/binary conversion): the
+        check of it now names these files (DP-8021)."""
+        report = cls.load_report(case_path)
+        if (not before or not after or report is None or report.mesh_source
+                or report.mesh_fingerprint != before):
+            return
+        cls._save_report(report_path(Path(case_path), NATIVE_CHECK),
+                         replace(report, mesh_fingerprint=after, stale=False))
 
     @staticmethod
     def load_latest(case_path: str | Path) -> CheckMeshResult | None:

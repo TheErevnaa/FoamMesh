@@ -30,7 +30,8 @@ from foammesh.view.geometry.merged_boundaries import MergedBoundaries
 from foammesh.view.snappy_workflow.membership_pick import ViewportPick
 
 from .refinement_membership import (
-    _PLATES, _GeometryView, _key, _order, _patch_bindings, geometry_rows,
+    Choice, _PLATES, _GeometryView, _bind, _key, _order, _taken,
+    geometry_rows,
 )
 
 #: The selector value under which the geometry binding is what is read.
@@ -42,6 +43,10 @@ MASTER = ('layerGroup', 'layer_group')
 SLAVE = ('slaveLayerGroup', 'slave_layer_group')
 
 _LAYERED = (CFDType.BOUNDARY.value, CFDType.INTERFACE.value)
+
+#: The roles whose two sides share their points.
+_NO_LAYERS = ('blockingBaffle', 'regionInterfaceConformal', 'internalFace',
+              'jumpSurface')
 
 
 #: Plan 37 UF20. Layer groups written a moment ago whose geometry binding is
@@ -98,7 +103,7 @@ def _entry(gId, slave: bool) -> str:
     return f'{gId}s' if slave else str(gId)
 
 
-def _split(entry: str):
+def split_entry(entry: str):
     """``(gId, slave)`` for one list entry."""
     entry = str(entry)
     if entry.endswith('s'):
@@ -117,6 +122,28 @@ def bound_layer_groups(configuration) -> set:
     return groups
 
 
+def bound_layer_names(configuration) -> dict:
+    """DP-8544. ``{group: [names of the walls bound to it]}``, by the names
+    and in the order of the list they are ticked in."""
+    rows = geometry_rows(configuration)
+    merged = MergedBoundaries(_GeometryView(rows))
+    found: dict = {}
+    for gId, row in sorted(rows.items(), key=_order):
+        for (stored, _field), side in ((MASTER, ''), (SLAVE, '_slave')):
+            group = _key(row.get(stored))
+            if group is not None and not merged.isFollower(gId):
+                found.setdefault(group, []).append(
+                    _shown_name(rows, merged, gId) + side)
+    return found
+
+
+def _shown_name(rows, merged, gId) -> str:
+    row = rows[gId]
+    parent = rows.get(_key(row.get('volume')) or '', {}).get('name')
+    return merged.nameFor(gId, readable_geometry_name(
+        row.get('name'), path=row.get('path'), parent=parent))
+
+
 class LayerMembership(QWidget):
     """A checkable list of the boundaries one layer group grows layers on.
 
@@ -132,7 +159,9 @@ class LayerMembership(QWidget):
         self._selector = selector
         self._loadedFor = None
         self._loaded = False
+        self._loads = 0
         self._initial: set = set()
+        self._told: dict = {}
         self._merged = MergedBoundaries(_GeometryView({}), rows=())
 
         layout = QVBoxLayout(self)
@@ -216,16 +245,19 @@ class LayerMembership(QWidget):
                 continue
             if self._merged.isFollower(gId):
                 continue
-            parent = rows.get(_key(row.get('volume')) or '', {}).get('name')
-            label = readable_geometry_name(
-                row.get('name'), path=row.get('path'), parent=parent)
-            label = self._merged.nameFor(gId, label)
+            label = _shown_name(rows, self._merged, gId)
             sides = [(False, MASTER)]
             if cfd == CFDType.INTERFACE.value:
                 sides.append((True, SLAVE))
             for slave, (stored, _field) in sides:
                 owner = _key(row.get(stored))
                 if owner is not None and owner != group:
+                    continue
+                # DP-7571, DP-7802. snappyHexMesh adds no layers on either
+                # side of a baffle or of a wall between two regions, so only
+                # one this group already holds is listed, to be unticked.
+                if (owner is None
+                        and row.get('surfaceRole') in _NO_LAYERS):
                     continue
                 entries.append((_entry(gId, slave),
                                 f'{label}_slave' if slave else label,
@@ -240,6 +272,7 @@ class LayerMembership(QWidget):
             _GeometryView(geometry_rows(configuration)))
         self.list.clear()
         self._initial = set()
+        self._told = {}
         for entry, label, checked in self._eligible(configuration, group):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, entry)
@@ -255,6 +288,7 @@ class LayerMembership(QWidget):
         self.pick.refresh()
         self._loadedFor = group
         self._loaded = True
+        self._loads += 1
         self.syncSelector()
 
     def _listed(self) -> list:
@@ -264,7 +298,7 @@ class LayerMembership(QWidget):
     def _pickable(self) -> set:
         out = set()
         for entry in self._listed():
-            gId, slave = _split(entry)
+            gId, slave = split_entry(entry)
             if not slave:
                 out.update(self._merged.cover(gId))
         return out
@@ -273,7 +307,7 @@ class LayerMembership(QWidget):
         stable_id = str(stable_id)
         rows = []
         for entry in self._listed():
-            gId, slave = _split(entry)
+            gId, slave = split_entry(entry)
             if not slave and stable_id in self._merged.cover(gId):
                 rows.append(entry)
         return rows
@@ -299,7 +333,15 @@ class LayerMembership(QWidget):
 
     # -- writing ----------------------------------------------------------- #
 
-    def pending(self, group) -> dict:
+    def choice(self, selector=None) -> Choice:
+        """What the list says now, for a :meth:`commit` that comes later.
+
+        *selector* is the ``patch_selector`` the row is stored with.
+        """
+        by = str(getattr(selector, 'value', selector) or self.selector())
+        return Choice.of(self, self.checked() if by != BY_PATTERN else ())
+
+    def pending(self, group, choice: Choice | None = None) -> dict:
         """``{facade field: {gId: group or None}}`` still to be written.
 
         Empty unless the list was loaded for this row. A group that matches
@@ -307,58 +349,60 @@ class LayerMembership(QWidget):
         released, and those boundaries are offered to other groups again.
         """
         group = _key(group)
-        if not self._loaded or group is None:
+        choice = choice or self.choice()
+        if not choice.isFor(group):
             return {}
-        if self._loadedFor is not None and self._loadedFor != group:
-            return {}
-        checked = self.checked() if self.byGeometry() else set()
-        decided = {entry: group for entry in checked - self._initial}
-        decided.update({entry: None for entry in self._initial - checked})
+        decided = {entry: group for entry in choice.checked - choice.initial}
+        decided.update(
+            {entry: None for entry in choice.initial - choice.checked})
         changes = {MASTER[1]: {}, SLAVE[1]: {}}
+        owners = self._owners()
         for entry, value in decided.items():
-            gId, slave = _split(entry)
+            if value is None and owners.get(entry) not in (None, group):
+                continue                    # another group has it by now
+            gId, slave = split_entry(entry)
             field = SLAVE[1] if slave else MASTER[1]
             # R137. A merged boundary stands for every row it covers; each of
             # them carries the group, or layers reach one side of the wall.
-            changes[field].update(self._merged.expand({gId: value}))
+            changes[field].update(choice.merged.expand({gId: value}))
         return {field: rows for field, rows in changes.items() if rows}
 
-    def commit(self, group, then=None, refused=None) -> None:
+    def _owners(self) -> dict:
+        """DP-7776. ``{entry: the group that side is bound to now}``."""
+        return {_entry(gId, slave): _key(row.get(stored))
+                for gId, row in geometry_rows(self._configuration()).items()
+                for slave, (stored, _field) in ((False, MASTER),
+                                                (True, SLAVE))}
+
+    def takenElsewhere(self) -> list:
+        """DP-7776. The boundaries ticked here that another group took."""
+        return (_taken(self, self.checked() - self._initial)
+                if self.byGeometry() else [])
+
+    def commit(self, group, then=None, refused=None, choice=None) -> None:
         """Bind the checked boundaries to *group*, release the unchecked.
+
+        *choice* is what was ticked when OK was pressed (DP-7994).
 
         DP-1190. *refused(result)* hears of the first binding write the
         facade refused (a locked step refuses them all), before *then*.
         """
-        changes = self.pending(group)
-        self._loaded = False
-        self._initial = set()
+        choice = choice or self.choice()
+        changes = self.pending(group, choice)
+        choice.finish(self)
         _write(self._client, changes, then, refused=refused)
 
 
 def _write(client, changes: dict, then=None, refused=None) -> None:
-    """Patch each field's ``{gId: group}`` in turn, then call *then*.
+    """Write each field's ``{gId: group}`` together, then call *then*.
 
-    DP-1190. A refusal of any write is reported once through *refused*.
+    DP-8265. Both sides of every surface are one command.
     """
-    fields = [(field, rows) for field, rows in sorted(changes.items()) if rows]
-    if not fields:
-        if then is not None:
-            then()
-        return
-    refusals = []
-
-    def step(index: int) -> None:
-        if index == len(fields):
-            if refusals and refused is not None:
-                refused(refusals[0])
-            if then is not None:
-                then()
-            return
-        field, rows = fields[index]
-        _patch_bindings(client, rows, then=lambda: step(index + 1),
-                        field=field, refused=refusals.append)
-
-    step(0)
+    rows: dict = {}
+    for field, bound in sorted(changes.items()):
+        for gId, group in bound.items():
+            rows.setdefault(gId, {})[field] = group
+    _bind(client, rows, then, refused)
 
 
 def unbind_layer_group(client, group, then=None, refused=None) -> None:

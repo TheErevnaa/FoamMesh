@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.quantities import count_text
 
 
@@ -35,6 +36,22 @@ def _length(metres) -> str:
     from foammesh.core.geometry.units import _length_text
 
     return _length_text(float(metres))
+
+
+#: DP-8231. Nothing is known of the bodies: the panel shows for a project
+#: with CAD, so its walls are no longer the triangles the CAD was cut into.
+NO_READOUT = ('The surfaces have been changed since the CAD was imported, '
+              'so there are no CAD triangles to measure.')
+
+
+def _facet_error(item: dict) -> str:
+    """DP-8231. Flat walls answer the rounding of the kernel (MEASURED:
+    5.684e-11 µm); under a millionth of the deflection is none."""
+    error = float(item['largest_facet_error_m'])
+    deflection = float(item.get('linear_deflection_m') or 0.0)
+    if abs(error) < max(1e-6 * deflection, 1e-15):
+        error = 0.0
+    return _length(error)
 
 
 def geometry_line(item: dict) -> str:
@@ -46,7 +63,7 @@ def geometry_line(item: dict) -> str:
         word = ('largest facet error'
                 if item.get('facet_error_source') == 'occt_measured'
                 else 'facet error up to')
-        parts.append(f'{word} {_length(error)}')
+        parts.append(f'{word} {_facet_error(item)}')
     finest = item.get('finest_cell_m')
     if finest is not None:
         parts.append(f'finest surface cell {_length(finest)}')
@@ -73,7 +90,7 @@ class TessellationReadout(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self._lines = QLabel(self.tr('No CAD imported.'))
+        self._lines = QLabel()
         self._lines.setObjectName('cadTessellationReadout')
         self._lines.setWordWrap(True)
         layout.addWidget(self._lines)
@@ -108,7 +125,7 @@ class TessellationReadout(QWidget):
         self._readout = readout
         geometries = list(readout.get('geometries') or ())
         if not geometries:
-            self._lines.setText(self.tr('No CAD imported.'))
+            self._lines.setText(self.tr(NO_READOUT))
         else:
             self._lines.setText('\n'.join(
                 geometry_line(item) for item in geometries))
@@ -117,7 +134,7 @@ class TessellationReadout(QWidget):
                     if text] if applies else []
         self._coarse = [str(item.get('geometry_id')) for item in geometries
                         if applies and item.get('coarse')]
-        self._warning.setText('\n'.join(warnings))
+        self._warning.setText(display_unit.in_text('\n'.join(warnings)))
         self._warning.setVisible(bool(warnings))
         self._match.setVisible(bool(self._coarse))
         self._match.setEnabled(bool(self._coarse))
@@ -126,6 +143,12 @@ class TessellationReadout(QWidget):
     def readout(self) -> dict:
         """What is shown, as it was handed in."""
         return dict(self._readout)
+
+    def setWorking(self, working: bool) -> None:
+        """DP-8360. Off while bodies get new triangles; the rows a readout
+        makes meanwhile are off with it."""
+        self._match.setEnabled(not working)
+        self._bodies.setEnabled(not working)
 
     def coarseGeometryIds(self) -> list[str]:
         """The CAD sources whose facets are coarser than snappy's cells."""
@@ -145,6 +168,8 @@ class TessellationReadout(QWidget):
     def _setBodyRows(self, geometries: list) -> None:
         from foammesh.view.theming.metrics import unit_cell
         from foammesh.view.widgets.limited_inputs import LimitedNumber
+        from foammesh.view.workflow_controls.length_box import (
+            ModelLengthBox, length_cell)
 
         while self._bodyGrid.count():
             item = self._bodyGrid.takeAt(0)
@@ -159,8 +184,12 @@ class TessellationReadout(QWidget):
                 'A body given its own deflection keeps it: the size-aware '
                 'default and the CAD tessellation box above do not change '
                 'it. Apply re-facets that body alone.'))
-            self._bodyGrid.addWidget(header, 0, 0, 1, 5)
-        for row, item in enumerate(geometries, start=1):
+            self._bodyGrid.addWidget(header, 0, 0, 1, 2)
+        # DP-7723. Three lines a body: the four controls beside the name were
+        # wider than the settings column. DP-9003: so were the two boxes
+        # beside each other, and the page was cut at its right edge.
+        for row, item in enumerate(geometries):
+            row = 4 * row + 1
             geometryId = str(item.get('geometry_id') or '')
             override = item.get('override') or None
             linearValue = ((override or {}).get('linear_deflection_m')
@@ -168,9 +197,10 @@ class TessellationReadout(QWidget):
             angularValue = ((override or {}).get('angular_deflection_deg')
                             or item.get('angular_deflection_deg') or 20.0)
             label = QLabel(str(item.get('name') or geometryId), self._bodies)
-            linear = LimitedNumber(self._bodies, minimum=1e-7, maximum=10.0,
-                                   value=float(linearValue), decimals=7,
-                                   unit='m', positive=True, step=1e-4)
+            label.setWordWrap(True)
+            linear = ModelLengthBox(self._bodies, minimum=1e-7, maximum=10.0,
+                                    step=1e-4)
+            linear.setModelValue(float(linearValue))
             linear.setObjectName('cadBodyLinearDeflection')
             linear.setProperty('geometryId', geometryId)
             angular = LimitedNumber(self._bodies, minimum=0.1, maximum=179.0,
@@ -194,13 +224,13 @@ class TessellationReadout(QWidget):
                 lambda _=False, g=geometryId: self._emitOverride(g))
             clear.clicked.connect(
                 lambda _=False, g=geometryId: self.overrideCleared.emit(g))
-            self._bodyGrid.addWidget(label, row, 0)
-            self._bodyGrid.addWidget(unit_cell(linear, 'm', self._bodies),
-                                     row, 1)
+            self._bodyGrid.addWidget(label, row, 0, 1, 2)
+            self._bodyGrid.addWidget(length_cell(linear, self._bodies),
+                                     row + 1, 0, 1, 2)
             self._bodyGrid.addWidget(unit_cell(angular, 'deg', self._bodies),
-                                     row, 2)
-            self._bodyGrid.addWidget(apply, row, 3)
-            self._bodyGrid.addWidget(clear, row, 4)
+                                     row + 2, 0, 1, 2)
+            self._bodyGrid.addWidget(apply, row + 3, 0)
+            self._bodyGrid.addWidget(clear, row + 3, 1)
             self._rows[geometryId] = {'label': label, 'linear': linear,
                                       'angular': angular, 'apply': apply,
                                       'clear': clear}
@@ -210,5 +240,5 @@ class TessellationReadout(QWidget):
         row = self._rows.get(geometryId)
         if row is None:
             return
-        self.overrideRequested.emit(geometryId, float(row['linear'].value()),
+        self.overrideRequested.emit(geometryId, float(row['linear'].modelValue()),
                                     float(row['angular'].value()))

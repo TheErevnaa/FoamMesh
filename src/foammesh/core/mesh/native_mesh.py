@@ -17,9 +17,9 @@ from them what the tools read:
   the Gmsh entity or partition) that the section worker cuts exactly as it cuts
   a polyMesh read from disk.
 
-No Qt, no window. First-order elements only (tetrahedra, hexahedra, prisms,
-pyramids; triangles and quadrangles on the surface), the elements the viewport
-draws.
+No Qt, no window. Tetrahedra, hexahedra, prisms and pyramids, triangles and
+quadrangles on the surface, those above order 1 by their corners: the elements
+the viewport draws.
 """
 from __future__ import annotations
 
@@ -199,6 +199,20 @@ def _names_of(path: Path) -> dict:
     return out
 
 
+def patch_faces(path: Path, dims, entity) -> np.ndarray:
+    """DP-8549. Which elements of a hand-over are faces of a patch: not those
+    of the surfaces inside the model, which the session names beside it."""
+    try:
+        text = (Path(path).parent / 'mesh.names.json').read_text(
+            encoding='utf-8')
+        inner = [int(tag) for tag in json.loads(text).get('inner') or ()]
+    except (OSError, ValueError):
+        inner = []
+    faces = np.asarray(dims) == 2
+    outer = faces & ~np.isin(entity, inner)
+    return np.nonzero(outer if outer.any() else faces)[0]
+
+
 def _read_vtu(path: Path) -> NativeMesh:
     from vtkmodules.util.numpy_support import vtk_to_numpy
     from vtkmodules.vtkIOXML import vtkXMLUnstructuredGridReader
@@ -240,7 +254,7 @@ def _read_vtu(path: Path) -> NativeMesh:
         return connectivity[index], np.concatenate(([0], np.cumsum(sizes)))
 
     volume = np.nonzero(dims == 3)[0]
-    surface = np.nonzero(dims == 2)[0]
+    surface = patch_faces(path, dims, entity)
     curves = np.nonzero(dims == 1)[0]
     cell_nodes, cell_offsets = gather(volume)
     surf_nodes, surf_offsets = gather(surface)
@@ -265,35 +279,41 @@ def _read_vtu(path: Path) -> NativeMesh:
         cell_arrays=extras, source='vtu')
 
 
-_MSH_VOLUME = {4: (10, 4), 5: (12, 8), 6: (13, 6), 7: (14, 5)}
-_MSH_SURFACE = {2: (5, 3), 3: (9, 4)}
-
-
 def _read_msh(path: Path) -> NativeMesh:
+    # DP-8290. Cut as it is drawn: an element above order 1 by its corners.
+    from foammesh.core.mesh.census import MSH_LINE_TYPES
+    from foammesh.core.mesh.msh_scene import (
+        DRAWN_SURFACE_TYPES, DRAWN_VOLUME_TYPES)
+    from foammesh.core.gmsh.manifest import metres_per_file_unit
     from foammesh.core.gmsh.publish import PublishError, read_msh
 
     try:
         document = read_msh(path)
     except PublishError as error:
         raise NativeMeshError(f'{path.name}: {error}') from error
+    points = np.asarray(document.points, dtype=np.float64)
+    metres = metres_per_file_unit(path)
+    if metres != 1.0:
+        # DP-7364. In metres, like the mesh on screen and the geometry.
+        points = points * metres
     index = document.node_index
     volume: dict = {}
     surface: list = []
     lines: list = []
     for element_type, physical, nodes in document.elements:
-        if element_type in _MSH_VOLUME:
-            vtk_type, size = _MSH_VOLUME[element_type]
+        if element_type in DRAWN_VOLUME_TYPES:
+            vtk_type, size = DRAWN_VOLUME_TYPES[element_type]
             volume.setdefault(vtk_type, []).append(
                 (int(physical), [index[n] for n in nodes[:size]]))
-        elif element_type in _MSH_SURFACE:
-            vtk_type, size = _MSH_SURFACE[element_type]
+        elif element_type in DRAWN_SURFACE_TYPES:
+            vtk_type, size = DRAWN_SURFACE_TYPES[element_type]
             surface.append((vtk_type, int(physical),
                             [index[n] for n in nodes[:size]]))
-        elif element_type == 1:
+        elif element_type in MSH_LINE_TYPES:
             lines.append([index[n] for n in nodes[:2]])
     if not volume:
-        raise NativeMeshError(f'{path.name} holds no first-order volume '
-                              'elements to cut')
+        raise NativeMeshError(f'{path.name} holds no volume elements '
+                              'to cut')
     types, nodes, offsets, physical = [], [], [0], []
     for vtk_type, rows in volume.items():          # the viewport's block order
         for tag, row in rows:
@@ -315,7 +335,7 @@ def _read_msh(path: Path) -> NativeMesh:
                 s_phys.append(tag)
     n_cells = len(types)
     return NativeMesh(
-        path=path, points=np.asarray(document.points, dtype=np.float64),
+        path=path, points=points,
         cell_types=np.asarray(types, np.int64),
         cell_nodes=np.asarray(nodes, np.int64),
         cell_offsets=np.asarray(offsets, np.int64),

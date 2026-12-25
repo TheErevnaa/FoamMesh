@@ -19,11 +19,15 @@ the group's name, where the decision is made.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
+from foammesh.core.facade.commands import RowFields
 from foammesh.db.configurations_schema import GeometryType, Shape
 from foammesh.view.facade_client import submit
 from foammesh.view.geometry.display_name import readable_geometry_name
@@ -77,7 +81,7 @@ def geometry_rows(configuration) -> dict:
     """``{gId: stored fields}`` of the configuration's geometry rows."""
     geometry = (configuration or {}).get('geometry') or {}
     return {str(key): dict(value) for key, value in geometry.items()
-            if isinstance(value, dict)}
+            if isinstance(value, Mapping)}      # DP-8544: a view's rows too
 
 
 def bound_groups(configuration, kind: str) -> set:
@@ -106,7 +110,9 @@ class RefinementMembership(QWidget):
         self._kind = kind
         self._loadedFor = None
         self._loaded = False
+        self._loads = 0
         self._initial: set = set()
+        self._told: dict = {}
         self._merged = MergedBoundaries(_GeometryView({}), rows=())
 
         layout = QVBoxLayout(self)
@@ -132,10 +138,7 @@ class RefinementMembership(QWidget):
             parent=self, name=self.tr('Pick in view'))
         self.pick.toggle.setObjectName(f'castellation{kind.title()}PickInView')
         layout.addWidget(self.pick.toggle)
-        self._empty = QLabel(
-            self.tr('There is no surface to refine yet.') if kind == SURFACE
-            else self.tr('There is no volume to refine yet. Add one on the '
-                         'Geometry page.'))
+        self._empty = QLabel(self._emptyText())
         self._empty.setWordWrap(True)
         layout.addWidget(self._empty)
         self.list.itemChanged.connect(lambda *_: self.unreadChanged.emit())
@@ -147,6 +150,41 @@ class RefinementMembership(QWidget):
             return self._client.configuration() or {}
         except Exception:                                    # noqa: BLE001
             return {}
+
+    def _emptyText(self, holders=()) -> str:
+        """Why the list is empty. *holders*: the groups that hold what a new
+        group could have refined (DP-8089)."""
+        if holders:
+            names = ', '.join(f'"{name}"' for name in holders)
+            if self._kind == SURFACE:
+                text = (self.tr('Every surface is already in the group {0}. '
+                                'Take it out there first.')
+                        if len(holders) == 1 else
+                        self.tr('Every surface is already in one of the '
+                                'groups {0}. Take it out there first.'))
+            else:
+                text = (self.tr('Every volume is already in the group {0}. '
+                                'Take it out there first.')
+                        if len(holders) == 1 else
+                        self.tr('Every volume is already in one of the '
+                                'groups {0}. Take it out there first.'))
+            return text.format(names)
+        if self._kind == SURFACE:
+            return self.tr('There is no surface to refine yet.')
+        return self.tr('There is no volume to refine yet. Add one on the '
+                       'Geometry page.')
+
+    def _holders(self, configuration) -> list:
+        """The names of the groups that hold rows of this kind."""
+        rows = geometry_rows(configuration)
+        groups = ((configuration or {}).get('castellation') or {}).get(
+            'refinementSurfaces' if self._kind == SURFACE
+            else 'refinementVolumes') or {}
+        named = {str(key): str((value or {}).get('groupName') or key)
+                 for key, value in groups.items()}
+        held = {_key(row.get('castellationGroup')) for row in rows.values()
+                if row.get('gType') == self._kind}
+        return sorted(named[key] for key in held - {None} if key in named)
 
     def _eligible(self, configuration, group):
         """``(gId, label, checked)`` for every row this group may refine.
@@ -198,6 +236,7 @@ class RefinementMembership(QWidget):
                 _GeometryView(geometry_rows(configuration)))
         self.list.clear()
         self._initial = set()
+        self._told = {}
         for gId, label, checked in self._eligible(configuration, group):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, gId)
@@ -207,22 +246,28 @@ class RefinementMembership(QWidget):
             self.list.addItem(item)
             if checked:
                 self._initial.add(gId)
-        self._empty.setVisible(self.list.count() == 0)
+        empty = self.list.count() == 0
+        if empty:
+            self._empty.setText(
+                self._emptyText(self._holders(configuration)))
+        self._empty.setVisible(empty)
         self.list.setVisible(self.list.count() > 0)
         self.pick.setVisible(self.list.count() > 0)
         self.pick.refresh()
         self._loadedFor = group
         self._loaded = True
+        self._loads += 1
 
     def _effectiveCfdType(self, rows: dict, gId) -> str:
         """What a surface is for, as `CaseBuilder` decides it (DP-387).
 
         The cell-zone choice sits on the *volume*; the surfaces that bound
-        it stay ``boundary`` in their own row and are read as ``cellZone``.
+        it stay ``boundary`` in their own row, or are internal faces
+        (``none``, DP-8034), and are read as ``cellZone``.
         """
         row = rows.get(str(gId)) or {}
         cfd = str(row.get('cfdType') or 'boundary')
-        if cfd != 'boundary':
+        if cfd not in ('boundary', 'none'):
             return cfd
         owner = rows.get(_key(row.get('volume')) or '')
         if owner and str(owner.get('cfdType') or 'none') == 'cellZone':
@@ -289,74 +334,143 @@ class RefinementMembership(QWidget):
 
     # -- writing ----------------------------------------------------------- #
 
-    def pending(self, group) -> dict:
+    def choice(self) -> Choice:
+        """What the list says now, for a :meth:`commit` that comes later."""
+        return Choice.of(self, self.checked())
+
+    def pending(self, group, choice: Choice | None = None) -> dict:
         """``{gId: group or None}`` still to be written for *group*.
 
         Empty unless the list was loaded for this row: a list left over from
         another row must never be written onto this one.
         """
         group = _key(group)
-        if not self._loaded or group is None:
+        choice = choice or self.choice()
+        if not choice.isFor(group):
             return {}
-        if self._loadedFor is not None and self._loadedFor != group:
-            return {}
-        checked = self.checked()
-        changes = {gId: group for gId in checked - self._initial}
-        changes.update({gId: None for gId in self._initial - checked})
+        changes = {gId: group for gId in choice.checked - choice.initial}
+        changes.update({gId: None for gId in choice.initial - choice.checked})
         if self._kind == SURFACE:
-            changes = self._merged.expand(changes)
-        return changes
+            changes = choice.merged.expand(changes)
+        return self._stillHeld(changes, group)
 
-    def commit(self, group, then=None, refused=None) -> None:
+    # DP-7776. What another page or a connected program bound meanwhile.
+
+    def _owners(self) -> dict:
+        """``{entry: the group it is bound to now}``."""
+        return {gId: _key(row.get('castellationGroup'))
+                for gId, row in geometry_rows(self._configuration()).items()}
+
+    def _stillHeld(self, changes, group) -> dict:
+        """*changes* without the release of a row that has another group now."""
+        owners = self._owners()
+        return {gId: value for gId, value in changes.items()
+                if value is not None or owners.get(gId) in (None, group)}
+
+    def takenElsewhere(self) -> list:
+        """The rows ticked here that another group took since; said once."""
+        return _taken(self, self.checked() - self._initial)
+
+    def commit(self, group, then=None, refused=None, choice=None) -> None:
         """Bind the checked rows to *group* and unbind the unchecked ones.
+
+        *choice* is what was ticked when OK was pressed (DP-7994).
 
         DP-1190. *refused(result)* is called, before *then*, with the first
         binding write the facade refused -- a locked step refuses them all.
         """
-        changes = self.pending(group)
-        self._loaded = False
-        self._initial = set()
+        choice = choice or self.choice()
+        changes = self.pending(group, choice)
+        choice.finish(self)
         _patch_bindings(self._client, changes, then, refused=refused)
 
 
-def _patch_bindings(client, changes: dict, then=None,
-                    field: str = 'castellation_group', refused=None) -> None:
-    """Write ``{gId: group or None}`` as *field* patches on geometry rows.
+@dataclass(frozen=True)
+class Choice:
+    """What a membership list said when OK was pressed.
 
-    DP-524. The layer groups bind through ``layer_group`` and
-    ``slave_layer_group`` by the same operation, so the field is a parameter.
+    DP-7994. A group is stored first and bound once it has its id. In between
+    the case announces the new row, the page draws its table again and loads
+    the first row into the same editors: a layer group on ``geometry`` was
+    then bound by the ``pattern`` of the group "Walls", which binds nothing.
+    So what is bound is what stood there at the press.
+    """
 
-    DP-1190. Every answer is read. Only the last write used to carry a
-    continuation, and that continuation ignored what it was handed, so a
-    binding a locked step refused was dropped in silence and the editor
-    reported the group saved. *then* now runs once every write has been
-    answered, after *refused(first refusal)* when any was refused.
+    loads: int
+    loaded: bool
+    loadedFor: str | None
+    initial: frozenset
+    checked: frozenset
+    merged: object
+
+    @classmethod
+    def of(cls, membership, checked) -> 'Choice':
+        return cls(membership._loads, membership._loaded,
+                   membership._loadedFor, frozenset(membership._initial),
+                   frozenset(checked), membership._merged)
+
+    def isFor(self, group) -> bool:
+        return (self.loaded and group is not None
+                and self.loadedFor in (None, group))
+
+    def finish(self, membership) -> None:
+        """The list is spent, unless it was filled for another row since."""
+        if membership._loads == self.loads:
+            membership._loaded = False
+            membership._initial = set()
+
+
+def _taken(membership, ticked) -> list:
+    """The labels of the *ticked* entries another group holds now."""
+    owners = membership._owners()
+    taken = {entry: owners.get(entry) for entry in ticked
+             if owners.get(entry) not in (None, membership._loadedFor)}
+    if taken == membership._told:
+        return []
+    membership._told = taken
+    names = {str(item.data(Qt.ItemDataRole.UserRole)): item.text()
+             for item in map(membership.list.item,
+                             range(membership.list.count()))}
+    return [names.get(entry, entry) for entry in sorted(taken)]
+
+
+def _patch_bindings(client, changes: dict, then=None, refused=None) -> None:
+    """Write ``{gId: group or None}``, the refinement group of the rows."""
+    _bind(client, {gId: {'castellation_group': group}
+                   for gId, group in changes.items()}, then, refused)
+
+
+def _bind(client, rows: dict, then=None, refused=None) -> None:
+    """Write ``{gId: {field: group or None}}``: one command for all of them.
+
+    DP-8265. It was one write per face, and the window drew itself again
+    after each: a part of 210 faces held it for six minutes.
+
+    DP-1190. The answer is read: a binding a locked step refused was dropped
+    in silence and the editor reported the group saved. *then* runs after
+    *refused(refusal)*.
     """
     from foammesh.view.workflow_controls.lock_refusal import (
         refused as was_refused)
 
-    items = sorted(changes.items())
-    if not items:
+    rows = {str(gId): fields for gId, fields in sorted(rows.items())}
+    if not rows:
         if then is not None:
             then()
         return
-    state = {'left': len(items), 'refusals': []}
 
     def done(result) -> None:
-        if was_refused(result):
-            state['refusals'].append(result)
-        state['left'] -= 1
-        if state['left'] > 0:
-            return
-        if state['refusals'] and refused is not None:
-            refused(state['refusals'][0])
+        if refused is not None and was_refused(result):
+            refused(result)
         if then is not None:
             then()
 
-    for gId, group in items:
-        submit(client, 'geometry.items.patch',
-               {'entity_id': str(gId), 'fields': {field: group}},
-               then=done)
+    if len(rows) == 1:
+        (gId, fields), = rows.items()
+        parameters = {'entity_id': gId, 'fields': fields}
+    else:
+        parameters = {'rows': RowFields(rows)}
+    submit(client, 'geometry.items.patch', parameters, then=done)
 
 
 def unbind_group(client, kind: str, group, then=None, refused=None) -> None:

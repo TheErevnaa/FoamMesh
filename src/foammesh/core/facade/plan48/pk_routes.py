@@ -5,7 +5,7 @@ only while a mesh is on screen, on either route). These routes are the same
 pick, driven from outside: they start the Pick tool on Cells through the
 selection service, click elements by their tag through the path a mouse click
 takes, and accept or abort as Enter and Escape do. A plain remote control for
-what the window does, nothing agent-specific.
+what the window does.
 
 * ``mesh.cells.pick`` -- ``action`` start, click, drop, accept, abort or set
   (``set`` = start, click each of ``tags``, accept). The answer is the state.

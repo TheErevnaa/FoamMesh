@@ -34,9 +34,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Mapping
+
+from foammesh.support.utils import replace_retrying
 
 #: §16.1. Requested deflection and recorded uncertainty, as fractions of the
 #: tightest applicable tolerance.
@@ -209,7 +210,7 @@ class ValidationReferenceStore:
         temporary.write_text(
             json.dumps(reference.to_dict(), indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
         return path
 
 

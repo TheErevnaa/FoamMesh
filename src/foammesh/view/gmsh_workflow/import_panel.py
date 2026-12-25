@@ -29,8 +29,11 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QRadioButton, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import (CompactDoubleSpinBox, GAP_TIGHT,
                                           unit_cell)
+from foammesh.view.case_change import AsBuilt
+from foammesh.view.widgets.answer_label import AnswerLabel
 from foammesh.core.format_registry import is_foamcad
 from foammesh.core.gmsh import import_formats as formats
 from widgets import async_dialog
@@ -232,13 +235,14 @@ class GmshImportPanel(QWidget):
             actions.addWidget(widget, place // 2, place % 2)
         layout.addLayout(actions)
 
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshImportStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
         # The local API reaches this panel through the case session.
         self._api = GmshImportApi(self)
         self.registerApi()
+        self._asBuilt = AsBuilt(self, but=(self._angle,))
+        self._angleOwed = False
 
     # -- the local API ------------------------------------------------------ #
 
@@ -304,6 +308,9 @@ class GmshImportPanel(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.registerApi()
+        if self._angleOwed:
+            self._angleOwed = False
+            self._angle.setValue(self._sharedAngle())
         try:
             controller = self.controller()
             limits = getattr(controller, 'time_limits', None)
@@ -316,7 +323,16 @@ class GmshImportPanel(QWidget):
         return self._status.text()
 
     def _say(self, text: str) -> None:
+        text = display_unit.in_text(text)
         self._status.setText(text)
+
+    def forgetCase(self) -> None:
+        """DP-7933, DP-8150. The answer, the file and how it was read are of
+        the case that closed."""
+        self._asBuilt.putBack()
+        self.setMode('open')
+        self._angleOwed = True          # DP-8168: the next project's
+        self._say('')
 
     def setPath(self, path) -> None:
         self._path.setText(str(path))
@@ -367,14 +383,15 @@ class GmshImportPanel(QWidget):
             values = self.reclassifyValues()
             options['classify_angle'] = values.pop('angle')
             options.update(values)
+        mode = self.mode()
         try:
-            formats.refuse_open(path, self.mode())
-            formats.plan_open(path, self.mode(), **options)
+            formats.refuse_open(path, mode)
+            formats.plan_open(path, mode, **options)
         except formats.ImportRefusal as error:
             self._say(str(error))
             return
-        self._start('open', lambda c: c.open_model(path, self.mode(),
-                                                   **options))
+        # DP-8983: no widget is read in the worker
+        self._start('open', lambda c: c.open_model(path, mode, **options))
 
     def _receiveFoamCad(self, path: str) -> None:
         """A FoamCAD model is not opened or merged on the session.
@@ -479,12 +496,17 @@ class GmshImportPanel(QWidget):
             self._say(self.tr('Done: %s surfaces, %s volumes.')
                       % (after.get('2', 0), after.get('3', 0)))
         self.opened.emit(result)
-        if self._entityPanel is not None:
-            self._entityPanel.showModel()
+        self._followModel()
 
     def showFailure(self, message: str) -> None:
         """What follows a refused action, from a click or a route."""
         self._say(message)
+        self._followModel()
+
+    def _followModel(self) -> None:
+        """DP-8589. Also a file that failed half way changed the model."""
+        if self._entityPanel is not None:
+            self._entityPanel.followModel()
 
 
 class GmshImportApi:

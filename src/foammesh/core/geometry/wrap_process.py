@@ -170,7 +170,10 @@ def _raise_failure(failure: dict) -> None:
 
 def wrap_apart(polydata, *, cancelled=None, **parameters):
     """:func:`.wrap.wrap` in a child process; the same answer and errors."""
-    with tempfile.TemporaryDirectory(prefix='foammesh-wrap-') as scratch:
+    from foammesh.support import temp_folders
+
+    with tempfile.TemporaryDirectory(
+            prefix='wrap-', dir=temp_folders.session_folder()) as scratch:
         folder = Path(scratch)
         _write_input(polydata, folder / INPUT)
         with open(folder / ARGUMENTS, 'wb') as stream:

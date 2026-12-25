@@ -36,7 +36,8 @@ def label_text(name: str, volume) -> str:
         return name
     if value <= 0 or value != value:
         return name
-    return f'{name} · {value:.4f} m³'
+    from foammesh.core.display_unit import format_volume
+    return f'{name} · {format_volume(value)}'
 
 
 def _token(name: str, fallback: str) -> str:

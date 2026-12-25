@@ -4,7 +4,7 @@
 """FoamMesh API (FastAPI) — versioned ``/api/v1`` over the facade.
 
 REST + WebSocket drive the same :class:`FoamMeshFacade` the GUI and CLI use, so
-GUI/API/CLI/agent all execute one set of typed facade commands against one
+the window, the API and the CLI all execute one set of typed facade commands against one
 persistent case session (§8). ``create_app`` builds the versioned app with
 persistent session hosting (no in-memory shadow projects).
 

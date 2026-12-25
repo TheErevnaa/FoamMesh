@@ -27,17 +27,34 @@ from PySide6.QtWidgets import (
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QHeaderView, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.facade.plan48 import pa3_routes
 from foammesh.core.gmsh import field_catalogue as catalogue
+from foammesh.core.gmsh.session_entities import typed_as_stored
 from foammesh.core.quantities import count_text
 from foammesh.view.combo_items import item_enabled, set_item_enabled
+from foammesh.view.sizing.case_watch import CaseWatch, page_left
+from foammesh.view.widgets.enable_in_place import enable_in_place
+from foammesh.view.widgets.row_buttons import offer_with_row
 from foammesh.view.workflow_controls.length_box import (
-    ModelLengthBox, format_model_units, length_cell,
+    LengthListEdit, ModelLengthBox, format_model_units, length_cell,
+    length_expression_cell,
 )
+from foammesh.view.workflow_controls.list_edits import StoredListEdit, typed_in
+from .shared_pick import mark_picked
 from widgets.fit_to_text import FlowLayout
 from widgets import async_dialog
 
 COLUMN_NAME, COLUMN_TYPE, COLUMN_BACKGROUND, COLUMN_ON = range(4)
+
+
+def _model_list(edit) -> str:
+    """The lengths typed in *edit*, in metres; a text with something in it
+    that is no number goes as typed, for the catalogue to refuse."""
+    try:
+        return ', '.join(repr(value) for value in edit.modelValues())
+    except ValueError:
+        return edit.text()
 
 
 class FieldGraphView(QWidget):
@@ -90,37 +107,36 @@ class FieldGraphView(QWidget):
                      self.minimumHeight())
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        palette = self.palette()
-        text = palette.color(palette.ColorRole.WindowText)
-        fill = palette.color(palette.ColorRole.Base)
-        painter.setPen(QPen(text, 1))
-        by_name = {str(r.get('name')): r for r in self._rows}
-        for reader, read in self._layout['edges']:
-            a, b = self._box(read), self._box(reader)
-            start = QPointF(a.right(), a.center().y())
-            end = QPointF(b.left(), b.center().y())
-            painter.drawLine(start, end)
-            painter.drawLine(end, QPointF(end.x() - 5, end.y() - 3))
-            painter.drawLine(end, QPointF(end.x() - 5, end.y() + 3))
-        for name in self._layout['nodes']:
-            row = by_name.get(name, {})
-            box = self._box(name)
-            painter.setBrush(fill)
-            pen = QPen(text, 2 if row.get('background') else 1)
-            if not row.get('enabled', True):
-                pen.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.drawRoundedRect(box, 4, 4)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            palette = self.palette()
+            text = palette.color(palette.ColorRole.WindowText)
+            fill = palette.color(palette.ColorRole.Base)
             painter.setPen(QPen(text, 1))
-            painter.drawText(box.adjusted(4, 0, -4, 0),
-                             Qt.AlignmentFlag.AlignVCenter
-                             | Qt.AlignmentFlag.AlignLeft,
-                             painter.fontMetrics().elidedText(
-                                 f'{name}', Qt.TextElideMode.ElideRight,
-                                 int(box.width()) - 8))
-        painter.end()
+            by_name = {str(r.get('name')): r for r in self._rows}
+            for reader, read in self._layout['edges']:
+                a, b = self._box(read), self._box(reader)
+                start = QPointF(a.right(), a.center().y())
+                end = QPointF(b.left(), b.center().y())
+                painter.drawLine(start, end)
+                painter.drawLine(end, QPointF(end.x() - 5, end.y() - 3))
+                painter.drawLine(end, QPointF(end.x() - 5, end.y() + 3))
+            for name in self._layout['nodes']:
+                row = by_name.get(name, {})
+                box = self._box(name)
+                painter.setBrush(fill)
+                pen = QPen(text, 2 if row.get('background') else 1)
+                if not row.get('enabled', True):
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.drawRoundedRect(box, 4, 4)
+                painter.setPen(QPen(text, 1))
+                painter.drawText(box.adjusted(4, 0, -4, 0),
+                                 Qt.AlignmentFlag.AlignVCenter
+                                 | Qt.AlignmentFlag.AlignLeft,
+                                 painter.fontMetrics().elidedText(
+                                     f'{name}', Qt.TextElideMode.ElideRight,
+                                     int(box.width()) - 8))
 
 
 class PreviewView(QWidget):
@@ -162,27 +178,31 @@ class PreviewView(QWidget):
     def paintEvent(self, _event) -> None:
         if not self._points:
             return
-        painter = QPainter(self)
-        a, b = self.axes()
-        lo = [min(p[i] for p in self._points) for i in (a, b)]
-        hi = [max(p[i] for p in self._points) for i in (a, b)]
-        span = max(hi[0] - lo[0], hi[1] - lo[1], 1e-12)
-        margin = 8
-        scale = (min(self.width(), self.height()) - 2 * margin) / span
-        for point, size in zip(self._points, self._sizes):
-            painter.setPen(self.colour(size))
-            painter.drawPoint(int(margin + (point[a] - lo[0]) * scale),
-                              int(self.height() - margin
-                                  - (point[b] - lo[1]) * scale))
-        painter.end()
+        with QPainter(self) as painter:
+            a, b = self.axes()
+            lo = [min(p[i] for p in self._points) for i in (a, b)]
+            hi = [max(p[i] for p in self._points) for i in (a, b)]
+            span = max(hi[0] - lo[0], hi[1] - lo[1], 1e-12)
+            margin = 8
+            scale = (min(self.width(), self.height()) - 2 * margin) / span
+            for point, size in zip(self._points, self._sizes):
+                painter.setPen(self.colour(size))
+                painter.drawPoint(int(margin + (point[a] - lo[0]) * scale),
+                                  int(self.height() - margin
+                                      - (point[b] - lo[1]) * scale))
 
 
-class NativeFieldsPanel(QWidget):
+#: What decides whether an anisotropic type runs: BAMG, or MMG3D.
+ALGORITHM_FIELDS = ('gmsh.global_sizing.surface', 'gmsh.global_sizing.volume')
+
+
+class NativeFieldsPanel(StoredListEdit, QWidget):
     """Edits ``gmsh.nativeFields.rows``; adoptable by a task page."""
 
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (catalogue.FIELD_ID,)
+
     dirtyChanged = Signal(bool)
-    #: DP-7092/L7: the page reloads this panel when it refreshes.
-    reloadOnRefresh = True
     previewReady = Signal(object, str)
     #: (result, error, field name): one field sampled for the viewport.
     visualizeReady = Signal(object, str, str)
@@ -195,6 +215,10 @@ class NativeFieldsPanel(QWidget):
         self._overlay_factory = overlay_factory
         self._overlay = None
         self._shown_field = ''
+        # DP-7244. Samples taken on the model as it was go when it changes.
+        self._watch = CaseWatch(client, self)
+        self._watch.geometryChanged.connect(self.hide_visualized)
+        self._watch.meshChanged.connect(self.hide_visualized)     # DP-8342
         self._diagonal = (None, False)
         self._embedded = False
         self._stored: list = []
@@ -203,6 +227,9 @@ class NativeFieldsPanel(QWidget):
         self._filling = False
         self._editors: dict = {}
         self._algorithms = ('', '')
+        #: DP-8361. The algorithms chosen on the page and not saved yet.
+        self._chosenAlgorithms: dict = {}
+        self._storedAlgorithms = ('', '')
         self.setObjectName('gmshNativeFields')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -235,6 +262,8 @@ class NativeFieldsPanel(QWidget):
         add = FlowLayout()
         self._type = QComboBox(self)
         self._type.setObjectName('gmshNativeFieldType')
+        self._type.setToolTip(self.tr(
+            'The Gmsh size field to add to the table'))
         self._type.setAccessibleName(self.tr('Type of size field to add'))
         add.addWidget(self._type)
         self._add = QPushButton(self.tr('Add field'), self)
@@ -277,21 +306,27 @@ class NativeFieldsPanel(QWidget):
         self._previewButton.setObjectName('gmshNativeFieldPreviewButton')
         self._previewButton.clicked.connect(lambda _c=False: self.preview())
         preview.addWidget(self._previewButton)
-        self._previewNote = QLabel(self)
-        self._previewNote.setObjectName('gmshNativeFieldPreviewNote')
-        self._previewNote.setWordWrap(True)
-        preview.addWidget(self._previewNote, 1)
+        preview.addStretch(1)
         self._visualizeButton = QPushButton(self.tr('Show in viewport'), self)
         self._visualizeButton.setObjectName('gmshNativeFieldVisualizeButton')
+        # DP-8180: a picture, also over the mesh of the locked step.
+        self._visualizeButton.setProperty('foammeshLiveWhenLocked', True)
         self._visualizeButton.clicked.connect(
             lambda _c=False: self.toggle_visualize())
         preview.addWidget(self._visualizeButton)
         layout.addLayout(preview)
+        # DP-8797. On a line of its own: between the two buttons it had 45 px
+        # and its last lines were cut off.
+        self._previewNote = QLabel(self)
+        self._previewNote.setObjectName('gmshNativeFieldPreviewNote')
+        self._previewNote.setWordWrap(True)
+        self._previewNote.setVisible(False)
+        layout.addWidget(self._previewNote)
         self._previewView = PreviewView(self)
         self._previewView.setVisible(False)
         layout.addWidget(self._previewView)
         self.previewReady.connect(self._show_preview)
-        self.visualizeReady.connect(self._show_visualized)
+        self.visualizeReady.connect(self._visualized)
         self.reload()
         # Plan 48 PA3: the local API drives this page as a person does.
         self._api = NativeFieldsApi(self)
@@ -300,6 +335,10 @@ class NativeFieldsPanel(QWidget):
             self.destroyed.connect(
                 lambda *_a, s=session, a=self._api: pa3_routes.unregister_panel(
                     s, 'fields', a))
+
+    def _sayPreview(self, text: str) -> None:
+        self._previewNote.setText(text)
+        self._previewNote.setVisible(bool(text))
 
     # -- the FieldGroupPage-shaped surface a task page adopts --------------- #
 
@@ -317,19 +356,31 @@ class NativeFieldsPanel(QWidget):
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._rows)}
+        return {catalogue.FIELD_ID: catalogue.rows_to_text(self._editedRows())}
 
     def reload(self, *, discard_pending: bool = True) -> None:
         if discard_pending:
             self._dirty = False
-        self._algorithms = self._read_algorithms()
-        self._stored = self._read_stored()
+        self._algorithms = self._shown_algorithms()
+        stored = self._read_stored()
+        if self._shown_field and stored != self._stored:
+            self.hide_visualized()                               # DP-7244
+        self._stored = stored
         if discard_pending:
             self._rows = [dict(r, params=dict(r.get('params') or {}))
                           for r in self._stored]
+            self._editsStart(self._stored)
         self._fill_types()
         self._fill()
         self.dirtyChanged.emit(self._dirty)
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[catalogue.FIELD_ID] if sent else self._client.field_values(
+                (catalogue.FIELD_ID,)).get(catalogue.FIELD_ID)
+            return catalogue.rows_from_text(raw)
+        except Exception:                                # noqa: BLE001
+            return None
 
     def revert(self) -> None:
         self.reload(discard_pending=True)
@@ -342,10 +393,28 @@ class NativeFieldsPanel(QWidget):
         return {k: getattr(v, 'value', v) for k, v in values.items()}
 
     def _read_algorithms(self) -> tuple:
-        values = self._read(('gmsh.global_sizing.surface',
-                             'gmsh.global_sizing.volume'))
-        return (str(values.get('gmsh.global_sizing.surface') or ''),
-                str(values.get('gmsh.global_sizing.volume') or ''))
+        values = self._read(ALGORITHM_FIELDS)
+        return tuple(str(values.get(name) or '') for name in ALGORITHM_FIELDS)
+
+    def _shown_algorithms(self, *, read: bool = True) -> tuple:
+        if read:
+            self._storedAlgorithms = self._read_algorithms()
+        return tuple(self._chosenAlgorithms.get(field_id, stored)
+                     for field_id, stored in zip(ALGORITHM_FIELDS,
+                                                 self._storedAlgorithms))
+
+    def followAlgorithms(self, chosen: dict) -> None:
+        """DP-8361. The page's unsaved algorithms, by field id: which types
+        run follows them as they are chosen, as Proceed saves both."""
+        self._chosenAlgorithms = {
+            name: str(getattr(chosen[name], 'value', chosen[name]) or '')
+            for name in ALGORITHM_FIELDS if name in chosen}
+        shown = self._shown_algorithms(read=False)
+        if shown == self._algorithms:
+            return
+        self._algorithms = shown
+        self._fill_types()
+        self._fill()
 
     def _read_stored(self) -> list:
         try:
@@ -493,6 +562,7 @@ class NativeFieldsPanel(QWidget):
             self._build_form(self._rows[chosen])
         else:
             self._build_form(None)
+        offer_with_row(self._remove, bool(self._rows))          # DP-8988
         self._graph.setRows(self._rows)
         hidden = sum(1 for r in self._rows if not r.get('enabled', True))
         unsupported = sum(1 for r in self._rows
@@ -524,6 +594,7 @@ class NativeFieldsPanel(QWidget):
             return
         self._build_form(self._rows[row] if 0 <= row < len(self._rows)
                          else None)
+        offer_with_row(self._remove, 0 <= row < len(self._rows))
 
     # -- the parameter form, from the catalogue ----------------------------- #
 
@@ -544,7 +615,7 @@ class NativeFieldsPanel(QWidget):
             if row.get('data') and option.name in ('ViewTag', 'ViewIndex'):
                 continue
             editor = self._editor(row, option, others)
-            length = option.kind == 'float' and option.unit == 'm'
+            length = isinstance(editor, (ModelLengthBox, LengthListEdit))
             label = option.name + (
                 f' ({option.unit})' if option.unit and not length else '')
             if option.required:
@@ -554,6 +625,8 @@ class NativeFieldsPanel(QWidget):
             if isinstance(editor, ModelLengthBox):
                 # UXB3c: the unit sits in a column of its own (DP-164).
                 self._form.addRow(label, length_cell(editor, self))
+            elif isinstance(editor, LengthListEdit):
+                self._form.addRow(label, length_expression_cell(editor, self))
             else:
                 self._form.addRow(label, editor)
             self._editors[option.name] = editor
@@ -605,14 +678,33 @@ class NativeFieldsPanel(QWidget):
                     r, o, '' if b.modelValue() is None
                     else format_model_units(b.modelValue())))
             return box
+        if option.kind == 'reals' and option.unit == 'm':
+            # DP-7718. A list of lengths, typed in the project's unit too.
+            edit = LengthListEdit(self)
+            try:
+                edit.setModelValues(value or ())
+            except (TypeError, ValueError):
+                edit.setText(str(value))     # kept as typed, and refused
+            edit.textEdited.connect(                        # DP-8562
+                lambda _t, o=option, r=row, e=edit: self._set(
+                    r, o, _model_list(e), True))
+            edit.editingFinished.connect(
+                lambda o=option, r=row, e=edit: self._set(
+                    r, o, _model_list(e), typed_in(e)))
+            return edit
         edit = QLineEdit(self)
         if value is not None:
             edit.setText(', '.join(str(v) for v in value)
                          if isinstance(value, list) else str(value))
         elif option.default is not None:
             edit.setPlaceholderText(str(option.default))
+        # DP-8562: an edit from the first key on. A program that stored the
+        # same list meanwhile took away what stood in the box.
+        edit.textEdited.connect(
+            lambda text, o=option, r=row: self._set(r, o, text, True))
         edit.editingFinished.connect(
-            lambda o=option, r=row, e=edit: self._set(r, o, e.text()))
+            lambda o=option, r=row, e=edit: self._set(
+                r, o, e.text(), typed_in(e)))
         if option.kind in ('path', 'file'):
             return self._path_cell(edit, row, option)
         return edit
@@ -642,11 +734,13 @@ class NativeFieldsPanel(QWidget):
         async_dialog.getOpenFileName(
             self, self.tr('Choose a file'), edit.text() or '', then=picked)
 
-    def _set(self, row, option, raw) -> None:
+    def _set(self, row, option, raw, typed: bool = False) -> None:
         """Store what was typed; an empty control means "Gmsh's default"."""
         params = row['params']
         before = params.get(option.name)
         if option.kind in ('entities', 'fields'):
+            if option.kind == 'entities':       # DP-8813: S5 is 5 here
+                raw = typed_as_stored(raw, catalogue.ENTITY_DIMENSIONS[option.name])
             parts = [p.strip() for p in str(raw).split(',') if p.strip()]
             value = ([int(p) if p.lstrip('-').isdigit() else p
                       for p in parts] if option.kind == 'entities' else parts)
@@ -680,7 +774,12 @@ class NativeFieldsPanel(QWidget):
             params.pop(option.name, None)
         else:
             params[option.name] = value
-        if params.get(option.name) != before:
+        # DP-7871: the same number typed again is picked again.
+        again = (typed and option.kind == 'entities' and value is not None
+                 and 'picked_on' in row)
+        if again or params.get(option.name) != before:
+            if option.kind == 'entities':
+                mark_picked(row)                # DP-7581
             self._dirty = True
             self.dirtyChanged.emit(True)
             self._graph.setRows(self._rows)
@@ -698,12 +797,18 @@ class NativeFieldsPanel(QWidget):
             return str(error)
         return ''
 
+    def problem(self) -> str:
+        """DP-7794. ``check`` with the mesh algorithms read again: which
+        types may be used depends on them, and they are set elsewhere."""
+        self._algorithms = self._shown_algorithms()
+        return self.check()
+
     def _check(self) -> None:
         reason = self.check()
         self._show_problem(reason)
 
     def _show_problem(self, text: str) -> None:
-        self._problem.setText(text)
+        self._problem.setText(display_unit.in_text(text))
         self._problem.setVisible(bool(text))
 
     def preview_refusal(self) -> str:
@@ -713,49 +818,57 @@ class NativeFieldsPanel(QWidget):
             return reason
         if self._controller_object() is None:
             return self.tr('Open a project first.')
-        if self._dirty:
-            return self.tr('Press Update first: the preview reads the saved '
-                           'size fields.')
         return ''
+
+    def unsaved(self) -> dict:
+        """DP-8341. ``{'rows': ...}`` when the page holds size fields that
+        are not in the project: the look is at those."""
+        if not self._dirty:
+            return {}
+        rows = [dict(r, params=dict(r.get('params') or {}))
+                for r in self._editedRows()]
+        return {} if rows == self._storedNow() else {'rows': rows}
 
     def preview(self, dim: int = 2) -> None:
         """Ask the resident session for the sizes the field gives."""
         reason = self.preview_refusal()
         if reason:
-            self._previewNote.setText(reason)
+            self._sayPreview(display_unit.in_text(reason))
             return
-        controller = self._controller_object()
-        self._previewButton.setEnabled(False)
-        self._previewNote.setText(self.tr('Sampling the field…'))
+        controller, unsaved = self._controller_object(), self.unsaved()
+        enable_in_place(self._previewButton, False)
+        self._sayPreview(self.tr('Sampling the field…'))
 
         def work():
             try:
-                self.previewReady.emit(controller.preview_fields(dim=dim), '')
+                self.previewReady.emit(controller.preview_fields(
+                    dim=dim, **unsaved), '')
             except Exception as error:                   # noqa: BLE001
                 self.previewReady.emit(None, str(error))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _show_preview(self, result, error: str) -> None:
-        self._previewButton.setEnabled(True)
+        enable_in_place(self._previewButton, True)
         if error or result is None:
-            self._previewNote.setText(error or self.tr('No sizes returned.'))
+            self._sayPreview(display_unit.in_text(
+                error or self.tr('No sizes returned.')))
             return
         if result.get('error'):
-            self._previewNote.setText(str(result['error']))
+            self._sayPreview(display_unit.in_text(result['error']))
             return
         sizes = result.get('sizes') or []
         self._previewView.setSamples(result.get('points') or [], sizes)
         self._previewView.setVisible(bool(sizes))
         if sizes:
-            self._previewNote.setText(self.tr(
+            self._sayPreview(self.tr(
                 '%1 of %2 asked; sizes %3 to %4.')
                 .replace('%1', count_text(len(sizes), self.tr('sample')))
                 .replace('%2', str(result.get('asked', len(sizes))))
-                .replace('%3', f'{min(sizes):.4g}')
-                .replace('%4', f'{max(sizes):.4g}'))
+                .replace('%3', display_unit.format_length(min(sizes)))
+                .replace('%4', display_unit.format_length(max(sizes))))
         else:
-            self._previewNote.setText(self.tr(
+            self._sayPreview(self.tr(
                 'The fields give no size anywhere on the model.'))
     # -- size data from a .pos or .msh file (Plan 48 GM8, D6) --------------- #
 
@@ -954,9 +1067,6 @@ class NativeFieldsPanel(QWidget):
                 '%1', kind.gmsh)
         if not row.get('enabled', True):
             return self.tr('The field is switched off.')
-        if self._dirty:
-            return self.tr('Press Update first: the viewport shows the saved '
-                           'size fields.')
         return catalogue.inactive_reason(kind, *self._algorithms)
 
     def current_name(self) -> str:
@@ -974,33 +1084,51 @@ class NativeFieldsPanel(QWidget):
         overlay = self.overlay()
         if overlay is not None:
             overlay.clear_field()
+        self._watch.stop()
         self._shown_field = ''
         self._visualizeButton.setText(self.tr('Show in viewport'))
+
+    def hideEvent(self, event) -> None:               # noqa: N802 - Qt naming
+        super().hideEvent(event)
+        if self._shown_field and page_left(self):      # DP-8342
+            self.hide_visualized()
+
+    def forgetCase(self) -> None:
+        if self._shown_field:
+            self.hide_visualized()          # DP-8276: its colours are gone
 
     def visualize(self, name: str | None = None, dim: int = 2) -> None:
         """Sample ONE field on the model and draw it in the viewport."""
         name = name or self.current_name()
         reason = self.overlay_refusal(name)
         if reason:
-            self._previewNote.setText(reason)
+            self._sayPreview(display_unit.in_text(reason))
             return
-        controller = self._controller_object()
-        self._visualizeButton.setEnabled(False)
-        self._previewNote.setText(self.tr('Sampling the field…'))
+        controller, unsaved = self._controller_object(), self.unsaved()
+        enable_in_place(self._visualizeButton, False)
+        self._sayPreview(self.tr('Sampling the field…'))
 
         def work():
             try:
                 self.visualizeReady.emit(
-                    controller.sample_field(name, dim=dim), '', name)
+                    controller.sample_field(name, dim=dim, **unsaved),
+                    '', name)
             except Exception as error:                   # noqa: BLE001
                 self.visualizeReady.emit(None, str(error), name)
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _visualized(self, result, error: str, name: str) -> None:
+        if page_left(self):                     # another page is shown now
+            enable_in_place(self._visualizeButton, True)
+            self._sayPreview('')
+            return
+        self._show_visualized(result, error, name)
+
     def _show_visualized(self, result, error: str, name: str) -> None:
-        self._visualizeButton.setEnabled(True)
+        enable_in_place(self._visualizeButton, True)
         if error or result is None or result.get('error'):
-            self._previewNote.setText(
+            self._sayPreview(
                 error or str((result or {}).get('error') or
                              self.tr('No sizes returned.')))
             return
@@ -1011,14 +1139,15 @@ class NativeFieldsPanel(QWidget):
             drawn = overlay.show_samples(result.get('points') or [], sizes,
                                          title=name)
         if drawn:
+            self._watch.start()
             self._shown_field = name
             self._visualizeButton.setText(self.tr('Hide from viewport'))
-            self._previewNote.setText(self.tr('%1: sizes %2 to %3.')
-                                      .replace('%1', name)
-                                      .replace('%2', f'{min(sizes):.4g}')
-                                      .replace('%3', f'{max(sizes):.4g}'))
+            self._sayPreview(
+                self.tr('%1: sizes %2 to %3.').replace('%1', name)
+                .replace('%2', display_unit.format_length(min(sizes)))
+                .replace('%3', display_unit.format_length(max(sizes))))
         else:
-            self._previewNote.setText(self.tr(
+            self._sayPreview(self.tr(
                 'The field gives no size anywhere on the model.'))
 
 
@@ -1145,6 +1274,9 @@ class NativeFieldsApi:
 
     def preview_refusal(self) -> str:
         return self._gui(self._panel.preview_refusal)
+
+    def unsaved(self) -> dict:
+        return self._gui(self._panel.unsaved)
 
     def show_preview(self, result, error: str) -> str:
         """The page shows an all-fields preview; its read-out comes back."""

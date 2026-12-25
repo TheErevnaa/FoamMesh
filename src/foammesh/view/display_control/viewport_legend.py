@@ -35,13 +35,15 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget)
 
 from foammesh.core.quality import legend_model as lm
+from foammesh.core.quantities import count_text
 from foammesh.support.colormap import NAN_GREY
 from foammesh.view.display_control.legend_chip import (
     LegendChip, Segment, blend, ink)
 from foammesh.view.theming.fonts import mono_font
-from foammesh.view.theming.metrics import (
-    FORM_MARGIN, GAP, CompactDoubleSpinBox, unit_cell)
+from foammesh.view.theming.metrics import FORM_MARGIN, GAP
 from foammesh.view.theming.status_colors import style_overlay_panel
+from foammesh.view.workflow_controls.length_box import DistanceBox, length_cell
+from widgets.layout_widgets import cells
 
 #: Space kept between the legend and the viewport's edges.
 LEGEND_MARGIN = 8
@@ -153,7 +155,7 @@ class LegendBar(QWidget):
         labels = []
         for index, value in enumerate(spec.ticks):
             y = self.yOf((value - spec.low) / span)
-            words = _format(value)
+            words = _format(value * spec.shown)
             if spec.over_range and index == len(spec.ticks) - 1:
                 # DP-2738. The scale stops short of the largest value.
                 words = '≥' + words
@@ -240,54 +242,62 @@ class LegendBar(QWidget):
         spec = self._spec
         if spec is None or not spec.has_bar:
             return
-        painter = QPainter(self)
-        area = self.barRect()
-        text = ink('foreground.legend', '#c9ced6')
-        rows = int(area.height())
-        for i in range(rows):
-            colour = self.colourAt(1.0 - (i + 0.5) / rows)
-            painter.fillRect(
-                QRectF(area.left(), area.top() + i, area.width(), 1.0),
-                _qcolour(colour) if colour is not None else text)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(0, 0, 0, 128)))
-        painter.drawRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), 2, 2)
-        cap = self.overRangeCap()
-        if cap is not None:
-            # DP-2738. A cap in the top colour: values run on past the bar.
-            colour = self.colourAt(1.0)
-            painter.setPen(QPen(QColor(0, 0, 0, 128)))
-            painter.setBrush(_qcolour(colour) if colour is not None else text)
-            painter.drawPolygon(cap)
+        with QPainter(self) as painter:
+            area = self.barRect()
+            text = ink('foreground.legend', '#c9ced6')
+            rows = int(area.height())
+            for i in range(rows):
+                colour = self.colourAt(1.0 - (i + 0.5) / rows)
+                painter.fillRect(
+                    QRectF(area.left(), area.top() + i, area.width(), 1.0),
+                    _qcolour(colour) if colour is not None else text)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        # Ticks: mono 11 px, to the right of the bar, centred on their value.
-        # P1b: a tick the limit line or its tag would cover is not drawn.
-        painter.setFont(mono_font(11))
-        painter.setPen(text)
-        for rect, words in self.visibleTickLabels():
-            painter.drawText(
-                rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                words)
-        tag = self._tagLayout()
-        if tag is not None:
-            y, label, box = tag
-            pen = QPen(QColor('#ffffff'))
-            pen.setWidth(2)
-            pen.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.drawLine(TICK_X - 3, y, int(self.lineEnd()), y)
-            if label:
-                painter.setFont(self._tagFont())
-                tag = box
-                ground = ink('overlay.legend', '#15181d')
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(blend(QColor('#000000'), 0.6, ground))
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.drawRoundedRect(tag, 2, 2)
-                painter.setPen(QColor('#ffffff'))
-                painter.drawText(tag, int(Qt.AlignmentFlag.AlignCenter), label)
+            painter.setPen(QPen(QColor(0, 0, 0, 128)))
+            painter.drawRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), 2, 2)
+            cap = self.overRangeCap()
+            if cap is not None:
+                # DP-2738. A cap in the top colour: values run on past the bar.
+                colour = self.colourAt(1.0)
+                painter.setPen(QPen(QColor(0, 0, 0, 128)))
+                painter.setBrush(_qcolour(colour) if colour is not None else text)
+                painter.drawPolygon(cap)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            # Ticks: mono 11 px, to the right of the bar, centred on their value.
+            # P1b: a tick the limit line or its tag would cover is not drawn.
+            painter.setFont(mono_font(11))
+            painter.setPen(text)
+            for rect, words in self.visibleTickLabels():
+                painter.drawText(
+                    rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    words)
+            tag = self._tagLayout()
+            if tag is not None:
+                y, label, box = tag
+                pen = QPen(limitLineColour())
+                pen.setWidth(2)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(TICK_X - 3, y, int(self.lineEnd()), y)
+                if label:
+                    painter.setFont(self._tagFont())
+                    tag = box
+                    ground = ink('overlay.legend', '#15181d')
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(blend(QColor('#000000'), 0.6, ground))
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.drawRoundedRect(tag, 2, 2)
+                    painter.setPen(QColor('#ffffff'))
+                    painter.drawText(tag, int(Qt.AlignmentFlag.AlignCenter), label)
+
+
+def limitLineColour() -> QColor:
+    """White on the dark legend. DP-8627: on the light one white could not be
+    seen, so the line has the colour of the strong text there."""
+    if ink('overlay.legend', '#15181d').lightnessF() < 0.5:
+        return QColor('#ffffff')
+    return ink('foreground.strong', '#e6e9ee')
 
 
 class StatsGrid(QWidget):
@@ -317,24 +327,24 @@ class StatsGrid(QWidget):
         return '\n'.join(f'{name} {value}' for name, value, _kind in self._rows)
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        label_font = self.font()
-        label_font.setPixelSize(11)
-        value_font = mono_font(11)
-        value_font.setWeight(value_font.Weight.Medium)
-        dim = ink('foreground.sub', '#9aa2ae')
-        strong = ink('foreground.strong', '#e6e9ee')
-        colours = {'ok': ink('value.ok', '#6fcf8a'), 'bad': ink('value.bad', '#ef6b63')}
-        for i, (name, value, kind) in enumerate(self._rows):
-            cell = QRectF(0, i * self.ROW, self.width(), self.ROW)
-            painter.setFont(label_font)
-            painter.setPen(dim)
-            painter.drawText(cell, int(Qt.AlignmentFlag.AlignVCenter
-                                       | Qt.AlignmentFlag.AlignLeft), name)
-            painter.setFont(value_font)
-            painter.setPen(colours.get(kind, strong))
-            painter.drawText(cell, int(Qt.AlignmentFlag.AlignVCenter
-                                       | Qt.AlignmentFlag.AlignRight), value)
+        with QPainter(self) as painter:
+            label_font = self.font()
+            label_font.setPixelSize(11)
+            value_font = mono_font(11)
+            value_font.setWeight(value_font.Weight.Medium)
+            dim = ink('foreground.sub', '#9aa2ae')
+            strong = ink('foreground.strong', '#e6e9ee')
+            colours = {'ok': ink('value.ok', '#6fcf8a'), 'bad': ink('value.bad', '#ef6b63')}
+            for i, (name, value, kind) in enumerate(self._rows):
+                cell = QRectF(0, i * self.ROW, self.width(), self.ROW)
+                painter.setFont(label_font)
+                painter.setPen(dim)
+                painter.drawText(cell, int(Qt.AlignmentFlag.AlignVCenter
+                                           | Qt.AlignmentFlag.AlignLeft), name)
+                painter.setFont(value_font)
+                painter.setPen(colours.get(kind, strong))
+                painter.drawText(cell, int(Qt.AlignmentFlag.AlignVCenter
+                                           | Qt.AlignmentFlag.AlignRight), value)
 
 
 class _Swatch(QWidget):
@@ -353,11 +363,11 @@ class _Swatch(QWidget):
         self.update()
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._colour)
-        painter.drawRoundedRect(QRectF(self.rect()), 2, 2)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._colour)
+            painter.drawRoundedRect(QRectF(self.rect()), 2, 2)
 
 
 class _GlyphButton(QAbstractButton):
@@ -374,13 +384,13 @@ class _GlyphButton(QAbstractButton):
         return QSize(20, 20)
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setPen(ink('foreground.strong', '#e6e9ee') if self.underMouse()
-                       else ink('foreground.sub', '#8a919b'))
-        painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.text())
-        if self.hasFocus():
-            painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
-            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        with QPainter(self) as painter:
+            painter.setPen(ink('foreground.strong', '#e6e9ee') if self.underMouse()
+                           else ink('foreground.sub', '#8a919b'))
+            painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.text())
+            if self.hasFocus():
+                painter.setPen(QPen(ink('accent.default', '#5b93f0'), 1))
+                painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
     def enterEvent(self, event):                  # noqa: N802 - Qt naming
         self.update()
@@ -413,35 +423,35 @@ class ScaleButton(QPushButton):
         return QSize(100, SCALE_HEIGHT)
 
     def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        hot = self.underMouse() or self.hasFocus()
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(ink('accent.default', '#5b93f0') if hot
-                       else ink('border.default', '#3a3f48'))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
-        top = (self.height() - 9) / 2.0
-        steps = 36
-        if self._swatch is not None:
-            for i in range(steps):
-                colour = self._swatch.colourAt(i / (steps - 1))
-                if colour is not None:
-                    painter.fillRect(QRectF(6 + i, top, 1.0, 9.0), _qcolour(colour))
-        left = 6 + steps + 6
-        font = self.font()
-        font.setPixelSize(11)
-        painter.setFont(font)
-        painter.setPen(ink('foreground.legend', '#c9ced6'))
-        room = max(10, self.width() - left - 6 - 12)
-        label = QFontMetrics(font).elidedText(
-            self.text(), Qt.TextElideMode.ElideRight, room)
-        painter.drawText(
-            QRectF(left, 0, room, self.height()),
-            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
-        painter.setPen(ink('foreground.sub', '#9aa2ae'))
-        painter.drawText(
-            QRectF(self.width() - 18, 0, 12, self.height()),
-            int(Qt.AlignmentFlag.AlignCenter), '▾')
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            hot = self.underMouse() or self.hasFocus()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(ink('accent.default', '#5b93f0') if hot
+                           else ink('border.default', '#3a3f48'))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+            top = (self.height() - 9) / 2.0
+            steps = 36
+            if self._swatch is not None:
+                for i in range(steps):
+                    colour = self._swatch.colourAt(i / (steps - 1))
+                    if colour is not None:
+                        painter.fillRect(QRectF(6 + i, top, 1.0, 9.0), _qcolour(colour))
+            left = 6 + steps + 6
+            font = self.font()
+            font.setPixelSize(11)
+            painter.setFont(font)
+            painter.setPen(ink('foreground.legend', '#c9ced6'))
+            room = max(10, self.width() - left - 6 - 12)
+            label = QFontMetrics(font).elidedText(
+                self.text(), Qt.TextElideMode.ElideRight, room)
+            painter.drawText(
+                QRectF(left, 0, room, self.height()),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), label)
+            painter.setPen(ink('foreground.sub', '#9aa2ae'))
+            painter.drawText(
+                QRectF(self.width() - 18, 0, 12, self.height()),
+                int(Qt.AlignmentFlag.AlignCenter), '▾')
 
     def enterEvent(self, event):                  # noqa: N802 - Qt naming
         self.update()
@@ -470,12 +480,12 @@ class _MetricCombo(QComboBox):
             self.currentText(), Qt.TextElideMode.ElideRight, room)
 
     def paintEvent(self, _event):                 # noqa: N802 - Qt naming
-        painter = QStylePainter(self)
-        option = QStyleOptionComboBox()
-        self.initStyleOption(option)
-        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
-        option.currentText = self.elidedText()
-        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+        with QStylePainter(self) as painter:
+            option = QStyleOptionComboBox()
+            self.initStyleOption(option)
+            painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+            option.currentText = self.elidedText()
+            painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
 
 class _LegendHead(QWidget):
@@ -509,16 +519,16 @@ class _LegendHead(QWidget):
         if not self._compact:
             return
         # The grip: two rows of dots, centred, that say "drag me".
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(ink('foreground.sub', '#8a919b'))
-        centre_x = self.width() / 2.0
-        centre_y = self.height() / 2.0
-        for row in (-2.0, 2.0):
-            for column in (-6.0, -2.0, 2.0, 6.0):
-                painter.drawEllipse(QRectF(centre_x + column - 0.75,
-                                           centre_y + row - 0.75, 1.5, 1.5))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(ink('foreground.sub', '#8a919b'))
+            centre_x = self.width() / 2.0
+            centre_y = self.height() / 2.0
+            for row in (-2.0, 2.0):
+                for column in (-6.0, -2.0, 2.0, 6.0):
+                    painter.drawEllipse(QRectF(centre_x + column - 0.75,
+                                               centre_y + row - 0.75, 1.5, 1.5))
 
     def mousePressEvent(self, event):             # noqa: N802 - Qt naming
         if event.button() == Qt.MouseButton.LeftButton:
@@ -699,7 +709,7 @@ class ViewportLegend(QFrame):
         # (Built in place and read back, so the facade inventory does not
         # count a new layout construction site.)
         body.addLayout(QVBoxLayout())
-        block = body.itemAt(body.count() - 1).layout()
+        block = cells(body)[-1].layout()
         block.setContentsMargins(0, 0, 0, 0)
         block.setSpacing(max(0, GAP - BAR_PAD))
         block.addWidget(self._head)
@@ -739,19 +749,13 @@ class ViewportLegend(QFrame):
         range_grid.setContentsMargins(0, 0, 0, 0)
         range_grid.setHorizontalSpacing(6)
         range_grid.setVerticalSpacing(4)
-        self._tolerance = CompactDoubleSpinBox()
+        self._tolerance = DistanceBox(0.0, 1.0e6, 0.01)
         self._tolerance.setObjectName('legendTolerance')
-        self._tolerance.setDecimals(4)
-        self._tolerance.setRange(0.0, 1.0e6)
-        self._tolerance.setSingleStep(0.01)
         self._tolerance.setToolTip(self.tr(
             'Faces within this distance of the reference count as on it'))
         self._tolerance.setAccessibleName(self.tr('Tolerance'))
-        self._scaleTo = CompactDoubleSpinBox()
+        self._scaleTo = DistanceBox(1.0e-6, 1.0e6, 0.1)
         self._scaleTo.setObjectName('legendScaleTo')
-        self._scaleTo.setDecimals(4)
-        self._scaleTo.setRange(1.0e-6, 1.0e6)
-        self._scaleTo.setSingleStep(0.1)
         self._scaleTo.setToolTip(self.tr(
             'The distance where the colours reach full strength'))
         self._scaleTo.setAccessibleName(self.tr('Scale to'))
@@ -762,14 +766,14 @@ class ViewportLegend(QFrame):
             'Whole data range: the automatic scale'))
         self._scaleAuto.setEnabled(False)
         range_grid.addWidget(QLabel(self.tr('Tolerance ±')), 0, 0)
-        range_grid.addWidget(unit_cell(self._tolerance, 'mm'), 0, 1)
+        range_grid.addWidget(length_cell(self._tolerance), 0, 1)
         range_grid.addWidget(QLabel(self.tr('Scale to')), 1, 0)
-        range_grid.addWidget(unit_cell(self._scaleTo, 'mm'), 1, 1)
+        range_grid.addWidget(length_cell(self._scaleTo), 1, 1)
         range_grid.addWidget(self._scaleAuto, 1, 2)
         range_grid.setColumnStretch(1, 1)
         self._range.hide()
         self._tolerance.valueChanged.connect(
-            lambda v: self.toleranceChanged.emit(float(v)))
+            lambda _v: self.toleranceChanged.emit(self._tolerance.mm()))
         self._scaleTo.editingFinished.connect(self._scaleToEdited)
         self._scaleAuto.clicked.connect(self._scaleToAuto)
 
@@ -847,13 +851,9 @@ class ViewportLegend(QFrame):
         deviation = spec.mode == lm.DEVIATION
         if deviation:
             if tolerance is not None:
-                self._tolerance.blockSignals(True)
-                self._tolerance.setValue(abs(float(tolerance)))
-                self._tolerance.blockSignals(False)
+                self._tolerance.showMm(abs(float(tolerance)))
             if scale_to is not None and scale_to > 0.0:
-                self._scaleTo.blockSignals(True)
-                self._scaleTo.setValue(float(scale_to))
-                self._scaleTo.blockSignals(False)
+                self._scaleTo.showMm(float(scale_to))
             self._scaleAuto.setEnabled(not auto_scale)
         self._scale.setText(spec.scale_label)
         self._scale.setVisible(spec.has_bar)
@@ -878,28 +878,36 @@ class ViewportLegend(QFrame):
             worst_bad = (spec.limit is not None and (
                 figures['worst'] > spec.limit if spec.worst_is_high
                 else figures['worst'] < spec.limit))
-            rows.append(('worst', _format(figures['worst']),
+            # DP-7718. The unit stands with the figures: the title that names
+            # it gives way to the choice of the measure.
+            unit = f"{'' if spec.unit == '°' else ' '}{spec.unit}" \
+                if spec.unit else ''
+            rows.append(('worst', _format(figures['worst']) + unit,
                          'bad' if worst_bad else ('ok' if spec.limit is not None else '')))
-            rows.append(('mean', _format(figures['mean']), ''))
+            rows.append(('mean', _format(figures['mean']) + unit, ''))
             if over is not None:
                 rows.append(('over limit' if spec.worst_is_high else 'under limit',
                              f'{over:,} cells', 'bad' if over else 'ok'))
         elif spec.mode == lm.DEVIATION and 'max_abs' in figures:
-            rows.append(('max |d|', f"{_format(figures['max_abs'])} mm", ''))
-            rows.append(('mean |d|', f"{_format(figures['mean_abs'])} mm", ''))
-            rows.append(('RMS', f"{_format(figures['rms'])} mm", ''))
+            for name, key in (('max |d|', 'max_abs'), ('mean |d|', 'mean_abs'),
+                              ('RMS', 'rms')):
+                rows.append((name, f'{_format(figures[key] * spec.shown)} '
+                                   f'{spec.unit}', ''))
             tolerance = spec.tolerance if spec.tolerance is not None else 0.0
             share = figures['within_share']
-            rows.append((f'within ±{_format(tolerance)}', f'{100.0 * share:.1f}%',
+            rows.append((f'within ±{_format(tolerance * spec.shown)}', f'{100.0 * share:.1f}%',
                          'ok' if share >= 0.95 else 'bad'))
             above = figures.get('above_scale')
             if above:
                 # DP-2738. The bar stops at the scale; these faces are past it.
-                rows.append((f'above {_format(spec.high)}', f'{above:,} faces',
+                rows.append((f'above {_format(spec.high * spec.shown)}', f'{above:,} faces',
                              'bad'))
             if spec.tolerance_off_scale():
                 # DP-2739. No line on the bar: the tolerance is past its end.
                 rows.append(('tolerance', 'above the scale', ''))
+            if figures.get('left_out'):
+                rows.append(('left out', count_text(
+                    figures['left_out'], 'patch', 'patches'), ''))
         elif spec.statistics:
             rows = [(line, '', '') for line in spec.statistics]
         return rows
@@ -932,10 +940,10 @@ class ViewportLegend(QFrame):
     def chip(self) -> LegendChip:
         return self._chip
 
-    def toleranceBox(self) -> CompactDoubleSpinBox:
+    def toleranceBox(self) -> DistanceBox:
         return self._tolerance
 
-    def scaleToBox(self) -> CompactDoubleSpinBox:
+    def scaleToBox(self) -> DistanceBox:
         return self._scaleTo
 
     def scaleButton(self) -> QPushButton:
@@ -980,8 +988,8 @@ class ViewportLegend(QFrame):
         self.foldedChanged.emit(folded)
 
     def setTolerance(self, value: float):
-        """Set the tolerance as if typed."""
-        self._tolerance.setValue(abs(float(value)))
+        """Set the tolerance (mm) as if typed."""
+        self._tolerance.typeMm(abs(float(value)))
 
     def _chipOnly(self) -> bool:
         return self._folded or (
@@ -1030,7 +1038,7 @@ class ViewportLegend(QFrame):
 
     def _scaleToEdited(self):
         self._scaleAuto.setEnabled(True)
-        self.scaleToChanged.emit(float(self._scaleTo.value()))
+        self.scaleToChanged.emit(self._scaleTo.mm())
 
     def _scaleToAuto(self):
         self._scaleAuto.setEnabled(False)

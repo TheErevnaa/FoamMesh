@@ -130,6 +130,13 @@ class RunLayout:
         """
         return self.root / 'surface.msh'
 
+    @property
+    def reference(self) -> Path:
+        """DP-8559. The CAD of a model built here, for the deviation tool."""
+        from .run_reference import NAME
+
+        return self.root / NAME
+
     def outputs(self, formats=('msh',)) -> dict:
         names = {'msh': self.mesh, 'su2': self.su2,
                  'med': self.root / 'mesh.med',
@@ -456,6 +463,66 @@ class RunBuilder:
         return manifest
 
     @staticmethod
+    def earlier_publication(manifest: RunManifest) -> dict:
+        """The record of the publication this run already has, or ``{}``.
+
+        Asked before the run publishes again (DP-7366).
+        """
+        publication = manifest.document.get('publication')
+        if (str(manifest.document.get('status') or '') != 'published'
+                or not isinstance(publication, dict)):
+            return {}
+        return {key: value for key, value in publication.items()
+                if key != 'refused_again'}
+
+    @staticmethod
+    def record_publication_refused(manifest: RunManifest, reason: str,
+                                   earlier: dict, case_path) -> str:
+        """Record a refused publication; the reason to say about it.
+
+        DP-7366. *earlier* is what :meth:`earlier_publication` answered before
+        the attempt. While its mesh is still in the case the run stays
+        published: it is the run the case's mesh came from, and marking it
+        failed left the exports with no accepted run. The refusal goes beside
+        that record, as ``refused_again``. In every other case the
+        publication failed, and is recorded so.
+        """
+        reason = str(reason).strip()
+        if not (earlier and published_mesh_is(
+                {'publication': earlier}, case_path, names=_MESH_FILES)):
+            RunBuilder.record_publication_failure(manifest, reason)
+            return reason
+        if _STILL_THERE not in reason:
+            reason += ('' if reason.endswith('.') else '.') + _STILL_THERE
+        manifest.document['publication'] = {
+            **earlier, 'refused_again': {'at': utc_now(), 'reason': reason}}
+        manifest.document['status'] = 'published'
+        manifest.write()
+        return reason
+
+    @staticmethod
+    def record_published_mesh_rewritten(manifest: RunManifest,
+                                        case_path) -> RunManifest:
+        """Take the checksums again after FoamMesh rewrote the files of the
+        case's mesh and left the mesh itself as it was: coupling, and
+        (DP-7500) the in-place ASCII/binary conversion.
+
+        DP-7366. Without it :func:`published_mesh_is` took a coupled mesh for
+        another run's.
+        """
+        export = (manifest.document.get('publication') or {}).get('export')
+        checksums = (export or {}).get('checksums')
+        if not isinstance(checksums, dict):
+            return manifest
+        mesh = Path(case_path) / 'constant' / 'polyMesh'
+        for name in checksums:
+            path = poly_mesh_file(mesh, name)
+            if path is not None:
+                checksums[name] = sha256_of(path)
+        manifest.write()
+        return manifest
+
+    @staticmethod
     def record_cancelled(manifest: RunManifest, reason: str = '') -> RunManifest:
         """The user stopped this run; say so rather than calling it a failure.
 
@@ -548,6 +615,8 @@ FAILED = 'failed'
 REJECTED = 'rejected'
 #: Publication began and never recorded an outcome.
 PUBLICATION_INTERRUPTED = 'publication_interrupted'
+#: DP-7643. A step was unlocked after the run: its mesh is not the case's.
+DISCARDED = 'discarded'
 #: A mesh was built and kept: the gate passed, or a human overrode it.
 ACCEPTED = 'accepted'
 
@@ -587,6 +656,8 @@ def run_disposition(document) -> str:
     if status in ('failed', 'publication_failed') or (
             publication_status == 'failed'):
         return FAILED
+    if document.get('discarded'):
+        return DISCARDED
     verdict = document.get('quality_verdict')
     if isinstance(verdict, dict) and not verdict.get('accepted'):
         if not document.get('quality_override'):
@@ -663,6 +734,195 @@ def run_documents(case_path: str | Path) -> tuple[tuple[Path, dict], ...]:
         if isinstance(document, dict):
             found.append((item, document))
     return tuple(found)
+
+
+def _mark_run(root: Path, document: dict) -> None:
+    """Write a run's manifest, and leave the run as old as it was: the
+    newest run is told by the time of its folder."""
+    stat = root.stat()
+    RunManifest(root.name, RunLayout(root), document).write()
+    os.utime(root, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+def discard_runs(case_path: str | Path, operation_id: str, *,
+                 after=None) -> list[str]:
+    """DP-7643. An unlock took the case's mesh away: no run made before it
+    holds that mesh any more, though its files may still be there.
+
+    Without this the next page change drew the newest run's own file again,
+    as the accepted mesh. The unlock is named, so its undo finds its runs.
+
+    *after* names the runs there were at one point, and every run that is not
+    among them is marked, no other (DP-7872): those an undo puts the mesh
+    before them back over. By name, as a clock may be set back.
+    """
+    marked = []
+    for root, document in run_documents(case_path):
+        if after is not None and root.name in after:
+            continue
+        if document.get('discarded') or not (
+                after is not None or any(root.glob('mesh.*')) or any(root.glob('surface.*'))):
+            continue
+        document['discarded'] = {'operation_id': str(operation_id),
+                                 'at': utc_now()}
+        _mark_run(root, document)
+        marked.append(root.name)
+    return marked
+
+
+def restore_runs(case_path: str | Path, operation_id: str) -> list[str]:
+    """DP-7643. The undo of :func:`discard_runs`."""
+    restored = []
+    for root, document in run_documents(case_path):
+        mark = document.get('discarded')
+        if (isinstance(mark, dict)
+                and mark.get('operation_id') == str(operation_id)):
+            del document['discarded']
+            _mark_run(root, document)
+            restored.append(root.name)
+    return restored
+
+
+def run_of_case_mesh(case_path: str | Path, runs=None
+                     ) -> tuple[Path, dict] | None:
+    """The run whose published mesh ``constant/polyMesh`` holds, if one's.
+
+    DP-7832. By the files the run recorded, each read once. A mesh that was
+    moved, turned or scaled since has other points and is still that run's.
+    *runs* asks about those only.
+    """
+    mesh, digests = Path(case_path) / 'constant' / 'polyMesh', {}
+
+    def same(document, names) -> bool:
+        export = (document.get('publication') or {}).get('export')
+        recorded = (export or {}).get('checksums')
+        if not isinstance(recorded, dict):
+            return False
+        for name in names:
+            if name not in digests:
+                path = poly_mesh_file(mesh, name)
+                digests[name] = sha256_of(path) if path is not None else ''
+            if not digests[name] or recorded.get(name) != digests[name]:
+                return False
+        return True
+
+    runs = run_documents(case_path) if runs is None else runs
+    for names in (_MESH_FILES, tuple(
+            name for name in _MESH_FILES if name != 'points')):
+        for root, document in runs:
+            if same(document, names):
+                return root, document
+    return None
+
+
+def boundaries_without_faces(case_path: str | Path,
+                             document: dict | None = None) -> list[str]:
+    """The boundaries asked for that the mesh of the case has no face of, as
+    the Gmsh run that made it recorded them (DP-8190).
+
+    The run knows which surface each face lies on; the names of the patches
+    alone do not say why one is missing. *document* is the manifest of the
+    run whose own file is the mesh; without it the newest run with the face
+    owners of ``constant/polyMesh`` is asked, since a patch may have been
+    renamed or the mesh moved after the run.
+    """
+    def lost(_root, found) -> list[str]:
+        groups = (found.get('statistics') or {}).get('groups') or {}
+        return [str(name) for name
+                in groups.get('boundariesWithoutFaces') or ()]
+
+    return _told_by_its_run(case_path, lost, document) or []
+
+
+def _told_by_its_run(case_path, told, document=None):
+    """What ``told(run folder, manifest)`` says of the run that made the mesh
+    of the case; *document* as in :func:`boundaries_without_faces`."""
+    documents = run_documents(case_path)
+    if document is not None:
+        root = next((root for root, found in documents
+                     if found.get('run_id') == document.get('run_id')), None)
+        return told(root, document)
+    owner = poly_mesh_file(Path(case_path) / 'constant' / 'polyMesh', 'owner')
+    if owner is None or not any(told(*row) for row in documents):
+        return None
+    digest = sha256_of(owner)
+    return next(
+        (told(root, found) for root, found in documents
+         if (((found.get('publication') or {}).get('export') or {}).get(
+             'checksums') or {}).get('owner') == digest), None)
+
+
+def lacks_outer_domain(case_path: str | Path,
+                       document: dict | None = None) -> bool:
+    """DP-8364. Whether the Gmsh run that made the mesh was asked for an
+    outer domain and its mesh has no far-field boundary: it is the inside of
+    the model. *document* as in :func:`boundaries_without_faces`."""
+    def told(root, found) -> bool:
+        statistics = found.get('statistics') or {}
+        groups = (statistics.get('groups') or {}).get('boundaryGroupNames')
+        if root is None or groups is None:
+            return False                         # nothing meshed to judge
+        far = (statistics.get('farfield') or {}).get('patches') or ()
+        if set(far) & set(groups):
+            return False
+        try:
+            intent = json.loads(RunLayout(root).job.read_text(
+                encoding='utf-8')).get('intent') or {}
+        except (OSError, ValueError):
+            return False
+        return bool((intent.get('farfield') or {}).get('enabled'))
+
+    return bool(_told_by_its_run(case_path, told, document))
+
+
+def size_too_large(case_path: str | Path,
+                   document: dict | None = None) -> str:
+    """DP-9015. What to set where the run that made the mesh was started
+    with a size too large for the model (`core/mesh/region_room.of_model`);
+    '' where not. *document* as in :func:`boundaries_without_faces`."""
+    from foammesh.core.mesh.region_room import of_model
+
+    def told(root, found) -> str:
+        if root is None:
+            return ''
+        try:
+            intent = json.loads(RunLayout(root).job.read_text(
+                encoding='utf-8')).get('intent') or {}
+            return of_model(found.get('statistics') or {}, intent)
+        except (OSError, ValueError, TypeError):
+            return ''
+
+    return _told_by_its_run(case_path, told, document) or ''
+
+
+def follow_restored_mesh(case_path: str | Path, recovery_id: str
+                         ) -> tuple[Path, dict] | None:
+    """The run of the mesh a restore put back is the case's run again.
+
+    DP-7832. The numbers shown and the files exported are those of the newest
+    kept run, which was the replaced mesh's. The run that replaced this mesh
+    (its publication names the recovery point) and those after its own are
+    marked as an unlock marks them: not the mesh of the case. Their files stay
+    and a run can still be accepted. Returns the run, or ``None`` when no run
+    of this case made the mesh.
+    """
+    runs = run_documents(case_path)
+    newer = next((index + 1 for index, (_root, document) in enumerate(runs)
+                  if (document.get('publication') or {}).get(
+                      'recovery_id') == str(recovery_id)), 0)
+    # A run published twice replaced its own mesh: then it is that one.
+    found = (run_of_case_mesh(case_path, runs[newer:])
+             or run_of_case_mesh(case_path, runs[:newer]))
+    if found is not None:
+        newer = runs.index(found)
+    for root, document in runs[:newer]:
+        if not document.get('discarded'):
+            document['discarded'] = {'operation_id': f'restore-{recovery_id}',
+                                     'at': utc_now()}
+            _mark_run(root, document)
+    if found is not None and found[1].pop('discarded', None):
+        _mark_run(*found)
+    return found
 
 
 def accepted_artifact(case_path: str | Path, fmt: str) -> dict | None:
@@ -803,13 +1063,32 @@ def artifact_provenance_error(row) -> str:
     if size and path.stat().st_size != size:
         return (f'{name} is {path.stat().st_size} bytes and the run recorded '
                 f'{size}; the file has changed since it was written')
-    if sha256_of(path) != recorded:
+    # DP-8821. The export list asks at every look, and the file can be
+    # gigabytes: it is read again only when it was written.
+    from foammesh.core.import_export.case_mesh import file_digest
+    if file_digest(path) != recorded:
         return (f'{name} no longer matches the hash the run recorded; the '
                 'file has been replaced since it was written')
     return ''
 
 
-def published_mesh_is(document, case_path: str | Path) -> bool:
+#: The polyMesh files that are the mesh itself. A patch renamed or retyped in
+#: ``boundary`` leaves the cells of the run that made them.
+_MESH_FILES = ('points', 'faces', 'owner', 'neighbour')
+
+_STILL_THERE = ' The mesh this run published before is still in the case.'
+
+
+def poly_mesh_file(mesh: Path, name) -> Path | None:
+    """One file of a polyMesh, as it stands: plain, or compressed."""
+    for candidate in (Path(mesh) / str(name), Path(mesh) / f'{name}.gz'):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def published_mesh_is(document, case_path: str | Path, *,
+                      names=()) -> bool:
     """Whether this case's ``constant/polyMesh`` is still this run's.
 
     The publication record carries a ``checksums`` map of the five polyMesh
@@ -817,6 +1096,8 @@ def published_mesh_is(document, case_path: str | Path) -> bool:
     ``test_cases/gmsh/duct_stl``, where all five still match the run that
     published them. A later run publishing over the top changes them, which is
     exactly the case a snapshot of the earlier run has to notice.
+
+    *names* asks about those files only.
     """
     publication = (document or {}).get('publication')
     if not isinstance(publication, dict):
@@ -825,15 +1106,41 @@ def published_mesh_is(document, case_path: str | Path) -> bool:
                  if isinstance(publication.get('export'), dict) else None)
     if not isinstance(checksums, dict) or not checksums:
         return False
+    if names:
+        if not all(checksums.get(name) for name in names):
+            return False
+        checksums = {name: checksums[name] for name in names}
     mesh = Path(case_path) / 'constant' / 'polyMesh'
     for name, expected in checksums.items():
-        candidate = mesh / str(name)
-        if not candidate.is_file() or sha256_of(candidate) != str(expected):
+        candidate = poly_mesh_file(mesh, name)
+        if candidate is None or sha256_of(candidate) != str(expected):
             return False
     return True
 
 
+def unpublished_reason(case_path: str | Path) -> str:
+    """Why the newest kept Gmsh run put no OpenFOAM mesh in the case, or ``''``.
+
+    DP-7580. Only of a run meant for OpenFOAM: one for SU2 publishes none by
+    design, and its refusals say so themselves.
+    """
+    try:
+        row = accepted_artifact(case_path, 'msh')
+    except (OSError, ValueError):
+        return ''
+    publication = ((row or {}).get('run_manifest') or {}).get(
+        'publication') or {}
+    return (str(publication.get('reason') or '').strip()
+            if publication.get('openfoam_wanted') else '')
+
+
 def list_runs(case_path: str | Path) -> tuple[dict, ...]:
+    """Every run of the case, oldest first by the time each one recorded.
+
+    DP-7269. It was the order of the folder names, and run ids are random, so
+    a caller that took the last row for the newest run took any run. A run
+    with no readable time comes first: it is never taken for the newest.
+    """
     root = Path(case_path) / 'foammesh' / 'runs'
     if not root.is_dir():
         return ()
@@ -853,7 +1160,59 @@ def list_runs(case_path: str | Path) -> tuple[dict, ...]:
         # a run interrupted mid-publication is listed as `publishing` forever
         # and every reader has to know what that means.
         runs.append(dict(document, disposition=run_disposition(document)))
-    return tuple(runs)
+    # The times are whole seconds; the sort keeps folder order for a tie.
+    return tuple(sorted(runs, key=lambda row: (
+        str(row.get('created_at') or row.get('started_at')
+            or row.get('finished_at') or ''),
+        str(row.get('finished_at') or ''))))
+
+
+def metres_per_file_unit(path) -> float:
+    """Metres in one coordinate unit of the mesh file at *path*.
+
+    DP-7364. A run writes its ``mesh.msh`` in the unit chosen on the Export
+    page and records it (``statistics.unitScaling``). Its other files (the
+    surface pass, the hidden copy) answer 1.0. DP-7401: a file saved from
+    the Export page, wherever it is now, says its unit itself; one that says
+    nothing answers 1.0.
+    """
+    layout = RunLayout(Path(path).parent)
+    if Path(path).name == layout.mesh.name:
+        try:
+            document = json.loads(layout.manifest.read_text(encoding='utf-8'))
+            value = float(
+                document['statistics']['unitScaling']['unitsPerMetre'])
+        except (OSError, ValueError, TypeError, KeyError):
+            value = 0.0
+        if value > 0.0:
+            return 1.0 / value
+    return mesh_unit().metres_per_unit(path)
+
+
+def mesh_unit():
+    """``mesh_unit_v1`` of the Gmsh resources, one reading of the unit for
+    the application, the session and the runner (DP-7401)."""
+    from foammesh.support import resource_module
+
+    return resource_module.load('foammesh._mesh_unit',
+                                'gmsh/mesh_unit_v1.py')
+
+
+def su2_rules():
+    """``su2_rules_v1`` of the Gmsh resources: what an SU2 file cannot hold,
+    in the words the run is refused with (DP-8892)."""
+    from foammesh.support import resource_module
+
+    return resource_module.load('foammesh._su2_rules',
+                                'gmsh/su2_rules_v1.py')
+
+
+def su2_check():
+    """``su2_check_v1`` of the Gmsh resources, the check of a written file."""
+    from foammesh.support import resource_module
+
+    return resource_module.load('foammesh._su2_check',
+                                'gmsh/su2_check_v1.py')
 
 
 def _meshed_by(statistics: dict) -> dict:

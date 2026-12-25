@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QPushButton
 from foammesh.core.quantities import count_text
 from foammesh.view.facade_client import query
 from foammesh.view.widgets.link_button import as_link
+from widgets.layout_widgets import cells
 
 
 class GmshRunReadout:
@@ -68,23 +69,30 @@ class GmshRunReadout:
         publishes by itself is the Method page preset's default; pressing
         Publish is always the user's own request.
         """
-        if self.element_order() > 1:
+        order = self.element_order()
+        if order > 1:
             return False, self.tr(
-                'This mesh is second order and constant/polyMesh is a '
+                'This mesh is %s and constant/polyMesh is a '
                 'first-order format, so the run keeps its native Gmsh .msh. '
-                'There is nothing to publish.')
+                'There is nothing to publish.') % (
+                    self.tr('second order') if order == 2
+                    else self.tr('of element order %d') % order)
         return True, ''
 
     # -- warnings the run produced ----------------------------------------- #
 
     def last_run(self) -> dict:
-        """The newest Gmsh run manifest, or ``{}`` when there is none."""
+        """The newest Gmsh run manifest, or ``{}`` when there is none.
+
+        DP-7872. Not one an earlier mesh was put back over: what it warned
+        of is not said of the mesh now in the case.
+        """
         try:
             payload = query(self._client, 'mesh.gmsh.runs', {}).payload or {}
         except Exception:                        # noqa: BLE001 - advisory note
             return {}
         runs = [item for item in (payload.get('runs') or ())
-                if isinstance(item, dict)]
+                if isinstance(item, dict) and not item.get('replaced')]
         if not runs:
             return {}
         # `created_at` has one-second resolution, so the listing order settles
@@ -152,9 +160,14 @@ class GmshRunReadout:
             if error:
                 found.append('the run failed: ' + error)
         publication = run.get('publication')
-        if isinstance(publication, dict) and publication.get(
-                'status') == 'failed':
-            reason = str(publication.get('reason') or '').strip()
+        if isinstance(publication, dict):
+            # DP-7366. A run published before keeps that record; why its
+            # last publication was refused is beside it.
+            # DP-7580. And why a run for OpenFOAM published none.
+            refused = (publication if publication.get('status') == 'failed'
+                       or publication.get('openfoam_wanted')
+                       else publication.get('refused_again') or {})
+            reason = str(refused.get('reason') or '').strip()
             if reason and not any(reason in text for text in found):
                 found.append(reason)
         return found
@@ -172,6 +185,10 @@ class GmshRunReadout:
             return ()
         run = self.last_run() or {}
         lines = list(self.interface_pair_lines(run, applied=True))
+        publication = run.get('publication')
+        if (isinstance(publication, dict) and publication.get('set_aside')
+                and not publication.get('openfoam_wanted')):
+            lines.append(str(publication['set_aside']))      # DP-7580
         for value in (list(run.get('warnings') or ())
                       + list(run.get('runner_warnings') or ())):
             text = str(value).strip()
@@ -289,8 +306,9 @@ def resync_body_spacer(page) -> int:
     layout = getattr(page, '_body_layout', None)
     if layout is None or getattr(page, '_bodySpacerIndex', -1) < 0:
         return getattr(page, '_bodySpacerIndex', -1)
-    for index in range(layout.count() - 1, -1, -1):
-        if layout.itemAt(index).spacerItem() is not None:
+    found = cells(layout)
+    for index in range(len(found) - 1, -1, -1):
+        if found[index].isSpace():
             page._bodySpacerIndex = index
             break
     return page._bodySpacerIndex
@@ -332,8 +350,7 @@ class GmshOptionsTier:
                     'default and its manual text.'))
         self._options = self.adoptPanel(
             GmshOptionsPanel(self._client, None if complete else task, self))
-        self._options.setVisible(False)
-        self._optionsHeader.toggled.connect(self._options.setVisible)
+        self._optionsHeader.setContents(self._options)
         self._options.dirtyChanged.connect(self._refreshOptionsHeader)
         # DP-2595. Last on the page: just above the trailing spacer.
         index = resync_body_spacer(self)

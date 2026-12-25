@@ -2,23 +2,22 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .errors import RevisionConflictError
+from foammesh.support.utils import replace_retrying
+from .errors import RevisionConflictError, ValidationFailedError
 
 
-def _reach_app_settings(changed: dict) -> None:
+def _app_settings():
     """SG17 (defect 9): a patched setting the app knows is stored in the
     app's own settings file, so the GUI, the CLI and a restart all read it.
-    Keys the app has no setting for stay in the session only."""
-    from foammesh.settings.app_settings import SettingKey, appSettings
-    known = {key.value: key for key in SettingKey}
-    for name, value in changed.items():
-        key = known.get(name)
-        if key is not None:
-            appSettings._set(key, value)
+    Keys the app has no setting for stay in the session only.
+
+    ``(the app's store, the names it knows)``."""
+    from foammesh.settings import app_settings
+    return (app_settings.appSettings,
+            {key.value for key in app_settings.SettingKey})
 
 
 @dataclass
@@ -37,7 +36,27 @@ class ApplicationSession:
             self._load()
 
     def snapshot(self) -> dict:
+        self._follow_the_app()
+        return self._record()
+
+    def _record(self) -> dict:
         return {'settings_revision': self.settings_revision, 'values': dict(self.values)}
+
+    def _follow_the_app(self) -> None:
+        """DP-7283. The settings patched here are the app's: Preferences and
+        another window change them too, and that moves the revision."""
+        settings, known = _app_settings()
+        mine = {name for name in self.values if name in known}
+        if not mine:
+            return
+        held = settings.storedValues()
+        now = {name: held[name] if name in known else value
+               for name, value in self.values.items()
+               if name not in known or held.get(name) is not None}
+        if now != self.values:
+            self.values = now
+            self.settings_revision += 1
+            self._save()
 
     def assert_settings_revision(self, expected_revision: int) -> None:
         if expected_revision != self.settings_revision:
@@ -57,15 +76,45 @@ class ApplicationSession:
         return self.settings_revision
 
     def patch(self, values: dict, *, expected_revision: int | None = None) -> dict:
+        """Store *values*, all or none. ``session_only`` names the ones the
+        app has no setting for."""
+        from . import settings_values
+        self._follow_the_app()
         if expected_revision is not None:
             self.assert_settings_revision(expected_revision)
-        changed = {key: value for key, value in values.items() if self.values.get(key) != value}
+        settings, known = _app_settings()
+        storing, refused = settings_values.check(
+            {name: value for name, value in values.items() if name in known},
+            settings)
+        if refused:
+            raise ValidationFailedError(
+                '; '.join(refused.values()), details={'refused': refused})
+        # DP-7283. Compared with what the app holds, not with what was
+        # patched last: Preferences may have changed it since.
+        held = settings.storedValues()
+        storing = {name: value for name, value in storing.items()
+                   if held.get(name) != value}
+        session_only = {name: value for name, value in values.items()
+                        if name not in known}
+        changed = {**storing, **{
+            name: value for name, value in session_only.items()
+            if self.values.get(name) != value}}
+        if storing:
+            settings.storeValues(storing)
+        self.values.update(session_only)
+        for name in {*storing, *values} & known:
+            value = storing.get(name, held.get(name))
+            if value is None:
+                self.values.pop(name, None)
+            else:
+                self.values[name] = value
         if changed:
-            self.values.update(changed)
-            _reach_app_settings(changed)
             self.settings_revision += 1
             self._save()
-        return {'changed_settings': sorted(changed), **self.snapshot()}
+        return {'changed_settings': sorted(changed),
+                'used_at_next_start': sorted(
+                    settings_values.READ_AT_START & set(storing)),
+                'session_only': sorted(session_only), **self._record()}
 
     def _load(self) -> None:
         try:
@@ -83,7 +132,7 @@ class ApplicationSession:
         temporary = self.persistence_path.with_suffix('.tmp')
         try:
             temporary.write_text(
-                json.dumps(self.snapshot(), indent=2, sort_keys=True) + '\n', encoding='utf-8')
-            os.replace(temporary, self.persistence_path)
+                json.dumps(self._record(), indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            replace_retrying(temporary, self.persistence_path)
         finally:
             temporary.unlink(missing_ok=True)

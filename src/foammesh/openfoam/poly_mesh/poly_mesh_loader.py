@@ -352,12 +352,22 @@ class PolyMeshLoader(QObject):
         if boundaryOnly:
             self._reader.ReadZonesOff()
         self._reader.Modified()
-        self._reader.Update()
+        # DP-7383. The information pass above already names the patches, so
+        # what is wanted is chosen before the one read: choosing it after a
+        # first read made the reader go through the whole mesh again.
+        status = self._readStatus(boundaryOnly)
+        scene = self._getVtkMesh(status)
+        now = self._readStatus(boundaryOnly)
+        if now != status:                 # a part named only once it was read
+            scene = self._getVtkMesh(now)
+        return scene
+
+    def _readStatus(self, boundaryOnly: bool) -> dict:
         status = self._buildPatchArrayStatus()
         if boundaryOnly:
             status = {name: 0 if name.endswith('internalMesh') else value
                       for name, value in status.items()}
-        return self._getVtkMesh(status)
+        return status
 
     def _buildPatchArrayStatus(self):
         #

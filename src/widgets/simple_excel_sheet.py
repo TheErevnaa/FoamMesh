@@ -178,43 +178,43 @@ class SimpleExcelSheet(QTableWidget):
         if not selections:
             return
 
-        painter = QPainter(self.viewport())
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        with QPainter(self.viewport()) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        pen = QPen(self.palette().color(QPalette.ColorRole.Highlight), self.SELECTION_BORDER_WIDTH)
-        painter.setPen(pen)
+            pen = QPen(self.palette().color(QPalette.ColorRole.Highlight), self.SELECTION_BORDER_WIDTH)
+            painter.setPen(pen)
 
-        for selectionRange in selections:
-            top    = selectionRange.topRow()
-            left   = selectionRange.leftColumn()
-            bottom = selectionRange.bottomRow()
-            right  = selectionRange.rightColumn()
+            for selectionRange in selections:
+                top    = selectionRange.topRow()
+                left   = selectionRange.leftColumn()
+                bottom = selectionRange.bottomRow()
+                right  = selectionRange.rightColumn()
 
-            width = 0
-            for col in range(left, right + 1):
-                width += self.columnWidth(col)
+                width = 0
+                for col in range(left, right + 1):
+                    width += self.columnWidth(col)
 
-            height = 0
-            for row in range(top, bottom + 1):
-                height += self.rowHeight(row)
+                height = 0
+                for row in range(top, bottom + 1):
+                    height += self.rowHeight(row)
 
-            # Adjust positioning to avoid grid lines and ensure uniform border thickness
-            # Move inward by 1 pixel to avoid overlapping with grid lines
+                # Adjust positioning to avoid grid lines and ensure uniform border thickness
+                # Move inward by 1 pixel to avoid overlapping with grid lines
 
-            x = self.columnViewportPosition(left)
-            y = self.rowViewportPosition(top)
+                x = self.columnViewportPosition(left)
+                y = self.rowViewportPosition(top)
 
-            gridOffset = 1
-            selectionRectangle = QRect(
-                x + gridOffset,
-                y + gridOffset,
-                width - 2 * gridOffset,
-                height - 2 * gridOffset
-            )
+                gridOffset = 1
+                selectionRectangle = QRect(
+                    x + gridOffset,
+                    y + gridOffset,
+                    width - 2 * gridOffset,
+                    height - 2 * gridOffset
+                )
 
-            viewportRectangle = self.viewport().rect()
-            if selectionRectangle.intersects(viewportRectangle):  # check if visible
-                painter.drawRect(selectionRectangle)
+                viewportRectangle = self.viewport().rect()
+                if selectionRectangle.intersects(viewportRectangle):  # check if visible
+                    painter.drawRect(selectionRectangle)
 
     def _handleValueChanged(self, value):
         scrollBar = self.verticalScrollBar()

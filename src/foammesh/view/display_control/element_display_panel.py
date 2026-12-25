@@ -20,7 +20,13 @@ from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QLabel,
     QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
+from foammesh.core import display_unit
+from foammesh.support import being_drawn
+from foammesh.support.weak_slot import weak_slot
+from foammesh.view.case_change import AsBuilt
+from foammesh.view.label_note import LabelNote
 from foammesh.view.theming.metrics import GAP, GAP_TIGHT, CompactDoubleSpinBox
 from foammesh.core.gmsh import session_display as sd
 from foammesh.core.mesh import element_display as ed
@@ -61,6 +67,10 @@ def sceneSource(manager) -> ed.ElementSource:
 
     if manager is None:
         raise ValueError('There is no mesh in the viewport yet.')
+    away = getattr(manager, 'showsNoMesh', None)
+    if callable(away) and away():
+        # DP-8750. A mesh that was put away left its data behind.
+        raise ValueError('There is no mesh in the viewport yet.')
     path = manager.nativePath()
     if path is not None and handover_scene.is_handover(path):
         return ed.source_from_gmsh(sd.read_arrays(path),
@@ -95,6 +105,8 @@ class ElementDisplayPanel(QWidget):
         self._legendSink = None           # (add(key, bar), remove(key))
         self._source = None
         self._mesh_view = None
+        #: DP-8765. What was said last, before the note on the labels.
+        self._said, self._labelNote = '', LabelNote(self, self._sayLabels)
         self._legend = None
         self._options = sd.DisplayOptions()
         #: Plan 48 GM11a. The values of the Gmsh display options
@@ -103,11 +115,18 @@ class ElementDisplayPanel(QWidget):
         #: normals, clip mask) are read by the drawing.
         self._drawing = None
         self._busy = False
+        #: DP-8750. Counts the meshes drawn and taken away (and the drawings
+        #: let go): what was read for an earlier one is not drawn.
+        self._turn = self._readFor = 0
+        #: The elements were shown when their mesh went; the next is drawn so.
+        self._owed = False
+        being_drawn.ask(self, lambda panel: panel._busy and isValid(panel))
         #: The Gmsh entity mask and clip planes (set by the Gmsh page).
         self._hidden = set()
         #: Plan 42 SG12. The Section tool's section, as the producer takes it:
         #: ``(clip, planes, whole, rule, curves)`` or ``None``.
         self._section = None
+        self._pulled = False
         self._bridge = _Bridge(self)
         self._bridge.done.connect(self._onSource)
         self._bridge.failed.connect(self._failed)
@@ -266,6 +285,7 @@ class ElementDisplayPanel(QWidget):
         self._body.setVisible(False)
         self._alignLabels()
         self._applyEngineVisibility()
+        self._asBuilt = AsBuilt(self)
 
     # -- building blocks ------------------------------------------------------ #
 
@@ -338,8 +358,13 @@ class ElementDisplayPanel(QWidget):
         """The one width of the label column (DP-6603)."""
         return self._formLabels[0].width() if self._formLabels else 0
 
+    def _sayLabels(self, _text: str) -> None:
+        self._say(self._said)
+
     def _say(self, text: str) -> None:
-        self._status.setText(str(text))
+        self._said = text
+        text = ' '.join(part for part in (text, self._labelNote.text) if part)
+        self._status.setText(display_unit.in_text(text))
         self.updateGeometry()
 
     def status(self) -> str:
@@ -369,6 +394,22 @@ class ElementDisplayPanel(QWidget):
         signal = getattr(cutTool, 'sectionApplied', None)
         if signal is not None:
             signal.connect(self._followSection)
+        follow = getattr(cutTool, 'followPull', None)
+        if follow is not None:
+            follow(self)
+
+    def previewCut(self, planes) -> None:
+        """DP-8785. The elements follow a plane that is being pulled, and are
+        cut when it is let go (`_followSection`, `cutAgain`)."""
+        view = self._mesh_view
+        if view is not None and view.loaded:
+            view.previewCut(planes, first=not self._pulled)
+            self._pulled = True
+
+    def cutAgain(self) -> None:
+        """The pull is not followed any more: the last cut comes back."""
+        if self._pulled:
+            self._redrawNow()
 
     def setEntityMask(self, hidden) -> dict:
         """Entities the Gmsh Visibility window hides (``(dim, tag)`` pairs)."""
@@ -385,6 +426,7 @@ class ElementDisplayPanel(QWidget):
         both engines (Plan 42 SG12), with Gmsh's whole-element rule."""
         view = self._mesh_view
         tool = self._cutTool
+        self._pulled = False
         option = tool.option()
         if option is None:
             self._section = None
@@ -396,9 +438,22 @@ class ElementDisplayPanel(QWidget):
                 option[0] == CutType.CLIP, list(option[1]),
                 tool.sectionMode() is SectionMode.CLIP_WHOLE_CELLS,
                 tool.cellRule().value, tool.clipCurves())
+        if self._drawing is not None and int(self._drawing.get(
+                'Geometry.Clip')):
+            # DP-7632. The geometry follows the plane its option names.
+            from foammesh.view.gmsh_tools import hosting
+            hosting.shareDrawing(self._drawing)
         if view is None or not view.loaded:
             return
         self._applySection(view)
+
+    def clipPlanes(self) -> list:
+        """The planes of a clip as Gmsh writes them (a slice has none)."""
+        from foammesh.rendering.gmsh_mesh_view import clip_plane_of
+
+        if self._section is None or not self._section[0]:
+            return []
+        return [clip_plane_of(plane) for plane in self._section[1]]
 
     def _applySection(self, view, draw: bool = True) -> dict:
         if self._section is None:
@@ -407,10 +462,32 @@ class ElementDisplayPanel(QWidget):
         return view.applySection(clip, planes, whole, rule, curves,
                                  draw=draw)
 
+    def meshChanged(self, shown: bool) -> None:
+        """DP-8750. Another mesh is being drawn (*shown*), or the mesh went:
+        its elements, their colours and picks go with it. Elements that were
+        on are drawn of the next mesh, when its parts are in the scene."""
+        owed = self._owed or self._show.isChecked()
+        self.clear()
+        self._owed = owed and not shown
+        if owed:
+            self._tick(shown)
+        self.changed.emit()
+
+    def _tick(self, on: bool) -> None:
+        self._show.blockSignals(True)
+        self._show.setChecked(on)
+        self._show.blockSignals(False)
+        self._body.setVisible(on)
+        self.updateGeometry()
+
     def sceneChanged(self) -> None:
         """The viewport's parts changed: draw again from what is there now."""
         if self._show.isChecked():
-            QTimer.singleShot(0, self.request)
+            QTimer.singleShot(0, self, weak_slot(self._follow))
+
+    def _follow(self) -> None:
+        if self._show.isChecked():              # the mesh may have gone since
+            self.request()
 
     # -- source ----------------------------------------------------------------- #
 
@@ -428,12 +505,13 @@ class ElementDisplayPanel(QWidget):
         return self._notice.text()
 
     def _setNotice(self, text: str) -> None:
-        self._notice.setText(str(text))
+        self._notice.setText(display_unit.in_text(text))
         self._notice.setVisible(bool(text))
         self.updateGeometry()
 
     def setShown(self, on: bool) -> None:
         self._setNotice('')
+        self._owed = self._owed and bool(on)
         self._body.setVisible(bool(on))
         self.updateGeometry()
         if not on:
@@ -447,6 +525,7 @@ class ElementDisplayPanel(QWidget):
         """Read the mesh on screen and draw it."""
         if self._busy:
             return
+        self._readFor = self._turn
         if self._gmshHandover is not None and self._onGmshSession():
             self._busy = True
             self._status.setText(self.tr('Reading the session mesh…'))
@@ -491,21 +570,30 @@ class ElementDisplayPanel(QWidget):
         # The box is unticked: nothing is drawn, so a tick would lie; the
         # reason stays under it until the user's next action.
         self._busy = False
-        self._status.setText('')
+        self._say('')
+        self.clear()                    # DP-8750. Nor does the last drawing.
         self._setNotice(reason)
-        self._show.blockSignals(True)
-        self._show.setChecked(False)
-        self._show.blockSignals(False)
-        self._body.setVisible(False)
-        self.updateGeometry()
+        self._tick(False)
+        self.changed.emit()
 
     def _onSource(self, source) -> None:
         self._busy = False
-        self.showSource(source)
+        if not self._readAgain():
+            self.showSource(source)
 
     def _failed(self, reason: str) -> None:
         self._busy = False
-        self._refused(reason)
+        if not self._readAgain():
+            self._refused(reason)
+
+    def _readAgain(self) -> bool:
+        """DP-8750. What was read is of a mesh that is gone: the one on
+        screen now is read, if the elements are still wanted."""
+        if self._readFor == self._turn:
+            return False
+        if self._show.isChecked():
+            self.request()
+        return True
 
     def showSource(self, source) -> dict:
         """Draw *source* and fit the controls to it."""
@@ -514,17 +602,16 @@ class ElementDisplayPanel(QWidget):
         self._source = source
         if self._mesh_view is None or self._mesh_view._view is not self._view:
             self._mesh_view = GmshMeshView(self._view)
+            self._labelNote.follow(self._mesh_view)
         self._fitControls()
         if not self._show.isChecked():
-            self._show.blockSignals(True)
-            self._show.setChecked(True)
-            self._show.blockSignals(False)
-            self._body.setVisible(True)
+            self._tick(True)
         self._setNotice('')
         self.updateGeometry()
         return self._draw()
 
     def clear(self) -> None:
+        self._turn += 1
         if self._mesh_view is not None:
             self._mesh_view.clear()
         self._source = None
@@ -533,7 +620,21 @@ class ElementDisplayPanel(QWidget):
         if callable(offer):
             offer(False)
         self._dropLegend()
-        self._status.setText('')
+        self._say('')
+
+    def forgetCase(self) -> None:
+        """DP-8168. What was drawn of the last mesh, and how, goes with it."""
+        self.clear()
+        self._owed = False
+        self._setNotice('')
+        self._tick(False)
+        self._building = True
+        try:
+            self._asBuilt.putBack()
+            for box in self._kindBoxes.values():
+                box.setChecked(True)
+        finally:
+            self._building = False
 
     # -- controls follow the mesh ------------------------------------------------ #
 
@@ -635,6 +736,7 @@ class ElementDisplayPanel(QWidget):
             self._say(str(error))
             return {}
         self._options = options
+        self._pulled = False
         view = self._mesh_view
         view.options = options
         if self._drawing is not None:
@@ -642,13 +744,15 @@ class ElementDisplayPanel(QWidget):
             view.settings = self._drawing
         gmsh = self._source.kind == ed.GMSH
         view.hidden = set(self._hidden) if gmsh else set()
-        if gmsh:
-            self._applySection(view, draw=False)
-        else:
-            view.applySection(None, [], draw=False)
+        self._applySection(view, draw=False)                    # DP-8784
         report = view.showSource(self._source)
         self._showLegend()
-        self._say(self.tr('%(cells)d elements drawn.') % report)
+        said = self.tr('%(cells)d elements drawn.') % report
+        if options.node_labels and report.get('cells') \
+                and not report.get('node_labels'):
+            said += ' ' + self.tr('Its nodes have no numbers to show: only '
+                                  'the patches of this mesh are loaded.')
+        self._say(said)
         self.changed.emit()
         return report
 
@@ -740,11 +844,20 @@ class ElementDisplayPanel(QWidget):
         bar.SetTitle(self._colour.currentText())
         bar.SetNumberOfLabels(0)
         bar.DrawAnnotationsOn()
+        # DP-8267. The names go to the side the numbers of a scale are not on,
+        # and that was left of the bar, outside the window.
+        bar.SetTextPositionToPrecedeScalarBar()
         bar.UnconstrainedFontSizeOn()
         bar.SetBarRatio(0.2)
         bar.SetTitleRatio(0.1)
         bar.SetWidth(0.2)
         bar.SetHeight(0.45)
+        from foammesh.app import app
+
+        if getattr(app.themeManager, 'tokens', None) is not None:
+            from foammesh.view.theming.vtk_theme import apply_scalar_bar_theme
+            apply_scalar_bar_theme(bar, app.themeManager.tokens)
+        bar.namedFirst = ed.rows_seen_first(self._source, self._options)
         self._legend = bar
         self._legendSink[0](LEGEND_KEY, bar)
 

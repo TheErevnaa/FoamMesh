@@ -26,9 +26,14 @@ Nothing here imports Qt or Gmsh: the job is plain data.
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Iterable, Mapping
 
+from foammesh.core.engine.surface_capabilities import KEPT_APART
+from foammesh.core.quantities import names_text
 from foammesh.db import surface_intent as si
+
+logger = logging.getLogger(__name__)
 
 #: Written into ``intent['surfaceIntent']['version']``.
 SURFACE_INTENT_VERSION = 1
@@ -221,6 +226,7 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
     intent = si.prepared_surface_intent(document, _entries(groups))
     by_token = {_text(group.get('patch_uuid')): group for group in groups}
     su2 = target_of(document) == 'su2'
+    zone_files = _zone_body_files(db, document, prepared_geometry)
     surfaces = []
     for token, group in by_token.items():
         found = intent.get(token)
@@ -248,8 +254,12 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
         # An external boundary nobody typed (migrated or inferred) is typed
         # by its prepared category exactly as before; one the user typed is
         # lowered only when the type differs from what that category writes.
+        # DP-8069. A face read as symmetry from its name is ``symmetry``,
+        # which the category alone is not written as.
+        named_symmetry = mesh_type == category == 'symmetry'
         plain = (role == si.EXTERNAL and state != si.UNRESOLVED
-                 and (_text(found.get('origin')) not in si.STATED_ORIGINS
+                 and ((_text(found.get('origin')) not in si.STATED_ORIGINS
+                       and not named_symmetry)
                       or not mesh_type
                       or mesh_type == si.legacy_patch_type(category)))
         if plain:
@@ -267,6 +277,9 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
         }
         if jump is not None:
             entry['jump'] = jump
+        if role == si.INTERNAL and _text(
+                group.get('geometry_id')) in zone_files:
+            entry['closesZone'] = zone_files[_text(group.get('geometry_id'))]
         surfaces.append(entry)
     names = {token: _solver_name(group) for token, group in by_token.items()}
     relations = _relation_entries(document, names, set(by_token))
@@ -274,6 +287,63 @@ def lowered_surface_intent(db, prepared_geometry) -> dict:
         return {}
     return {'version': SURFACE_INTENT_VERSION, 'surfaces': surfaces,
             'relations': relations}
+
+
+def _zone_body_files(db, document, prepared_geometry) -> dict[str, str]:
+    """``{geometry id: cell zone}`` of the files that hold one cell-zone
+    body and nothing else.
+
+    DP-8034. The internal faces of such a body close it: they are its shell,
+    not sheets to embed in the volume around it. Said on the surface, so
+    every other job reads (and digests) as it always did.
+    """
+    from foammesh.core.geometry.zone_bodies import zones_of_internal_faces
+
+    try:
+        if not zones_of_internal_faces(document):
+            return {}
+        from .execution import _group_manifest, cell_zone_region_names
+
+        names = cell_zone_region_names(db, prepared_geometry)
+        held: dict[str, list] = {}
+        for region in _group_manifest(prepared_geometry).get('regions') or ():
+            if isinstance(region, dict) and region.get('included', True):
+                held.setdefault(_text(region.get('geometry_id')), []).append(
+                    names.get(_text(region.get('region_uuid'))))
+        return {source: zones[0] for source, zones in held.items()
+                if source and len(zones) == 1 and zones[0]}
+    except Exception:  # noqa: BLE001 - read as plain internal faces
+        logger.warning('the cell-zone bodies of the job were not read',
+                       exc_info=True)
+        return {}
+
+
+def embedded_sheets(db, patches) -> dict[str, list[str]]:
+    """``{geometry id: [patch uuid]}`` of the surfaces a run embeds in the
+    solid of their own file (DP-7836): an internal face, a jump surface or a
+    baffle that lies beside the file's solids. A face of a solid is in the
+    model whatever its role."""
+    from foammesh.core.geometry.patches.cad_faces import references
+
+    loose = []
+    for patch in patches or ():
+        faces = references(patch)
+        if faces and all(face.get('gmsh_reads') is False for face in faces):
+            loose.append({
+                'geometry_id': _text(patch.get('geometry_id')),
+                'patch_uuid': _text(patch.get('patch_uuid')),
+                'name': _text(patch.get('display_name') or patch.get('name'))})
+    if not loose:
+        return {}
+    intent = si.prepared_surface_intent(_document(db), _entries(loose))
+    found: dict[str, list[str]] = {}
+    for patch in loose:
+        role = intent.get(patch['patch_uuid']) or {}
+        if (_text(role.get('role')) in (si.INTERNAL, si.BAFFLE, si.JUMP)
+                and (_text(role.get('state')) or si.VALID) == si.VALID):
+            found.setdefault(patch['geometry_id'], []).append(
+                patch['patch_uuid'])
+    return found
 
 
 def window_surface_names(db, prepared_geometry) -> dict:
@@ -526,7 +596,7 @@ def affine_periodic_refusal(section, *, publishes_poly_mesh: bool,
         ('an OpenFOAM polyMesh', publishes_poly_mesh),
         ('an SU2 mesh', writes_su2)) if wanted)
     return (f'the periodic pair{"s" if len(names) > 1 else ""} '
-            + ', '.join(repr(name) for name in names)
+            + names_text(repr(name) for name in names)
             + f' {"are" if len(names) > 1 else "is"} affine, and this run '
             f'writes {target}, whose periodic patches take only a translation '
             'or a rotation. Give the pair a translation or a rotation, or '
@@ -578,7 +648,7 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
         if apart:
             reasons.append(
                 'the periodic pair' + ('s ' if len(apart) > 1 else ' ')
-                + ', '.join(repr(pair['name']) for pair in apart)
+                + names_text(repr(pair['name']) for pair in apart)
                 + (' are' if len(apart) > 1 else ' is')
                 + ' set non-conformal, and SU2 joins a periodic pair node to '
                   'node (MARKER_PERIODIC), so the two sides must match. Set '
@@ -607,7 +677,7 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
             reasons.append(
                 'SU2 is written by Gmsh as one zone, so the region '
                 'interface' + ('s ' if len(coupled) > 1 else ' ')
-                + ', '.join(repr(relation['name']) for relation in coupled)
+                + names_text(repr(relation['name']) for relation in coupled)
                 + ' would reach it as plain markers with the volumes on '
                   'either side merged and no coupling. Export '
                   'OpenFOAM for a multi-region case, or make the surfaces '
@@ -623,7 +693,7 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
                     and surface.get('state', si.VALID) == si.VALID]
         if internal:
             reasons.append(
-                ', '.join(repr(name) for name in internal)
+                names_text(repr(name) for name in internal)
                 + (' are internal faces' if len(internal) > 1
                    else ' is an internal face')
                 + ', and SU2 has no face zone: Gmsh would write it as a '
@@ -637,8 +707,7 @@ def surface_intent_refusal(block, *, target_solver, geometry=(),
         reasons.append(
             'a non-conformal region interface is met on the Gmsh route by '
             'meshing its two solids apart, and a surface-mesh import has no '
-            'solids to keep apart. Make the interface conformal, or import '
-            'the solid model.')
+            'solids to keep apart. ' + KEPT_APART)
     return ' '.join(reasons)
 
 

@@ -28,9 +28,9 @@ from __future__ import annotations
 
 import json
 import math
-import importlib.util
-import sys
 from dataclasses import dataclass
+
+from foammesh.support import resource_module
 
 #: DP-7212. The facade's id for the stored rows. It was
 #: ``gmsh.entityControls.rows``, an id the registry never had (it derives
@@ -366,7 +366,12 @@ def validate(rows) -> EntityControls:
 def describe(row: dict) -> str:
     """One line for a row, as the table shows it."""
     kind = KINDS.get(row.get('kind'))
-    tags = ', '.join(str(t) for t in parse_tags(row.get('tags') or []))
+    tags = row.get('tags') or []
+    try:
+        tags = parse_tags(tags)
+    except EntityRefusal:
+        pass                    # DP-8562: shown as typed; validate refuses it
+    tags = ', '.join(str(t) for t in tags)
     if kind is None:
         return str(row.get('kind') or '')
     dimension = ('point', 'curve', 'surface', 'volume')[
@@ -378,18 +383,8 @@ def describe(row: dict) -> str:
 
 def runtime_module():
     """``resources/gmsh/entity_controls_v1.py``, loaded once per process."""
-    module = sys.modules.get('foammesh._entity_controls_v1')
-    if module is not None:
-        return module
-    from resources import resource
-
-    location = resource.file('gmsh/entity_controls_v1.py')
-    spec = importlib.util.spec_from_file_location(
-        'foammesh._entity_controls_v1', str(location))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resource_module.load('foammesh._entity_controls_v1',
+                                'gmsh/entity_controls_v1.py')
 
 
 class RemoteGmsh:

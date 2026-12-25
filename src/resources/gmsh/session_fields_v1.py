@@ -28,9 +28,9 @@ class SessionFieldsMixin:
                         seed=1, **_):
         """Sizes ONE field gives, sampled where Gmsh asks for a size.
 
-        Refused while the model has a mesh (the preview meshes the model with
-        the field alone and clears it again). The user's background, with the
-        automatic field in it, is put back whatever happens.
+        A model with a mesh keeps it: the field is read at its nodes
+        (DP-8341). The user's background, with the automatic field in it, is
+        put back whatever happens.
         """
         native = self._native()
         if tag is None:
@@ -39,10 +39,16 @@ class SessionFieldsMixin:
                 raise ValueError(f'there is no size field {name!r} on the '
                                  'model; apply the fields first')
         if native.mesh_exists(self.gmsh):
-            raise ValueError('mesh_exists: clear the mesh first; the preview '
-                             'meshes the model with the field alone')
+            result = native.on_mesh(self.raw, int(tag), dim=int(dim),
+                                    limit=int(limit), seed=int(seed))
+            if result is None:
+                raise ValueError('a field with directions has no single size '
+                                 'to show')
+            return {**result, 'field': int(tag),
+                    'type': self.raw.model.mesh.field.getType(int(tag))}
         try:
-            result = native.preview_field(self.gmsh, int(tag), dim=int(dim),
+            # DP-7726: what only shows the model is not in its script.
+            result = native.preview_field(self.raw, int(tag), dim=int(dim),
                                           limit=int(limit), seed=int(seed))
         except native.BuildError as error:
             raise ValueError(str(error)) from error

@@ -19,6 +19,7 @@ import time
 
 from PySide6.QtCore import QObject, Signal
 
+from foammesh.core import display_unit
 from foammesh.rendering.region_volume_actor import (
     EDITED, STORED, RegionVolumeActor, regionColours,
 )
@@ -34,10 +35,15 @@ def roleFor(kind) -> str | None:
 
 
 def describe(solid, kind) -> str:
-    """``name -- Fluid -- 8.04e-03 m3``: one solid, as the step lists it."""
+    """``name -- Fluid -- 8,040 mm3``: one solid, as the step lists it, in
+    the project's unit like the spaces beside it (DP-7860)."""
+    if not solid.region_uuid:
+        # DP-8105. Made with Build solid: there is no type to give it.
+        return f'{solid.name} — {display_unit.format_volume(solid.volume)}'
     word = {'fluid': 'Fluid', 'solid': 'Solid',
             'excluded': 'Excluded'}.get(kind or '', 'Untyped')
-    return f'{solid.name} — {word} — {solid.volume:.3g} m³'
+    return (f'{solid.name} — {word} — '
+            f'{display_unit.format_volume(solid.volume)}')
 
 
 class SolidVolumes(QObject):

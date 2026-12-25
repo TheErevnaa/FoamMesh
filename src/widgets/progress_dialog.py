@@ -7,6 +7,8 @@ import time
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QWidget
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 
+from shiboken6 import isValid
+
 from foammesh.view.theming.metrics import BAR_INSET_H
 
 from .progress_dialog_ui import Ui_ProgressDialog
@@ -50,6 +52,8 @@ class _LocalTasks(QObject):
 
     def current(self, onViewport: bool = False):
         """The newest dialog; with ``onViewport`` the newest one the strip shows."""
+        # DP-7463. One that went away with its window never said it closed.
+        self._dialogs = [item for item in self._dialogs if isValid(item)]
         for dialog in reversed(self._dialogs):
             if not onViewport or dialog.isOnViewport():
                 return dialog
@@ -159,9 +163,15 @@ class ProgressDialog(QDialog):
 
     cancelClicked = Signal()
 
+    #: DP-8458. Whether its Cancel stops the programs the case runs: the
+    #: status bar then shows this Cancel and none beside it for the program.
+    stopsJobs = False
+
     def __init__(self, parent, title: str, cancelable: bool = False, autoCloseOnCancel: bool = True, openDelay: int = 0,
                  modal: bool = False, onViewport: bool = False):
-        super().__init__(parent)
+        # DP-7935. The window's, not the page's: a page that is locked for the
+        # length of its own job greyed out the Cancel of that job.
+        super().__init__(parent.window() if parent is not None else None)
         self._ui = Ui_ProgressDialog()
         self._ui.setupUi(self)
 
@@ -175,6 +185,8 @@ class ProgressDialog(QDialog):
 
         self._canceled = False
         self._isOpen = False
+        #: The job is over; the button closes the window.
+        self._ended = False
 
         self._timer: QTimer = None
 
@@ -191,6 +203,10 @@ class ProgressDialog(QDialog):
 
     def isCanceled(self):
         return self._canceled
+
+    def isRunning(self) -> bool:
+        """The job this shows has not ended."""
+        return not self._ended
 
     def isCancelable(self) -> bool:
         return self._cancelable
@@ -252,8 +268,18 @@ class ProgressDialog(QDialog):
 
     def requestCancel(self):
         """What the status bar's Cancel presses: the dialog's own Cancel."""
-        if self._cancelable and self._ui.button.isEnabled() and not self._canceled:
+        if self._cancelable and not self._canceled and not self._ended:
             self._cancelClicked()
+
+    def reject(self):
+        """Esc, or the window closed: Cancel while the job runs (DP-7935).
+
+        It hid the window, and the job went on with nothing to stop it.
+        """
+        if self._isOpen and not self._ended:
+            self.requestCancel()
+            return
+        super().reject()
 
     def showCancelButton(self, text='Cancel'):
         self._cancelable = True
@@ -295,6 +321,7 @@ class ProgressDialog(QDialog):
         self.finish(text)
 
     def finish(self, text: str):
+        self._ended = True
         self._clearTimer()
         self._unregister()
         if not self.isVisible():
@@ -312,6 +339,7 @@ class ProgressDialog(QDialog):
         self._ui.button.clicked.connect(self.close)
 
     def open(self):
+        self._ended = False
         if self._openDelay > 0:
             if self._timer is None:
                 self._timer = QTimer()
@@ -328,6 +356,7 @@ class ProgressDialog(QDialog):
         self._isOpen = True
 
     def close(self):
+        self._ended = True
         self._clearTimer()
         self._unregister()
         super().close()
@@ -339,7 +368,10 @@ class ProgressDialog(QDialog):
     def _cancelClicked(self):
         self._ui.button.setEnabled(False)
         self._canceled = True
-        self.cancelClicked.emit()
+        if not self._ended:
+            # DP-7935. After the end the button is Close: there is nothing to
+            # stop, and what the case runs since is not this job's.
+            self.cancelClicked.emit()
         if self._registered:
             localTasks().changed.emit()
         if self._autoCloseOnCancel:

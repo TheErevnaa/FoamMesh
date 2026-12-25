@@ -19,14 +19,21 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 from foammesh.core import display_unit
 from foammesh.view.theming.metrics import CompactSpinBox
 from foammesh.view.workflow_controls.length_box import (
     ModelLengthBox, UnitLabel, format_model_units,
 )
+from foammesh.view.main_window.flow_layout import FlowLayout
+from foammesh.view.theming.sheet_form import elide_combos
+from foammesh.view.widgets.answer_label import AnswerLabel
+from foammesh.view.widgets.enable_in_place import enable_in_place
 from foammesh.core.gmsh import generate_actions as actions
 from foammesh.core.gmsh import option_catalogue as catalogue
+from foammesh.core.gmsh.session_entities import typed_as_stored
+from widgets.typed_number import NumberEdit
 
 from .shared_pick import SharedPick
 
@@ -53,9 +60,16 @@ def beginSessionAction(controller, name: str):
     return begin_session_action(controller, name)
 
 
+def _sentence(text: str) -> str:
+    text = str(text).strip()
+    return text if text.endswith(('.', '!', '?', '…')) else text + '.'
+
+
 class _Bridge(QObject):
     finished = Signal(object)
     failed = Signal(str)
+    #: The model is put back after a run that stopped: '' or what is wrong.
+    recovered = Signal(str)
     #: GM7: (the line to fill, the text) / (the message).
     filled = Signal(object, str)
     pickFailed = Signal(str)
@@ -76,11 +90,17 @@ class _PickLine(QWidget):
         super().__init__(parent)
         self.name = name
         self.elements = elements
-        box = QHBoxLayout(self)
-        box.setContentsMargins(0, 0, 0, 0)
+        # DP-8006. The buttons wrap under the line: beside it they were
+        # wider than the settings column and were cut at its right edge.
+        lines = QVBoxLayout(self)
+        lines.setContentsMargins(0, 0, 0, 0)
         self.edit = QLineEdit(self)
         self.edit.setObjectName('gmshGenerate_' + name)
-        box.addWidget(self.edit, 1)
+        if not elements:
+            self.edit.setPlaceholderText(self.tr('S5, V1 or 2:5, 3:1'))
+        lines.addWidget(self.edit)
+        box = FlowLayout()
+        lines.addLayout(box)
         self.filter = QComboBox(self)
         self.filter.setObjectName('gmshGeneratePickFilter_' + name)
         self.filter.setAccessibleName(self.tr('Pick filter'))
@@ -97,7 +117,7 @@ class _PickLine(QWidget):
         self.below = None
         self.poor = None
         if elements:
-            self.below = QLineEdit(self)
+            self.below = NumberEdit(self)
             self.below.setObjectName('gmshGenerateBelow')
             self.below.setText(DEFAULT_BELOW)
             self.below.setMaximumWidth(48)
@@ -152,6 +172,7 @@ class GmshGeneratePanel(QWidget):
         self._bridge = _Bridge(self)
         self._bridge.finished.connect(self._onFinished)
         self._bridge.failed.connect(self._onFailed)
+        self._bridge.recovered.connect(self._onRecovered)
         self._bridge.filled.connect(self._onFilled)
         self._bridge.pickFailed.connect(self._onPickFailed)
         self._picker = None
@@ -164,6 +185,8 @@ class GmshGeneratePanel(QWidget):
 
         self._action = QComboBox(self)
         self._action.setObjectName('gmshGenerateAction')
+        self._action.setToolTip(self.tr(
+            'The one step to run on the mesh of this session'))
         self._action.setAccessibleName(self.tr('Generate action'))
         for item in actions.ACTIONS.values():
             self._action.addItem(item.title, item.id)
@@ -178,6 +201,9 @@ class GmshGeneratePanel(QWidget):
         self._form_host = QWidget(self)
         self._form = QFormLayout(self._form_host)
         self._form.setContentsMargins(0, 0, 0, 0)
+        # DP-8006. A label and its field go on two lines where one is too
+        # narrow for both; the page was cut at its right edge instead.
+        self._form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         layout.addWidget(self._form_host)
 
         row = QHBoxLayout()
@@ -193,9 +219,8 @@ class GmshGeneratePanel(QWidget):
         row.addStretch(1)
         layout.addLayout(row)
 
-        self._status = QLabel(self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshGenerateStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
         self._table = QTableWidget(0, 5, self)
@@ -214,6 +239,7 @@ class GmshGeneratePanel(QWidget):
         self._table.horizontalHeader().setSectionResizeMode(
             QHeaderView.Stretch)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._table.setTabKeyNavigation(False)
         self._table.setMinimumHeight(120)
         layout.addWidget(self._table)
         self._rebuildForm()
@@ -242,12 +268,13 @@ class GmshGeneratePanel(QWidget):
                 (chosen.id, name)) or ARGUMENTS[name]
             self._argument_widgets[name] = widget = self._argumentEditor(
                 kind, default, extra, label, name)
-            self._form.addRow(self.tr(label), widget)
+            self._form.addRow(self._caption(self.tr(label), widget), widget)
         for name in chosen.options:
             option = catalogue.get(name)
             if option is None:
                 continue        # an option this Gmsh build lacks is not offered
             self._addOptionRow(option)
+        elide_combos(self._form_host)
         self._applyAlgorithm()
 
     # -- the High-order tools: what each algorithm leaves active (GM7) ------- #
@@ -271,7 +298,7 @@ class GmshGeneratePanel(QWidget):
             editor.setEnabled(on)
             if not on:
                 use.setChecked(False)
-        self._run.setEnabled(bool(row and row[2]) and not self.busy())
+        enable_in_place(self._run, bool(row and row[2]) and not self.busy())
 
     def _argumentEditor(self, kind, default, extra, label, name=''):
         if kind == 'fixed':
@@ -335,7 +362,13 @@ class GmshGeneratePanel(QWidget):
             editor.unit_label = unit
             layout.addWidget(unit)
         self._option_widgets[option.name] = (use, editor, option)
-        self._form.addRow(option.label, holder)
+        self._form.addRow(self._caption(option.label, holder), holder)
+
+    def _caption(self, text: str, field) -> QLabel:
+        caption = QLabel(text, self._form_host)
+        caption.setWordWrap(True)
+        caption.setBuddy(field)
+        return caption
 
     def values(self) -> dict:
         """What the form says: arguments always, options only when ticked."""
@@ -358,7 +391,9 @@ class GmshGeneratePanel(QWidget):
                         values[name] = text
                 elif text or name not in ('entities', 'elements',
                                           'delete_edges'):
-                    values[name] = text
+                    # DP-8813: S5 or 2:5 in the box, 2:5 in the run.
+                    values[name] = (typed_as_stored(text)
+                                    if name == 'entities' else text)
         for name, (use, editor, option) in self._option_widgets.items():
             if not use.isChecked():
                 continue
@@ -371,6 +406,14 @@ class GmshGeneratePanel(QWidget):
             else:
                 values[name] = editor.text().strip()
         return values
+
+    def forgetCase(self) -> None:
+        """DP-7933. The tags in the form are of the case that closed."""
+        self._pick_line = None
+        for widget in self._argument_widgets.values():
+            if isinstance(widget, _PickLine):
+                widget.setText('')
+        self._status.setText('')
 
     # -- picking entities and elements (GM7) ---------------------------------- #
 
@@ -426,7 +469,7 @@ class GmshGeneratePanel(QWidget):
         try:
             session = self.controller().session
         except Exception as error:                   # noqa: BLE001
-            self._status.setText(str(error))
+            self._status.setText(display_unit.in_text(error))
             return False
         if session is None or not session.alive:
             self._status.setText(self.tr(
@@ -454,7 +497,7 @@ class GmshGeneratePanel(QWidget):
             else 0))
 
     def _onPickFailed(self, message: str) -> None:
-        self._status.setText(message)
+        self._status.setText(display_unit.in_text(message))
 
     # -- running -------------------------------------------------------------- #
 
@@ -509,14 +552,46 @@ class GmshGeneratePanel(QWidget):
     def focusRun(self) -> None:
         self._run.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
+    #: The save of ``storeTyped`` on its way.
+    _storing = None
+
     def busy(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
 
+    #: DP-8018. Stores what is typed in the window, as the commands of the
+    #: case do before they start (``core/facade/typed_values.py``): awaited,
+    #: it gives why it could not, or ''. The page that holds the panel sets it.
+    storeTyped = None
+
     def runSelected(self) -> None:
-        if self.busy():
+        if self.busy() or self._storing:
             return
-        self.startRun(self.currentActionId(), self.values(),
-                      self._action.currentText())
+        run = (self.currentActionId(), self.values(),
+               self._action.currentText())
+        store = self.storeTyped() if self.storeTyped is not None else None
+        if store is None:
+            self.startRun(*run)
+            return
+        import asyncio
+
+        async def stored_first():
+            try:
+                refusal = await store
+            except Exception as error:               # noqa: BLE001
+                refusal = str(error)
+            finally:
+                self._storing = None
+                if isValid(self):
+                    enable_in_place(self._run, not self.busy())
+            if not isValid(self):                            # DP-8081
+                return
+            if refusal:
+                self._status.setText(display_unit.in_text(refusal))
+            else:
+                self.startRun(*run)
+
+        enable_in_place(self._run, False)
+        self._storing = asyncio.ensure_future(stored_first())
 
     def startRun(self, action_id: str, values: dict, title: str) -> str:
         """Play *action_id* with *values* on the resident session.
@@ -530,12 +605,12 @@ class GmshGeneratePanel(QWidget):
         try:
             controller = self.controller()
         except Exception as error:                   # noqa: BLE001
-            self._status.setText(str(error))
+            self._status.setText(display_unit.in_text(error))
             return str(error)
         try:
             actions.plan(action_id, values)       # refuse before any wait
         except actions.ActionRefusal as error:
-            self._status.setText(str(error))
+            self._status.setText(display_unit.in_text(error))
             return str(error)
         self._status.setText(self.tr('Running %s…') % title)
         # Plan 42 SG16 (D9): the action is a run -- Live run, Console, strip
@@ -545,8 +620,8 @@ class GmshGeneratePanel(QWidget):
         # DP-7189. What a failed run's row is made of: the stage the
         # controller recorded, if it got that far, else the action named.
         self._running = (action_id, title, self._timelineLength(controller))
-        self._run.setEnabled(False)
-        self._cancel.setEnabled(True)
+        enable_in_place(self._run, False)
+        enable_in_place(self._cancel, True)
         self._watchEscape(True)
 
         def work():
@@ -592,11 +667,15 @@ class GmshGeneratePanel(QWidget):
             return
         controller = self._controller
         if controller is not None:
-            controller.cancel()
+            getattr(controller, 'stop_recovering' if self._ending is not None
+                    else 'cancel', controller.cancel)()
 
     def _finish(self) -> None:
-        self._run.setEnabled(True)
-        self._cancel.setEnabled(False)
+        enable_in_place(self._run, True)
+        self._stopped()
+
+    def _stopped(self) -> None:
+        enable_in_place(self._cancel, False)
         self._watchEscape(False)
 
     def _endHandle(self, ok: bool, message: str = '') -> str:
@@ -609,50 +688,89 @@ class GmshGeneratePanel(QWidget):
                             'job_id': self._job_id})
 
     def _onFinished(self, stage) -> None:
-        self._finish()
         self._running = None
+        # DP-8111. What Gmsh's side says gives its lengths in metres.
+        notes = [display_unit.in_text(note[:1].upper() + note[1:])
+                 for note in getattr(stage, 'notes', None) or ()]
+        if stage.ok and notes and self._handle is not None:
+            self._handle.outputs(notes)             # DP-8331: the Console
         outcome = self._endHandle(bool(stage.ok), stage.error or '')
         if outcome == 'cancelled':
             self._addStageRow(stage)
-            self._status.setText(self.tr(
-                '%s: cancelled; the session was rebuilt from its log.')
-                % stage.title)
-            self._recover()
-            self._announce('cancelled', stage)
+            self._recover(self.tr('%s: cancelled') % stage.title,
+                          'cancelled', stage)
             return
+        self._finish()
         self._addStageRow(stage)
-        self._status.setText(
-            self.tr('%s: done in %.2f s') % (stage.title, stage.seconds)
-            if stage.ok else stage.error)
+        self._status.setText('. '.join((
+            self.tr('%s: done in %.2f s') % (stage.title, stage.seconds),
+            *(note.rstrip('. ') for note in notes[:-1]), *notes[-1:]))
+            if stage.ok else display_unit.in_text(stage.error))
         self.stageFinished.emit(stage)
         self._announce('done' if stage.ok else 'failed', stage)
 
-    def _recover(self) -> None:
+    #: What is said and announced once the model is back.
+    _ending = None
+
+    def _recover(self, message: str, outcome: str, stage) -> None:
+        """Put the model back after a run that stopped, then end the run.
+
+        DP-8042. A new session plays the whole log. MEASURED: done here it
+        held the window for 7.9 s, so it has a thread of its own; Run is off
+        until the model is there.
+
+        DP-8452. It is a run of its own to whoever follows runs, and Cancel
+        ends it (not Escape: a key held down would end both).
+        """
+        self._stopped()
+        self._ending = (message, outcome, stage)
         controller = self._controller
-        if controller is not None:
+        if controller is None:
+            self._onRecovered('')
+            return
+        self._status.setText(
+            self.tr('Cancelled, putting the model back…')
+            if outcome == 'cancelled'
+            else self.tr('The run stopped, putting the model back…'))
+        from foammesh.core.facade.plan48.pa2_routes import begin_putting_back
+        self._handle = begin_putting_back(controller)
+        enable_in_place(self._cancel, True)
+
+        def work():
+            problem = ''
             try:
                 controller.recover()
             except Exception as error:               # noqa: BLE001
-                self._status.setText(f'{self._status.text()} ({error})')
+                problem = str(error) or type(error).__name__
+            self._bridge.recovered.emit(problem)
+
+        self._worker = threading.Thread(target=work, name='gmsh-recover',
+                                        daemon=True)
+        self._worker.start()
+
+    def _onRecovered(self, problem: str) -> None:
+        from foammesh.core.facade.plan48.pa2_routes import ending
+        (message, outcome, stage), self._ending = self._ending, None
+        self._endHandle(not problem, problem)
+        self._finish()
+        if outcome == 'cancelled':
+            message = ending(message, problem)
+        elif problem:
+            message = ' '.join((_sentence(message),
+                                _sentence(problem[:1].upper() + problem[1:])))
+        self._status.setText(display_unit.in_text(message))
+        self._announce(outcome, stage)
 
     def _onFailed(self, message: str) -> None:
-        self._finish()
         outcome = self._endHandle(False, message)
-        self._status.setText(self.tr('Cancelled; the session was rebuilt '
-                                     'from its log.')
-                             if outcome == 'cancelled' else message)
         stage = self._failedStage(
             self.tr('cancelled') if outcome == 'cancelled' else message)
         if stage is not None:
             self._addStageRow(stage)
-        controller = self._controller
-        if controller is not None:
-            try:
-                controller.recover()
-            except Exception as error:               # noqa: BLE001
-                self._status.setText(f'{message} ({error})')
-        self._announce('cancelled' if outcome == 'cancelled' else 'failed',
-                       stage)
+        if outcome == 'cancelled':
+            self._recover(self.tr('Cancelled'), 'cancelled', stage)
+        else:
+            self._recover(message, 'failed', stage)
 
     @staticmethod
     def _timelineLength(controller) -> int:
@@ -689,14 +807,19 @@ class GmshGeneratePanel(QWidget):
         row = self._table.rowCount()
         self._table.insertRow(row)
         nodes, elements, detail = self._stageCounts(stage.after)
+        notes = getattr(stage, 'notes', None) or ()
         cells = [stage.title, f'{stage.seconds:.2f}', nodes, elements,
-                 self.tr('ok') if stage.ok else stage.error]
+                 self.tr('ok') if stage.ok
+                 else display_unit.in_text(stage.error)]
         for column, text in enumerate(cells):
             item = QTableWidgetItem(text)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
             # DP-7194. A reason the column cuts ("session....") is read
             # whole on hover.
-            item.setToolTip(detail if column == 3 and detail else text)
+            item.setToolTip(detail if column == 3 and detail else
+                            '\n'.join((text, *map(
+                                display_unit.in_text, notes)))
+                            if column == 4 and stage.ok else text)
             self._table.setItem(row, column, item)
         self._table.scrollToBottom()
 

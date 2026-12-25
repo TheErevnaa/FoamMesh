@@ -5,12 +5,13 @@ fills only the fields still at their registry default (the user has not touched
 them) and lists what it filled; a field the user changed is left alone and is
 listed as kept. "A derived value never overwrites a typed one" (Plan 40 §1).
 
-This module is pure: it decides, the caller writes the patch.
+This module is pure: it decides, the caller writes the patch. Apply preset
+and the making of a case (DP-7645) both ask ``plan_for_case``.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from foammesh.core.quantities import count_text
 
@@ -19,6 +20,10 @@ _FF = 'gmsh.describe_geometry.'
 _CA = 'meshing.castellation.'
 _SN = 'meshing.snap.'
 _LA = 'meshing.layers.'
+#: How the ids begin that a project of the one mesher does not use. The outer
+#: domain (``_FF``) is no such setting: both meshers build it from the one
+#: record of the Geometry step (DP-8959).
+SNAPPY_LEAVES_OUT, GMSH_LEAVES_OUT = _BL, 'meshing.'
 
 
 @dataclass(frozen=True)
@@ -76,17 +81,69 @@ class PresetPlan:
     kept: dict = field(default_factory=dict)
     #: field ids already at the preset's value; nothing to write
     already: tuple = ()
+    #: field id -> the locked step that holds it; not written (DP-8959)
+    left: dict = field(default_factory=dict)
+    #: how the ids begin that this plan leaves to the other mesher
+    other: str = ''
+
+    def for_mesher(self, other: str) -> 'PresetPlan':
+        """The plan without the fields that begin with *other*: those of the
+        mesher the project does not use (DP-8959). Making a project fills
+        them all."""
+        def used(rows):
+            return {fid: row for fid, row in rows.items()
+                    if not (other and fid.startswith(other))}
+        return replace(self, fill=used(self.fill), kept=used(self.kept),
+                       other=other)
+
+    def past_locks(self, held: dict) -> 'PresetPlan':
+        """The plan without what a locked step holds, ``{field id: step}``.
+        One such field refused all the others with it (DP-8959)."""
+        left = {fid: held[fid] for fid in self.fill if held.get(fid)}
+        return replace(self, left=left, fill={
+            fid: value for fid, value in self.fill.items() if fid not in left})
 
     def summary(self) -> str:
-        """The list shown after applying: what was filled, what was kept."""
-        title = PRESETS[self.key].title
-        lines = [f'{title}: filled {count_text(len(self.fill), "field")}.']
-        lines += [f'  set {fid} = {value}' for fid, value in self.fill.items()]
-        if self.kept:
-            lines.append(f'Kept {len(self.kept)} you changed:')
+        """The list shown after applying: what was filled, what was kept, and
+        what a locked step kept the preset from setting."""
+        title, fill, kept = PRESETS[self.key].title, self.fill, self.kept
+        lines = [f'{title}: filled {count_text(len(fill), "field")}.']
+        lines += [f'  set {fid} = {value}' for fid, value in fill.items()]
+        if kept:
+            lines.append(f'Kept {len(kept)} you changed:')
             lines += [f'  {fid} = {have} (preset: {want})'
-                      for fid, (have, want) in self.kept.items()]
+                      for fid, (have, want) in kept.items()]
+        lines += self._left_out()
+        if self.other == SNAPPY_LEAVES_OUT:
+            lines += self._unset_on_snappy()
         return '\n'.join(lines)
+
+    def _left_out(self) -> list[str]:
+        """What was not set because its step is locked, one line per step."""
+        values, lines = dict(PRESETS[self.key].values), []
+        for step in dict.fromkeys(self.left.values()):
+            held = [fid for fid, name in self.left.items() if name == step]
+            others = [f'{fid} = {values[fid]}' for fid in held
+                      if not fid.startswith(_FF)]
+            if len(others) < len(held):
+                lines.append(
+                    'The outer domain was not set, because the '
+                    f'{step} step is locked. The preset wants a '
+                    f'{values[_FF + "shape"]} with a padding of '
+                    f'{values[_FF + "padding"]:g} × the model diagonal: '
+                    f'unlock the {step} step and set it there.')
+            if others:
+                lines.append(
+                    f'Not set, because the {step} step is locked: '
+                    f'{", ".join(others)}. Unlock the {step} step and set '
+                    f'{"it" if len(others) == 1 else "them"} there.')
+        return lines
+
+    def _unset_on_snappy(self) -> list[str]:
+        """What the preset sets with Gmsh alone, in one sentence."""
+        layers = dict(PRESETS[self.key].values).get(f'{_BL}enabled')
+        return ['Wall layers are not set by a preset with snappyHexMesh: '
+                'set them on the Layers step.'] if layers else []
 
 
 def preset_titles() -> dict[str, str]:
@@ -127,3 +184,14 @@ def plan_preset(key: str, current: dict, defaults: dict) -> PresetPlan:
         else:
             kept[field_id] = (have, want)
     return PresetPlan(key, fill, kept, tuple(already))
+
+
+def plan_for_case(key: str, read, default) -> PresetPlan:
+    """:func:`plan_preset` for the case that *read* answers for.
+
+    *read* takes the field ids and answers ``{field id: value}``; *default*
+    takes one field id and answers its registry default.
+    """
+    ids = tuple(field_id for field_id, _ in PRESETS[key].values)
+    return plan_preset(key, read(ids),
+                       {field_id: default(field_id) for field_id in ids})

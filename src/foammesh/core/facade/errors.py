@@ -13,8 +13,34 @@ class FacadeError(RuntimeError):
         return {'code': self.code, 'message': str(self), 'details': self.details}
 
 
+def was_cancelled(error) -> bool:
+    """DP-8113. Whether *error* says that somebody cancelled the work: that is
+    no fault, and is not told as one."""
+    details = getattr(error, 'details', None)
+    if not isinstance(details, dict):
+        return False
+    return (details.get('outcome') == 'cancelled'
+            or details.get('cancelled') is True
+            or str(details.get('error') or '').endswith('_cancelled'))
+
+
 class CaseNotFoundError(FacadeError):
     code = 'case_not_found'
+
+
+class CasePathNotFoundError(FacadeError):
+    """DP-7289. Nothing is at the path a case was to be opened from."""
+    code = 'case_path_not_found'
+
+
+class CaseUnreadableError(FacadeError):
+    """DP-7289. What is at the path is no case, or cannot be read."""
+    code = 'case_unreadable'
+
+
+class CaseNotCreatedError(FacadeError):
+    """DP-7289. No case can be written at the path it was to be made at."""
+    code = 'case_not_created'
 
 
 class CaseLockedError(FacadeError):

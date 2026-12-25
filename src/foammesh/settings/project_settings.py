@@ -37,7 +37,7 @@ class ProjectSettings:
         return None
 
     def acquireLock(self, timeout):
-        lock = FileLock(self._settingsPath / 'case.lock')
+        lock = FileLock(self._settingsPath / 'case.lock', thread_local=False)
         lock.acquire(timeout=timeout)
         return lock
 

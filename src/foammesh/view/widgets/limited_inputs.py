@@ -9,6 +9,8 @@ so every dialog offers the same controls:
   magic "off" values. ``positive=True`` refuses zero and below.
 * :class:`VectorRow` -- X, Y and Z boxes on one row with the unit once.
   ``refuse_zero=True`` marks the row invalid while all three are zero.
+* :class:`LengthVectorRow` -- a point or a move: shown and typed in the
+  project's unit, handed over in metres.
 * :class:`DirectionPicker` -- +X, -X, +Y, -Y, +Z, -Z or Custom; Custom shows a
   :class:`VectorRow` that refuses 0, 0, 0.
 * :class:`OptionalNumber` -- an "Off" tick beside a number box, in place of
@@ -30,11 +32,12 @@ from typing import Optional, Sequence, Tuple
 from PySide6.QtCore import QRect, Signal
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox,
                                QDoubleSpinBox, QHBoxLayout, QLabel, QSizePolicy,
-                               QStyle, QStyleOptionSpinBox, QVBoxLayout,
-                               QWidget)
+                               QStyle, QStyleOptionFrame, QStyleOptionSpinBox,
+                               QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.view.theming.metrics import (GAP, GAP_TIGHT, CompactDoubleSpinBox,
-                                           UnitLabel)
+                                           ExactNumber, UnitLabel, plain_number)
 
 #: The smallest value a ``positive`` box accepts.
 TINY = 1e-12
@@ -47,6 +50,28 @@ NUMBER_BOX_WIDTH = 130
 COORDINATE_SAMPLE = '-0.000000'
 #: What a line edit keeps beside its text: two 2 px margins and the cursor.
 _LINE_EDIT_TEXT_ALLOWANCE = 5
+
+
+def text_room(box, width: int) -> int:
+    """The width a number box that is *width* wide leaves its text.
+
+    DP-8373. The line edit in it has a padding of its own from the style
+    sheet (4 px a side): left out, half of the last digit was cut off.
+    """
+    option = QStyleOptionSpinBox()
+    box.initStyleOption(option)
+    option.rect = QRect(0, 0, width, max(box.height(), 20))
+    field = box.style().subControlRect(
+        QStyle.ComplexControl.CC_SpinBox, option,
+        QStyle.SubControl.SC_SpinBoxEditField, box)
+    edit = box.lineEdit()
+    edit.ensurePolished()
+    option = QStyleOptionFrame()
+    edit.initStyleOption(option)
+    option.rect = QRect(0, 0, field.width(), max(field.height(), 20))
+    inside = edit.style().subElementRect(
+        QStyle.SubElement.SE_LineEditContents, option, edit)
+    return inside.width() - _LINE_EDIT_TEXT_ALLOWANCE
 
 
 def coordinate_box_width(widget=None) -> int:
@@ -68,15 +93,8 @@ def coordinate_box_width(widget=None) -> int:
             probe.setFont(widget.font())
         box = probe
     box.ensurePolished()
-    option = QStyleOptionSpinBox()
-    box.initStyleOption(option)
-    option.rect = QRect(0, 0, 200, max(box.sizeHint().height(), 20))
-    field = box.style().subControlRect(
-        QStyle.ComplexControl.CC_SpinBox, option,
-        QStyle.SubControl.SC_SpinBoxEditField, box)
-    chrome = max(0, 200 - field.width())
     width = (box.fontMetrics().horizontalAdvance(COORDINATE_SAMPLE)
-             + chrome + _LINE_EDIT_TEXT_ALLOWANCE)
+             + max(0, 200 - text_room(box, 200)))
     if probe is not None:
         probe.setParent(None)
         probe.deleteLater()
@@ -143,7 +161,7 @@ def tidy_time(value) -> str:
                                    local.hour, local.minute)
 
 
-class LimitedNumber(QDoubleSpinBox):
+class LimitedNumber(ExactNumber, QDoubleSpinBox):
     """A number box with a real range, measured in ``unit``.
 
     DP-6660: the unit is not written into the box (DP-164: it would be part
@@ -152,6 +170,10 @@ class LimitedNumber(QDoubleSpinBox):
 
     ``positive=True`` sets the least value just above zero. The box shows
     trailing zeros trimmed, so ``1`` reads ``1`` and not ``1.000000``.
+
+    DP-7240/7241: the value is held whole (``ExactNumber``). At rest the box
+    shows as many places as fit in it; a whole part that does not fit is
+    written with a power of ten (``-1e9``) and never cut.
     """
 
     validChanged = Signal(bool)
@@ -173,8 +195,42 @@ class LimitedNumber(QDoubleSpinBox):
             self.setFixedWidth(width)
         self.setValue(value)
 
-    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt name)
-        return tidy_number(value, digits=max(6, self.decimals()))
+    def restText(self, value: float) -> str:  # noqa: N802
+        if abs(value) < TINY:
+            return '0'
+        text = plain_number(value, self.decimals(), max(6, self.decimals()))
+        if len(text) > 8:
+            metrics, room = self.fontMetrics(), self._textRoom()
+            while '.' in text and metrics.horizontalAdvance(text) > room:
+                shorter = plain_number(value, len(text.partition('.')[2]) - 1)
+                if shorter == '0':
+                    break
+                text = shorter
+            # DP-7240. A whole part wider than the box is written -1e9, not
+            # cut at the edge: a cut number reads as another number.
+            for figures in range(6, 0, -1):
+                if '.' in text or metrics.horizontalAdvance(text) <= room:
+                    break
+                shorter = float(f'{value:.{figures}g}')
+                mantissa, _e, power = f'{shorter:e}'.partition('e')
+                shorter = f'{float(mantissa):g}e{int(power)}'
+                if metrics.horizontalAdvance(shorter) <= room:
+                    text = shorter
+                    break
+        return self._pointed(text)
+
+    def _textRoom(self) -> int:  # noqa: N802
+        """The width the box leaves its text, frame and buttons taken off."""
+        return text_room(self, self.width())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._show(self._focused)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        # The style sheet, and with it the room for the text, is known now.
+        super().showEvent(event)
+        self._show(self._focused)
 
     def isValid(self) -> bool:  # noqa: N802
         return True
@@ -192,7 +248,8 @@ class VectorRow(QWidget):
     def __init__(self, parent=None, *, value: Sequence[float] = (0.0, 0.0, 0.0),
                  unit: str = '', minimum: float = -1e9, maximum: float = 1e9,
                  decimals: int = 6, refuse_zero: bool = False,
-                 positive: bool = False, box_width: int = 96):
+                 positive: bool = False, box_width: int = 96,
+                 grows: bool = False):
         super().__init__(parent)
         self._refuse_zero = refuse_zero
         layout = QHBoxLayout(self)
@@ -201,6 +258,10 @@ class VectorRow(QWidget):
         # DP-6633. Never narrower than a coordinate needs (sign + 8 figures).
         if box_width:
             box_width = max(int(box_width), coordinate_box_width(self))
+        #: DP-8271. For the coordinates and lengths a person types: a box is
+        #: made wider, up to the usual number box, for a number it would have
+        #: to round.
+        self._least = int(box_width or 0) if grows else 0
         self.boxes = []
         for axis, start in zip('XYZ', value):
             label = QLabel(axis, self)
@@ -241,12 +302,84 @@ class VectorRow(QWidget):
     def problem(self) -> str:
         return self.tr('X, Y and Z cannot all be 0.') if not self.isValid() else ''
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        # The style sheet, and with it the room for the text, is known now.
+        super().showEvent(event)
+        self._fit_boxes()
+
+    def _fit_boxes(self) -> None:
+        for box in self.boxes if self._least else ():
+            text = box._pointed(plain_number(
+                box.value(), box.decimals(), max(6, box.decimals())))
+            chrome = box.width() - box._textRoom()
+            width = max(self._least, min(
+                NUMBER_BOX_WIDTH,
+                box.fontMetrics().horizontalAdvance(text) + chrome))
+            if width != box.width():
+                box._remember()     # its text is the value's: written again
+                box.setFixedWidth(width)
+
     def _changed(self, *_):
+        self._fit_boxes()
         self.valueChanged.emit(self.value())
         valid = self.isValid()
         if valid != getattr(self, '_valid', None):
             self._valid = valid
             self.validChanged.emit(valid)
+
+
+class LengthVectorRow(VectorRow):
+    """X Y Z of a point or a move. ``value`` and ``setValue`` are metres.
+
+    DP-7718. The boxes and the unit behind them are the project's unit and
+    follow it; a caller hands over and gets metres, and a value the reader
+    did not retype comes back bit for bit.
+    """
+
+    #: Per box: the metres last set and what the box held for them.
+    _exact = None
+
+    def __init__(self, parent=None, *, value: Sequence[float] = (0.0, 0.0, 0.0),
+                 minimum: float = -1e9, maximum: float = 1e9, **options):
+        super().__init__(parent, unit=display_unit.current(), **options)
+        self._limits = (float(minimum), float(maximum))
+        self._fit_limits()
+        self.setValue(value)
+        display_unit.subscribe(self._on_display_unit)
+
+    def _fit_limits(self) -> None:
+        for box in self.boxes:
+            box.blockSignals(True)
+            box.setRange(*(display_unit.to_display(v) for v in self._limits))
+            box.blockSignals(False)
+
+    def value(self) -> Tuple[float, float, float]:
+        exact = self._exact or [None] * 3
+        return tuple(
+            kept[0] if kept is not None and kept[1] == box.value()
+            else float(f'{display_unit.from_display(box.value()):.15g}')
+            for box, kept in zip(self.boxes, exact))
+
+    def setValue(self, value: Sequence[float]) -> None:  # noqa: N802
+        self._exact = []
+        for box, metres in zip(self.boxes, value):
+            box.blockSignals(True)
+            box.setValue(float(f'{display_unit.to_display(metres):.15g}'))
+            box.blockSignals(False)
+            self._exact.append((float(metres), box.value()))
+        self._changed()
+
+    def _on_display_unit(self) -> None:
+        # The boxes still hold the old unit's numbers: what they stand for was
+        # worked out with it, so keep it before the unit is taken over.
+        self.setUnit(display_unit.current())
+        stored = self._metres
+        self._fit_limits()
+        self.setValue(stored)
+
+    def _changed(self, *_):
+        self._metres = self.value()
+        super()._changed()
 
 
 AXIS_CHOICES = (('+X', (1.0, 0.0, 0.0)), ('-X', (-1.0, 0.0, 0.0)),

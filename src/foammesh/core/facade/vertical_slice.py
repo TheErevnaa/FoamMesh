@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from uuid import uuid4
 
+from foammesh.support.utils import replace_retrying
 from .errors import ValidationFailedError
 from .results import OperationResult
 
@@ -32,7 +32,7 @@ class VerticalSliceOperations:
             temporary = destination.with_suffix(destination.suffix + '.tmp')
             try:
                 temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-                os.replace(temporary, destination)
+                replace_retrying(temporary, destination)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -98,13 +98,40 @@ class VerticalSliceOperations:
                                             'recovery': 'managed_by_operation'})
         task = self._tasks.get(job_id)
         if task is None:
-            return OperationResult('accepted', command.operation, session.revisions,
-                                   payload={'job_id': job_id, 'cancelled': False})
+            return await self._cancel_run(session, command, job_id)
         task.cancel()
         await task
         return OperationResult('accepted', command.operation, session.revisions,
                                payload={'job_id': job_id, 'cancelled': True,
                                         'recovery': 'not_required'})
+
+    async def _cancel_run(self, session, command, job_id) -> OperationResult:
+        """DP-7764. Cancel a mesh run by its run id, the id ``mesh.runs``
+        lists. An id the case does not know is refused; it was answered
+        accepted, and the run went on."""
+        from foammesh.core.jobs import pipeline_cancel
+
+        from . import window_text
+
+        active = tuple(session.jobs.active_job_ids)
+        record = await asyncio.to_thread(window_text.job_record, session, job_id)
+        if record is None:
+            raise window_text.JobNotFoundError(
+                f'This case has no job or run with the id {job_id!r}, so '
+                'nothing was cancelled.',
+                details={'job_id': job_id, 'active_job_ids': list(active)})
+        answer = {'job_id': job_id, 'cancelled': False,
+                  'status': record.get('status')}
+        if job_id not in active and record.get('status') == 'running':
+            pipeline = pipeline_cancel.cancel_all(session.case_path)
+            jobs = await session.jobs.cancel_all()
+            answer.update({
+                'cancelled': bool(jobs or pipeline['stopped']),
+                'pipeline_committing': bool(pipeline['committing'] and not jobs),
+                'recovery': ('managed_by_operation' if jobs
+                             else 'not_required')})
+        return OperationResult('accepted', command.operation, session.revisions,
+                               payload=answer)
 
     async def cancel_active_jobs(self, session, command) -> OperationResult:
         """Stop everything this case is running, without being told an id.
@@ -121,6 +148,11 @@ class VerticalSliceOperations:
         """
         from foammesh.core.geometry.diagnostics import budget as budget_module
 
+        # DP-7520. The run first: marked after its jobs, it could start the
+        # next one in between.
+        from foammesh.core.jobs import pipeline_cancel
+
+        pipeline = pipeline_cancel.cancel_all(session.case_path)
         budgets = tuple(budget_module.active_ids())
         cancelled_budgets = [job_id for job_id in budgets
                              if budget_module.cancel(job_id)]
@@ -133,6 +165,13 @@ class VerticalSliceOperations:
 
         cancelled_checks = await asyncio.to_thread(
             local_worker.cancel_all, str(session.case_path))
+        # DP-8754. A check is stopped by its job above and by its worker
+        # here; it is one check.
+        checks = [job_id for job_id in cancelled_budgets
+                  if job_id.startswith('quality-check-')]
+        cancelled_budgets = [job_id for job_id in cancelled_budgets
+                             if job_id not in checks]
+        cancelled_checks = max(cancelled_checks, len(checks))
         # Plan 42 SG16 (D9). A Gmsh session action runs in this process, with
         # no job manager entry; it registers a cancel callback instead.
         from foammesh.core.jobs import session_actions
@@ -145,11 +184,8 @@ class VerticalSliceOperations:
         cancelled_sections = cancel_registry.cancel_all()
         cancelled = (len(cancelled_budgets) + cancelled_jobs + cancelled_checks
                      + cancelled_sessions + cancelled_sections)
-        # DP-5743. A Gmsh Run to end between its jobs (preparing, publishing)
-        # holds a token instead; it is counted once, as the run it stops.
-        from foammesh.core.jobs import pipeline_cancel
-
-        pipeline = pipeline_cancel.cancel_all(session.case_path)
+        # DP-5743. A run between its jobs (preparing, publishing) is counted
+        # once, as the run it stops.
         if not cancelled:
             cancelled = pipeline['stopped']
         return OperationResult(

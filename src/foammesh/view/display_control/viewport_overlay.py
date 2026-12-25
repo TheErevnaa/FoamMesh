@@ -17,16 +17,19 @@ from __future__ import annotations
 import re
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPixmap
+from PySide6.QtGui import (
+    QColor, QFont, QFontMetrics, QPainter, QPalette, QPixmap)
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.view.theming.icons import apply_tinted_icon
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT, apply_bar_metrics
 
 from .region_picker import ALL
 from .section_panel import SectionPanel
+from widgets.layout_widgets import cells
 
 
 #: Plan 44 F1 (MF21, mockup ``.prow i``): a 10 x 10 swatch.
@@ -48,6 +51,12 @@ PARTS_MIN_HEIGHT = 96
 #: Plan 45 M. In the Parts popover the list shows this many rows without a
 #: scrollbar and scrolls from the next one on.
 PARTS_VISIBLE_ROWS = 10
+#: DP-7662. A list of more parts than this keeps widgets only for the rows in
+#: view and ``PARTS_KEPT_ROWS`` above and below them; scrolling makes the
+#: next. MEASURED: a mesh of 1,000 patches held the window 2.2 s while a row
+#: of five widgets was made, styled and laid out for every one of them.
+PARTS_ALL_ROWS = 80
+PARTS_KEPT_ROWS = 20
 #: Plan 35 CR3. Patches listed by name under an outline; the rest are counted.
 NOTICE_PATCHES = 12
 #: UXB5. The card never grows past this share of the viewport's width, nor
@@ -208,6 +217,12 @@ class _PartsScroll(QScrollArea):
     def __init__(self):
         super().__init__()
         self.rowsHeight = None   # callable -> int, set by the overlay
+        self.moved = None        # callable, set by the overlay
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.moved is not None:
+            self.moved()
 
     def sizeHint(self):
         hint = super().sizeHint()
@@ -335,13 +350,12 @@ class PartRow(QWidget):
         # overrides a palette's background, and the row must read as selected
         # under any theme.
         if self._selected:
-            painter = QPainter(self)
-            highlight = QColor(self.palette().color(QPalette.ColorRole.Highlight))
-            highlight.setAlpha(90)
-            painter.fillRect(self.rect(), highlight)
-            highlight.setAlpha(255)
-            painter.fillRect(0, 0, 3, self.height(), highlight)
-            painter.end()
+            with QPainter(self) as painter:
+                highlight = QColor(self.palette().color(QPalette.ColorRole.Highlight))
+                highlight.setAlpha(90)
+                painter.fillRect(self.rect(), highlight)
+                highlight.setAlpha(255)
+                painter.fillRect(0, 0, 3, self.height(), highlight)
         super().paintEvent(event)
 
     def setColor(self, color: QColor):
@@ -617,6 +631,15 @@ class ViewportOverlay(QFrame):
 
         self._rows: dict[str, PartRow] = {}
         self._groupLabels: list[QLabel] = []
+        # DP-7662. The whole list, whatever part of it has widgets: each
+        # part's (name, colour, visible, role), the selected keys, and the
+        # lines in order, a heading ('', text) or a row (key, '').
+        self._parts: dict[str, list] = {}
+        self._chosen: set[str] = set()
+        self._lines: list[tuple[str, str]] = []
+        self._built = (0, 0)
+        self._rowHeight = 0
+        self._headingHeight = 0
         self._expanded = False
         self._railMode = False
         self._cellsText = ''
@@ -644,6 +667,9 @@ class ViewportOverlay(QFrame):
         self._chip.setMinimumWidth(150)
         header.addWidget(self._toggle)
         header.addWidget(self._chip, 1)
+        # DP-8545. A row with nothing shown in it is 0 px wide at most for
+        # Qt, and the card with it: an empty box in place of the run line.
+        header.addStretch(0)
         layout.addLayout(header)
 
         # DP-95/DP-96. What the viewport is showing, and how big it is.
@@ -756,6 +782,9 @@ class ViewportOverlay(QFrame):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(self._partsHost)
         self._partsScroll = scroll
+        scroll.moved = self._followPartsScroll
+        scroll.verticalScrollBar().valueChanged.connect(
+            self._followPartsScroll)
         partsBody.addWidget(scroll)
         # Plan 42 SG9. The Gmsh model's entities, listed while Gmsh is active.
         self._gmshEntities = GmshEntityGroup()
@@ -886,6 +915,7 @@ class ViewportOverlay(QFrame):
             # invisible); this line keeps what only it says, the cell count.
             base = self._cellsText
         self._chip.setText(base)
+        self._chip.setVisible(bool(base))       # DP-8380. No empty first line.
         self._showWhenItSaysSomething()
 
     def _showWhenItSaysSomething(self):
@@ -969,20 +999,34 @@ class ViewportOverlay(QFrame):
         them), measured from the layout; None outside the rail."""
         if not self._railMode:
             return None
+        if self._listIsLong():
+            total = rows = 0
+            for key, _text in self._lines:
+                if key and rows == PARTS_VISIBLE_ROWS:
+                    break
+                rows += bool(key)
+                total += self._rowHeight if key else self._headingHeight
+            return total
         layout = self._partsLayout
         total = 0
         rows = 0
         through = 0
-        for index in range(layout.count()):
-            item = layout.itemAt(index)
-            if isinstance(item.widget(), PartRow):
+        # DP-8626. A list that scrolls stands at its least height, so its
+        # rows are measured there: with the theme on a row prefers 33 px and
+        # stands in 30, and ten times 33 showed eleven rows.
+        scrolls = len(self._rows) > PARTS_VISIBLE_ROWS
+        for cell in cells(layout):
+            item = cell.item()
+            height = 0 if item is None else (
+                item.minimumSize() if scrolls else item.sizeHint()).height()
+            if isinstance(cell.widget(), PartRow):
                 if rows == PARTS_VISIBLE_ROWS:
                     break
                 rows += 1
-                total += item.sizeHint().height()
+                total += height
                 through = total
             else:
-                total += item.sizeHint().height()
+                total += height
         return through if rows == PARTS_VISIBLE_ROWS else total
 
     def _capPartsHeight(self):
@@ -1040,6 +1084,8 @@ class ViewportOverlay(QFrame):
         """
         text = str(text or '')
         self._meshSentence = text
+        if text:
+            self.setMeshAside(False)
         found = re.search(r'([\d,]+) cells?', text)
         self._cellsText = found.group(0) if found else ''
         self._refreshChip()
@@ -1077,9 +1123,19 @@ class ViewportOverlay(QFrame):
         shown = result_chip_text(text)
         self._result.setText(shown)
         self._result.setTip(text)
-        self._result.setVisible(bool(shown))
+        self._result.setVisible(bool(shown) and not self._meshAside)
         self._showWhenItSaysSomething()
         self.adjustSize()
+
+    #: DP-8380. The mesh the run line names is put aside: the Geometry step
+    #: shows the geometry alone.
+    _meshAside = False
+
+    def setMeshAside(self, aside: bool) -> None:
+        """Leave the run line out while its mesh is not in the picture."""
+        if bool(aside) != self._meshAside:
+            self._meshAside = bool(aside)
+            self.setResult(self._resultSentence)
 
     def resultText(self) -> str:
         """The run's whole sentence (what the tooltip carries)."""
@@ -1108,8 +1164,9 @@ class ViewportOverlay(QFrame):
             text = ''
         else:
             self._noticeDismissed = None
-        self._noticeText.setText(text)
-        self._noticeText.setToolTip(text)
+        shown = display_unit.in_text(text)
+        self._noticeText.setText(shown)
+        self._noticeText.setToolTip(shown)
         lines = [self.tr('{0}: {1:,} faces').format(name, int(count))
                  for name, count in patches[:NOTICE_PATCHES]]
         if len(patches) > NOTICE_PATCHES:
@@ -1191,7 +1248,7 @@ class ViewportOverlay(QFrame):
         noun = noun or self.tr('parts')
         self._partsTotal = int(total or 0)
         if not total:
-            self._chipBase = self.tr('Nothing loaded')
+            self._chipBase = self._emptyText()
             self._chip.setProperty('partial', False)
         else:
             self._chipBase = self.tr(
@@ -1209,6 +1266,24 @@ class ViewportOverlay(QFrame):
         self._updateSceneEmpty()
         self.adjustSize()
 
+    #: DP-8105. The model of the Gmsh session is on screen.
+    _modelDrawn = False
+
+    def _emptyText(self) -> str:
+        return (self.tr('Gmsh model shown') if self._modelDrawn
+                else self.tr('Nothing loaded'))
+
+    def setModelDrawn(self, drawn: bool) -> None:
+        """DP-8105. The model of the Gmsh session is no part of the case, so
+        it is not counted; it is something to look at, so the viewport is not
+        empty with it."""
+        self._modelDrawn = bool(drawn)
+        if not getattr(self, '_partsTotal', 0):
+            self._chipBase = self._emptyText()
+            self._refreshChip()
+            self.adjustSize()
+        self._updateSceneEmpty()
+
     def isSceneEmpty(self) -> bool:
         """UXB5. True while there is nothing in the viewport to act on.
 
@@ -1219,6 +1294,7 @@ class ViewportOverlay(QFrame):
 
     def _updateSceneEmpty(self):
         empty = (not getattr(self, '_partsTotal', 0)
+                 and not self._modelDrawn
                  and self._notice.isHidden())
         if empty != self._sceneEmpty:
             self._sceneEmpty = empty
@@ -1239,61 +1315,27 @@ class ViewportOverlay(QFrame):
         # rebuilding every row cost 0.13 s at 200 parts on the GUI thread on
         # each call, and grew with each call while the old rows waited for
         # their deferred delete. Only rows whose key left are deleted.
-        kept_rows = self._rows
-        kept_labels = {label.text(): label for label in self._groupLabels}
-        self._rows = {}
-        self._groupLabels = []
-        self._partsHost.setUpdatesEnabled(False)
-        # The rows, headings and the gaps above the headings come out of the
-        # layout; the widgets the new list keeps go back in, in its order.
-        while self._partsLayout.count():
-            self._partsLayout.takeAt(0)
-
         parts = list(parts)
         groups = dict(groups or {})
         roles = dict(roles or {})
         order: dict[str, list] = {}
         for part in parts:
             order.setdefault(groups.get(part[0], ''), []).append(part)
-        headed = len(order) > 1
+        self._parts = {}
+        self._chosen = set()
+        self._lines = []
         for heading, members in order.items():
-            if headed:
-                text = heading or self.tr('Other')
-                label = kept_labels.pop(text, None)
-                if label is None:
-                    label = QLabel(text, self._partsHost)
-                    label.setObjectName('overlayPartGroup')
-                    font = QFont(label.font())
-                    font.setBold(True)
-                    label.setFont(font)
-                    # The heading's own step in from the rows and down from
-                    # the group above, without writing padding into the bar.
-                    label.setIndent(MARGIN_TIGHT)
-                self._partsLayout.addSpacing(GAP_TIGHT)
-                self._partsLayout.addWidget(label)
-                self._groupLabels.append(label)
+            if len(order) > 1:
+                self._lines.append(('', heading or self.tr('Other')))
             for key, name, color, visible in members:
-                role = roles.get(key, '')
-                row = kept_rows.pop(key, None)
-                if row is None:
-                    row = PartRow(key, name, color, self._partsHost, role=role)
-                    row.visibilityToggled.connect(self.visibilityToggled)
-                    row.soloRequested.connect(self.soloRequested)
-                    row.selectRequested.connect(self.partSelectionRequested)
-                else:
-                    row.setPart(name, color, role)
-                row.setVisibleState(visible)
-                self._partsLayout.addWidget(row)
-                self._rows[key] = row
-        # DP-6501. No `setParent(None)`: a row taken off its parent is made a
-        # window and re-polished with the style sheet, and closing a 500-body
-        # case held the GUI thread 15.5 s doing that (MEASURED, Plan 50 window
-        # leg surfaces500). Out of the layout and hidden, it is gone from
-        # view; deleteLater frees it.
-        for widget in list(kept_rows.values()) + list(kept_labels.values()):
-            widget.hide()
-            widget.deleteLater()
-        self._partsHost.setUpdatesEnabled(True)
+                self._parts[key] = [name, color, visible, roles.get(key, '')]
+                self._lines.append((key, ''))
+        for key, row in self._rows.items():
+            part = self._parts.get(key)
+            if part is not None:
+                row.setPart(part[0], part[1], part[3])
+                row.setVisibleState(part[2])
+        self._layOutParts(self._linesToBuild())
 
         self._partsScroll.updateGeometry()
         shown = sum(1 for _key, _name, _color, visible in parts if visible)
@@ -1303,25 +1345,193 @@ class ViewportOverlay(QFrame):
         self.setChip(shown, len(parts))
         self.selectionCountChanged.emit(0)
 
+    # -- the rows that have widgets (DP-7662) ------------------------------- #
+
+    def _listIsLong(self) -> bool:
+        return len(self._lines) > PARTS_ALL_ROWS
+
+    def _linesInView(self) -> tuple[int, int]:
+        """The first line in view and the one after the last."""
+        top = self._partsScroll.verticalScrollBar().value()
+        bottom = top + self._partsScroll.viewport().height()
+        # Before any row was measured, a height no row is below.
+        row = self._rowHeight or ROW_ICON.height()
+        heading = self._headingHeight or row
+        first = last = None
+        at = 0
+        for index, (key, _text) in enumerate(self._lines):
+            below = at + (row if key else heading)
+            if first is None and below > top:
+                first = index
+            if at < bottom:
+                last = index + 1
+            else:
+                break
+            at = below
+        first = len(self._lines) - 1 if first is None else first
+        return first, max(last or 0, first)
+
+    def _linesToBuild(self) -> tuple[int, int]:
+        count = len(self._lines)
+        if not self._listIsLong():
+            return 0, count
+        first, last = self._linesInView()
+        # Never less than a list shown for the first time needs.
+        last = min(max(last, first + PARTS_KEPT_ROWS), count)
+        return (max(0, min(first, last - PARTS_KEPT_ROWS) - PARTS_KEPT_ROWS),
+                min(count, last + PARTS_KEPT_ROWS))
+
+    def _followPartsScroll(self, *_args) -> None:
+        """Make the rows the list was scrolled to, and let the others go."""
+        if not self._listIsLong():
+            return
+        first, last = self._linesInView()
+        # A quarter of the margin is left before the next rows are made, so
+        # a small scroll makes none and a row is never seen missing.
+        spare = PARTS_KEPT_ROWS // 4
+        if (first - spare >= self._built[0] or self._built[0] == 0) and (
+                last + spare <= self._built[1]
+                or self._built[1] == len(self._lines)):
+            return
+        self._layOutParts(self._linesToBuild())
+
+    def _layOutParts(self, built: tuple[int, int]) -> None:
+        """Lay the lines *built* out, with room for those before and after.
+
+        DP-2819. A row a key keeps stays: MEASURED, rebuilding every row cost
+        0.13 s at 200 parts on the GUI thread on each call, and grew with
+        each call while the old rows waited for their deferred delete. Only
+        rows that left are deleted.
+        """
+        first, last = built
+        self._built = built
+        kept_rows = self._rows
+        kept_labels = {label.text(): label for label in self._groupLabels}
+        self._rows = {}
+        self._groupLabels = []
+        self._partsHost.setUpdatesEnabled(False)
+        # The rows, headings and the gaps above the headings come out of the
+        # layout; the widgets the new list keeps go back in, in its order.
+        layout = self._partsLayout
+        while layout.count():
+            layout.takeAt(0)
+        shown = [(key, text, self._partRow(key, kept_rows) if key
+                  else self._partHeading(text, kept_labels))
+                 for key, text in self._lines[first:last]]
+        long = self._listIsLong()
+        if long:
+            for key, _text, widget in shown:
+                if key:
+                    self._rowHeight = widget.sizeHint().height()
+                else:
+                    self._headingHeight = (GAP_TIGHT
+                                           + widget.sizeHint().height())
+        if first:
+            layout.addSpacing(self._heightOf(0, first))
+        for key, text, widget in shown:
+            if not key:
+                layout.addSpacing(GAP_TIGHT)
+                self._groupLabels.append(widget)
+            else:
+                self._rows[key] = widget
+            layout.addWidget(widget)
+        if last < len(self._lines):
+            layout.addSpacing(self._heightOf(last, len(self._lines)))
+        # DP-6501. No `setParent(None)`: a row taken off its parent is made a
+        # window and re-polished with the style sheet, and closing a 500-body
+        # case held the GUI thread 15.5 s doing that (MEASURED, Plan 50 window
+        # leg surfaces500). Out of the layout and hidden, it is gone from
+        # view; deleteLater frees it.
+        for widget in list(kept_rows.values()) + list(kept_labels.values()):
+            widget.hide()
+            widget.deleteLater()
+        self._partsHost.setMinimumWidth(self._widestRow() if long else 0)
+        if long:
+            for widget in self._rows.values():
+                widget.show()
+            for widget in self._groupLabels:
+                widget.show()
+            layout.activate()
+            self._orderRowTabs()
+        self._partsHost.setUpdatesEnabled(True)
+
+    def _heightOf(self, first: int, last: int) -> int:
+        lines = self._lines[first:last]
+        rows = sum(1 for key, _text in lines if key)
+        return (rows * self._rowHeight
+                + (len(lines) - rows) * self._headingHeight)
+
+    def _partRow(self, key: str, kept: dict) -> PartRow:
+        row = kept.pop(key, None)
+        if row is None:
+            name, color, visible, role = self._parts[key]
+            row = PartRow(key, name, color, self._partsHost, role=role)
+            row.visibilityToggled.connect(self._partToggled)
+            row.soloRequested.connect(self.soloRequested)
+            row.selectRequested.connect(self.partSelectionRequested)
+            row.setVisibleState(visible)
+            row.setSelected(key in self._chosen)
+        return row
+
+    def _partHeading(self, text: str, kept: dict) -> QLabel:
+        label = kept.pop(text, None)
+        if label is None:
+            label = QLabel(text, self._partsHost)
+            label.setObjectName('overlayPartGroup')
+            font = QFont(label.font())
+            font.setBold(True)
+            label.setFont(font)
+            # The heading's own step in from the rows and down from
+            # the group above, without writing padding into the bar.
+            label.setIndent(MARGIN_TIGHT)
+        return label
+
+    def _partToggled(self, key: str, visible: bool) -> None:
+        if key in self._parts:
+            self._parts[key][2] = visible
+        self.visibilityToggled.emit(key, visible)
+
+    def _widestRow(self) -> int:
+        """The width the longest name needs, whichever row it is on."""
+        row = next(iter(self._rows.values()), None)
+        if row is None:
+            return 0
+        font = QFont(row._name.font())
+        font.setBold(True)
+        advance = QFontMetrics(font).horizontalAdvance
+        widest = max(advance(name) for name, *_rest in self._parts.values())
+        return (max(kept.minimumSizeHint().width()
+                    - kept._name.minimumSizeHint().width()
+                    for kept in self._rows.values()) + widest)
+
+    def _orderRowTabs(self) -> None:
+        """Tab goes down the list, though the rows were not made in order."""
+        before = None
+        for row in self._rows.values():
+            for button in (row._eye, row._solo):
+                if before is not None:
+                    QWidget.setTabOrder(before, button)
+                before = button
+
     def chipDetail(self) -> str:
         """What the chip says the scene is made of, by name."""
         return getattr(self, '_chipDetail', '')
 
     def groupHeadings(self) -> list[str]:
-        return [label.text() for label in self._groupLabels]
+        return [text for key, text in self._lines if not key]
 
     def partKeys(self) -> list[str]:
-        return list(self._rows)
+        return list(self._parts)
 
     def setSelectedParts(self, keys):
         """DP-712. Mark the selected parts' rows, from any selection source."""
-        keys = set(keys)
+        self._chosen = {key for key in keys if key in self._parts}
         for key, row in self._rows.items():
-            row.setSelected(key in keys)
+            row.setSelected(key in self._chosen)
         self.selectionCountChanged.emit(len(self.selectedParts()))
 
     def selectedParts(self) -> list[str]:
-        return [key for key, row in self._rows.items() if row.isSelected()]
+        return [key for key in self._parts if key in self._chosen]
 
     def explodeSlider(self) -> QSlider:
         """The Explode slider of the Parts panel (Plan 43 LY6: the bottom bar
@@ -1331,6 +1541,9 @@ class ViewportOverlay(QFrame):
     def updateParts(self, states):
         """Refresh colour and eye state without rebuilding the rows."""
         for key, color, visible in states:
+            part = self._parts.get(key)
+            if part is not None:
+                part[1:3] = color, visible
             row = self._rows.get(key)
             if row is None:
                 continue

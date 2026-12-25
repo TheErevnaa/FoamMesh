@@ -105,7 +105,7 @@ class PageBinder:
         """Acquire a dirty-form field claim so external edits get a conflict.
 
         The claim is owned by the local human (the client actor), so this form's
-        own apply is allowed while a concurrent agent/REST edit is refused.
+        own apply is allowed while a concurrent edit over the API is refused.
         """
         self._lease = self.client.claim(self.field_ids())
 

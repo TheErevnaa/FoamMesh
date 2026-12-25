@@ -15,12 +15,14 @@ from foammesh.core.quality import inspector as limits
 from foammesh.core.quality.cell_fields import DEFAULT_RANK_COUNT, histogram
 from foammesh.rendering.actor_info import (
     QUALITY_WORST_IS_LOW, MeshActor, MeshQualityIndex)
-from foammesh.rendering import quality_scale
+from foammesh.rendering import click_turn, quality_scale
 from foammesh.rendering.cell_focus import CellFocus
+from foammesh.view.display_control import view_modes
 from foammesh.view.main_window.main_window_ui import Ui_MainWindow
 from foammesh.support import colour_standard
 from widgets.rendering.rendering_widget import RenderingWidget
 from foammesh.view.theming.vtk_theme import apply_scalar_bar_theme
+from foammesh.support.being_drawn import drawing, when_drawn
 from foammesh.support.tasks import spawn
 
 
@@ -58,9 +60,11 @@ class MeshQualityInfo(QObject):
     #: Plan 39 VI9. The limit in force for a metric changed (field name, value
     #: or None), so the inspector's field and the histogram's line follow.
     limitChanged = Signal(str, object)
-    #: Plan 41 GN13. An element of the Gmsh mesh was inspected: the rows of
-    #: its read-out (``cell_inspect.lines``), empty when nothing is.
+    #: Plan 41 GN13. A cell of the mesh was inspected: the rows of its
+    #: read-out (``cell_inspect.lines``), empty when nothing is.
     elementInspected = Signal(object)
+    #: DP-8732. Another tool of the view took the clicks from Inspect element.
+    pickingElementsEnded = Signal()
 
     def __init__(self, ui: Ui_MainWindow):
         super().__init__()
@@ -105,6 +109,7 @@ class MeshQualityInfo(QObject):
         #: measurement that arrives seconds later is what actually paints.
         self._observer = None
         self._highlighting = False
+        self._paintedKind = ''
         #: Bumped whenever the colouring is taken off, so a measurement that
         #: was started for a request nobody wants any more can tell.
         self._generation = 0
@@ -124,13 +129,20 @@ class MeshQualityInfo(QObject):
     #: cells -- the control says which, because the two are different pictures
     #: and the slider the user then drags shows this one.
     WORST_FRACTION = 0.1
+    #: DP-7638. Values closer than this (relative) are the same value: the
+    #: arrays of the picture are in single precision.
+    ALIKE = 1.0e-6
+    #: A cell's volume has a size; the other metrics are judged round 1.
+    SIZED = (MeshQualityIndex.VOLUME, MeshQualityIndex.GMSH_VOLUME,
+             MeshQualityIndex.GMSH_MIN_JACOBIAN)
+
     #: DP-714. The unit each metric is shown in on the legend; '' for a
-    #: dimensionless one.
+    #: dimensionless one. The size of a cell is in the project's unit:
+    #: :meth:`shownAs`.
     METRIC_UNITS = {
         MeshQualityIndex.ASPECT_RATIO: '',
         MeshQualityIndex.NON_ORTHO_ANGLE: '\u00b0',
         MeshQualityIndex.SKEWNESS: '',
-        MeshQualityIndex.VOLUME: 'm\u00b3',
     }
 
     #: Plan 41 GN13. Gmsh's measures, offered when the mesh on screen is the
@@ -302,6 +314,12 @@ class MeshQualityInfo(QObject):
             self._limits[index] = float(value)
         self.limitChanged.emit(index.value, self._limits.get(index))
 
+    def forgetLimits(self) -> None:
+        """DP-7869. The case is closed: a limit typed for its mesh, or taken
+        from its thresholds, does not judge the mesh of the next one."""
+        for index in tuple(self._limits):
+            self.setLimit(index, None)
+
     def applyThresholds(self) -> list:
         """Plan 43 LY13 (D8, DP-1470). The Quality thresholds the user just
         applied (the project's ``meshQuality`` record) become the limit of
@@ -317,7 +335,7 @@ class MeshQualityInfo(QObject):
             applied.append(index)
         if applied and self._highlighting:
             # The colouring on screen is repainted with the remembered cut.
-            self.highlightWorst()
+            self.repaint()
         else:
             self.scaleChanged.emit()
         return applied
@@ -345,22 +363,25 @@ class MeshQualityInfo(QObject):
         self.adoptAvailableMetric()
         index = self.activeIndex()
         if not self._metricAvailable(index):
-            # `mayCompute` bounds this to one attempt per user action. Without
-            # it the resumption re-enters here, finds the metric still absent,
-            # and schedules another measurement -- forever.
-            if mayCompute:
-                return self._computeThen(
-                    lambda: self.highlightWorst(index, mayCompute=False))
-            self.statusMessage.emit(self.tr(
-                'This mesh could not be measured for {0}.').format(
-                    self._index.currentText()))
-            return False
+            return self._measureFirst(
+                lambda: self.highlightWorst(index, mayCompute=False),
+                mayCompute)
 
         manager = app.window.meshManager
         low, high = manager.getScalarRange(index)
         span = high - low
-        if span <= 0:
-            return False
+        sized = index in self.SIZED
+        if self._alike(index, low, high):
+            # DP-7638. A base grid's cells are all alike. "No mesh is loaded
+            # to measure" was said of it, and the first press said nothing.
+            self._noCellWorse()
+            value = 0.0 if not sized and abs(high) <= self.ALIKE else high
+            self.statusMessage.emit(self.tr(
+                'Every cell has the same {0}: {1}. No cell is worse '
+                'than another.').format(
+                    self._index.currentText().lower(),
+                    self._figure(index, value, '.4g')))
+            return True
 
         mode, count = self._worstMode
         band, kind = None, ('range', None)
@@ -374,13 +395,14 @@ class MeshQualityInfo(QObject):
             if limit is not None and beyond is None:
                 # Nothing to show is an answer, and it is not "no bad cells"
                 # painted as an empty picture.
-                self.clearHighlight()
+                self._noCellWorse()
                 worst = low if index in QUALITY_WORST_IS_LOW else high
                 self.statusMessage.emit(self.tr(
-                    'No cell is beyond the {0} limit of {1:g}{2}; the worst '
-                    'is {3:.4g}.').format(
-                        self._index.currentText(), limit,
-                        self.METRIC_UNITS.get(index, ''), worst))
+                    'No cell is beyond the {0} limit of {1}; the worst '
+                    'is {2}.').format(
+                        self._index.currentText(),
+                        self._figure(index, limit, 'g'),
+                        self._figure(index, worst, '.4g')))
                 return True
             if beyond is not None:
                 band = beyond
@@ -399,6 +421,76 @@ class MeshQualityInfo(QObject):
         self._apply()
         return True
 
+    def _measureFirst(self, again, mayCompute: bool) -> bool:
+        """Do *again* once the metric is measured, or say it could not be."""
+        # `mayCompute` bounds this to one attempt per user action. Without
+        # it the resumption finds the metric still absent, and schedules
+        # another measurement -- forever.
+        if mayCompute:
+            return self._computeThen(again)
+        self.statusMessage.emit(self.tr(
+            'This mesh could not be measured for {0}.').format(
+                self._index.currentText()))
+        return False
+
+    def _alike(self, index, low, high) -> bool:
+        """Whether the cells differ by no more than rounding does."""
+        size = max(abs(low), abs(high), 0.0 if index in self.SIZED else 1.0)
+        return high - low <= self.ALIKE * size
+
+    def colourWhole(self, *, mayCompute: bool = True) -> bool:
+        """DP-8835. Colour every cell by the metric, on its whole range: the
+        Quality view while no worst cells are asked for. It opened on the
+        worst tenth, and had no colours once those cells were taken off."""
+        self.adoptAvailableMetric()
+        index = self.activeIndex()
+        if not self._metricAvailable(index):
+            return self._measureFirst(
+                lambda: self.colourWhole(mayCompute=False), mayCompute)
+        low, high = app.window.meshManager.getScalarRange(index)
+        band = (float(low), float(high))
+        if self._alike(index, low, high):
+            # A scale of some width with the cells on it.
+            size = max(abs(low), abs(high))
+            nothing = size == 0 or (index not in self.SIZED
+                                    and size <= self.ALIKE)
+            band = ((min(band[0], 0.0), 1.0) if nothing
+                    else (low - .01 * size, high + .01 * size))
+        self._range = (low, high)
+        self._band = band
+        self._worstBand = None
+        self._worstKind = ('whole', None)
+        self._apply()
+        return True
+
+    def repaint(self, *, measure: bool = True) -> None:
+        """Draw the colouring on screen again, for the metric and the limit
+        now in force: the same cut of it, or the whole mesh."""
+        index = self.activeIndex()
+        if not self._highlighting or not (
+                measure or self._metricAvailable(index)):
+            return
+        kind = (self._worstKind or ('',))[0]
+        if kind == 'whole' or (kind == 'limit' and self._inQualityView()
+                               and self.limitFor(index) is None):
+            self.colourWhole()
+        else:
+            self.highlightWorst()
+
+    @staticmethod
+    def _inQualityView() -> bool:
+        return getattr(app.window, '_viewMode', '') == view_modes.QUALITY
+
+    def _noCellWorse(self) -> None:
+        """No cells to pick out: the Quality view keeps the whole mesh
+        coloured, any other view its own colours. A control that was pressed
+        is told, also when the picture stays as it was."""
+        if self._inQualityView():
+            self.colourWhole()
+        else:
+            self.clearHighlight()
+        self.highlightingChanged.emit(self._highlighting)
+
     def _countBand(self, index, count, low, high):
         """The band holding the ``count`` worst cells, or None if unknowable.
 
@@ -416,6 +508,31 @@ class MeshQualityInfo(QObject):
         edge = ranked[-1]['value']
         return ((edge, high) if index in self.WORST_IS_HIGH else (low, edge))
 
+    def shownAs(self, index) -> tuple:
+        """``(factor, unit)``: a value of the metric times the factor is what
+        the window shows. A volume follows the project's unit (DP-7718)."""
+        factor, unit = limits.shown_as(index.value, self._contentDimension())
+        return factor, unit or self.METRIC_UNITS.get(index, '')
+
+    def _contentDimension(self) -> int:
+        """2 on a flat mesh, where the size of a cell is an area."""
+        manager = getattr(app.window, 'meshManager', None)
+        reader = getattr(manager, 'actorInfo', None)
+        volume = reader('internalMesh') if reader is not None else None
+        data = volume.dataSet() if isinstance(volume, MeshActor) else None
+        if data is None or not data.GetNumberOfCells():
+            return 3
+        return 2 if data.GetCell(0).GetCellDimension() == 2 else 3
+
+    def shownText(self, index, value) -> str:
+        """A value of the metric as the window says it."""
+        return self._figure(index, value, 'g')
+
+    def _figure(self, index, value, pattern: str) -> str:
+        factor, unit = self.shownAs(index)
+        gap = '' if unit in ('', '\u00b0') else ' '
+        return f'{format(value * factor, pattern)}{gap}{unit}'
+
     def legendTitle(self) -> str:
         """DP-714. What the legend is a scale of: metric, unit, and band.
 
@@ -425,7 +542,7 @@ class MeshQualityInfo(QObject):
         """
         index = self.activeIndex()
         name = self._index.currentText()
-        unit = self.METRIC_UNITS.get(index, '')
+        factor, unit = self.shownAs(index)
         metric = f'{name} ({unit})' if unit else name
         band = tuple(self.band() or ())
         worst = getattr(self, '_worstBand', None)
@@ -436,12 +553,14 @@ class MeshQualityInfo(QObject):
             if kind == 'count':
                 which = self.tr('the worst {0:,} cells').format(argument)
             elif kind == 'limit':
-                which = self.tr('beyond the limit of {0:g}').format(argument)
+                which = self.tr('beyond the limit of {0:g}').format(
+                    argument * factor)
             else:
                 which = self.tr('worst {0:.0f}% of range').format(
                     100 * self.WORST_FRACTION)
         elif len(band) == 2:
-            which = self.tr('cells {0:.3g} to {1:.3g}').format(*band)
+            which = self.tr('cells {0:.3g} to {1:.3g}').format(
+                *(edge * factor for edge in band))
         else:
             which = ''
         return f'{metric}\n{which}' if which else metric
@@ -467,8 +586,12 @@ class MeshQualityInfo(QObject):
         self._observer = observer
 
     def isHighlighting(self) -> bool:
-        """Whether the worst-cell colouring is the picture on screen."""
+        """Whether the cells on screen are coloured by the metric."""
         return self._highlighting
+
+    def isShowingWorst(self) -> bool:
+        """Whether only the worst cells are, not the whole mesh."""
+        return self._highlighting and self._worstKind != ('whole', None)
 
     def clearHighlight(self):
         """Take the worst-cell colouring off and abandon any measurement."""
@@ -477,14 +600,26 @@ class MeshQualityInfo(QObject):
             self._focus.clear()
         self._view.refresh()
 
+    def meshChanged(self, _shown: bool = False) -> None:
+        """DP-8775. The outlined cell and what was read of it were of the
+        mesh before: neither stays over the next one, or over none."""
+        if self._focus is not None and self._focus.isActive():
+            self._focus.clear()
+            self._view.refresh()
+        if self._inspected:
+            self._inspected = {}
+            self.elementInspected.emit([])
+
     def _setHighlighting(self, active: bool):
+        # DP-8835. Another band is news too: the controls say which is shown.
         active = bool(active)
-        if active == self._highlighting:
+        kind = self._worstKind[0] if active and self._worstKind else ''
+        if (active, kind) == (self._highlighting, self._paintedKind):
             return
-        self._highlighting = active
+        self._highlighting, self._paintedKind = active, kind
         self.highlightingChanged.emit(active)
         if self._observer is not None:
-            self._observer(active)
+            self._observer(self.isShowingWorst())
 
     def _artifactId(self):
         """Which mesh is on screen, or None when nothing can say."""
@@ -522,6 +657,9 @@ class MeshQualityInfo(QObject):
     def _hasMesh(self) -> bool:
         manager = getattr(app.window, 'meshManager', None)
         return manager is not None and not manager.isEmpty()
+
+    def isMeasuring(self) -> bool:
+        return bool(self._computing)
 
     def _computeThen(self, resume) -> bool:
         """Compute the per-cell quality fields, then do what was asked.
@@ -561,7 +699,8 @@ class MeshQualityInfo(QObject):
         # `@asyncSlot` here would be the more obvious spelling and in this
         # environment it has silently scheduled nothing at all -- the strip sat
         # dormant over a live mesh for exactly that reason.
-        spawn(self._computeFields(resume), what='Measuring mesh quality')
+        drawing(spawn(self._computeFields(resume),
+                      what='Measuring mesh quality'))
         return True
 
     async def _computeFields(self, resume):
@@ -572,6 +711,7 @@ class MeshQualityInfo(QObject):
         progress = ProgressDialog(app.window, self.tr('Mesh quality'),
                                   cancelable=True, autoCloseOnCancel=False,
                                   onViewport=True)
+        progress.stopsJobs = True                                # DP-8458
         progress.setLabelText(self.tr(
             'Measuring cell quality over {0:,} cells…').format(
                 manager.getNumberOfDisplayedCells()))
@@ -606,8 +746,18 @@ class MeshQualityInfo(QObject):
             self._redrawInspector()
             resume()
             return
+        reader = getattr(manager, 'qualityProblem', None)
+        reason = reader() if reader is not None else ''
+        if outcome == 'failed' and reason:
+            self.statusMessage.emit(self.tr(
+                'Cell quality could not be measured for this mesh: {0}')
+                .format(reason))
+            return
         self.statusMessage.emit({
             'no-mesh': self.tr('No mesh is loaded.'),
+            'no-volume': self.tr(
+                'The mesh on screen has no volume cells to colour by '
+                'quality.'),
             'mismatch': self.tr(
                 'The cell measurements do not describe the mesh on screen, so '
                 'nothing was coloured.'),
@@ -752,6 +902,13 @@ class MeshQualityInfo(QObject):
             volume = manager.actorInfo('internalMesh')
             if isinstance(volume, MeshActor):
                 dataSet = volume.dataSet()
+                native = getattr(manager, 'nativePath', None)
+                if native is not None and native() is not None:
+                    # DP-8029. A row ranked from the file names the element
+                    # by its Gmsh number, which is no position on screen.
+                    rows = manager.nativeCellsForTags(
+                        [int(element.get('tag', cell))])
+                    cell = rows[0] if rows else cell
         moved = self._cellFocus().flyToCell(
             centroid, element.get('size') or 0.0, dataSet=dataSet, cell=cell)
         if moved and dataSet is not None and cell is not None:
@@ -775,7 +932,7 @@ class MeshQualityInfo(QObject):
 
         found = cell_inspect.describe_cell(dataSet, cell)
         if not found:
-            return {}
+            return self._inspectVolumeCell(*self._volumeCell(dataSet, cell))
         sources = self._meshDataSets()
         source, row = cell_inspect.find_cell(sources, found['tag'])
         if source is not None:
@@ -783,6 +940,65 @@ class MeshQualityInfo(QObject):
         self._inspected = found
         self.elementInspected.emit(cell_inspect.lines(found))
         return dict(found)
+
+    def _volumes(self) -> list:
+        """The volumes on screen; none when only a surface is loaded."""
+        manager = getattr(app.window, 'meshManager', None)
+        reader = getattr(manager, 'volumeGrids', None)
+        return list(reader()) if reader is not None else []
+
+    def _volumeCell(self, dataSet, cell) -> tuple:
+        """DP-8159. ``(volume, cell)`` of a polyMesh that cell *cell* of the
+        drawn *dataSet* is, or is a face or a cut of; ``(None, None)``."""
+        from foammesh.core.mesh import cell_inspect
+        from foammesh.rendering import hover_readout, measure
+
+        if not 0 <= int(cell) < dataSet.GetNumberOfCells():
+            return None, None           # DP-8435: VTK ends the program there
+        volumes = self._volumes()
+        if any(dataSet is volume for volume in volumes):
+            return dataSet, int(cell)
+        corners = measure.cell_points(dataSet, cell)
+        for volume in volumes:
+            row = hover_readout.volume_cell(dataSet, cell, volume)
+            if row is None:
+                continue
+            # The rows of a cut are those of the volume it was made from,
+            # which with several regions is another one.
+            bounds = np.array(volume.GetCell(row).GetBounds()).reshape(3, 2)
+            slack = 1e-3 * np.ptp(bounds, axis=1).max()
+            middle = corners.mean(axis=0)
+            if ((middle >= bounds[:, 0] - slack).all()
+                    and (middle <= bounds[:, 1] + slack).all()):
+                return volume, row
+        for volume in volumes:
+            row = cell_inspect.cell_of_face(volume, corners)
+            if row is not None:
+                return volume, row
+        return None, None
+
+    def _inspectVolumeCell(self, volume, cell) -> dict:
+        """Read cell *cell* of a polyMesh: what the hover card says of it."""
+        from foammesh.rendering import hover_readout
+
+        if volume is None:
+            return {}
+        fields = hover_readout.cell_fields(volume, cell)
+        rows = []
+        for line in hover_readout.volume_lines(volume, cell, fields, cell):
+            label, _colon, text = line.partition(': ')
+            rows.append((label, text) if text else tuple(line.split(' ', 1)))
+        if MeshQualityIndex.NON_ORTHO_ANGLE.value not in fields:
+            rows.append((self.tr('Quality'),
+                         self.tr('not measured yet: press Measure')))
+        self._inspected = {
+            'cell': int(cell),
+            'centroid': [float(x) for x in hover_readout.centre(volume, cell)],
+            'size': float(hover_readout.cell_size(volume, cell, fields)),
+            'measures': {name: float(value) for name, value in fields.items()
+                         if name in MeshQualityIndex.values()}}
+        self.elementInspected.emit(rows)
+        return dict(self._inspected)
 
     def inspectElementTag(self, tag) -> dict:
         """Read element *tag* wherever the mesh on screen holds it."""
@@ -806,9 +1022,34 @@ class MeshQualityInfo(QObject):
             from foammesh.rendering.cell_inspector import CellInspector
 
             self._inspector = CellInspector(
-                self._view, lambda data, cell: bool(
-                    self.inspectCell(data, cell)))
+                self._view, self._cellClicked)
+        if on:
+            click_turn.take(self._view, self._stopPickingElements)
         self._inspector.setActive(bool(on))
+
+    def _stopPickingElements(self) -> None:
+        """DP-8732. Another tool takes the clicks: the tick goes off too."""
+        if self.isPickingElements():
+            self.setPickingElements(False)
+            self.pickingElementsEnded.emit()
+
+    def _cellClicked(self, dataSet, cell) -> bool:
+        """Read the clicked cell and outline it, and it alone (DP-8029)."""
+        from foammesh.core.mesh import cell_inspect
+
+        if not cell_inspect.has_identity(dataSet):
+            # DP-8159. The whole cell of a polyMesh, not the face clicked.
+            dataSet, cell = self._volumeCell(dataSet, cell)
+        if dataSet is None or not self.inspectCell(dataSet, cell):
+            self.statusMessage.emit(self.tr(
+                'No cell of the mesh could be told from that click. Click a '
+                'whole face of the mesh, or a cell of a cut.')
+                if self._volumes() else self.tr(
+                'Only the surface of this mesh is loaded, so its cells '
+                'cannot be read.'))
+            return False
+        self._cellFocus().markCell(dataSet, cell)
+        return True
 
     def isPickingElements(self) -> bool:
         return self._inspector is not None and self._inspector.isActive()
@@ -852,6 +1093,7 @@ class MeshQualityInfo(QObject):
         progress = ProgressDialog(app.window, self.tr('Worst cells'),
                                   cancelable=True, autoCloseOnCancel=False,
                                   onViewport=True)
+        progress.stopsJobs = True                                # DP-8458
         progress.setLabelText(self.tr(
             'Ranking the {0} worst cells by {1}…').format(
                 count, self._index.itemText(self._index.findData(index))))
@@ -900,15 +1142,20 @@ class MeshQualityInfo(QObject):
     def requestRanking(self, tab, metric=None, count: int = DEFAULT_RANK_COUNT):
         """Rank and put the answer in ``tab``. Called from a button's slot."""
         self._rankTab = tab
-        return asyncio.ensure_future(self._rankInto(tab, metric, count))
+        return drawing(
+            asyncio.ensure_future(self._rankInto(tab, metric, count)))
 
     async def _rankInto(self, tab, metric, count):
         index = MeshQualityIndex(metric) if metric else self.activeIndex()
         self.setWorstChoice(index)
+        mesh = self._artifactId()
         outcome, rows = await self.rankWorstCells(index, count)
+        if mesh != self._artifactId():
+            return outcome, []      # DP-8728. Of a mesh that is not open now.
         label = self._index.itemText(self._index.findData(index))
         if outcome == 'ready':
-            tab.show_ranked(label, rows)
+            tab.show_ranked(label, [{'metric': index.value, **row}
+                                    for row in rows])
             if not rows:
                 self.statusMessage.emit(self.tr(
                     'No cell could be ranked for {0}.').format(label))
@@ -965,6 +1212,7 @@ class MeshQualityInfo(QObject):
         self._rankTab = tab
         index = self.activeIndex()
         # A histogram of another metric must not stay up under this one.
+        tab.set_content_dimension(self._contentDimension())
         tab.set_distribution('', {})
         if not self._hasMesh():
             return False
@@ -999,7 +1247,8 @@ class MeshQualityInfo(QObject):
         self._rankTab = tab
         tab.set_statistics_source(self._gmshController, self._gmshClient())
         tab.statistics_panel().verdictReady.connect(self._judgedVerdict)
-        tab.exportReportRequested.connect(lambda: self.exportReport(tab))
+        tab.exportReportRequested.connect(
+            lambda: when_drawn(lambda: self.exportReport(tab)))
 
     # -- Plan 42 SG7: Gmsh's statistics in the tab ------------------------- #
 
@@ -1027,7 +1276,10 @@ class MeshQualityInfo(QObject):
         manager = getattr(getattr(app, 'window', None), 'meshManager', None)
         has = getattr(manager, 'hasGmshQuality', None)
         try:
-            on = self._shown and callable(has) and bool(has())
+            fromFile = getattr(manager, 'qualityFromFile', None)
+            # DP-8029. The statistics are of the session's mesh.
+            on = (self._shown and callable(has) and bool(has())
+                  and not (callable(fromFile) and fromFile()))
             tab.show_mesh_statistics(on)
         except Exception:                                          # noqa: BLE001
             pass
@@ -1035,7 +1287,7 @@ class MeshQualityInfo(QObject):
     def _judgedVerdict(self, verdict: dict) -> None:
         show = getattr(getattr(app, 'window', None), 'showMeshVerdict', None)
         if callable(show):
-            show(verdict)
+            show(verdict, session_mesh=True)
 
     # -- the report (Plan 39 VI17, I7) ------------------------------------- #
 
@@ -1058,7 +1310,8 @@ class MeshQualityInfo(QObject):
             pass
         root = self._caseRoot()
         return {'engine': engine, 'stage': ask('resultLabel'),
-                'revision': ask('artifactId') or ask('runId'),
+                'revision': (ask('resultId') or ask('artifactId')
+                                  or ask('runId')),
                 'cells': ask('getNumberOfCells') or '',
                 'case': str(root) if root else ''}
 
@@ -1117,7 +1370,8 @@ class MeshQualityInfo(QObject):
         view_png = None
         try:
             from foammesh.view.main_window.view_capture import composeView
-            image = composeView(self._view, scale=2)
+            # DP-8718: the view without the tools that stand over it.
+            image = composeView(self._view, scale=2, overlay=False)
             view_png = self._png(image) if image is not None else None
         except Exception:                                          # noqa: BLE001
             view_png = None
@@ -1125,7 +1379,8 @@ class MeshQualityInfo(QObject):
             root, identity=self.reportIdentity(), verdict=tab.verdict(),
             metric_label=label, worst_title=tab.listed_title(),
             worst=tab.listed_elements(), limit=self.limitFor(index),
-            histogram=self.distribution(index),
+            histogram=self.distribution(index), metric=index.value,
+            dimension=self._contentDimension(),
             histogram_png=self._histogramPng(tab), view_png=view_png)
         self.statusMessage.emit(self.tr('Quality report written: {0}').format(
             paths['html']))
@@ -1145,8 +1400,13 @@ class MeshQualityInfo(QObject):
         return value
 
     def showBeyondLimit(self, on: bool) -> bool:
-        """Colour exactly the cells beyond the limit, or take it off."""
+        """Colour exactly the cells beyond the limit, or take it off: the
+        Quality view then has the whole mesh coloured (DP-8835)."""
         if not on:
+            if self._inQualityView():
+                if self._computing:
+                    self._generation += 1       # asked for, not wanted now
+                return self.colourWhole()
             self.clearHighlight()
             return True
         if self.limitFor(self.activeIndex()) is None:

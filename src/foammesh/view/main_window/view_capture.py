@@ -11,19 +11,22 @@ That is a record, not what a user pastes into a report. These two are:
   overlay on top of the picture.
 
 The legends are drawn by the viewport itself; the overlay (the card, the tool
-rail, the progress strip) is Qt, so it is painted over the image from the live
-widgets: a capture shows what the screen shows.
+rail, the progress strip and what is read off the view) is Qt, so it is painted
+over the image from the live widgets. What only works the window is left out:
+the handles of folded bars, the bars of buttons, the open panels, the notices.
 """
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
     QWidget)
+from foammesh.support.being_drawn import when_drawn
 from widgets.async_dialog import getSaveFileName, openDialog
 
 COPY_SCALE = 2
@@ -32,17 +35,29 @@ SCALES = (1, 2, 4)
 #: with a 16 px margin on every side, so no row reaches the card edge.
 SAVE_VIEW_WIDTH = 420
 SAVE_VIEW_MARGIN = 16
-#: Children of the view that are the picture itself, not overlay.
-_NOT_OVERLAY = ('_widget', '_placeholder', '_holdCover', '_strip', '_presetBar',
-                '_hoverTip')
+#: DP-8744. What *Include the overlay* paints, by object name: the card, the
+#: tool rail, the progress strip, and the figures read off the view. Named one
+#: by one: a control put over the view later is in no picture unasked.
+_OVERLAY = ('viewportOverlay', 'viewportRail', 'viewportProgressStrip',
+            'viewportLegend', 'deviationPanel', 'inspectorCard')
 
 
 def overlayWidgets(view: QWidget) -> list:
-    """The visible Qt widgets drawn over the picture, back to front."""
-    skip = {id(getattr(view, name, None)) for name in _NOT_OVERLAY}
-    return [child for child in view.children()
-            if isinstance(child, QWidget) and id(child) not in skip
-            and child.isVisible() and not child.isWindow()]
+    """The visible Qt widgets that belong in a picture, back to front."""
+    found = []
+    for child in view.children():
+        if not isinstance(child, QWidget) or child.isWindow():
+            continue
+        # The progress strip stands among the notices.
+        inside = (child.children() if child.objectName() == 'noticeStrip'
+                  else (child,))
+        found += [one for one in inside if isinstance(one, QWidget)
+                  and one.objectName() in _OVERLAY and one.isVisible()]
+    return found
+
+
+def _placeOf(widget: QWidget, view: QWidget) -> QRect:
+    return QRect(widget.mapTo(view, QPoint()), widget.size())
 
 
 def composeView(view, *, scale: int = COPY_SCALE, transparent: bool = False,
@@ -52,21 +67,26 @@ def composeView(view, *, scale: int = COPY_SCALE, transparent: bool = False,
 
     *includes* (Plan 43 LY15) is the snapshot's Include boxes: ``legend``,
     ``worst``, ``caption``."""
-    image = view.grabImage(scale, transparent=transparent, legends=legends,
-                           includes=includes)
+    # Plan 43 LY11. The legend is a Qt widget now, so "without the legends"
+    # has to leave it out of the overlay as well.
+    widgets = [widget for widget in overlayWidgets(view)
+               if legends or widget.objectName() != 'viewportLegend'
+               ] if overlay else []
+    kept = getattr(view, 'withOverlay', None) if overlay else None
+    with (kept([_placeOf(widget, view) for widget in widgets]) if callable(kept)
+          else contextlib.nullcontext()):
+        image = view.grabImage(scale, transparent=transparent,
+                               legends=legends, includes=includes)
     if image is None or not overlay:
         return image
     factor = image.width() / max(view.width(), 1)
     painter = QPainter(image)
     try:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        for widget in overlayWidgets(view):
-            # Plan 43 LY11. The legend is a Qt widget now, so "without the
-            # legends" has to leave it out of the overlay as well.
-            if not legends and widget.objectName() == 'viewportLegend':
-                continue
+        for widget in widgets:
             painter.save()
-            painter.translate(widget.x() * factor, widget.y() * factor)
+            place = _placeOf(widget, view)
+            painter.translate(place.x() * factor, place.y() * factor)
             painter.scale(factor, factor)
             widget.render(painter, QPoint())
             painter.restore()
@@ -95,7 +115,12 @@ def saveView(view, path, *, scale: int = COPY_SCALE, transparent: bool = False,
     target = Path(path)
     if target.suffix.lower() != '.png':
         target = target.with_suffix('.png')
-    return bool(image.save(str(target), 'PNG'))
+    from foammesh.support.whole_files import whole
+    with whole(target) as part:                              # DP-7971
+        saved = bool(image.save(str(part.path), 'PNG'))
+        if not saved:
+            part.discard()
+    return saved
 
 
 class SaveViewDialog(QDialog):
@@ -189,8 +214,9 @@ def saveViewAs(view, parent=None, *, directory: str = '') -> str | None:
             return
         options = dialog.options()
         path = options.pop('path')
-        if path and saveView(view, path, **options):
-            written.append(path)
+        if path:
+            when_drawn(lambda: saveView(view, path, **options)
+                       and written.append(path))
 
     openDialog(dialog, answered)
     return written[0] if written else None

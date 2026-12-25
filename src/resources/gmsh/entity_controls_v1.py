@@ -14,6 +14,14 @@ quadrangles on a surface) is ``families``.
 """
 from __future__ import annotations
 
+try:
+    from quantities import names_text
+except ImportError:         # this file is also loaded alone, by its path
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from quantities import names_text
+
 #: Gmsh element type numbers.
 TRIANGLE, QUADRANGLE = 2, 3
 
@@ -43,7 +51,7 @@ def _check_entities(gmsh, ops) -> None:
         if missing:
             raise BuildError(
                 f'entity control {op["name"]!r}: the model has no '
-                + ', '.join(f'{_dimtag_words(d)} {t}' for d, t in missing)
+                + names_text(f'{_dimtag_words(d)} {t}' for d, t in missing)
                 + ' (the entities come from the geometry as it was imported '
                 'or built)')
 
@@ -72,7 +80,7 @@ def apply(gmsh, ops) -> dict:
                     raise BuildError(
                         f'entity control {name!r}: Gmsh did not keep '
                         f'{_dimtag_words(dim)} '
-                        + ', '.join(str(t) for t in tags if t not in got)
+                        + names_text(str(t) for t in tags if t not in got)
                         + f' embedded in {_dimtag_words(in_dim)} {in_tag}')
                 applied.append((name, 'embed', f'{tags} in {in_dim}:{in_tag}',
                                 f'embedded {sorted(got)}'))
@@ -85,6 +93,13 @@ def apply(gmsh, ops) -> dict:
             elif kind == 'algorithm':
                 for tag in tags:
                     mesh.setAlgorithm(2, tag, int(params['value']))
+                # DP-8500. Also on a face rebuilt beside the layers.
+                try:
+                    from stages import empty_faces
+                except ImportError:     # DP-8487. The window: its session
+                    pass                # notes what it is asked to set.
+                else:
+                    empty_faces.own(gmsh, tags, params['value'])
                 applied.append((name, 'algorithm',
                                 f'{tags} = {int(params["value"])}',
                                 'set (Gmsh has no getter)'))
@@ -156,7 +171,7 @@ def _refuse_on_layer_bases(op, bases) -> None:
     on_base = sorted(int(t) for t in op['tags'] if int(t) in bases)
     if not on_base:
         return
-    words = ', '.join(str(t) for t in on_base)
+    words = names_text(str(t) for t in on_base)
     if kind == 'reverse':
         raise BuildError(
             f'entity control {op["name"]!r} (Reverse) is on surface {words}, '
@@ -171,34 +186,50 @@ def _refuse_on_layer_bases(op, bases) -> None:
         'Remove the row, or leave the layered surfaces out of the compound.')
 
 
-def carry_over_layers(gmsh, ops, replaced, rebuilt, bases) -> dict:
+def carry_over_layers(gmsh, ops, replaced, rebuilt, bases, edges=()) -> dict:
     """DP-7105. Set the surface controls again on the faces the boundary-layer
     step rebuilt in place of the patches they named.
 
     *replaced* maps each removed patch to what stands in for it (laterals
     and rebuilt face), *rebuilt* is the set of rebuilt faces, *bases* the
-    surfaces the layer grows from. A control set on a patch the layer step
+    surfaces the layer grows from, *edges* ``{edge: its new edge}`` between
+    two rebuilt patches (DP-8133). A control set on a patch the layer step
     deleted was lost with it: Surface smoothing, Surface algorithm and
     Recombine surface on such a patch left the mesh unchanged.
 
-    Returns ``carried`` (name, old tags, new tags) and ``dropped`` (name,
+    Returns ``carried`` (name, the old
+    entities, the new ones) and ``dropped`` (name,
     tags with no rebuilt face).  Raises :class:`BuildError` for a control
     the layer cannot be grown with.
     """
     replaced = {int(k): [int(t) for t in v] for k, v in (replaced or {}).items()}
     rebuilt = {int(t) for t in rebuilt or ()}
     bases = {int(t) for t in bases or ()}
+    edges = {int(k): [int(v)] for k, v in dict(edges).items()}
+    stands = {1: (edges, {v for new in edges.values() for v in new}),
+              2: (replaced, rebuilt)}
     carried, dropped, again = [], [], []
     for op in ops or ():
         if not op.get('enabled', True):
             continue
         _refuse_on_layer_bases(op, bases)
-        if int(op['dim']) != 2 or op['kind'] not in FOLLOW_REBUILT:
+        if int(op['dim']) not in stands or op['kind'] not in FOLLOW_REBUILT:
             continue
+        replaced, rebuilt = stands[int(op['dim'])]
         tags = [int(t) for t in op['tags']]
         moved = [t for t in tags if t in replaced]
         if not moved:
             continue
+        if op['kind'] == 'compound' and int(op['dim']) == 2:
+            # DP-8902. MEASURED (4.15.2) on an inlet of two faces, layers on
+            # the walls or on one of them: "The 1D mesh seems not to be
+            # forming a closed loop", at any size factor.
+            words = names_text(str(t) for t in sorted(moved))
+            raise BuildError(
+                f'entity control {op["name"]!r} (Compound) includes surface '
+                f'{words}, which the boundary layer of the walls beside it '
+                'cuts back: Gmsh cannot mesh what is left of such surfaces '
+                'as one. Remove the row, or turn boundary layers off.')
         new_tags, lost = [], []
         for tag in tags:
             if tag not in replaced:
@@ -213,8 +244,10 @@ def carry_over_layers(gmsh, ops, replaced, rebuilt, bases) -> dict:
             dropped.append((op['name'], lost))
         if new_tags and new_tags != tags:
             again.append(dict(op, tags=new_tags))
-            carried.append((op['name'], moved,
-                            [t for t in new_tags if t not in tags]))
+            word = _dimtag_words(int(op['dim']))
+            carried.append((
+                op['name'], f'{word} {moved}',
+                f'{word} {[t for t in new_tags if t not in tags]}'))
     if again:
         apply(gmsh, again)
     return {'carried': carried, 'dropped': dropped}

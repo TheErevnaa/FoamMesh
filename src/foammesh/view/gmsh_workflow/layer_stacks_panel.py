@@ -11,16 +11,20 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QHeaderView, QLabel, QPushButton, QTableWidget,
+    QCheckBox, QHeaderView, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget)
 
 from foammesh.core import display_unit
 from foammesh.core.gmsh import layers as stack_layers
-from foammesh.core.quantities import count_text
+from foammesh.core.quantities import count_text, names_text
+from foammesh.view.widgets.row_buttons import offer_with_row
 from foammesh.view.workflow_controls.length_box import (
-    LengthItemDelegate, length_header, mark_length_item,
+    LengthItemDelegate, length_header, mark_length_item, mark_number_item,
 )
+from foammesh.view.workflow_controls.list_edits import StoredListEdit
+from foammesh.view.widgets.answer_label import AnswerLabel
 from widgets.fit_to_text import FlowLayout
+from widgets.typed_number import read_number
 
 FIELD_ID = 'gmsh.boundary_layers.stacks'
 #: DP-1344 (UXB1) retitled the layer switch ``gmsh.boundary_layers.quads``
@@ -37,8 +41,14 @@ _FLAGS = ('quads', 'enabled')
 _LENGTHS = ('firstHeight', 'totalThickness')
 
 
-class LayerStacksPanel(QWidget):
+class LayerStacksPanel(StoredListEdit, QWidget):
     """Edits ``gmsh.boundaryLayers.stacks``; adoptable by a task page."""
+
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (FIELD_ID,)
+
+    LENGTH_SETTINGS = _LENGTHS
+    ROWS_HAVE_NAMES = False
 
     dirtyChanged = Signal(bool)
 
@@ -51,6 +61,7 @@ class LayerStacksPanel(QWidget):
         self._dirty = False
         self._filling = False
         self._ghosts: list = []
+        self._walls = (None, {})     # what the preview last asked the model
         self.setObjectName('gmshLayerStacks')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -67,7 +78,7 @@ class LayerStacksPanel(QWidget):
         self._table.setHorizontalHeaderLabels(self._headers())
         delegate = LengthItemDelegate(self._table, minimum=0.0)
         for column, (key, _label) in enumerate(COLUMNS):
-            if key in _LENGTHS:
+            if key in _NUMBERS:
                 self._table.setItemDelegateForColumn(column, delegate)
         display_unit.subscribe(self._on_display_unit)
         self._table.verticalHeader().setVisible(False)
@@ -75,6 +86,8 @@ class LayerStacksPanel(QWidget):
             QHeaderView.ResizeMode.ResizeToContents)
         self._table.setMinimumHeight(90)
         self._table.itemChanged.connect(self._onItemChanged)
+        self._table.currentCellChanged.connect(
+            lambda *_: self._offerRemove())
         layout.addWidget(self._table)
         # DP-573: a row of controls wraps rather than standing wider than
         # the settings column (the compact column is 314 px).
@@ -87,13 +100,14 @@ class LayerStacksPanel(QWidget):
         self._remove.clicked.connect(self.removeSelected)
         self._preview = QCheckBox(self.tr('Preview layers'), self)
         self._preview.setObjectName('gmshLayerStackPreview')
+        self._preview.setToolTip(self.tr(
+            'Draw the layers of the stacks on the model, before meshing'))
         self._preview.toggled.connect(self.showPreview)
         for w in (self._add, self._remove, self._preview):
             buttons.addWidget(w)
         layout.addLayout(buttons)
-        self._status = QLabel('', self)
+        self._status = AnswerLabel(self)
         self._status.setObjectName('gmshLayerStackStatus')
-        self._status.setWordWrap(True)
         layout.addWidget(self._status)
         self.reload()
         # The local API reaches this panel through the case session.
@@ -153,12 +167,16 @@ class LayerStacksPanel(QWidget):
     def pending_patch(self) -> dict:
         if not self._dirty:
             return {}
-        return {FIELD_ID: stack_layers.stacks_to_text(self._rows)}
+        return {FIELD_ID: stack_layers.stacks_to_text(self._editedRows())}
+
+    def forgetCase(self) -> None:
+        self._status.setText('')        # DP-7933: said of the closed case
 
     def reload(self, *, discard_pending: bool = True) -> None:
         if discard_pending:
             self._dirty = False
             self._rows = self._read_stored()
+            self._editsStart(self._rows)
         self._fill()
         self.dirtyChanged.emit(self._dirty)
 
@@ -170,18 +188,54 @@ class LayerStacksPanel(QWidget):
             raw = self._client.field_values((FIELD_ID,)).get(FIELD_ID)
             return stack_layers.stacks_from_text(getattr(raw, 'value', raw))
         except stack_layers.LayerError as error:
-            self._status.setText(str(error))
+            self._status.setText(display_unit.in_text(error))
         except Exception:                                # noqa: BLE001
             pass
         return []
+
+    def rowName(self, row) -> str:
+        return str(row.get('patch') or '').strip()
+
+    def _storedNow(self, sent=None):
+        try:
+            raw = sent[FIELD_ID] if sent else self._client.field_values(
+                (FIELD_ID,)).get(FIELD_ID)
+            return stack_layers.stacks_from_text(raw)
+        except Exception:                                # noqa: BLE001
+            return None
+
+    def followNewNames(self, names: dict) -> None:
+        """DP-8377. Rows not stored yet go by the new names of their
+        surfaces. The stored rows took them too, so what was read does."""
+        if not self._dirty:
+            return
+        for rows in (self._rows, self._edit_shown, self._edit_base):
+            for row in rows:
+                if row.get('patch') in names:
+                    row['patch'] = names[row['patch']]
+        self._fill()
 
     # -- editing ------------------------------------------------------------ #
 
     def _patchNames(self) -> list:
         try:
-            return [name for name, _cat in self._page.preparedPatches()]
+            # DP-7873. A surface inside the model is not proposed.
+            inside = getattr(self._page, 'insideWords', dict)()
+            names = [name for name, _cat in self._page.preparedPatches()
+                     if name not in inside]
         except Exception:                                # noqa: BLE001
             return []
+        # DP-8085. The walls ticked above come first.
+        ticked = self._tickedWalls()
+        return sorted(names, key=lambda name: name not in ticked)
+
+    def _tickedWalls(self) -> set:
+        """The patches the page above grows layers on."""
+        read = getattr(self._page, 'layeredWalls', tuple)
+        try:
+            return set(read())
+        except Exception:                                # noqa: BLE001
+            return set()
 
     def addRow(self, patch: str = '') -> dict:
         if not patch:
@@ -199,6 +253,11 @@ class LayerStacksPanel(QWidget):
             del self._rows[row]
             self._changed()
 
+    def _offerRemove(self) -> None:
+        """DP-8988. With no row chosen the button did nothing, unsaid."""
+        chosen = 0 <= self._table.currentRow() < len(self._rows)
+        offer_with_row(self._remove, chosen)
+
     def _changed(self) -> None:
         self._dirty = True
         self.dirtyChanged.emit(True)
@@ -206,22 +265,39 @@ class LayerStacksPanel(QWidget):
         self._check()
 
     def derived(self) -> tuple:
-        """The rows as the derivation reads them; raises ``LayerError``."""
+        """The rows as the derivation reads them; raises ``LayerError``.
+
+        DP-7923. What a row leaves out is the page's stack, as in the run.
+        """
+        inherited = getattr(self._page, 'derivedStacks', None)
+        if callable(inherited):
+            stacks = inherited(self._rows)
+            if stacks is not None:
+                return stacks
         base = {'mode': 'first_and_ratio', 'layerCount': 3,
                 'firstHeight': 0.001, 'ratio': 1.2, 'totalThickness': 0.0,
                 'elementsPerLayer': 1, 'quads': True}
         return stack_layers._derive_stacks(self._rows, base, [], None)
 
+    def followPage(self) -> None:
+        """The page's stack changed, and with it what the rows leave out."""
+        if self._rows:
+            self._check()
+
     def _check(self) -> None:
         try:
             stacks = self.derived()
         except stack_layers.LayerError as error:
-            self._status.setText(str(error))
+            self._status.setText(display_unit.in_text(error))
             return
-        self._status.setText(
-            count_text(len(stacks), self.tr('layer stack')) + self.tr(' on.'))
+        self._say(stacks)
         if self._preview.isChecked():
             self.showPreview(True)
+
+    def _say(self, stacks, note: str = '') -> None:
+        said = count_text(len(stacks), self.tr('layer stack')) + self.tr(
+            ' on.') if stacks or not note else ''
+        self._status.setText(' '.join(filter(None, (said, note))))
 
     def _fill(self) -> None:
         self._filling = True
@@ -241,16 +317,20 @@ class LayerStacksPanel(QWidget):
                         if value in (None, ''):
                             text = ''
                         elif isinstance(value, float):
-                            text = f'{value:g}'
+                            text = f'{value:.15g}'      # what an edit starts from
                         else:
                             text = str(value)
                         item = QTableWidgetItem(text)
                         if key in _LENGTHS:
                             mark_length_item(item, unset_text=self.tr(
                                 'Not set'))
+                        elif key in _NUMBERS:
+                            mark_number_item(item,
+                                             whole=_NUMBERS[key] is int)
                     self._table.setItem(r, c, item)
         finally:
             self._filling = False
+        self._offerRemove()
 
     def _onItemChanged(self, item) -> None:
         if self._filling or not 0 <= item.row() < len(self._rows):
@@ -267,13 +347,12 @@ class LayerStacksPanel(QWidget):
                 row.pop(key, None)
             else:
                 try:
-                    number = float(text)
-                except ValueError:
-                    self._status.setText(
-                        self.tr('That column needs a number.'))
+                    number = read_number(text, _NUMBERS[key] is int)
+                except ValueError as error:                     # DP-8953
+                    self._status.setText(str(error))
                     self._fill()
                     return
-                row[key] = int(number) if _NUMBERS[key] is int else number
+                row[key] = number
         self._dirty = True
         self.dirtyChanged.emit(True)
         self._check()
@@ -283,11 +362,18 @@ class LayerStacksPanel(QWidget):
     def showPreview(self, on: bool = True) -> int:
         """Draw (or clear) the ghost shells; returns how many were drawn."""
         self.clearPreview()
-        if not on:
-            return 0
         try:
             stacks = self.derived()
         except stack_layers.LayerError:
+            return 0
+        if not on:
+            if self._status.text():
+                self._say(stacks) if stacks else self._status.setText('')
+            return 0
+        if not stacks:
+            self._say((), self.tr(
+                'The preview draws the patches of this table. Add a stack '
+                'to see its layers.'))
             return 0
         from foammesh.app import app
         window = getattr(app, 'window', None)
@@ -295,40 +381,101 @@ class LayerStacksPanel(QWidget):
         display = getattr(window, 'displayControl', None)
         if manager is None or display is None or self._page is None:
             return 0
-        identity = self._page.preparedIdentity()
-        drawn = 0
-        for stack in stacks:
-            gid = identity.get(stack['patch'], ('', ''))[0]
+        surfaces = {}
+        for name, (gid, _uuid) in self._page.preparedIdentity().items():
             try:
-                actor = self._ghostActor(manager.polyData(gid), stack)
-            except Exception:                            # noqa: BLE001
+                surfaces[name] = manager.polyData(gid)
+            except KeyError:
+                continue             # not in the view
+        walls = self._wallsFacingOut(
+            [stack['patch'] for stack in stacks], surfaces)
+        missing = [], []
+        for stack in stacks:
+            name = stack['patch']
+            if walls.get(name) is None:
+                missing[name in surfaces].append(name)
                 continue
+            actor = self._ghostActor(walls[name], stack)
             display.addOverlay(actor)
             self._ghosts.append(actor)
-            drawn += 1
-        return drawn
+        self._say(stacks, ' '.join(
+            said.format(names_text(names)) for names, said in zip(missing, (
+                self.tr('Not previewed, not in the view: {0}.'),
+                self.tr('Not previewed, no single side to grow into: {0}.')))
+            if names))
+        return len(self._ghosts)
+
+    def _wallsFacingOut(self, patches, surfaces: dict) -> dict:
+        """Patch -> its ``(points, triangles)`` facing out of the cells.
+
+        DP-8085. Which side that is, is asked of the prepared bodies, as the
+        run asks them. Kept until the geometry or the choice changes: a
+        typed height asks nothing again.
+        """
+        from foammesh.core.gmsh import layer_preview
+
+        page = self._page
+        manifest = getattr(page, 'preparedGroupManifest', dict)()
+        regions = getattr(page, 'preparedRegions', list)()
+        records = [row for row in manifest.get('regions') or ()
+                   if isinstance(row, dict)]
+        left_out = {
+            str(row.get('display_name') or row.get('solver_name') or '').strip()
+            for row in records if not row.get('included', True)}
+        inside = getattr(page, 'insideWords', dict)()
+        bodies: dict = {}
+        for label, names in regions or [('', list(surfaces))]:
+            bodies.setdefault(label, []).extend(
+                name for name in names
+                if name in surfaces and name not in inside)
+        farfield = 'gmsh.describe_geometry.enabled'
+        around = self._client.field_values((farfield,)).get(farfield)
+        around = str(getattr(around, 'value', around)).lower() == 'true'
+        layered = self._tickedWalls() | set(patches)
+        key = (tuple(patches), sorted(layered), sorted(left_out), around,
+               {label: tuple(names) for label, names in bodies.items()},
+               {name: (id(data), data.GetMTime())
+                for name, data in surfaces.items()})
+        if key == self._walls[0]:
+            return self._walls[1]
+        model = layer_preview.ModelBodies(
+            {label: [surfaces[name] for name in names]
+             for label, names in bodies.items() if names},
+            left_out=left_out, outside=around)
+        owners: dict = {}
+        for label, names in bodies.items():
+            for name in names:
+                owners.setdefault(name, []).append(label)
+        found = {}
+        for patch in patches:
+            if patch in surfaces:
+                growing = {owners[name][0] for name in layered - {patch}
+                           if len(owners.get(name, ())) == 1}
+                found[patch] = model.facing_out(surfaces[patch], growing)
+        self._walls = (key, found)
+        return found
 
     @staticmethod
-    def _ghostActor(data, stack):
+    def _ghostActor(wall, stack):
         import numpy as np
         import vtk
-        from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 
         from foammesh.core.gmsh import layer_preview
 
-        tri = vtk.vtkTriangleFilter()
-        tri.SetInputData(data)
-        tri.Update()
-        mesh = tri.GetOutput()
-        points = vtk_to_numpy(mesh.GetPoints().GetData())
-        cells = vtk_to_numpy(mesh.GetPolys().GetData()).reshape(-1, 4)[:, 1:]
+        points, triangles = wall
         shells = layer_preview.offset_shells(
-            points, cells, [layer_preview.reach(stack)], points.mean(axis=0))
+            points, triangles, [layer_preview.reach(stack)])
         out = vtk.vtkPolyData()
         pts = vtk.vtkPoints()
-        pts.SetData(numpy_to_vtk(np.ascontiguousarray(shells[-1][1])))
+        pts.SetData(numpy_to_vtk(
+            np.ascontiguousarray(shells[-1][1]), deep=True))
         out.SetPoints(pts)
-        out.SetPolys(mesh.GetPolys())
+        cells = vtk.vtkCellArray()
+        cells.SetCells(len(triangles), numpy_to_vtkIdTypeArray(
+            np.insert(triangles, 0, 3, axis=1).astype(np.int64).ravel(),
+            deep=True))
+        out.SetPolys(cells)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(out)
         actor = vtk.vtkActor()

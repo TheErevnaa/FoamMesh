@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .connectivity import (
-    boundary_keys, build_face_topology, signed_cell_volumes, unique_rows,
+    boundary_keys, build_face_topology, flat_volume_limits,
+    signed_cell_volumes, unique_rows,
 )
 from .model import CanonicalMesh
 
@@ -44,8 +45,11 @@ class MeshValidationReport:
         }
 
 
-def validate_mesh(mesh: CanonicalMesh, *, volume_tolerance: float = 1.0e-18,
+def validate_mesh(mesh: CanonicalMesh, *,
+                  volume_tolerance: float | None = None,
                   require_complete_boundary: bool = True) -> MeshValidationReport:
+    """``volume_tolerance`` is a volume in m3; without one each cell is judged
+    by its own size (DP-7681)."""
     issues = []
     all_connectivity = [block.connectivity for block in mesh.cell_blocks]
     all_connectivity.extend(block.connectivity for block in mesh.boundary_blocks)
@@ -83,15 +87,20 @@ def validate_mesh(mesh: CanonicalMesh, *, volume_tolerance: float = 1.0e-18,
 
     volumes = [signed_cell_volumes(mesh.points, block) for block in mesh.cell_blocks]
     all_volumes = np.concatenate(volumes)
-    zero = np.flatnonzero(np.abs(all_volumes) <= volume_tolerance)
-    negative = np.flatnonzero(all_volumes < -volume_tolerance)
+    flat = (flat_volume_limits(mesh.points, mesh.cell_blocks, all_volumes)
+            if volume_tolerance is None else volume_tolerance)
+    zero = np.flatnonzero(np.abs(all_volumes) <= flat)
+    negative = np.flatnonzero(all_volumes < -flat)
     if zero.size:
         issues.append(MeshIssue('zero_volume_cells', 'error', int(zero.size),
-                                'cells have zero or near-zero signed volume',
+                                'cells are flat, with no volume for the '
+                                'length of their sides, the first near '
+                                + _where(mesh, int(zero[0])),
                                 tuple(map(int, zero[:100]))))
     if negative.size:
         issues.append(MeshIssue('negative_volume_cells', 'error', int(negative.size),
-                                'cells have negative canonical orientation',
+                                'cells are inside out, the first near '
+                                + _where(mesh, int(negative[0])),
                                 tuple(map(int, negative[:100]))))
 
     topology = build_face_topology(mesh)
@@ -119,6 +128,18 @@ def validate_mesh(mesh: CanonicalMesh, *, volume_tolerance: float = 1.0e-18,
         issues.append(MeshIssue('interior_or_unknown_boundary_faces', 'error', extra,
                                 'supplied boundary faces are not external volume faces'))
     return _report(mesh, issues, float(all_volumes.min()) if all_volumes.size else None)
+
+
+def _where(mesh, cell: int) -> str:
+    """The middle of one cell, for a sentence."""
+    from foammesh.core.quantities import format_group
+
+    for block in mesh.cell_blocks:
+        if cell < len(block.connectivity):
+            middle = mesh.points[block.connectivity[cell]].mean(axis=0)
+            return f'({format_group(middle, ", ")})'
+        cell -= len(block.connectivity)
+    return 'an unknown place'
 
 
 def _duplicate_point_counts(mesh):

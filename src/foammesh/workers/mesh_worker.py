@@ -36,6 +36,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from foammesh.support.utils import replace_retrying
+
 EXIT_OK = 0
 EXIT_FAILED = 2
 EXIT_OVER_BUDGET = 12
@@ -102,7 +104,7 @@ def write_result(path: Path, document: dict, *, max_bytes: int) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.tmp')
     temporary.write_bytes(data)
-    os.replace(temporary, path)
+    replace_retrying(temporary, path)
     return len(data)
 
 
@@ -217,6 +219,34 @@ def run_operation(operation: str, args: dict) -> dict:
     if operation.startswith(('cad.', 'export.')):
         from foammesh.workers import cad_ops
         return cad_ops.run(operation, args)
+    if operation == 'geometry.import_surface':              # DP-7973
+        from foammesh.workers import surface_import
+
+        return surface_import.run(args)
+    if operation == 'geometry.assess_surface':
+        from foammesh.workers import surface_import
+
+        return surface_import.assess(args)
+    if operation == 'geometry.overlapping_pairs':          # DP-8384
+        from foammesh.workers import surface_import
+
+        return surface_import.compare(args)
+    if operation == 'geometry.region_answers':              # DP-8091
+        from foammesh.core.facade import region_answers
+
+        return region_answers.run(args)
+    if operation == 'geometry.move_surfaces':               # DP-8184
+        from foammesh.core.facade import large_move
+
+        return large_move.run(_session(args), args)
+    if operation == 'geometry.seed_work':                   # DP-8152
+        from foammesh.core.mesh import seed_work
+
+        return seed_work.run(args)
+    if operation == 'quality.judge_beside':                 # DP-8381
+        from foammesh.core.quality import judge_beside
+
+        return judge_beside.run(args)
     if operation in PREVIEW_OPERATIONS:
         from foammesh.core.mesh.mesh_preview import build_preview
 
@@ -263,7 +293,7 @@ def _externalise_values(payload: dict, result_path: Path) -> dict:
     temporary = target.with_name(target.stem + '.tmp.npz')
     np.savez(temporary, **{name: np.asarray(array, dtype=np.float64)
                            for name, array in values.items()})
-    os.replace(temporary, target)
+    replace_retrying(temporary, target)
     payload['values_path'] = str(target)
     return payload
 

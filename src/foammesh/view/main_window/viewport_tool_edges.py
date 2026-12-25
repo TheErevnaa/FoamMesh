@@ -25,7 +25,7 @@ that none of this moves the model.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QSlider, QToolButton, QWidget)
 
@@ -62,6 +62,9 @@ class ViewportToolEdges(QObject):
     """The three edges and the Parts panel. What the user chose lives in the
     View menu's state (``bindViewState``), which is also what is saved."""
 
+    #: DP-7891. The bottom bar came out, folded away or changed its height.
+    bottomChanged = Signal()
+
     def __init__(self, window, rail):
         view = window._ui.renderingView
         super().__init__(view)
@@ -80,6 +83,7 @@ class ViewportToolEdges(QObject):
         self._edges = {'top': self._top, 'bottom': self._bottom,
                        'rail': rail.edge()}
         self._buildPartsPanel()
+        rail.topBarRect = self._topPlace                         # DP-7919
 
     # -- the top bar -------------------------------------------------------- #
 
@@ -198,6 +202,14 @@ class ViewportToolEdges(QObject):
         self._pillWatcher = _pill_watch(self, controller)
         self._topFrame.installEventFilter(self._pillWatcher)
 
+    def followTopBar(self) -> None:
+        """DP-7919. The rail stands under the top bar where the two meet, and
+        so do its popovers (DP-8836)."""
+        try:
+            self._rail.recentre()
+        except (RuntimeError, AttributeError):              # closing down
+            pass
+
     def reflow(self) -> None:
         for edge in (self._top, self._bottom):
             edge.apply()
@@ -218,6 +230,10 @@ class ViewportToolEdges(QObject):
             # more once shown than the estimate says.
             width += SHOWN_SLACK
         return width
+
+    def _topPlace(self) -> QRect | None:
+        """Where the top bar stands when it is out; None while there is none."""
+        return self._topRect() if self._top.isAvailable() else None
 
     def _topRect(self) -> QRect:
         clear = self.clearRect()
@@ -335,9 +351,12 @@ class ViewportToolEdges(QObject):
         self._selectionLabel = selection
         self._bottom = ToolEdge(view, 'bottom', BOTTOM, frame, pin,
                                 self._bottomRect, hold=self._bottomHeld)
+        self._bottom.revealedChanged.connect(
+            lambda _out: self.bottomChanged.emit())
         self._watcher = _ResultWatcher(self, self._bottom)
         for widget in self._adopted:
             widget.installEventFilter(self._watcher)
+            widget.linesChanged.connect(self._fitBottom)
 
         # Explode both ways; Units and Selection from their sources.
         panelSlider = getattr(self._overlay, 'explodeSlider', None)
@@ -359,6 +378,29 @@ class ViewportToolEdges(QObject):
         """A result on show (a measurement, the resource usage) keeps the bar
         out: it would otherwise fold away from what the user asked to see."""
         return any(not w.isHidden() for w in self._adopted)
+
+    def _bottomHeight(self) -> int:
+        """DP-7644. One line, or as high as the result on show needs: a
+        measurement has several lines, and the bar cut them in half."""
+        frame = self._bottomFrame
+        border = frame.height() - frame.contentsRect().height()
+        return max([BOTTOM_PILL_HEIGHT] + [
+            w.linesHeight() + border for w in self._adopted
+            if not w.isHidden()])
+
+    def _fitBottom(self) -> None:
+        self._bottomFrame.setFixedHeight(self._bottomHeight())
+        self._bottom.apply()
+        self.bottomChanged.emit()
+
+    def bottomRect(self):
+        """Where the bottom bar stands while it is out to stay (pinned, or
+        holding a result), in the view's pixels; ``None`` while it is not."""
+        edge = self._bottom
+        if not edge.isAvailable() or not edge.isRevealed() or not (
+                edge.isPinned() or self._bottomHeld()):
+            return None
+        return self._bottomRect()
 
     def _explodeFromBar(self, value: int) -> None:
         if self._panelExplode.value() != value:
@@ -385,7 +427,7 @@ class ViewportToolEdges(QObject):
         view = self._view
         frame = self._bottomFrame
         clear = self.clearRect()
-        height = BOTTOM_PILL_HEIGHT
+        height = self._bottomHeight()
         top = clear.y() + clear.height() - height - EDGE_MARGIN
         # The side rail stands at the right of the view; the pill keeps off it
         # by shortening, not by sliding off the centre.
@@ -556,7 +598,10 @@ class _PillWatcher(QObject):
         self._controller = controller
 
     def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self.parent().followTopBar()                        # DP-8836
+        elif event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+            self.parent().followTopBar()
             from foammesh.view.main_window.clear_area import FLOAT_RANK_OVERLAY
             try:
                 self._controller.place_floats(after=FLOAT_RANK_OVERLAY - 1)

@@ -75,19 +75,23 @@ def compare_size(vertices, triangles, *, requested: float) -> SizeComparison:
         float(lengths.max()), int(lengths.size))
 
 
-def elements_along(feature_points, vertices, triangles) -> int:
+def elements_along(feature_points, vertices, triangles, *,
+                   mean_edge: float | None = None) -> int:
     """How many boundary elements span a feature curve (§6.5).
 
     Reported per feature rather than averaged, because the point of the metric
     is that one under-resolved edge is not excused by a well-resolved model.
+    ``mean_edge`` is the mean edge of the section, when the caller has it.
     """
     from ..geometry_fidelity.features import polyline_length
 
     length = polyline_length(np.asarray(feature_points, dtype=np.float64))
-    lengths = edge_lengths(vertices, triangles)
-    if length <= 0 or lengths.size == 0:
+    if mean_edge is None:
+        lengths = edge_lengths(vertices, triangles)
+        mean_edge = float(lengths.mean()) if lengths.size else 0.0
+    if length <= 0 or mean_edge <= 0:
         return 0
-    return int(np.floor(length / float(lengths.mean())))
+    return int(np.floor(length / mean_edge))
 
 
 # --------------------------------------------------------------------------- #

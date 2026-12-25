@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, Signal
 from foammesh.view.theming.metrics import FORM_MARGIN, UnitLabel
 from foammesh.view.workflow_controls.length_box import ModelLengthBox
 from foammesh.core import display_unit
-from foammesh.rendering import actor_info, layers_grown
+from foammesh.rendering import actor_info, click_turn, layers_grown
 from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QIcon, QKeySequence, QLinearGradient,
     QPainter, QPen, QPixmap)
@@ -22,6 +22,7 @@ from widgets.rendering.rotation_center_widget import RotationCenterWidget
 from widgets.rendering.ruler_widget import RulerWidget
 
 from foammesh.app import app
+from foammesh.view.combo_items import set_item_enabled
 from foammesh.view.main_window.main_window_ui import Ui_MainWindow
 from foammesh.view.main_window.shortcut_registry import adopt as adoptShortcut
 from foammesh.view.theming.icons import load_themed_icon, theme_colour
@@ -578,6 +579,7 @@ class RenderingTool(QObject):
         # to say which.
         self._modeCombo = self._buildModeCombo()
         self._modeCombo.currentIndexChanged.connect(self._modeChosen)
+        self._modeCombo.activated.connect(self.enterNamedView)
         # DP-710 (F7). The grid's opacity, colour and width, beside the mode
         # that decides whether the grid is drawn at all.
         self._meshLinesButton = MeshLinesButton(
@@ -876,9 +878,8 @@ class RenderingTool(QObject):
         bounds = self._view.getBounds()
         if not bounds or bounds[0] > bounds[1]:
             return None
-        return self.setRotationCentre(
-            (bounds[0] + bounds[1]) / 2.0, (bounds[2] + bounds[3]) / 2.0,
-            (bounds[4] + bounds[5]) / 2.0)
+        return self.setRotationCentre(                      # DP-8478
+            *display_unit.proposed_centre(bounds))
 
     def _centreTyped(self, *_args):
         spins = getattr(self, '_centreSpins', None)
@@ -896,9 +897,7 @@ class RenderingTool(QObject):
         if centre is None:
             bounds = self._view.getBounds()
             if bounds and bounds[0] <= bounds[1]:
-                centre = ((bounds[0] + bounds[1]) / 2.0,
-                          (bounds[2] + bounds[3]) / 2.0,
-                          (bounds[4] + bounds[5]) / 2.0)
+                centre = display_unit.proposed_centre(bounds)
         if centre is not None:
             self._fillCentreFields(centre)
 
@@ -918,6 +917,8 @@ class RenderingTool(QObject):
         combo.setItemData(
             0, self.tr('Pick what the viewport should show.'),
             Qt.ItemDataRole.ToolTipRole)
+        # DP-8745. It says that nothing is shown: no view to go to.
+        set_item_enabled(combo, 0, False)
         for mode in view_modes.MODES:
             combo.addItem(self.tr(mode.label), mode.id)
             combo.setItemData(combo.count() - 1, self.tr(mode.question),
@@ -951,7 +952,17 @@ class RenderingTool(QObject):
         combo = getattr(self, '_modeCombo', None)
         return str(combo.currentData()) if combo is not None else ''
 
-    def showViewMode(self, mode_id: str):
+    #: DP-8745. The box names what is on screen, and no view was entered.
+    _modeOnlyNamed = False
+
+    def enterNamedView(self, index: int):
+        """DP-8745. The entry the box names already was picked: a view that
+        is only named is entered now. (Another entry is told as a change.)"""
+        if self._modeOnlyNamed and index == self._modeCombo.currentIndex():
+            self._modeOnlyNamed = False
+            self._modeChosen(index)
+
+    def showViewMode(self, mode_id: str, *, entered: bool = True):
         """Reflect the mode the window actually entered, without re-asking.
 
         The window can refuse a mode (nothing to show) or enter one on its
@@ -962,6 +973,7 @@ class RenderingTool(QObject):
         combo = getattr(self, '_modeCombo', None)
         if combo is None:
             return
+        self._modeOnlyNamed = not entered
         index = combo.findData(mode_id)
         if index < 0 or index == combo.currentIndex():
             return
@@ -2009,8 +2021,10 @@ class RenderingTool(QObject):
                 choice['count'], metric)
         if mode == 'limit':
             return self.tr('Colour the cells beyond the {0} check limit '
-                           '({1:g})').format(
-                               metric, info.limitFor(choice['metric']) or 0)
+                           '({1})').format(
+                               metric, info.shownText(
+                                   choice['metric'],
+                                   info.limitFor(choice['metric']) or 0))
         return self.tr('Colour the cells in the worst tenth of the metric '
                        'range ({0})').format(metric)
 
@@ -2091,7 +2105,8 @@ class RenderingTool(QObject):
                      count) for count in info.WORST_COUNTS]
         limit = info.limitFor(choice['metric'])
         entries.append((
-            self.tr('Beyond the check limit ({0:g})').format(limit)
+            self.tr('Beyond the check limit ({0})').format(
+                info.shownText(choice['metric'], limit))
             if limit is not None else
             self.tr('Beyond the check limit (this metric has none)'),
             'limit', None))
@@ -2107,7 +2122,7 @@ class RenderingTool(QObject):
             modes.addAction(action)
         menu.addSeparator()
         off = menu.addAction(self.tr('Off'), self._clearWorstCells)
-        off.setEnabled(info.isHighlighting())
+        off.setEnabled(info.isShowingWorst())
 
     def _chooseWorst(self, metric=None, mode=None, count=None):
         """Remember a choice, then paint it (or repaint, if already on)."""
@@ -2116,7 +2131,7 @@ class RenderingTool(QObject):
             return
         info.setWorstChoice(metric, mode, count)
         self._refreshWorstCellsLabel()
-        if info.isHighlighting():
+        if info.isShowingWorst():
             info.highlightWorst()
         else:
             self.poorCellsRequested.emit()
@@ -2125,6 +2140,9 @@ class RenderingTool(QObject):
         info = self._qualityInfo()
         if info is not None:
             info.clearHighlight()
+            leave = getattr(app.window, 'leaveQualityView', None)
+            if leave is not None:
+                leave()
 
     def _resetInspection(self):
         """Ask the window to put the plain model back.
@@ -2164,11 +2182,18 @@ class RenderingTool(QObject):
         """Write the viewport to *path*; the format follows the suffix when
         *fmt* is not given.  Returns the file written, or None."""
         from pathlib import Path
+
+        from foammesh.support.whole_files import whole
         suffix = Path(path).suffix.lower().lstrip('.')
         fmt = (fmt or {'jpg': 'JPEG', 'jpeg': 'JPEG'}.get(suffix, suffix.upper()
                                                          or 'PNG'))
         try:
-            written = self._view.saveImage(path, fmt, scale=2)
+            with whole(path) as part:                        # DP-7971
+                written = self._view.saveImage(part.path, fmt, scale=2)
+                if written:
+                    written = Path(part.named(str(written)))
+                else:
+                    part.discard()
         except (ValueError, OSError) as error:
             app.window.statusBar().showMessage(str(error), 8000)
             return None
@@ -2176,6 +2201,8 @@ class RenderingTool(QObject):
             app.window.statusBar().showMessage(self.tr(
                 'The viewport is not drawing, so there is nothing to '
                 'save.'), 8000)
+        elif getattr(self._view, 'savedNote', ''):
+            app.window.statusBar().showMessage(self._view.savedNote, 8000)
         return written
 
     def _saveScreenshotAs(self):
@@ -2201,7 +2228,8 @@ class RenderingTool(QObject):
         from pathlib import Path
         if not Path(path).suffix:
             path += '.' + (fmt or 'PNG').lower().replace('jpeg', 'jpg')
-        self.saveImageTo(path)
+        from foammesh.support.being_drawn import when_drawn
+        when_drawn(lambda: self.saveImageTo(path))
 
     def enable(self):
         self._ui.toolbar.setEnabled(True)
@@ -2233,6 +2261,13 @@ class RenderingTool(QObject):
             self._rotationCenter = None
         # Plan 42 SG23. The typed centre belonged to the case that closed.
         self._typedCentre = None
+        # DP-7933. So did the section, the painted cells and what was
+        # measured; Section and Measure stayed on in the next case.
+        for name in self.INSPECTION_BUTTONS:
+            self.setInspectionActive(name, False)
+        if hasattr(self._view, 'setMeasureActive'):
+            self._view.clearMeasure()
+            self._view.setMeasureActive(False)
         self.updateHistoryButtons()
 
     def applyTheme(self, tokens):
@@ -2244,8 +2279,21 @@ class RenderingTool(QObject):
         if self._rotationCenter is not None:
             self._rotationCenter.applyTheme(tokens)
 
+    def _stopRuler(self):
+        self._ui.ruler.setChecked(False)
+
+    def _stopRotationCenter(self):
+        """DP-8732. Off as a press of the button puts it off."""
+        button = self._ui.rotationCenter
+        if button.isChecked():
+            was = button.blockSignals(True)
+            button.setChecked(False)
+            button.blockSignals(was)
+            self._toggleRotationCenter(False)
+
     def _setRulerVisible(self, checked):
         if checked:
+            click_turn.take(self._view, self._stopRuler)
             self._ruler = RulerWidget(self._view.interactor(), self._view.renderer())
             if app.themeManager is not None and app.themeManager.tokens is not None:
                 self._ruler.applyTheme(app.themeManager.tokens)
@@ -2256,6 +2304,7 @@ class RenderingTool(QObject):
 
     def _toggleRotationCenter(self, checked):
         if checked:
+            click_turn.take(self._view, self._stopRotationCenter)
             if self._rotationCenter is None:
                 self._rotationCenter = RotationCenterWidget(self._view)
                 picked = getattr(self._rotationCenter, 'centerChanged', None)
@@ -2474,6 +2523,18 @@ class RenderingTool(QObject):
             if key in saved and color.isValid() and hasattr(self._view, setter):
                 r, g, b, _a = color.getRgbF()
                 getattr(self._view, setter)(r, g, b)
+
+    def showSavedBackground(self):
+        """DP-7449. The gradient as it is stored now, or the theme's."""
+        reset = getattr(self._view, 'resetBackground', None)
+        if callable(reset):
+            reset()
+        self._restoreBackgrounds()
+        self._updateBGButtonStyle(
+            self._ui.bg1, QColor.fromRgbF(*self._view.background1()))
+        self._updateBGButtonStyle(
+            self._ui.bg2, QColor.fromRgbF(*self._view.background2()))
+        self._updateBackgroundReset()
 
     def _updateBGButtonStyle(self, button, color):
         apply_color_swatch(button, color)

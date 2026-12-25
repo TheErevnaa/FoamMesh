@@ -2,7 +2,7 @@
 
 OpenFOAM refuses a file name that holds a space or a quote
 (``fileName::stripInvalid() called for invalid fileName``), and a Windows
-user name such as ``KIRAN JOY`` puts one in nearly every project path.
+user name such as ``JANE DOE`` puts one in nearly every project path.
 
 Copying the case to a space-free folder and syncing it back was rejected: a
 cancelled or crashed run would leave the project half written, and every
@@ -65,10 +65,14 @@ def _refusal(folder, reason) -> WslPathError:
         'no spaces or quotes, for example D:' + BACKSLASH + 'FoamMeshCases.')
 
 
-def _mount(source: PurePosixPath, host: Path, distribution, wsl_executable):
-    mount_point = f'{MOUNT_ROOT}/' + hashlib.sha1(
+def _mount_point(source: PurePosixPath, distribution) -> str:
+    return f'{MOUNT_ROOT}/' + hashlib.sha1(
         (str(distribution) + '|' + str(source).lower()).encode('utf-8')
     ).hexdigest()[:12]
+
+
+def _mount(source: PurePosixPath, host: Path, distribution, wsl_executable):
+    mount_point = _mount_point(source, distribution)
     key = (str(distribution), mount_point)
     with _lock:
         _origin[mount_point] = str(host)
@@ -130,11 +134,45 @@ def behind_drive_alias(path) -> Path:
     return real if PureWindowsPath(str(real)).drive.endswith(':') else given
 
 
-def host_from_runtime(path: str) -> str:
-    """The user's own path for a ``/mnt/...`` name, with mounts looked through."""
+def _origins_above(folder, distribution) -> dict[str, str]:
+    """The mount names :func:`runtime_path` gives the folders of *folder*'s
+    path, by the same rule, mounting nothing."""
+    windows = PureWindowsPath(str(folder))
+    posix = PurePosixPath('/mnt', windows.drive.rstrip(':').lower())
+    host = Path(windows.anchor)
+    found = {}
+    for part in windows.parts[1:]:
+        host, posix = host / part, posix / part
+        if is_unsafe(part):
+            posix = PurePosixPath(_mount_point(posix, distribution))
+            found[str(posix)] = str(host)
+    return found
+
+
+def lasting_runtime_path(host: str) -> str:
+    """The ``/mnt/<drive>/...`` name of a host path, spaces and all.
+
+    DP-8899. A mount of FoamMesh is gone when WSL starts again; Gmsh opens
+    this name too, which OpenFOAM does not. A path that is on no drive is
+    given back as it is."""
+    plain = str(host).replace(BACKSLASH, '/')
+    if plain[1:3] != ':/' or not plain[0].isalpha():
+        return host
+    return f'/mnt/{plain[0].lower()}{plain[2:]}'
+
+
+def host_from_runtime(path: str, *, near=None, distribution=None) -> str:
+    """The user's own path for a ``/mnt/...`` name, with mounts looked through.
+
+    DP-7374. A mount another FoamMesh made (a run of an earlier session) is
+    known only by its name: *near*, a host folder inside it, says which.
+    """
     if path.startswith(MOUNT_ROOT + '/'):
         name, _, rest = path[len(MOUNT_ROOT) + 1:].partition('/')
         origin = _origin.get(f'{MOUNT_ROOT}/{name}')
+        if not origin and near is not None:
+            origin = _origins_above(near, distribution).get(
+                f'{MOUNT_ROOT}/{name}')
         if origin:
             return (origin + '/' + rest).replace(BACKSLASH, '/').rstrip('/')
         return path

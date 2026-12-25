@@ -21,6 +21,7 @@ import asyncio
 
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError)
+from foammesh.core.facade.file_names import named_to_write
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
@@ -269,6 +270,7 @@ def handlers() -> dict:
     async def export(session, command):
         p = command.parameters
         run_id, path = _need(p, 'run_id'), _need(p, 'path')
+        named_to_write(path)
         # DP-6559. ENGINEERING (export_authorization): authorised before the
         # file exists. A CVT surface is not the case's mesh, so the
         # surface-intent gate, which judges that mesh, is not asked.

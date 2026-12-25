@@ -1,6 +1,11 @@
 """Physical groups: the boundary and the volumes named for publication (Plan 48 RR)."""
 from __future__ import annotations
 
+from quantities import names_text
+
+from .common import LayerPlanRefusal
+from .threads import refuse_bent_compound
+
 
 class TaggingStage:
     def record_boundary_surfaces(self):
@@ -42,6 +47,7 @@ class TaggingStage:
             if len(upward) == 1:
                 boundary.append(tag)
         self.boundary_surfaces = boundary
+        self.note_thin_faces(boundary)                       # DP-8167
         return boundary
 
     def tag_physical_groups(self):
@@ -52,6 +58,8 @@ class TaggingStage:
         confuse the adjacency; the publication step re-derives the boundary
         from cell ownership and checks the two agree.
         """
+        if self.job.get('groupsNote'):
+            self.warnings.append(str(self.job['groupsNote']))
         if self.planar:
             return self.tag_planar_groups()
         gmsh = self.gmsh
@@ -81,9 +89,11 @@ class TaggingStage:
                 continue
             gmsh.model.addPhysicalGroup(2, tags, name=name)
             named.append(name)
+        self.require_far_field(boundary)
         # Plan 49 SR5. An internal face or a baffle between two volumes is
         # no boundary by adjacency, and needs a group all the same.
         named.extend(self.tag_role_groups(grouped))
+        self.report_inner_window_names(named)
         volumes = [tag for _dim, tag in gmsh.model.getEntities(3)]
         volume_names = self.job.get('volumeNames') or {}
 
@@ -102,16 +112,25 @@ class TaggingStage:
         # reused underneath it.
         present = {int(tag) for tag in volumes}
         claimed = set()
+        # DP-7400. One group for one body. A sheet across a whole volume cuts
+        # it in two, both halves of the region the user named: MEASURED, two
+        # groups of that name published a second cell zone `region_9` and an
+        # interface between the halves on the faces of the sheet.
+        regions: dict = {}
         for original, members in self.volume_replacements.items():
             members = [int(tag) for tag in members if int(tag) in present]
             if not members:
                 continue
-            gmsh.model.addPhysicalGroup(3, members, name=volume_name(original))
+            regions.setdefault(self.region_key(original), (
+                volume_name(original), []))[1].extend(members)
             claimed.update(members)
         for tag in volumes:
             if int(tag) in claimed:
                 continue
-            gmsh.model.addPhysicalGroup(3, [tag], name=volume_name(tag))
+            regions.setdefault(self.region_key(tag), (
+                volume_name(tag), []))[1].append(int(tag))
+        for name, members in regions.values():
+            gmsh.model.addPhysicalGroup(3, members, name=name)
         # DP-63. Two different numbers, and a reader downstream needs the
         # second one. `boundarySurfaces` is how many surface entities the
         # model has; `boundaryGroups` is how many patches they were grouped
@@ -124,7 +143,66 @@ class TaggingStage:
             'boundarySurfaces': len(boundary),
             'boundaryGroups': len(named),
             'boundaryGroupNames': sorted(named),
-            'volumes': len(volumes)}
+            'boundariesWithoutFaces': self.boundaries_without_faces(named),
+            'volumes': len(volumes),
+            'volumeGroupNames': sorted({name for name, _members
+                                        in regions.values()})}
+
+    def refuse_split_compounds(self):
+        """DP-7813. Refuse a Compound whose mesh would be in two patches.
+
+        Read before the surfaces are meshed, when the groups are made and
+        every option is set. MEASURED (Gmsh 4.15.2): with
+        ``Mesh.CompoundClassify`` off the compound is one new entity, and the
+        writers give all of it to every member, so a file with a patch per
+        member holds each face once in each of them. With the members in one
+        patch the file is right. A compound of the edges of a section is
+        never what its triangles stand on, whatever the option says.
+        """
+        rows = [op for op in ((getattr(self, 'intent', None) or {}).get(
+                    'entityControls') or ())
+                if op.get('kind') == 'compound' and op.get('enabled', True)]
+        if not rows:
+            return
+        gmsh = self.gmsh
+        planar = bool(getattr(self, 'planar', False))
+        whole = not gmsh.option.getNumber('Mesh.CompoundClassify')
+        su2 = ((self.intent.get('export') or {}).get('meshFormat') == 'su2')
+        for op in rows:
+            dim = int(op['dim'])
+            if dim == 2:
+                try:
+                    refuse_bent_compound(gmsh, gmsh.option.getNumber(
+                        'Mesh.ElementOrder'), op['name'])
+                except RuntimeError as error:
+                    raise LayerPlanRefusal(str(error)) from None
+            held = {}
+            for tag in op['tags']:
+                for now in (self.layer_replacements.get(int(tag), [tag])
+                            if dim == 2 else [tag]):
+                    held.setdefault(tuple(sorted(
+                        gmsh.model.getPhysicalName(dim, int(group))
+                        or str(group) for group
+                        in gmsh.model.getPhysicalGroupsForEntity(
+                            dim, int(now)))), []).append(int(now))
+            if planar and dim == 1 and any(held):
+                raise LayerPlanRefusal(
+                    f'entity control {op["name"]!r} (Compound) joins edges '
+                    'of the section, and Gmsh does not build the triangles '
+                    'on a joined edge: the boundary would lie beside the '
+                    'mesh. Remove the row.')
+            if dim != 2 or not whole or len(held) < 2 or (planar and su2):
+                # SU2 has no regions, so a section's one mesh is right there.
+                continue
+            raise LayerPlanRefusal(
+                f'entity control {op["name"]!r} (Compound) joins surfaces of '
+                'different patches ('
+                + '; '.join((names_text(names) or 'no patch') + ': surface '
+                            + names_text(map(str, sorted(tags)))
+                            for names, tags in sorted(held.items()))
+                + ') with "classify" off, so every one of these patches '
+                'would get the faces of all of them. Turn classify on, or '
+                'put the surfaces in one patch.')
 
     def tag_planar_groups(self):
         """Name a section's boundary curves and its faces.
@@ -154,10 +232,25 @@ class TaggingStage:
             gmsh.model.addPhysicalGroup(1, tags, name=name)
         sections = [tag for _dim, tag in gmsh.model.getEntities(2)]
         region_names = self.job.get('volumeNames') or {}
+        own = {}
+        if getattr(self, 'geometry_built', False):
+            # DP-8064. The groups of a build name its faces, and the ones a
+            # person made over several faces are one region.
+            self.take_build_groups()
+            self.clear_build_groups()
+            mine = self._names_of_a_person()
+            for tag in sections:
+                name = self.built_surface_name(tag)[0]
+                if name in mine or (2, int(tag)) in self.build_group_names:
+                    own[tag] = name
+        regions = {}
         for tag in sections:
-            name = (self.entity_surface_names.get(int(tag))
+            name = (own.get(tag) or self.entity_surface_names.get(int(tag))
                     or region_names.get(str(tag)) or f'region_{tag}')
-            gmsh.model.addPhysicalGroup(2, [tag], name=name)
+            regions.setdefault(('own', name) if tag in own else tag,
+                               (name, []))[1].append(tag)
+        for name, tags in regions.values():
+            gmsh.model.addPhysicalGroup(2, tags, name=name)
         # DP-63. One group per curve on this route, so the two counts agree
         # here -- they are recorded separately anyway, because a reader that
         # has to know which of them it is holding is the fault being fixed.
@@ -194,13 +287,13 @@ class TaggingStage:
                 applied=bool(names), matched=not missing,
                 note=('' if not missing else
                       'no boundary curve of this section has tag '
-                      + ', '.join(missing) + '; the boundary curves are '
-                      + ', '.join(str(tag) for tag in sorted(present))))
+                      + names_text(missing) + '; the boundary curves are '
+                      + names_text(str(tag) for tag in sorted(present))))
         if missing:
             self.warnings.append(
                 'edge names: ' + ', '.join(missing) + ' named no boundary '
                 'curve of this section; its boundary curves are '
-                + ', '.join(f'edge_{tag}' for tag in sorted(present)))
+                + names_text(f'edge_{tag}' for tag in sorted(present)))
         return names
 
     def describe_curves(self, curves, names):

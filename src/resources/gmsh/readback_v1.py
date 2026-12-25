@@ -28,6 +28,8 @@ def main(argv):
         nodes = len(gmsh.model.mesh.getNodes()[0])
         by_type, surface = {}, 0
         for dim, tag in gmsh.model.getEntities():
+            if gmsh.model.getType(dim, tag).startswith('Ghost'):
+                continue            # DP-7817: copies of cells counted already
             types, tags, _n = gmsh.model.mesh.getElements(dim, tag)
             for element_type, element_tags in zip(types, tags):
                 by_type[int(element_type)] = (

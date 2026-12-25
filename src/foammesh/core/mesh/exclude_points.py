@@ -1,4 +1,4 @@
-"""Exclude points (snappyHexMesh ``outsidePoints``): what they will remove.
+"""Exclude points (snappyHexMesh ``outsidePoints``): what they leave out.
 
 Plan 37 UF16. Foundation 13 reads ``outsidePoints`` in
 castellatedMeshControls and removes every connected space that holds one --
@@ -7,13 +7,15 @@ but it never says when a point does nothing. Measured live
 
 * a point in the same connected space as a region seed removes nothing: the
   seed's space is re-selected after the exclusion (``meshRefinement.C``
-  ``findRegions``) -- the seed wins;
+  ``findRegions``) -- the seed wins, and the run is failed for it once the
+  mesh is there (DP-7983, ``core/quality/excluded_spaces``);
 * a point off the background mesh, on its boundary or on a surface finds no
   cell region and is skipped silently, with the run still switched to "keep
   every space but the excluded ones";
 * with seeds present, that switch keeps every space nobody seeded and leaves
   the cut-off remnants of the excluded space as separate mesh regions
-  (208 to 4415 regions measured).
+  (208 to 4415 regions measured). So with a seed in the case they are not
+  written (DP-7983, ``CaseBuilder._seeds_leave_them_out``).
 
 So an exclusion is a statement about a space, and this module checks it
 before the run. It follows the Plan 36 confidence rule: what is exact (a
@@ -31,6 +33,8 @@ from dataclasses import dataclass, field as dataclass_field
 
 import numpy as np
 
+from foammesh.core.quantities import place_text
+
 ERROR = 'error'
 WARNING = 'warning'
 
@@ -42,24 +46,22 @@ ON_SURFACE = 'exclude.on_surface'
 NEAR_SURFACE = 'exclude.near_surface'
 SAME_SPACE_AS_SEED = 'exclude.same_space_as_seed'
 UNRESOLVED_POINT = 'exclude.unresolved_point'
-KEEPS_UNSEEDED = 'exclude.keeps_unseeded_spaces'
+SEEDS_DECIDE = 'exclude.seeds_decide'
 
 # Plan 37 UF16 (user-approved 2026-10-01): seeds and exclude points together
-# are warned about, never refused. The why is the measured v13 behaviour: a
-# seed always keeps its own space (inside wins), so the exclude points can
-# never remove more than the seeds alone would; what they add is the switch to
-# "keep every space without an exclude point", which keeps unseeded closed
-# spaces and leaves cut-off pieces of the excluded space as separate regions
-# (208 to 4,415 regions in the live runs).
+# are warned about, never refused. DP-7983: the case writer then keeps the
+# points from snappyHexMesh. They can remove no more than the seeds alone
+# (inside wins), and what they add is harm: it keeps unseeded closed spaces
+# and cut-off pieces of the excluded one as separate regions (208 to 4,415 in
+# the live runs), can stop in Layers on them, and dies with a face zone.
 SEEDS_AND_EXCLUDES_TEXT = (
-    'region seeds and exclude points are both set. A seed always keeps its '
-    'own space, so the exclude points cannot remove more than the seeds '
-    'alone would; what they add is that OpenFOAM 13 then keeps every space '
-    'that holds no exclude point, including closed spaces nobody seeded, '
-    'and leaves cut-off pieces of the excluded space as separate mesh '
-    'regions (up to 4,415 in the measured runs). Seed only the spaces to '
-    'keep and delete the exclude points. The run still launches, and the '
-    'region count of the result is checked afterwards')
+    'region seeds and exclude points are both set. Only the spaces that hold '
+    'a region seed are meshed, so put a seed in every space you want. The '
+    'exclude points are not passed to snappyHexMesh: with seeds they cannot '
+    'remove more than the seeds alone would, and they leave cut-off pieces of '
+    'the excluded space in the mesh. The run still launches. It fails if the '
+    'space of an exclude point is in the mesh after all, because it is joined '
+    'to a space with a seed')
 
 #: snappyHexMesh's own default ``mergeTolerance``: the relative distance it
 #: perturbs a point by before it gives up on finding its cell.
@@ -269,15 +271,15 @@ def exact_findings(points, *, seeds=(), domain=None, surfaces=None,
                 findings.append(Finding(
                     OUTSIDE_DOMAIN, ERROR,
                     f'exclude point {name} {_fmt(point)} is outside the '
-                    f'background domain; OpenFOAM 13 would skip it and keep '
-                    f'every space', name))
+                    f'background domain; there is no space there to leave '
+                    f'out', name))
                 continue
             if _wall_distance(point, bounds) <= tol:
                 findings.append(Finding(
                     ON_DOMAIN_WALL, ERROR,
                     f'exclude point {name} {_fmt(point)} is on the boundary '
-                    f'of the background domain; OpenFOAM 13 finds no cell '
-                    f'for it and removes nothing', name))
+                    f'of the background domain; it is in no cell, so it '
+                    f'names no space to leave out', name))
                 continue
         at_seed = next((label for label, _kind, seed in seed_rows
                         if math.dist(seed, point) <= tol), None)
@@ -285,8 +287,8 @@ def exact_findings(points, *, seeds=(), domain=None, surfaces=None,
             findings.append(Finding(
                 AT_SEED, ERROR,
                 f'exclude point {name} {_fmt(point)} is on the region seed '
-                f'{at_seed}; the seed wins in OpenFOAM 13, so nothing would be '
-                f'removed', name))
+                f'{at_seed}; the seed wins, so its space cannot be left out',
+                name))
             continue
         if tris is not None:
             distance = surface_distance(point, tris)
@@ -294,8 +296,8 @@ def exact_findings(points, *, seeds=(), domain=None, surfaces=None,
                 findings.append(Finding(
                     ON_SURFACE, ERROR,
                     f'exclude point {name} {_fmt(point)} is on a surface; '
-                    f'OpenFOAM 13 cannot tell which side is meant and removes '
-                    f'nothing', name))
+                    f'it cannot be told which side is meant to be left out',
+                    name))
                 continue
             if cell_size and distance < 0.5 * float(cell_size):
                 findings.append(Finding(
@@ -303,7 +305,7 @@ def exact_findings(points, *, seeds=(), domain=None, surfaces=None,
                     f'exclude point {name} {_fmt(point)} is {distance:.3g} m '
                     f'from a surface, closer than half a background cell; '
                     f'the cell it lands in may be cut by the surface. Move '
-                    f'it into the middle of the space it should remove', name))
+                    f'it into the middle of the space to leave out', name))
     return findings
 
 
@@ -322,7 +324,7 @@ def preflight(points, *, seeds=(), domain=None, surfaces=None, field=None,
     seed_rows = _seeds(seeds)
     if named and seed_rows:
         report.findings.append(Finding(
-            KEEPS_UNSEEDED, WARNING,
+            SEEDS_DECIDE, WARNING,
             SEEDS_AND_EXCLUDES_TEXT))
     if field is None:
         return report
@@ -336,7 +338,7 @@ def preflight(points, *, seeds=(), domain=None, surfaces=None, field=None,
             report.findings.append(Finding(
                 UNRESOLVED_POINT, WARNING,
                 f'exclude point {name} {_fmt(point)} is on a wall of the '
-                f'labelled domain, so the space it removes is not known; move '
+                f'labelled domain, so the space it names is not known; move '
                 f'it away from the surface', name, APPROXIMATE))
             continue
         report.removals.append({
@@ -356,8 +358,8 @@ def preflight(points, *, seeds=(), domain=None, surfaces=None, field=None,
             report.findings.append(Finding(
                 SAME_SPACE_AS_SEED, ERROR if confirmed else WARNING,
                 f'exclude point {name} {_fmt(point)} is in the same space as '
-                f'region {", ".join(others)}; the seed wins in OpenFOAM 13 and '
-                f'nothing is removed'
+                f'region {", ".join(others)}; the seed wins, so the '
+                f'space is meshed, and the run fails'
                 + ('' if confirmed else
                    ' (from the voxel labelling, which may miss a thin wall)'),
                 name, group['confidence']))
@@ -365,4 +367,4 @@ def preflight(points, *, seeds=(), domain=None, surfaces=None, field=None,
 
 
 def _fmt(point) -> str:
-    return '(' + ' '.join(f'{value:.6g}' for value in point) + ')'
+    return place_text(point)

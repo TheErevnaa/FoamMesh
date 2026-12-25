@@ -26,12 +26,16 @@ The labelling runs on the single VTK worker thread of
 opening the editor again answers from memory or from the ``.npz``.
 
 None of these actors is pickable, and none widens a fit: they all sit inside
-the domain box that is already drawn.
+the domain box that is already drawn. The assembly that holds them leaves its
+bounds out of a fit; its parts must keep theirs, for VTK does not draw an
+assembly whose parts give no bounds (DP-8433).
 """
 from __future__ import annotations
 
+import functools
 import threading
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
@@ -144,6 +148,10 @@ class RegionVolumeActor:
         mapper = vtkPolyDataMapper()
         mapper.SetInputData(polyData)
         mapper.ScalarVisibilityOff()
+        # DP-8433. A solid's space has the very faces of its walls: drawn at
+        # one depth, only one of the two is seen. The space goes behind.
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(4.0, 4.0)
         surface = vtkActor()
         surface.SetMapper(mapper)
         surface.SetObjectName(f'regionVolume:{self.label}')
@@ -151,23 +159,17 @@ class RegionVolumeActor:
         applySurfaceMaterial(prop)
         prop.SetOpacity(EDITED_OPACITY)
         surface.PickableOff()
-        surface.UseBoundsOff()
         surface.VisibilityOff()
         self.surface = surface
 
         self.silhouette = None
         if camera is not None:
-            from vtkmodules.vtkFiltersHybrid import vtkPolyDataSilhouette
-
             from foammesh.rendering.actor_info import SILHOUETTE_WIDTH
+            from foammesh.rendering.quick_silhouette import QuickSilhouette
 
-            outline = vtkPolyDataSilhouette()
-            outline.SetInputData(polyData)
-            outline.SetCamera(camera)
-            outline.BorderEdgesOn()
-            outline.SetEnableFeatureAngle(False)
+            outline = QuickSilhouette(polyData, camera)
             outlineMapper = vtkPolyDataMapper()
-            outlineMapper.SetInputConnection(outline.GetOutputPort())
+            outlineMapper.SetInputData(outline.output())
             outlineMapper.ScalarVisibilityOff()
             outlineMapper.SetResolveCoincidentTopologyToPolygonOffset()
             silhouette = vtkActor()
@@ -177,7 +179,6 @@ class RegionVolumeActor:
             line.SetLighting(False)
             line.SetLineWidth(SILHOUETTE_WIDTH)
             silhouette.PickableOff()
-            silhouette.UseBoundsOff()
             silhouette.VisibilityOff()
             self.silhouette = silhouette
             self._outline = outline
@@ -233,6 +234,8 @@ class RegionVolumeActor:
         if role is None:
             for part in self.parts():
                 part.VisibilityOff()
+            if self.silhouette is not None:
+                self._outline.follow(False)
             self._syncFill()
             return True
         from foammesh.view.theming.vtk_theme import rgb
@@ -243,6 +246,7 @@ class RegionVolumeActor:
         prop.SetColor(*tint)
         prop.SetOpacity(EDITED_OPACITY if role == EDITED else STORED_OPACITY)
         if self.silhouette is not None:
+            self._outline.follow(True)
             line = self.silhouette.GetProperty()
             line.SetColor(*tint)
             line.SetOpacity(0.9 if role == EDITED else 0.45)
@@ -378,6 +382,9 @@ class RegionVolumes(QObject):
         self._surfaceFuture = None
         self._surfaceStop = None
         self._surfaceToken = 0
+        #: DP-8152. The geometry is large: the case its spaces are found and
+        #: drawn for in a process of their own; else ``None``.
+        self._beside = None
         self._volumes = {}
         #: RP9: one section fill per space, kept across rebuilds by label.
         self._fills = {}
@@ -436,15 +443,21 @@ class RegionVolumes(QObject):
         self._editedSpace = None
         from vtkmodules.vtkCommonDataModel import vtkPolyData
 
-        from foammesh.core.mesh import fluid_regions
+        from foammesh.core.mesh import fluid_regions, seed_work
         from foammesh.support.vtk_threads import _pool
 
         # The viewport renders these on this thread while the worker reads
         # them: the worker gets copies of its own.
+        large = seed_work.is_large(components)
+        self._beside = (None if not large else '' if cache_dir is None
+                        else str(Path(cache_dir).parents[1]))
         copies = []
         for component in components:
-            copy = vtkPolyData()
-            copy.DeepCopy(component)
+            if large:
+                copy = seed_work.arrays_of(component)
+            else:
+                copy = vtkPolyData()
+                copy.DeepCopy(component)
             copies.append(copy)
         self._token += 1
         token = self._token
@@ -458,8 +471,12 @@ class RegionVolumes(QObject):
         if cache_dir is not None:
             options['cache_dir'] = cache_dir
         self._started = time.perf_counter()
-        future = _pool.submit(fluid_regions.run_detection, copies, box,
-                              **options)
+        if large:                                             # DP-8152
+            future = seed_work.start(functools.partial(
+                seed_work.spaces, copies, box, self._beside, **options))
+        else:
+            future = _pool.submit(fluid_regions.run_detection, copies, box,
+                                  **options)
         self._future = future
         delivered = self._delivered
 
@@ -566,6 +583,7 @@ class RegionVolumes(QObject):
             kept = set()
         labels = sorted(wanted | kept)
         self._cancelSurfaces()
+        from foammesh.core.mesh import seed_work
         from foammesh.support.vtk_threads import _pool
 
         self._asked = set(labels)
@@ -576,11 +594,16 @@ class RegionVolumes(QObject):
         field = self._field
         began = time.perf_counter()
 
+        beside = self._beside
+
         def build():
-            built = field.surfaces(labels, cancelled=stop.is_set)
+            if beside is None:
+                built = field.surfaces(labels, cancelled=stop.is_set)
+            else:                                             # DP-8152
+                built = seed_work.surfaces(field, labels, beside, stop.is_set)
             return built, time.perf_counter() - began
 
-        future = _pool.submit(build)
+        future = (_pool.submit if beside is None else seed_work.start)(build)
         self._surfaceFuture = future
         delivered = self._surfacesDelivered
 

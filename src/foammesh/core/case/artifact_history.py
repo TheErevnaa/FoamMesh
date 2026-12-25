@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from foammesh.support import own_writes
 from foammesh.support.utils import replace_retrying
 
 
@@ -65,8 +66,22 @@ class ArtifactHistoryStore:
             raise ValueError(f'cannot read artifact history: {error}') from error
 
     def append(self, entry: ArtifactHistoryEntry) -> ArtifactHistoryEntry:
-        entries = [item.to_dict() for item in self.entries()]
-        entries.append(entry.to_dict())
+        self._write([*(item.to_dict() for item in self.entries()),
+                     entry.to_dict()])
+        return entry
+
+    def mark(self, status: str, wanted) -> int:
+        """Give the entries *wanted* says yes to another *status* (DP-7935:
+        an export that was undone was not applied). Answers how many."""
+        entries = self.entries()
+        found = sum(1 for item in entries if wanted(item))
+        if found:
+            self._write([
+                dict(item.to_dict(), status=status) if wanted(item)
+                else item.to_dict() for item in entries])
+        return found
+
+    def _write(self, entries: list) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # DP-6984. Each writer has its own temporary file, and the replace is
         # retried while a reader on Windows still holds the history open
@@ -81,10 +96,34 @@ class ArtifactHistoryStore:
                 output.flush()
                 os.fsync(output.fileno())
             replace_retrying(temporary, self.path)
+            own_writes.record(self.path)
         finally:
             if temporary.exists():
                 temporary.unlink()
-        return entry
+
+
+#: What changes the mesh of a case and leaves it the same mesh.
+_SAME_MESH = ('transform:', 'repair:', 'export:openfoam_format:')
+
+
+def import_of_mesh(case_path: str | Path, fingerprint: str
+                   ) -> ArtifactHistoryEntry | None:
+    """DP-8008. The import that brought the mesh with this *fingerprint* into
+    the case, or None. A mesh moved, repaired or rewritten since is followed
+    back to the one it was."""
+    try:
+        entries = ArtifactHistoryStore(case_path).entries()
+    except ValueError:
+        return None
+    for entry in reversed(entries):
+        if (entry.status != 'applied' or not fingerprint
+                or entry.after_fingerprint != fingerprint):
+            continue
+        if entry.operation.startswith('import:'):
+            return entry
+        if entry.operation.startswith(_SAME_MESH):
+            fingerprint = entry.before_fingerprint or ''
+    return None
 
 
 def record_artifact_event(case_path: str | Path, *, operation: str, status: str,

@@ -20,6 +20,8 @@ once, and both read off it.
 
 from __future__ import annotations
 
+from . import display_unit
+
 #: Descending, because the first rung a value clears is the one it gets.
 LADDER = ((1.0, 1.0, 'm'), (1e-3, 1e3, 'mm'), (0.0, 1e6, chr(181) + 'm'))
 
@@ -29,7 +31,12 @@ _MAX_PLACES = 6
 
 
 def unit_for(value: float) -> tuple[float, str]:
-    """The scale factor and suffix a length of this size reads best in."""
+    """The scale factor and suffix a length is shown in: the project's unit,
+    and with no project open the unit this size reads best in."""
+    if display_unit.is_settled():
+        # DP-7718, DP-8009. A ladder of its own put metres and micrometres
+        # beside the millimetres of the project, or the other way round.
+        return 1.0 / display_unit.metres_per_unit(), display_unit.current()
     magnitude = abs(float(value))
     for threshold, scale, suffix in LADDER:
         if magnitude >= threshold:
@@ -43,6 +50,19 @@ def _places(text: str) -> int:
     return len(tail)
 
 
+def places_for(size: float, figures: int = 5) -> int:
+    """The decimals that split something of *size* to *figures* figures.
+
+    DP-7248. For a position: how finely it is given follows the thing it is a
+    position on, not how far that thing lies from the origin. Negative for a
+    size of many figures, as ``round`` takes it; 0 for no size at all.
+    """
+    size = abs(float(size))
+    if not 0.0 < size < float('inf'):
+        return 0
+    return figures - 1 - int(f'{size:e}'.partition('e')[2])
+
+
 def aligned(values) -> list[str]:
     """Each number to four significant figures, all to one decimal count.
 
@@ -54,11 +74,24 @@ def aligned(values) -> list[str]:
     numbers = [float(value) for value in values]
     if not numbers:
         return []
-    rendered = [f'{number:.4g}' for number in numbers]
+    # 20,000 mm is a plain size, not 2e+04.
+    rendered = [f'{number:.0f}' if 9999 < abs(number) < 1e7
+                else f'{number:.4g}' for number in numbers]
     if any('e' in text or 'E' in text for text in rendered):
         return rendered
     places = min(max(_places(text) for text in rendered), _MAX_PLACES)
     return [f'{number:.{places}f}' for number in numbers]
+
+
+def place_text(point) -> str:
+    """A point of a sentence, in metres: ``(0.15, 0.05, 0.05) m``.
+
+    DP-8148. Written so, the window shows it in the project's unit like every
+    other length (``display_unit.in_text``). Without the unit, or with spaces
+    between the figures, it stayed in metres beside a point in millimetres.
+    """
+    return '(' + ', '.join(aligned(
+        round(float(value), 9) + 0.0 for value in point)) + ') m'
 
 
 def format_group(values, separator: str = ' × ') -> str:
@@ -113,3 +146,33 @@ def count_text(count, singular: str, plural: str = '') -> str:
     """
     count = int(count)
     return f'{count:,} {agreeing(count, singular, plural)}'
+
+
+#: DP-8543. How many names a sentence spells out before it counts the rest.
+NAMES_SHOWN = 6
+
+#: The names on one line of a tooltip that has them all.
+_TIP_ROW = 12
+
+
+def names_text(names, separator: str = ', ') -> str:
+    """The names of a sentence: all of a few, else the first and how many more.
+
+    DP-8543. A part of 906 walls had them all written out as running text, and
+    the settings under it stood several page heights down.
+    """
+    names = [str(name) for name in names]
+    if len(names) <= NAMES_SHOWN + 1:       # "and 1 more" is no shorter
+        return separator.join(names)
+    return (separator.join(names[:NAMES_SHOWN]) + ' and '
+            + count_text(len(names) - NAMES_SHOWN, 'more', 'more'))
+
+
+def names_tip(names) -> str:
+    """Every name, in lines a tooltip can show; blank where
+    :func:`names_text` leaves none out."""
+    names = [str(name) for name in names]
+    if len(names) <= NAMES_SHOWN + 1:
+        return ''
+    return ',\n'.join(', '.join(names[at:at + _TIP_ROW])
+                      for at in range(0, len(names), _TIP_ROW))

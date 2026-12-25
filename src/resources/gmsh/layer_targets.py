@@ -100,6 +100,27 @@ def boundary_category(name, category='') -> str:
 _UNNAMED_FACE = re.compile(r'^face_?\d+$')
 
 
+#: What a flow goes in or out through: a volume with one of these is not the
+#: solid beside the flow (DP-8310).
+FLOW_CATEGORIES = ('inlet', 'outlet', 'far_field')
+
+
+def side_of_a_shared_wall(pair, solid=(), named=(), flow=()):
+    """Which volume of *pair* the layer of their shared wall is for.
+
+    DP-8310. ``None`` where nothing says so. The types come first: a layer is
+    for the volume that is not a solid. Then the volume whose own wall was
+    ticked (*named*), then the only one with an inlet or an outlet (*flow*).
+    One rule for the runner, the page and the check before a run.
+    """
+    pair = set(pair)
+    for found in (pair - set(solid) if pair & set(solid) else (),
+                  pair & set(named), pair & set(flow)):
+        if len(found) == 1:
+            return next(iter(found))
+    return None
+
+
 def is_unnamed_face(name) -> bool:
     """Whether *name* is an importer's placeholder rather than a user's word."""
     return bool(_UNNAMED_FACE.match(str(name or '').strip().lower()))
@@ -146,6 +167,19 @@ def _pair(entry) -> tuple[str, str]:
         items = list(entry) + ['', '']
         return str(items[0] or '').strip(), str(items[1] or '').strip()
     return str(entry or '').strip(), ''
+
+
+def requested_walls(job) -> list:
+    """The walls *job* asks layers on, by name.
+
+    DP-8143. The stored list is only a record under every eligible wall: on
+    a model that was built on, the walls are those of that model."""
+    layers = (job.get('intent') or {}).get('layers') or {}
+    known = job.get('builtCategories')
+    if known and normalise_mode(layers.get('patchMode')) == MODE_ALL_WALLS:
+        return list(eligible_wall_names(
+            {**known, **(job.get('surfaceCategories') or {})}.items()))
+    return [str(name).strip() for name in layers.get('patches') or ()]
 
 
 def eligible_wall_names(boundaries) -> tuple[str, ...]:

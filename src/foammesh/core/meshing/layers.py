@@ -18,6 +18,75 @@ class ShrinkAlgorithm(str, Enum):
     MEDIAL_AXIS = 'displacementMedialAxis'
 
 
+#: The thicknesses each thickness model of a layer group reads, by their field
+#: names; the least thickness is read with every one. The form shows these
+#: (DP-596), and a scale of the model moves and names these (DP-8135).
+THICKNESSES_READ = {
+    'firstAndOverall': ('first_layer_thickness', 'thickness'),
+    'firstAndExpansion': ('first_layer_thickness',),
+    'finalAndOverall': ('final_layer_thickness', 'thickness'),
+    'finalAndExpansion': ('final_layer_thickness',),
+    'overallAndExpansion': ('thickness',),
+    'firstAndRelativeFinal': ('first_layer_thickness',
+                              'final_layer_thickness'),
+}
+
+
+def _plain(field: str) -> str:
+    return field.replace('_', '').lower()
+
+
+def thickness_is_read(field: str, model) -> bool:
+    """Whether snappyHexMesh is given this thickness of a layer group."""
+    read = THICKNESSES_READ.get(str(getattr(model, 'value', model)))
+    return (read is None or _plain(field) == 'minthickness'
+            or _plain(field) in map(_plain, read))
+
+
+def thickness_is_share(field: str, model, relative) -> bool:
+    """Whether a thickness of a layer group is a share of the wall cell.
+
+    Otherwise it is a length in metres. *relative* is the group's Relative
+    sizes. "First and relative final" reads its first layer in metres and its
+    last one as a share whatever that says (DP-7572, DP-8120).
+    """
+    if getattr(model, 'value', model) == 'firstAndRelativeFinal':
+        name = _plain(field)
+        if name == 'firstlayerthickness':
+            return False
+        if name == 'finallayerthickness':
+            return True
+    return relative not in (False, 'false', 0)
+
+
+#: The thicknesses of a layer group, by their stored names and as the form
+#: names them, in its order.
+THICKNESS_NAMES = {
+    'firstLayerThickness': 'First layer thickness',
+    'finalLayerThickness': 'Final layer thickness',
+    'thickness': 'Thickness',
+    'minThickness': 'Min thickness',
+}
+
+
+def in_the_other_kind(value: float, to_share: bool, cell: float) -> float:
+    """A share of the wall cell *cell* as a length, or the reverse.
+
+    DP-8186. The number keeps what it stands for when Relative sizes or the
+    thickness model makes the other kind of it. DP-8323: a share is the
+    shortest that gives this length, so 0.5 is 0.5 again, not 0.499999998.
+    """
+    def length(share: float) -> float:
+        return float(f'{share * cell:.9g}')
+
+    if not to_share:
+        return length(value)
+    return next((share for share in (
+        float(f'{value / cell:.{digits}g}') for digits in range(1, 13))
+        if share and length(share) == float(f'{value:.9g}')),
+        float(f'{value / cell:.9g}'))
+
+
 def first_cell_height(velocity: float, length: float, nu: float,
                       target_yplus: float, rho: float = 1.0) -> float:
     """Estimate the wall-adjacent cell height for a target y+.
@@ -71,6 +140,18 @@ def expansion_for_first_and_overall(first: float, overall: float, n: int,
         raise ValueError('first, overall must be > 0 and n > 0')
     if abs(overall - first * n) < tol:
         return 1.0
+    # DP-8885. The end of the bracket was the answer where none lies inside,
+    # and a stack of another thickness was written for the one asked for.
+    if n == 1:
+        raise ValueError(
+            'one layer requires first thickness equal overall thickness')
+    least, most = (total_thickness(first, ratio, n) for ratio in (0.1, 10.0))
+    if not least <= overall <= most:
+        raise ValueError(
+            f'{n} layers from a first thickness of {first:g} cannot add up '
+            f'to an overall thickness of {overall:g}: they reach '
+            f'{least:.3g} to {most:.3g}, with an expansion ratio of 0.1 to '
+            '10')
     lo, hi = (1.0, 10.0) if overall > first * n else (0.1, 1.0)
     for _ in range(max_iter):
         mid = 0.5 * (lo + hi)

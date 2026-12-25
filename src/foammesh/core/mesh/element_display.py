@@ -136,6 +136,54 @@ def _polyhedra_of(volume, vtk_types) -> 'sd.PolyhedraFaces | None':
                              face_conn[node_first + node_within])
 
 
+def _identity(data, name: str):
+    """The one-component array *name* of cell or point *data*, or None."""
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    array = data.GetArray(name)
+    if array is None or array.GetNumberOfComponents() != 1:
+        return None
+    return vtk_to_numpy(array).astype(np.int64)
+
+
+def _node_numbers(table, counts, tags, whole: bool) -> np.ndarray:
+    """The number of every node of *table*: *counts* points from each dataset,
+    with the *tags* it says for them, or None.
+
+    A mesh of Gmsh says them. Those of an OpenFOAM mesh are the places in its
+    point list, which the volume (the first dataset, with *whole*) holds and a
+    patch does not: a patch's points are found in the volume by where they
+    are. -1: not known."""
+    blocks = list(zip(np.split(table, np.cumsum(counts)[:-1]), tags))
+    numbers = [tags if tags is not None
+               else np.arange(len(points)) if whole and not at
+               else np.full(len(points), -1)
+               for at, (points, tags) in enumerate(blocks)]
+    asked = [at for at, (_points, tags) in enumerate(blocks)
+             if tags is None and (at or not whole)]
+    if whole and blocks[0][1] is None and asked:
+        def keys(points):
+            bits = np.ascontiguousarray(points + 0.0).view(np.uint64)
+            mixed = bits[:, 0] * np.uint64(0x9E3779B97F4A7C15)
+            for axis in (1, 2):
+                mixed = (mixed ^ (mixed >> np.uint64(29)) ^ bits[:, axis]) \
+                    * np.uint64(0xBF58476D1CE4E5B9)
+            return mixed
+
+        inside = blocks[0][0]
+        held = keys(inside)
+        order = np.argsort(held, kind='stable')
+        held = held[order]
+        for at in asked:
+            points = blocks[at][0]
+            place = np.minimum(np.searchsorted(held, keys(points)),
+                               len(held) - 1)
+            found = order[place]
+            numbers[at] = np.where(
+                (inside[found] == points).all(axis=1), found, -1)
+    return np.concatenate(numbers).astype(np.int64)
+
+
 def _fan(offsets, connectivity, sizes):
     """Polygons of more than four nodes as triangle fans (the producer draws
     triangles and quadrangles); three- and four-node faces are kept."""
@@ -171,6 +219,7 @@ def source_from_foam(volume, patches) -> ElementSource:
     names, kind_counts = {}, {kind: 0 for kind in sd.ELEMENT_KINDS}
     kind_counts[POLYHEDRA] = 0
     base = 0
+    node_tags, numbers, tagged = [], [], True
     offsets, connectivity = [np.zeros(1, dtype=np.int64)], []
     done = 0
     polyhedra = None
@@ -193,6 +242,12 @@ def source_from_foam(volume, patches) -> ElementSource:
         count = volume.GetNumberOfCells()
         points = vtk_to_numpy(volume.GetPoints().GetData()).astype(np.float64)
         point_blocks.append(points)
+        node_tags.append(_identity(volume.GetPointData(), 'gmshNodeTag'))
+        tags = _identity(volume.GetCellData(), 'gmshElementTag')
+        tagged = tagged and tags is not None
+        if tags is None:            # a part of the mesh knows its cells
+            tags = _identity(volume.GetCellData(), 'vtkOriginalCellIds')
+        numbers.append(np.arange(count) if tags is None else tags)
         cells = volume.GetCells()
         off = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
         conn = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
@@ -212,6 +267,16 @@ def source_from_foam(volume, patches) -> ElementSource:
                 names[ZONE_BASE + index] = label
         else:
             physical = np.zeros(count, dtype=np.int64)
+            group = _identity(volume.GetCellData(), 'gmshPhysical')
+            if group is not None:           # a file of Gmsh: its groups
+                physical = np.where(group > 0, ZONE_BASE + group, 0)
+                held = volume.GetFieldData().GetAbstractArray(
+                    'gmshGroupNames')
+                for tag in np.unique(group[group > 0]).tolist():
+                    names[ZONE_BASE + tag] = (
+                        held.GetValue(tag) if held is not None
+                        and tag < held.GetNumberOfValues() else '') \
+                        or str(tag)
         entity = np.maximum(physical - ZONE_BASE + 1, 1)
         add_cells(np.diff(off), conn, types, 3, entity, physical,
                   processor if processor is not None else 0)
@@ -224,8 +289,18 @@ def source_from_foam(volume, patches) -> ElementSource:
         off = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
         conn = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
         sizes = np.diff(off)
+        data, first = poly.GetCellData(), poly.GetNumberOfVerts() \
+            + poly.GetNumberOfLines()
+        tags = _identity(data, 'gmshElementTag')
+        tagged = tagged and tags is not None
+        if tags is None:
+            tags = _identity(data, 'vtkOriginalCellIds')
+        tags = np.arange(len(sizes)) if tags is None \
+            else tags[first:first + len(sizes)]
+        numbers.append(np.repeat(tags, np.where(sizes > 4, sizes - 2, 1)))
         conn, sizes = _fan(off, conn, sizes)
         point_blocks.append(points)
+        node_tags.append(_identity(poly.GetPointData(), 'gmshNodeTag'))
         types = np.where(sizes == 3, 2, 3)
         add_cells(sizes, conn + base, types, 2, index, index, 0)
         names[index] = str(name)
@@ -234,13 +309,20 @@ def source_from_foam(volume, patches) -> ElementSource:
         base += len(points)
     if not connectivity:
         raise ValueError('the scene holds no elements to show')
+    # Tags of Gmsh are one row of numbers; those of OpenFOAM start again at
+    # each patch, so they are no tags an element is found by.
+    columns['gmshElementTag' if tagged else 'elementNumber'] = numbers
+    counts = [len(points) for points in point_blocks]
+    whole = volume is not None and volume.GetNumberOfCells() > 0
     arrays = sd.MeshArrays(
         points=np.concatenate(point_blocks),
         offsets=np.concatenate(offsets),
         connectivity=np.concatenate(connectivity),
         columns={name: np.concatenate(parts)
                  for name, parts in columns.items()},
-        polyhedra=polyhedra)
+        polyhedra=polyhedra,
+        number_nodes=lambda points: _node_numbers(
+            points, counts, node_tags, whole))
     return ElementSource(arrays, FOAM, names, kind_counts)
 
 
@@ -278,6 +360,27 @@ def polyhedra_note(source: ElementSource) -> str:
         return ''
     return ('%d polyhedral cells, drawn face by face from their own face '
             'lists.' % count)
+
+
+def rows_seen_first(source: ElementSource, options) -> list:
+    """DP-8834. The rows of the legend, those of the highest dimension that is
+    drawn first; what is not drawn comes last. A short legend starts so."""
+    unique = source.colour_codes_unique(options.colour_mode)
+    if options.colour_mode == 1:                # the dimension is in the code
+        highest = unique // 100000
+    elif len(unique) < 9:                       # those are all named
+        return list(range(len(unique)))
+    else:
+        dims = source.arrays.column('gmshEntityDim')
+        codes = sd.colour_codes(source.arrays, options.colour_mode)
+        highest = np.zeros(len(unique), dtype=int)
+        for dim in (1, 2, 3):
+            highest[np.isin(unique, codes[dims == dim])] = dim
+    drawn = {3: options.volume_faces or options.volume_edges,
+             2: options.surface_faces or options.surface_edges,
+             1: options.lines, 0: options.points}
+    return sorted(range(len(unique)), key=lambda row: (
+        not drawn.get(int(highest[row]), False), -int(highest[row]), row))
 
 
 def legend_rows(source: ElementSource, mode: int) -> list:

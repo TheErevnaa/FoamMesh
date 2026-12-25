@@ -17,6 +17,8 @@ screen rather than buried in a file.
 
 from __future__ import annotations
 
+from foammesh.core.quantities import names_text
+
 from .layer_targets import (
     MODE_ALL_WALLS,
     MODE_SELECTED,
@@ -73,7 +75,7 @@ def migrate_layer_selection(values, boundaries=()) -> dict:
             'This case was saved when an empty selection meant every '
             'boundary, so its layers also stood on the inlets and outlets. '
             'They now grow on the walls only: '
-            + ', '.join(effective) + '.')
+            + names_text(effective) + '.')
     return {'mode': mode, 'patches': effective, 'note': note, 'changed': True}
 
 

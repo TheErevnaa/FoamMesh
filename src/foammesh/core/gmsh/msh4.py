@@ -1,5 +1,6 @@
 """Reader of Gmsh MSH 4.x files, ASCII and binary (Plan 41 GN15), and of
-the ASCII MSH 3.0 and 4.0 files the Export page writes (Plan 48 GM4).
+the ASCII MSH 3.0 and 4.0 files the Export page writes (Plan 48 GM4). MSH 1
+and binary MSH 2.2 are read here too (Plan 50 IP14, DP-7360).
 
 The OpenFOAM writer of :mod:`publish` used to read only MSH 2.2 ASCII because
 the runner pinned that version.  The Export page writes any version, so the
@@ -24,34 +25,42 @@ import numpy as np
 class ElementChunk(NamedTuple):
     """Plan 50 IP14 (GM-1). A run of element rows of one type and one node
     count, in file order: ``physical`` is ``(n,)``, ``nodes`` ``(n, k)``
-    (node tags, as written in the file)."""
+    (node tags, as written in the file). ``numbers`` is the file's own
+    number of each element, ``entities`` the tag of the model entity it lies
+    on (DP-8029); ``None`` where the rows came without."""
 
     element_type: int
     physical: np.ndarray
     nodes: np.ndarray
+    numbers: np.ndarray | None = None
+    entities: np.ndarray | None = None
 
 
 def chunks_from_rows(rows) -> list:
     """``(type, physical, node tags)`` rows as :class:`ElementChunk` runs,
     keeping the file order (consecutive rows of one type and node count
-    share a chunk)."""
+    share a chunk). A row may carry the element's number and the tag of its
+    entity as a fourth and a fifth item."""
     chunks = []
-    run_key, physical, nodes = None, [], []
+    run_key, physical, nodes, more = None, [], [], []
 
     def close():
         if run_key is not None:
             chunks.append(ElementChunk(
                 run_key[0], np.asarray(physical, dtype=np.int64),
                 np.asarray(nodes, dtype=np.int64).reshape(len(nodes),
-                                                          run_key[1])))
+                                                          run_key[1]),
+                *np.asarray(more, dtype=np.int64).reshape(
+                    len(more), run_key[2]).T))
 
-    for element_type, tag, tags in rows:
-        key = (int(element_type), len(tags))
+    for element_type, tag, tags, *rest in rows:
+        key = (int(element_type), len(tags), len(rest))
         if key != run_key:
             close()
-            run_key, physical, nodes = key, [], []
+            run_key, physical, nodes, more = key, [], [], []
         physical.append(tag)
         nodes.append(tags)
+        more.append(rest)
     close()
     return chunks
 
@@ -75,9 +84,10 @@ def merge_chunks(chunks) -> list:
 def _joined(chunks) -> ElementChunk:
     if len(chunks) == 1:
         return chunks[0]
-    return ElementChunk(chunks[0].element_type,
-                        np.concatenate([item.physical for item in chunks]),
-                        np.concatenate([item.nodes for item in chunks]))
+    return ElementChunk(chunks[0].element_type, *(
+        None if any(part is None for part in parts) else np.concatenate(parts)
+        for parts in zip(*(item[1:] for item in chunks))))
+
 
 #: Nodes per element type of Gmsh 4.15.2 (``getElementProperties``).
 NODES_PER_TYPE = {
@@ -94,6 +104,10 @@ NODES_PER_TYPE = {
     101: 56, 102: 68, 103: 80, 104: 92, 105: 104, 118: 30, 119: 55,
     120: 91, 121: 140, 122: 204, 123: 285, 124: 385, 125: 21, 126: 29,
     127: 37, 128: 45, 129: 53, 130: 61, 131: 69, 132: 1, 137: 16,
+    # DP-4115. Prisms above order 2, which ``getElementProperties`` raises on;
+    # counted in meshes ``setOrder`` made.
+    90: 40, 91: 75, 106: 126, 107: 196, 108: 288, 109: 405, 110: 550,
+    111: 24, 112: 33, 113: 42, 114: 51, 115: 60, 116: 69, 117: 78,
 }
 
 
@@ -113,6 +127,7 @@ DIM_PER_TYPE = {
     100: 3, 101: 3, 102: 3, 103: 3, 104: 3, 105: 3, 118: 3, 119: 3, 120: 3,
     121: 3, 122: 3, 123: 3, 124: 3, 125: 3, 126: 3, 127: 3, 128: 3, 129: 3,
     130: 3, 131: 3, 132: 3, 133: 0, 134: 1, 135: 2, 136: 3, 137: 3,
+    **dict.fromkeys((90, 91, *range(106, 118)), 3),             # DP-4115
 }
 
 
@@ -359,16 +374,19 @@ def _read_elements(cursor: _Cursor, entity_physical: dict,
                                 'to this reader')
             rows = cursor.sizes(count * (1 + width)).reshape(count, 1 + width)
             nodes = rows[:, 1:].astype(np.int64).tolist()
+            numbers = rows[:, 0].astype(np.int64).tolist()
         else:
             row = cursor.tokens()
             dim, tag, element_type, count = (int(row[0]), int(row[1]),
                                              int(row[2]), int(row[3]))
-            nodes = [[int(v) for v in cursor.tokens()[1:]]
-                     for _ in range(count)]
+            rows = [[int(v) for v in cursor.tokens()] for _ in range(count)]
+            nodes = [values[1:] for values in rows]
+            numbers = [values[0] for values in rows]
         physical = entity_physical.get((dim, tag)) or [0]
         for tag_number in physical:
-            for row_nodes in nodes:
-                elements.append((element_type, int(tag_number), row_nodes))
+            for number, row_nodes in zip(numbers, nodes):
+                elements.append((element_type, int(tag_number), row_nodes,
+                                 number, tag))
     if cursor.binary:
         cursor.skip_binary_newline()
     cursor.line()                                             # $EndElements
@@ -453,11 +471,12 @@ def _read_elements_40(cursor: _Cursor, entity_physical: dict,
         row = cursor.tokens()
         tag, dim, element_type, count = (int(row[0]), int(row[1]),
                                          int(row[2]), int(row[3]))
-        nodes = [[int(v) for v in cursor.tokens()[1:]] for _ in range(count)]
+        rows = [[int(v) for v in cursor.tokens()] for _ in range(count)]
         physical = entity_physical.get((dim, tag)) or [0]
         for tag_number in physical:
-            for row_nodes in nodes:
-                elements.append((element_type, int(tag_number), row_nodes))
+            for values in rows:
+                elements.append((element_type, int(tag_number), values[1:],
+                                 values[0], tag))
     cursor.line()                                             # $EndElements
 
 
@@ -479,7 +498,8 @@ def _read_elements_30(cursor: _Cursor, entity_physical: dict,
                 raise Msh4Error(f'element type {element_type} is not known '
                                 'to this reader')
             for tag_number in entity_physical.get((dim, entity)) or [0]:
-                elements.append((element_type, int(tag_number), nodes))
+                elements.append((element_type, int(tag_number), nodes,
+                                 int(head[0]), entity))
         cursor.skip_binary_newline()
         cursor.line()                                         # $EndElements
         return
@@ -493,8 +513,124 @@ def _read_elements_30(cursor: _Cursor, entity_physical: dict,
                             'this reader')
         physical = entity_physical.get((dim, entity)) or [0]
         for tag_number in physical:
-            elements.append((element_type, int(tag_number), nodes))
+            elements.append((element_type, int(tag_number), nodes, row[0],
+                             entity))
     cursor.line()                                             # $EndElements
+
+
+def is_binary_msh2(head: bytes) -> bool:
+    """Whether the first bytes of a file are a binary MSH 2.x header."""
+    lines = head.split(b'\n', 2)
+    if len(lines) < 2 or lines[0].strip() != b'$MeshFormat':
+        return False
+    fields = lines[1].split()
+    return len(fields) >= 2 and fields[0].startswith(b'2') and fields[1] == b'1'
+
+
+def read_msh2_binary(path: str | Path) -> tuple:
+    """``(points, node_ids, chunks, names)`` of a binary MSH 2.x file.
+
+    DP-7360. The section lines, the counts and ``$PhysicalNames`` are text. A
+    node is an int32 tag and three float64. The elements come in blocks: a
+    header ``type, count, tags per element`` and ``count`` rows of ``number,
+    tags..., nodes...``, all int32 (measured on files Gmsh 4.15.2 wrote, which
+    hold one element a block).
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise Msh4Error(f'mesh file could not be read: {error}') from error
+    cursor = _Cursor(data, 0, True, 8)
+    names: dict = {}
+    node_ids = np.empty(0, dtype=np.int64)
+    points = np.empty((0, 3))
+    chunks = None
+    try:
+        while cursor.position < len(data):
+            header = cursor.line()
+            if header == '$MeshFormat':
+                fields = cursor.tokens()
+                if fields[2] != '8':
+                    raise Msh4Error(f'mesh file could not be read: its numbers '
+                                    f'are {fields[2]} bytes long, not 8')
+                if cursor.integer() != 1:
+                    raise Msh4Error('mesh file could not be read: it is binary '
+                                    'with the other byte order')
+            elif header == '$PhysicalNames':
+                for _ in range(int(cursor.line())):
+                    parts = cursor.line().split(None, 2)
+                    names[(int(parts[0]), int(parts[1]))] = parts[2].strip(
+                    ).strip('"')
+            elif header == '$Nodes':
+                count = int(cursor.line())
+                values = cursor.array(
+                    np.dtype([('tag', '<i4'), ('xyz', '<f8', (3,))]), count)
+                node_ids = values['tag'].astype(np.int64)
+                points = np.array(values['xyz'], dtype=np.float64)
+            elif header == '$Elements':
+                chunks = _element_blocks_2(cursor, int(cursor.line()))
+            elif header.startswith('$') and not header.startswith('$End'):
+                # A section this reader has no use for; its body may be binary.
+                marker = data.index(b'$End' + header[1:].encode(),
+                                    cursor.position)
+                cursor.position = marker
+    except Msh4Error:
+        raise
+    except (ValueError, IndexError, struct.error) as error:
+        raise Msh4Error('mesh file could not be read as binary MSH 2: it is '
+                        f'damaged or cut short ({error})') from error
+    if not len(node_ids):
+        raise Msh4Error('mesh file contains no nodes')
+    if chunks is None:
+        raise Msh4Error('mesh file could not be read: it has no $Elements '
+                        'section')
+    return points, node_ids, chunks, names
+
+
+def _element_blocks_2(cursor: _Cursor, total: int) -> list:
+    """The element blocks of a binary MSH 2.x file as :class:`ElementChunk`.
+
+    Blocks with the same header lie one after another, so they are read
+    together: one element a block would otherwise be one step each.
+    """
+    chunks: list = []
+    done = 0
+    while done < total:
+        head = cursor.array('<i4', 3)
+        element_type, count, tag_count = (int(value) for value in head)
+        width = NODES_PER_TYPE.get(element_type)
+        if width is None or count < 1 or tag_count < 0:
+            raise Msh4Error(f'mesh file could not be read: element type '
+                            f'{element_type} is not known to this reader')
+        row = 1 + tag_count + width
+        rows = [cursor.array('<i4', count * row).reshape(count, row)]
+        done += count
+        # How many blocks with this header follow: looked for in steps that
+        # double, so a short run does not scan the rest of the file.
+        block = 3 + count * row
+        step = 64
+        while done < total:
+            room = (len(cursor.data) - cursor.position) // (4 * block)
+            wanted = min(step, room, (total - done) // count)
+            if wanted < 1:
+                break
+            at = cursor.position
+            found = cursor.array('<i4', wanted * block).reshape(wanted, block)
+            other = np.flatnonzero((found[:, :3] != head).any(axis=1))
+            same = int(other[0]) if len(other) else wanted
+            cursor.position = at + same * block * 4
+            rows.append(found[:same, 3:].reshape(same * count, row))
+            done += same * count
+            if same < wanted:
+                break
+            step *= 2
+        values = np.concatenate(rows).astype(np.int64)
+        chunks.append(ElementChunk(
+            element_type,
+            values[:, 1] if tag_count else np.zeros(len(values), np.int64),
+            values[:, 1 + tag_count:], values[:, 0],
+            values[:, 2] if tag_count > 1 else None))
+    return merge_chunks(chunks)
 
 
 def read_msh1(path: str | Path) -> tuple:
@@ -531,7 +667,8 @@ def read_msh1(path: str | Path) -> tuple:
                 for n in range(count):
                     row = [int(v) for v in lines[index + 2 + n].split()]
                     node_count = row[4]
-                    elements.append((row[1], row[2], row[5:5 + node_count]))
+                    elements.append((row[1], row[2], row[5:5 + node_count],
+                                     row[0], row[3]))
                 index += 2 + count
             else:
                 index += 1

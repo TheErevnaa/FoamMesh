@@ -77,6 +77,13 @@ def _flush_autosaves() -> None:
     except Exception:                                      # noqa: BLE001
         return
     for autosave in list(getattr(journal, '_LIVE', ())):
+        typed = getattr(autosave, 'typed', None)
+        try:
+            if typed is not None and typed.source is not None:
+                typed.source()              # DP-7949: what the pages hold
+        except Exception:                                  # noqa: BLE001
+            logger.debug('typed values were not kept at the session end',
+                         exc_info=True)
         try:
             autosave.flush(timeout=FLUSH_SECONDS)
         except Exception:                                  # noqa: BLE001

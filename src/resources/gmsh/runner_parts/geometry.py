@@ -40,9 +40,18 @@ def apply_geometry_build(run, **_context):
     # build's groups, and no name is carried by a reused tag.
     follow = getattr(run, 'follow_geometry_build', None)
     snapshot = run.build_snapshot() if follow is not None else None
-    done = []
+    done, followed = [], 0
     for index, step in enumerate(steps, 1):
         kind = step.get('kind')
+        shaped = (builder.shaped_faces(run.gmsh, kind, step.get('params'))
+                  if follow is not None else ())
+        if shaped:
+            # DP-8324. What the steps up to here made is followed first, as
+            # the window follows it, then the faces this one cuts back.
+            if len(done) > followed:
+                follow(snapshot, kinds=[d['kind'] for d in done[followed:]])
+                followed = len(done)
+            snapshot = run.build_snapshot(shaped)
         try:
             result = builder.apply(run.gmsh, kind, dict(step.get('params')
                                                         or {}))
@@ -50,9 +59,14 @@ def apply_geometry_build(run, **_context):
             raise ValueError('geometry build step %d (%s): %s'
                              % (index, kind, error)) from error
         done.append({'kind': kind, 'created': result.get('created', [])})
+        if shaped:
+            follow(snapshot, kinds=[kind])
+            followed, snapshot = len(done), run.build_snapshot()
     run.geometry_build_done = done
     if snapshot is not None:
-        follow(snapshot, kinds=[d['kind'] for d in done])
+        follow(snapshot, kinds=[d['kind'] for d in done[followed:]])
+        run.take_window_names()
+        run.report_window_names()
 
 
 def register(add_hook):

@@ -16,6 +16,9 @@ sentence: how many regions, the probable cause, and what to do. FoamMesh does
 not remove the pieces itself (user decision 2026-10-01): which piece is wanted
 is the user's call.
 
+DP-7983: with a region seed in the case the exclude points are not passed on
+any more, so they are a cause only in a case that has none.
+
 The pre-run estimate is written at launch by the snappy seed gate: the voxel
 volume of the spaces the seeds keep and of the spaces the exclude points
 remove, so the retained mesh can be set beside it.
@@ -200,9 +203,7 @@ def assess(result, *, seeds: int, excludes, estimate: dict | None = None,
     split = regions > expected
     if not split:
         cause = None
-    elif excludes and seeds:
-        cause = 'seeds_and_excludes'
-    elif excludes:
+    elif excludes and not seeds:
         cause = 'excludes'
     else:
         cause = 'seeds'
@@ -254,18 +255,12 @@ def message(assessment: dict) -> str:
         lines.append(
             f'Before the run the seeded spaces measured about '
             f'{estimate["seeded_volume"]:.4g}'
-            + (f' and the exclude points were to remove about {removed:.4g}'
+            + (f' and the exclude points were to leave out about '
+               f'{removed:.4g}'
                if removed else '')
             + f"; the mesh holds {volume:.4g}, in the model's units.")
     cause = assessment.get('cause')
-    if cause == 'seeds_and_excludes':
-        lines.append(
-            'Exclude points set together with region seeds probably split '
-            'it: OpenFOAM 13 then keeps every space without an exclude point '
-            'and leaves cut-off pieces of the excluded space behind. Seed '
-            'only the spaces to keep, delete the exclude points and mesh '
-            'again.')
-    elif cause == 'excludes':
+    if cause == 'excludes':
         lines.append(
             'The exclude points probably split it: the space an exclude '
             'point removes can leave cut-off pieces behind where thin gaps '

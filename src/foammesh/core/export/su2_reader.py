@@ -116,7 +116,10 @@ def parse_su2(path) -> Su2Mesh:
         parts = line.split()
         if expect == 'point':
             try:
-                coordinates = [float(item) for item in parts[:3]]
+                # DP-7487. A 2D file writes "x y number": the number of the
+                # point is not a z coordinate.
+                coordinates = [float(item) for item in
+                               parts[:2 if mesh.dimensions == 2 else 3]]
             except ValueError as error:
                 raise Su2ReadError(
                     f'{path.name} has a point row that is not numeric: '

@@ -9,10 +9,12 @@ from PySide6.QtCore import QEvent, QTimer
 from foammesh.support.simple_db.simple_schema import ValidationError
 from foammesh.core import display_unit
 from foammesh.core.geometry import shape_rules
+from foammesh.core.geometry.rows import add_primitive_surfaces
 from foammesh.core.facade.errors import FacadeError
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view import inline_error
-from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, commit_guard,
-                                                conflict_message)
+from foammesh.view.widgets.commit_guard import (CONFLICT_ERRORS, busy_refusal,
+                                                commit_guard, conflict_message)
 from widgets.async_message_box import AsyncMessageBox
 from widgets.radio_group import RadioGroup
 
@@ -23,7 +25,7 @@ from foammesh.rendering.vtk_loader import (hexPolyData, cylinderPolyData, sphere
 from foammesh.view.theming.metrics import size_stack_to_current_page, unit_cell
 from foammesh.view.theming.vtk_theme import rgb
 from .geometry import RESERVED_NAMES
-from .move_rows import move_rows
+from .move_rows import CancelStopsTheWork, move_rows
 from .open_surface_page import LENGTH_DECIMALS, LengthMemory, OpenSurfacePage
 from foammesh.view.widgets.limited_inputs import LimitedNumber, VectorRow
 from .transform_widget import TransformWidget
@@ -57,7 +59,7 @@ def showStackPage(stack, page):
     size_stack_to_current_page(stack)
 
 
-class VolumeDialog(QDialog):
+class VolumeDialog(CancelStopsTheWork, QDialog):
     _cfdTypes = {
         'none': CFDType.NONE.value,
         'cellZone': CFDType.CELL_ZONE.value
@@ -74,6 +76,8 @@ class VolumeDialog(QDialog):
         self._transformWidget = TransformWidget(self)
 
         self._gId = None
+        #: The name the volume has; '' or None for a new one.
+        self._givenName = None
         self._shape = None
         #: Plan 31. Shape -> the ``OpenSurfacePage`` built for it, created on
         #: first use so a dialog opened for a hex builds nothing extra.
@@ -126,6 +130,7 @@ class VolumeDialog(QDialog):
 
         self._creationMode = True
         self._gId = None
+        self._givenName = None
         self._sources = {}
         self._dbElement = app.facadeClient.checkout().newElement('geometry')
         self._shape = shape
@@ -157,6 +162,7 @@ class VolumeDialog(QDialog):
         self._sources = sources
         self._dbElement = app.facadeClient.checkout(f'geometry/{gId}')
         self._shape = Shape(self._dbElement.getValue('shape'))
+        self._givenName = str(self._dbElement.getValue('name') or '')
 
         self._load()
 
@@ -175,17 +181,14 @@ class VolumeDialog(QDialog):
 
     def event(self, ev):
         if ev.type() == QEvent.Type.LayoutRequest:
-            QTimer.singleShot(0, self._adjustLater)
+            QTimer.singleShot(0, self, weak_slot(self._adjustLater))
 
         return super().event(ev)
 
     def _adjustLater(self):
         # The rule under a field shows and hides, which asks for a layout
-        # pass; the dialog may be gone by the time the timer fires.
-        try:
-            self.adjustSize()
-        except RuntimeError:
-            pass
+        # pass.
+        self.adjustSize()
 
     def done(self, result):
         for actor in self._actors:
@@ -357,7 +360,7 @@ class VolumeDialog(QDialog):
 
         def vector(form, label, names):
             row = VectorRow(form.parentWidget(), unit=unit,
-                            decimals=LENGTH_DECIMALS)
+                            decimals=LENGTH_DECIMALS, grows=True)
             for box, name in zip(row.boxes, names):
                 box.setObjectName(name)
                 box.setAccessibleName(f'{label} {name[-1]}')
@@ -467,20 +470,27 @@ class VolumeDialog(QDialog):
         self._ui.ok.setEnabled(not text)
         self._ui.preview.setEnabled(not text)
 
-    async def _updateElement(self):
-        name = self._ui.name.text()
+    def _nameProblem(self, name: str) -> str:
+        """Why *name* cannot be given to the volume, or ``''``.
 
+        DP-7985. The name the body has is not given now, so it is no reason
+        to refuse another change: an import calls bodies "Part 1 solid 1".
+        """
+        if name == self._givenName:
+            return ''
         if name in RESERVED_NAMES:
-            inline_error.show(self, self.tr('"{0}" is an invalid geometry name.').format(name))
-            return
-
-        if name.find(' ') > -1:
-            inline_error.show(self, self.tr('Geometry name cannot contain spaces.'))
-            return
-
+            return self.tr('"{0}" is an invalid geometry name.').format(name)
+        if ' ' in name:
+            return self.tr('Geometry name cannot contain spaces.')
         if app.facadeClient.checkout().getKeys(
                 'geometry', lambda i, e: e['name'] == name and i != self._gId):
-            inline_error.show(self, self.tr('Geometry "{0}" already exists.').format(name))
+            return self.tr('Geometry "{0}" already exists.').format(name)
+        return ''
+
+    async def _updateElement(self):
+        name = self._ui.name.text()
+        if problem := self._nameProblem(name):
+            inline_error.show(self, problem)
             return False
 
         self._dbElement.setValue('gType', GeometryType.VOLUME.value)
@@ -658,10 +668,17 @@ class VolumeDialog(QDialog):
 
     @qasync.asyncSlot()
     async def _accept(self):
+        busy = busy_refusal()
+        if busy:
+            inline_error.show(self, busy)
+            return
         # One click, one commit: the write queue may hold this for
         # seconds on a cold machine, and a second OK in that window
         # submitted the same element twice.
         with commit_guard(self._ui.ok):
+            # DP-7606. A step typed and not applied is a change too.
+            if not self._transformWidget.applyTyped():
+                return
             try:
                 if not await self._updateElement():
                     return
@@ -671,34 +688,24 @@ class VolumeDialog(QDialog):
                     self._gId = db.addElement('geometry', self._dbElement)
 
                     name = self._ui.name.text()
-                    if self._shape == Shape.HEX6:
-                        for plate in Shape.PLATES.value:
-                            element = db.newElement('geometry')
-                            element.setValue('gType', GeometryType.SURFACE.value)
-                            element.setValue('volume', self._gId)
-                            element.setValue('name', db.getUniqueValue('geometry', 'name', f'{name}_{plate}'))
-                            element.setValue('shape', plate)
-                            element.setValue('cfdType', CFDType.BOUNDARY.value)
-                            db.addElement('geometry', element)
-                    else:
-                        element = db.newElement('geometry')
-                        element.setValue('gType', GeometryType.SURFACE.value)
-                        element.setValue('volume', self._gId)
-                        element.setValue('name', db.getUniqueValue('geometry', 'name', f'{name}_surface'))
-                        element.setValue('shape', self._shape)
-                        element.setValue('cfdType', CFDType.BOUNDARY.value)
-                        db.addElement('geometry', element)
+                    # DP-7285. The same surfaces a shape made over the API gets.
+                    add_primitive_surfaces(db, self._gId, name, self._shape)
 
-                    await app.facadeClient.commit_working_copy(db, action='edit volume')
+                    await app.facadeClient.commit_working_copy(db, action='add volume')
                     # DP-16. Another copy may have taken this key first, in
                     # which case the commit renumbered the volume and its
                     # plates rather than refusing them. The dialog's own id
                     # has to follow, or it names a different volume.
                     self._gId = db.remappedKey('geometry', self._gId)
                 else:
-                    if not await self._moveGeometry():
+                    # DP-7864. The move and the edit are one press of OK.
+                    async with self.workOfOk() as mark:
+                        if not await self._moveGeometry():
+                            return
+                        await app.facadeClient.commit_working_copy(
+                            self._dbElement, action='edit volume', since=mark)
+                    if self.stopAsked:
                         return
-                    await app.facadeClient.commit_working_copy(self._dbElement, action='edit volume')
 
                 super().accept()
             except CONFLICT_ERRORS as error:
@@ -771,6 +778,7 @@ class VolumeDialog(QDialog):
 
         for polyData in self._sources.values():
             actor = polyDataToActor(polyData)
+            self._transformWidget.place(actor)
             actor.GetProperty().SetRepresentationToSurface()
             actor.GetProperty().EdgeVisibilityOn()
             actor.GetProperty().SetLineWidth(1.0)

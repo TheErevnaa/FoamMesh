@@ -13,7 +13,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QLabel, QWidget
 
 from .base import GmshTaskPage
-from .folds import add_fold, refresh_folds
+from .folds import add_fold, count_as_it_changes, refresh_folds
 from .global_sizing_page import GmshGlobalSizingPage
 from .size_fields_page import GmshSizeFieldsPage
 
@@ -68,6 +68,7 @@ class GmshSizingPage(GmshGlobalSizingPage, GmshSizeFieldsPage):
                               panel=section, index=index)
             setattr(self, f'_fold{name}', header)
             self._folds.append((header, section))
+            count_as_it_changes(header, section)
         for name in self._FOLDED_TITLES:
             label = self.findChild(QLabel, name)
             if label is not None:
@@ -76,6 +77,32 @@ class GmshSizingPage(GmshGlobalSizingPage, GmshSizeFieldsPage):
     def folds(self) -> tuple:
         """``(header, section)`` per folded section, in page order."""
         return tuple(getattr(self, '_folds', ()))
+
+    def _set_dirty(self, dirty: bool) -> None:
+        super()._set_dirty(dirty)
+        # DP-8361. Every change of the page's unsaved values ends here.
+        native = getattr(self, 'native_panel', None)
+        if native is not None:
+            native.followAlgorithms(self._pending)
+
+    def proceedRefusal(self) -> str:
+        """DP-8323. The row it names was behind a closed fold: the fold
+        opens, on that row."""
+        reason = super().proceedRefusal()
+        if not reason:
+            return reason
+        native = getattr(self, 'native_panel', None)
+        at_fields = native is not None and bool(native.problem())
+        fold = getattr(self, '_foldNativeFields' if at_fields
+                       else '_foldPointSizes', None)
+        if fold is not None:
+            fold.setChecked(True)
+        if at_fields:
+            for row in native.rows():
+                if f"'{row.get('name')}'" in reason:
+                    native.select_row(row['name'])
+                    break
+        return reason
 
     def refresh(self) -> None:
         super().refresh()

@@ -52,14 +52,17 @@ from pathlib import Path
 
 import numpy as np
 
+from foammesh.core.export.patch_faces import (
+    CHUNK, NO_NODE, block_cells, cells_by_type, marker_face_problems,
+    patch_face_nodes)
 from foammesh.core.mesh.census import MSH_ADVICE, MSH_READER
-from foammesh.core.mesh.msh_scene import SURFACE_TYPES, VOLUME_TYPES
+from foammesh.core.mesh.msh_scene import (
+    SURFACE_TYPES, VOLUME_TYPES)
 from foammesh.core.quantities import count_text
 
 #: VTK cell type -> MSH element type, inverted from the one table this
 #: application already keeps for reading MSH files back. The node orders agree
-#: between the two for every entry, which is why no permutation table appears
-#: here either -- see ``core.mesh.msh_scene``.
+#: between the two but for the prism -- see ``core.mesh.msh_scene``.
 MSH_VOLUME_TYPE = {vtk: msh for msh, (vtk, _nodes) in VOLUME_TYPES.items()}
 MSH_SURFACE_TYPE = {vtk: msh for msh, (vtk, _nodes) in SURFACE_TYPES.items()}
 
@@ -85,6 +88,10 @@ class InterchangeReport:
     cells: int
     groups: tuple
     boundary_faces: int
+
+    #: Every cell is in a named volume, so Gmsh writes them all without
+    #: "save all", which costs an MSH 2.2 file its names (DP-7500).
+    all_named: bool = False
 
     def to_dict(self) -> dict:
         return {'path': str(self.path), 'nodes': self.nodes,
@@ -141,83 +148,137 @@ def _group_label(name: str, used: set) -> str:
     return label
 
 
-def write_msh_interchange(interior, patches, path) -> InterchangeReport:
+def _msh_prisms(types, offsets, nodes):
+    """*nodes* with the corners of every prism in the order MSH has them.
+
+    DP-7488. Written in VTK's order, every prism was inside out in the file.
+    """
+    first = offsets[:-1][types == 13]
+    if not len(first):
+        return nodes
+    nodes = nodes.copy()
+    for low, high in ((1, 2), (4, 5)):
+        nodes[first + low], nodes[first + high] = (
+            nodes[first + high], nodes[first + low])
+    return nodes
+
+
+def _volume_tags(cells: int, regions) -> tuple:
+    """``(region number of each cell, names)``; 0 is a cell of no region.
+
+    An element is in one MSH volume only, so of two regions that share a cell
+    the first keeps it.
+    """
+    tags = np.zeros(cells, dtype=np.int64)
+    names: list = []
+    used: set = set()
+    for name, labels in dict(regions or {}).items():
+        held = np.zeros(cells, dtype=bool)
+        held[slice(None) if labels is None else np.asarray(
+            labels, dtype=np.int64)] = True
+        held &= tags == 0
+        if held.any():
+            names.append(_group_label(name, used))
+            tags[held] = len(names)
+    return tags, names
+
+
+def write_msh_interchange(interior, patches, path,
+                          regions=None) -> InterchangeReport:
     """Write *interior* plus named *patches* as MSH 2.2, and say what went in.
+
+    *regions* is ``{name: cell numbers, or None for every cell}`` (DP-7500):
+    the names of the mesh's volumes. Without it no volume is named.
 
     ``patches`` is the ``(name, block)`` sequence
     :func:`~foammesh.core.export.vtk_export.load_case_blocks` returns. Patch
     blocks carry their own point arrays while MSH indexes one global list, so
-    patch points are matched back to interior points by coordinate -- the same
-    join the SU2 export makes, and a face that cannot be matched aborts the
-    write, because half a boundary is worse than no file.
+    patch points are matched back to interior points -- the same join the SU2
+    export makes (:mod:`~foammesh.core.export.patch_faces`), and a face that
+    cannot be matched aborts the write, because half a boundary is worse than
+    no file.
     """
     path = Path(path)
     named = [(name, block) for name, block in patches if block.GetNumberOfCells()]
     _refuse_unwritable(interior, named)
 
-    points = np.asarray(
-        [interior.GetPoint(index) for index in range(interior.GetNumberOfPoints())],
-        dtype=np.float64)
-    if not len(points) or not interior.GetNumberOfCells():
+    if not interior.GetNumberOfPoints() or not interior.GetNumberOfCells():
         raise MshInterchangeError('this case has no internal mesh to export')
-    lookup = {tuple(np.round(row, 12)): index for index, row in enumerate(points)}
 
     used: set = set()
     labels = [_group_label(name, used) for name, _block in named]
 
-    rows: list = []
-    for index in range(interior.GetNumberOfCells()):
-        ids = interior.GetCell(index).GetPointIds()
-        nodes = [ids.GetId(position) + 1 for position in range(ids.GetNumberOfIds())]
-        # Volume elements get an elementary entity of their own and no
-        # physical group: the polyMesh names boundaries, not the interior, and
-        # inventing a name for the volume would put a group in the exported
-        # file that the case never had.
-        rows.append((MSH_VOLUME_TYPE[interior.GetCellType(index)], 0, 1, nodes))
+    from vtkmodules.util.numpy_support import vtk_to_numpy
 
+    points = vtk_to_numpy(interior.GetPoints().GetData())
+    types, offsets, nodes = block_cells(interior)
     unmatched = 0
-    boundary_faces = 0
-    for tag, (_name, block) in enumerate(named, start=1):
-        for index in range(block.GetNumberOfCells()):
-            ids = block.GetCell(index).GetPointIds()
-            mapped = []
-            for position in range(ids.GetNumberOfIds()):
-                key = tuple(np.round(block.GetPoint(ids.GetId(position)), 12))
-                target = lookup.get(key)
-                if target is None:
-                    mapped = []
-                    break
-                mapped.append(target + 1)
-            if not mapped:
-                unmatched += 1
-                continue
-            rows.append((MSH_SURFACE_TYPE[block.GetCellType(index)],
-                         tag, tag + 1, mapped))
-            boundary_faces += 1
+    markers: list = []
+    for name, faces, missed in patch_face_nodes(points, named):
+        markers.append((name, faces))
+        unmatched += missed
     if unmatched:
         raise MshInterchangeError(
             f'{count_text(unmatched, "boundary face")} could not be matched '
             'to an interior point; the exported patches would be incomplete')
+    problems = marker_face_problems(
+        cells_by_type(types, offsets, nodes), markers)
+    if problems:
+        raise MshInterchangeError(
+            'the exported patches would not be the boundary of the mesh: '
+            + '; '.join(problems))
 
-    lines = ['$MeshFormat', '2.2 0 8', '$EndMeshFormat',
-             '$PhysicalNames', str(len(labels))]
-    lines.extend(f'2 {tag} "{label}"' for tag, label in enumerate(labels, start=1))
-    lines.append('$EndPhysicalNames')
-    lines.append('$Nodes')
-    lines.append(str(len(points)))
-    lines.extend(f'{index} {x:.17g} {y:.17g} {z:.17g}'
-                 for index, (x, y, z) in enumerate(points, start=1))
-    lines.append('$EndNodes')
-    lines.append('$Elements')
-    lines.append(str(len(rows)))
-    lines.extend(
-        f'{number} {element} 2 {physical} {entity} '
-        + ' '.join(str(value) for value in nodes)
-        for number, (element, physical, entity, nodes) in enumerate(rows, start=1))
-    lines.append('$EndElements')
+    nodes = _msh_prisms(types, offsets, nodes)
+    boundary_faces = sum(len(faces) for _name, faces in markers)
+    volumes, volume_names = _volume_tags(len(types), regions)
+    volumes[volumes > 0] += len(markers)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('\n'.join(lines) + '\n', encoding='ascii', newline='\n')
+    with path.open('w', encoding='ascii', newline='\n') as stream:
+        stream.write('$MeshFormat\n2.2 0 8\n$EndMeshFormat\n'
+                     f'$PhysicalNames\n{len(labels) + len(volume_names)}\n')
+        stream.writelines(f'2 {tag} "{label}"\n'
+                          for tag, label in enumerate(labels, start=1))
+        # Numbered on from the surfaces: a UNV file keeps one name a number,
+        # and a surface and a volume of one number lose one of the two.
+        stream.writelines(f'3 {tag} "{label}"\n' for tag, label in enumerate(
+            volume_names, start=len(labels) + 1))
+        stream.write(f'$EndPhysicalNames\n$Nodes\n{len(points)}\n')
+        for start in range(0, len(points), CHUNK):
+            stream.writelines(
+                f'{index} {x:.17g} {y:.17g} {z:.17g}\n'
+                for index, (x, y, z) in enumerate(
+                    points[start:start + CHUNK].tolist(), start + 1))
+        stream.write('$EndNodes\n$Elements\n'
+                     f'{len(types) + boundary_faces}\n')
+        # Volume elements get an elementary entity of their own and, unless
+        # *regions* names them, no physical group: the polyMesh names
+        # boundaries, not the interior, and inventing a name for the volume
+        # would put a group in the exported file that the case never had.
+        for start in range(0, len(types), CHUNK):
+            ends = offsets[start:start + CHUNK + 1]
+            row = list(map(str, (nodes[ends[0]:ends[-1]] + 1).tolist()))
+            ends = (ends - ends[0]).tolist()
+            stream.writelines(
+                f'{start + at + 1} {MSH_VOLUME_TYPE[kind]} 2 {tag} {tag + 1} '
+                f'{" ".join(row[ends[at]:ends[at + 1]])}\n'
+                for at, (kind, tag) in enumerate(zip(
+                    types[start:start + CHUNK].tolist(),
+                    volumes[start:start + CHUNK].tolist())))
+        number = len(types)
+        triangle, quadrilateral = MSH_SURFACE_TYPE[5], MSH_SURFACE_TYPE[9]
+        for tag, (_name, faces) in enumerate(markers, start=1):
+            for start in range(0, len(faces), CHUNK):
+                stream.writelines(
+                    f'{index} {triangle} 2 {tag} {tag + 1} '
+                    f'{a + 1} {b + 1} {c + 1}\n' if d == NO_NODE else
+                    f'{index} {quadrilateral} 2 {tag} {tag + 1} '
+                    f'{a + 1} {b + 1} {c + 1} {d + 1}\n'
+                    for index, (a, b, c, d) in enumerate(
+                        faces[start:start + CHUNK].tolist(), number + 1))
+                number += len(faces[start:start + CHUNK])
+        stream.write('$EndElements\n')
 
     return InterchangeReport(
         path=path, nodes=len(points), cells=interior.GetNumberOfCells(),
-        groups=tuple(labels), boundary_faces=boundary_faces)
+        groups=(*labels, *volume_names), boundary_faces=boundary_faces,
+        all_named=bool((volumes > 0).all()))

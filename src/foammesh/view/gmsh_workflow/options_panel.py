@@ -27,13 +27,17 @@ from PySide6.QtWidgets import (
 )
 
 from foammesh.core import display_unit
+from foammesh.core.facade.field_help import SettingHelp
 from foammesh.core.facade.plan48.pa4_routes import replacement_set
 from foammesh.core.gmsh import option_catalogue as catalogue
 from foammesh.core.gmsh.export_writers import SCALING_HELD_NOTE
 from foammesh.view.main_window.flow_layout import FlowLayout
 from foammesh.view.workflow_controls.length_box import (
-    LENGTH_ROLE, LengthItemDelegate, mark_length_item,
+    LENGTH_ROLE, LengthItemDelegate, mark_length_item, mark_number_item,
 )
+from foammesh.view.workflow_controls.list_edits import told
+from foammesh.view.widgets.answer_label import AnswerLabel
+from foammesh.view.widgets.row_buttons import offer_with_row
 from widgets import async_dialog
 
 #: Plan 48 GM2. There is no row cut-off: every option of the build is a row,
@@ -77,6 +81,20 @@ HELD_OPTIONS = {
 }
 
 
+#: Where the Gmsh manual explains the options of a group.
+OPTIONS_MANUAL = 'https://gmsh.info/doc/texinfo/gmsh.html'
+MANUAL_SECTIONS = {group: f'#{group}-options'
+                   for group in ('General', 'Geometry', 'Mesh', 'Solver')}
+
+
+def _help_of(option) -> SettingHelp:
+    """DP-8174. What the Help pane shows of *option*."""
+    return SettingHelp(
+        option.name, option.label, GmshOptionsPanel._describe(option),
+        keyword=option.name,
+        manual_url=OPTIONS_MANUAL + MANUAL_SECTIONS.get(option.group, ''))
+
+
 class _NameDelegate(QStyledItemDelegate):
     """DP-6618. The option name, cut in the middle when it must be cut (the
     group and the last word stay), with "· page" after an option a page
@@ -100,8 +118,72 @@ class _UnitLengthDelegate(LengthItemDelegate):
             option.text = f'{option.text} {display_unit.current()}'
 
 
+class _OptionsTable(QTableWidget):
+    """The options table; a row's drop-down is made when it is wanted.
+
+    DP-7663. MEASURED: a drop-down for each of the some 400 bool and enum
+    options, made with the list, held the window for 1.3 s as the page was
+    built, nearly all of it for rows nobody had scrolled to. A row's
+    drop-down is made as the row comes into view, or as it is asked for.
+    """
+
+    #: Rows made beside the ones in view, so a wheel step shows them ready.
+    SPARE_ROWS = 4
+
+    def __init__(self, rows, columns, parent=None):
+        super().__init__(rows, columns, parent)
+        self._makers: dict = {}
+        self.verticalScrollBar().valueChanged.connect(self.makeRowsInView)
+
+    def help_descriptor(self, row=None):
+        """What the Help pane shows: the option of *row*, or of the current
+        one."""
+        item = self.item(self.currentRow() if row is None else row,
+                         COLUMN_NAME)
+        return None if item is None else _help_of(
+            catalogue.get(item.data(Qt.ItemDataRole.UserRole)))
+
+    def setMakers(self, makers: dict) -> None:
+        """``row -> callable`` for the rows whose value is a drop-down."""
+        self._makers = dict(makers)
+        self.makeRowsInView()
+
+    def _make(self, row: int) -> None:
+        maker = self._makers.pop(row, None)
+        if maker is not None:
+            self.setCellWidget(row, COLUMN_VALUE, maker())
+
+    def cellWidget(self, row, column):                     # noqa: N802
+        if column == COLUMN_VALUE:
+            self._make(row)
+        return super().cellWidget(row, column)
+
+    def makeRowsInView(self, *_args) -> None:              # noqa: N802
+        if not self._makers or not self.isVisible():
+            return
+        first = self.rowAt(0)
+        if first < 0:
+            return
+        last = self.rowAt(self.viewport().height() - 1)
+        last = self.rowCount() - 1 if last < 0 else last
+        for row in range(max(0, first - self.SPARE_ROWS),
+                         min(self.rowCount(), last + self.SPARE_ROWS + 1)):
+            self._make(row)
+
+    def showEvent(self, event):                            # noqa: N802
+        super().showEvent(event)
+        self.makeRowsInView()
+
+    def resizeEvent(self, event):                          # noqa: N802
+        super().resizeEvent(event)
+        self.makeRowsInView()
+
+
 class GmshOptionsPanel(QWidget):
     """Edits ``gmsh.options.overrides``; adoptable by a task page."""
+
+    #: The settings edited here (the command palette finds them by it).
+    edited_fields = (catalogue.OVERRIDES_FIELD,)
 
     dirtyChanged = Signal(bool)
 
@@ -115,6 +197,12 @@ class GmshOptionsPanel(QWidget):
         #: leaves it as it is).
         self._filled = False
         self._pending: dict = {}
+        #: DP-7776. What each pending option was stored as when it was
+        #: changed here, and the stored ones the person has been told of.
+        self._edited_from: dict = {}
+        #: DP-7981. The edits on their way to the case.
+        self._sent = None
+        self._told: dict = {}
         self._filling = False
         self._error = ''
         self.setObjectName('gmshOptionsPanel' if page_id is None
@@ -156,8 +244,12 @@ class GmshOptionsPanel(QWidget):
         layout.addWidget(self._changed)
         if page_id is not None:
             self._group.setVisible(False)
+        # DP-8007. They choose which rows are listed, never a value, so a
+        # locked step keeps them.
+        for control in (self._search, self._group, self._changed):
+            control.setProperty('foammeshLiveWhenLocked', True)
 
-        self._table = QTableWidget(0, 5, self)
+        self._table = _OptionsTable(0, 5, self)
         self._table.setObjectName('gmshOptionsTable')
         self._table.setHorizontalHeaderLabels(
             [self.tr('Option'), self.tr('Value'), self.tr('Default'),
@@ -206,9 +298,8 @@ class GmshOptionsPanel(QWidget):
         self._help.setObjectName('gmshOptionsHelp')
         self._help.setWordWrap(True)
         layout.addWidget(self._help)
-        self._errorLabel = QLabel(self)
+        self._errorLabel = AnswerLabel(self)
         self._errorLabel.setObjectName('gmshOptionsError')
-        self._errorLabel.setWordWrap(True)
         self._errorLabel.setProperty('foammeshStatus', 'error')
         self._errorLabel.setVisible(False)
         layout.addWidget(self._errorLabel)
@@ -234,6 +325,7 @@ class GmshOptionsPanel(QWidget):
                               '_useDefault'):
                 getattr(self, attribute).setVisible(False)
         layout.addLayout(buttons)
+        self._offerReset()
         self.reload()
 
     def _on_display_unit(self) -> None:
@@ -245,9 +337,6 @@ class GmshOptionsPanel(QWidget):
 
     # -- the FieldGroupPage-shaped surface a task page adopts --------------- #
 
-    #: DP-7091: the page reloads this panel when it refreshes.
-    reloadOnRefresh = True
-
     def setEmbedded(self, embedded: bool = True) -> None:
         self._embedded = bool(embedded)
 
@@ -257,7 +346,10 @@ class GmshOptionsPanel(QWidget):
 
     def effective(self) -> dict:
         """What the project will hold once the pending edits are committed."""
-        mapping = dict(self._stored)
+        return self._over(self._stored)
+
+    def _over(self, stored) -> dict:
+        mapping = dict(stored)
         for name, value in self._pending.items():
             if value is _REMOVE:
                 mapping.pop(name, None)
@@ -269,12 +361,76 @@ class GmshOptionsPanel(QWidget):
         if not self._pending:
             return {}
         return {catalogue.OVERRIDES_FIELD:
-                catalogue.overrides_to_text(self.effective())}
+                catalogue.overrides_to_text(self._over(self._stored_now()))}
+
+    def _stored_now(self) -> dict:
+        """The options as the case stores them now (DP-7776)."""
+        try:
+            raw = self._client.field_values(
+                (catalogue.OVERRIDES_FIELD,)).get(catalogue.OVERRIDES_FIELD)
+            return catalogue.overrides_from_text(getattr(raw, 'value', raw))
+        except Exception:                                # noqa: BLE001
+            return self._stored
+
+    def rowEditClash(self) -> str:
+        """DP-7776. The options changed here and, since, in the project."""
+        stored = self._stored_now()
+        clashes = {}
+        for name, value in self._pending.items():
+            there = stored.get(name, _REMOVE)
+            before = self._edited_from.get(name, there)
+            if not (self._alike(name, there, before)
+                    or self._alike(name, there, value)):
+                clashes[name] = there
+        if not clashes or clashes == self._told:
+            return ''
+        self._told = clashes
+        said = [self.tr('%1 was changed elsewhere and here (%2 there, %3 '
+                        'here).').replace('%1', name).replace(
+                            '%2', self._words(there)).replace(
+                                '%3', self._words(self._pending[name]))
+                for name, there in clashes.items()]
+        return told(self, self.tr('Gmsh options'), said)
+
+    def _editsSent(self) -> None:
+        """DP-7981. These edits go to the case now."""
+        self._sent = dict(self._pending), dict(self._stored)
+
+    def _ownStored(self, sent: dict) -> None:
+        """DP-7981. The patch *sent* is stored now, from here: an option set
+        again meanwhile was not changed elsewhere, and one put back
+        meanwhile is an edit of what is stored."""
+        going, self._sent = self._sent, None
+        if going is None or catalogue.OVERRIDES_FIELD not in sent:
+            return
+        edits, before = going
+        for name, value in edits.items():
+            if name not in self._pending:           # put back meanwhile
+                self._filled = False
+            now = self._pending.get(name, before.get(name, _REMOVE))
+            if self._alike(name, now, value):
+                self._pending.pop(name, None)
+                self._edited_from.pop(name, None)
+            else:
+                self._pending[name] = now
+                self._edited_from[name] = value
+
+    def _words(self, value) -> str:
+        return self.tr('default') if value is _REMOVE else str(value)
+
+    @staticmethod
+    def _alike(name, left, right) -> bool:
+        if left is _REMOVE or right is _REMOVE:
+            return left is right
+        return catalogue.same_value(catalogue.get(name), left, right)
 
     def reload(self, *, discard_pending: bool = True) -> None:
         dropped = discard_pending and bool(self._pending)
         if discard_pending:
             self._pending.clear()
+            self._edited_from.clear()
+            self._told = {}
+            self._sent = None
         stored = self._read_stored()
         # Plan 50 IP10 (DP-6343). A page refresh reloads this panel (DP-7091);
         # when the stored overrides are the ones already shown and no edit was
@@ -319,9 +475,11 @@ class GmshOptionsPanel(QWidget):
         if self._changed.isChecked():
             options = [o for o in options if o.name in mapping]
         shown = options
+        makers = {}
         self._filling = True
         self._table.setUpdatesEnabled(False)
         try:
+            self._table.setMakers({})
             self._table.clearContents()
             self._table.setRowCount(len(shown))
             for index, option in enumerate(shown):
@@ -355,6 +513,10 @@ class GmshOptionsPanel(QWidget):
                 if option.is_length:
                     mark_length_item(value_item)
                     mark_length_item(default_item)
+                elif (option.storage == 'number'
+                        and option.kind not in ('bool', 'enum')):
+                    mark_number_item(value_item, whole=option.kind in (
+                        'int', 'bitmask'))                      # DP-8953
                 self._table.setItem(index, 0, name_item)
                 self._table.setItem(index, 1, value_item)
                 self._table.setItem(index, 2, default_item)
@@ -374,11 +536,14 @@ class GmshOptionsPanel(QWidget):
                 self._table.setItem(index, 3, page_item)
                 self._table.setItem(index, 4, unit_item)
                 if not option.read_only and option.kind in ('bool', 'enum'):
-                    self._table.setCellWidget(
-                        index, 1, self._combo_for(option, value))
+                    makers[index] = (
+                        lambda option=option, value=value:
+                        self._combo_for(option, value))
+            self._table.setMakers(makers)
         finally:
             self._table.setUpdatesEnabled(True)
             self._filling = False
+        self._offerReset()
         self._fitDefaultColumn()
         self._summary.setText(
             f'{len(shown)} options shown. '
@@ -453,6 +618,7 @@ class GmshOptionsPanel(QWidget):
         combo.setObjectName('gmshOptionCombo')
         combo.setAccessibleName(option.name)
         combo.setProperty('optionName', option.name)
+        combo.help_descriptor = _help_of(option)
         choices = self._choices_of(option)
         try:
             current = int(float(value))
@@ -515,6 +681,12 @@ class GmshOptionsPanel(QWidget):
     def _on_current(self, row, _column, _prow, _pcol) -> None:
         option = self._row_option(row) if row >= 0 else None
         self._help.setText('' if option is None else self._describe(option))
+        self._offerReset()
+
+    def _offerReset(self) -> None:
+        """DP-8988. With no row chosen the button did nothing, unsaid."""
+        row = self._table.currentRow()
+        offer_with_row(self._resetOne, 0 <= row < self._table.rowCount())
 
     def _on_item_changed(self, item) -> None:
         if self._filling or item.column() != 1:
@@ -558,7 +730,10 @@ class GmshOptionsPanel(QWidget):
             same = catalogue.same_value(catalogue.get(name), value, stored)
         if same:
             self._pending.pop(name, None)
+            self._edited_from.pop(name, None)
         else:
+            if name not in self._pending:
+                self._edited_from[name] = stored
             self._pending[name] = value
         self.dirtyChanged.emit(self.is_dirty)
 
@@ -622,7 +797,7 @@ class GmshOptionsPanel(QWidget):
         try:
             mapping = catalogue.read_opt_file(path)
         except (OSError, catalogue.OptionRefusal) as error:
-            self._show_error(f'{path}: {error}')
+            self._show_error(str(error))
             return False
         return self.replace_with(mapping)
 
@@ -630,7 +805,7 @@ class GmshOptionsPanel(QWidget):
         try:
             catalogue.write_opt_file(path, self.effective())
         except OSError as error:
-            self._show_error(f'{path}: {error}')
+            self._show_error(str(error))
             return False
         return True
 
@@ -666,7 +841,7 @@ class GmshOptionsPanel(QWidget):
 
     def _show_error(self, text: str) -> None:
         self._error = text
-        self._errorLabel.setText(text)
+        self._errorLabel.setText(display_unit.in_text(text))
         self._errorLabel.setVisible(bool(text))
 
     def last_error(self) -> str:

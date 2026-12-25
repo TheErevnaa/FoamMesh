@@ -18,7 +18,9 @@ belongs to which run are the part worth testing, and they are all here.
 """
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +44,12 @@ _DISPOSITION = {
     REFUSED: 'candidate, refused on quality',
     NOTHING: 'no mesh for this run',
 }
+
+#: DP-8140. Of the mesh one step made: no check has accepted that one.
+_STEP_FINISHED = 'step finished'
+
+#: DP-7868. Instead of the last one, for a run whose first stages are kept.
+_KEPT = 'stopped, the stages it finished are kept'
 
 
 
@@ -202,16 +210,105 @@ _CAUSE_TAIL_BYTES = 256 * 1024
 #: OpenFOAM's header for the message it dies with, in either form.
 _FOAM_FATAL = re.compile(r'FOAM FATAL (?:IO )?ERROR', re.IGNORECASE)
 #: The lines OpenFOAM prints after the message: where in its source it was.
-_FOAM_TRAILER = ('From ', 'in file', 'FOAM exiting', 'FOAM aborting')
+_FOAM_TRAILER = ('From ', 'in file', 'FOAM exiting', 'FOAM aborting',
+                 'FOAM parallel run')
+#: What every process of a parallel run puts before its lines.
+_RANK = re.compile(r'^\[\d+\] ?')
 #: A line that says something went wrong, in the words tools use for it --
 #: Gmsh's ``Error   : ...``, Python's ``Traceback`` and ``...Error:``, a shell's
 #: ``command not found``.
 _ERROR_LINE = re.compile(
     r'(?:error|fatal|exception|traceback|abort(?:ed|ing)?|not found|'
     r'segmentation fault|killed)\b', re.IGNORECASE)
+#: DP-7667. The start banner of every OpenFOAM program: a trap is set, nothing
+#: was caught. It holds the word *exception*, and stood as the cause of runs
+#: that ended without a word of their own.
+_START_BANNER = re.compile(
+    r'^\s*sigFpe\s*:\s*(?:Enabling|Disabling)?\s*floating point exception '
+    r'trapping\b', re.IGNORECASE)
 #: How many error lines make a cause, and how many make its details.
 _CAUSE_LINES = 3
 _DETAIL_LINES = 40
+#: DP-7927. What a program leaves behind that the system stopped: the stack
+#: trace OpenFOAM prints of itself, the shell's word, mpirun's and the C++
+#: library's. A program out of memory ends by an exception or a kill.
+_CRASHES = (
+    ('oom', re.compile(r"std::bad_alloc|(?:^|\s)Killed(?:\s|$)"
+                       r'|exited on signal 9\b|\bout of memory\b', re.I)),
+    ('abort', re.compile(
+        r"terminate called after throwing an instance of '([^']+)'")),
+    ('segfault', re.compile(r'Foam::sigSegv::sigHandler|Segmentation fault'
+                            r'|exited on signal 11\b')),
+    ('fpe', re.compile(r'Foam::sigFpe::sigHandler|^\s*Floating point '
+                       r'exception|exited on signal 8\b')),
+)
+#: How each reads after "it".
+CRASH_WORDS = {
+    'oom': 'ran out of memory',
+    'abort': 'stopped on an error it does not explain',
+    'segfault': 'crashed (segmentation fault)',
+    'fpe': 'stopped at a floating-point error',
+}
+_CRASH_ADVICE = {
+    'oom': 'Ask for a coarser mesh, close other programs or give WSL more '
+           'memory.',
+    'fpe': 'A division by zero is the usual reason: look for an edge, a face '
+           'or a setting of this step with the size zero.',
+}
+_CRASH_ADVICE['abort'] = _CRASH_ADVICE['segfault'] = (
+    'Run it again. If it stops at the same place, check the mesh, the '
+    'geometry and the settings of this step.')
+
+
+def crash_of(text: str) -> tuple[str, str]:
+    """``(kind, words)`` of a program that crashed, or ``('', '')``.
+
+    *words* say how it ended, to stand after the program's name.
+    """
+    text = str(text or '')
+    for kind, pattern in _CRASHES:
+        for line in text.splitlines():
+            found = pattern.search(line)
+            if found and not _START_BANNER.match(line):
+                named = (found.group(1) if kind == 'abort' else '')
+                return kind, CRASH_WORDS[kind] + (
+                    f' ({named})' if named else '')
+    return '', ''
+
+
+def crash_sentence(kind: str, words: str = '') -> str:
+    """How a program ended that crashed, and what to try; ``''`` if not."""
+    if kind not in CRASH_WORDS:
+        return ''
+    return f'it {words or CRASH_WORDS[kind]}. {_CRASH_ADVICE[kind]}'
+
+
+#: What Gmsh prints as it starts on a surface, and on the volume.
+_GMSH_MESHES = re.compile(r'Meshing (?:surface \d+ \([^)]*\)|3D)')
+
+
+def packing_crash(text: str, returncode=None) -> str:
+    """DP-8916. What to change when Gmsh crashed in one surface algorithm.
+
+    MEASURED (Gmsh 4.15.2, plain boxes): Packing of parallelograms ends Gmsh
+    with signal 11 on every one, whatever the size and the threads, so "Run
+    it again" is no help. Gmsh's log names the algorithm at each surface.
+    """
+    if exit_signal(returncode) not in (6, 11):
+        return ''
+    at = _GMSH_MESHES.findall(str(text or ''))
+    if not at or 'packing of parallelograms' not in at[-1].lower():
+        return ''
+    return ('Gmsh crashed as it meshed a surface with the algorithm Packing '
+            'of parallelograms, and it does so again on the same shape. '
+            'Choose another surface algorithm, such as Frontal-Delaunay.')
+
+
+def fatal_or_crash(text: str) -> str:
+    """The cause where the program or the system named one, else ``''``."""
+    if _FOAM_FATAL.search(str(text or '')) or crash_of(text)[0]:
+        return failure_cause(text)[0]
+    return ''
 
 
 def failure_cause(text: str) -> tuple[str, str]:
@@ -225,6 +322,10 @@ def failure_cause(text: str) -> tuple[str, str]:
     Otherwise the last lines that say *error* are the cause, and the log's
     tail is the details. The cause is empty when no line says what went
     wrong; nothing is made up to fill it.
+
+    DP-7927. A program that crashed prints where it was, ``#0
+    Foam::error::printStack``, and that line says *error* too. The cause is
+    then how it ended, in words, with what to try.
     """
     lines = [line.rstrip() for line in str(text or '').splitlines()]
     start = None
@@ -235,12 +336,12 @@ def failure_cause(text: str) -> tuple[str, str]:
         block = []
         for line in lines[start:]:
             block.append(line)
-            if line.strip().startswith(('FOAM exiting', 'FOAM aborting')):
+            if _RANK.sub('', line).strip().startswith(_FOAM_TRAILER[2:]):
                 break
         header = _FOAM_FATAL.split(lines[start], maxsplit=1)[-1]
         message = [header.strip(' :')] if header.strip(' :') else []
         for line in block[1:]:
-            stripped = line.strip()
+            stripped = _RANK.sub('', line).strip()
             if stripped.startswith(_FOAM_TRAILER):
                 break
             if stripped:
@@ -248,7 +349,15 @@ def failure_cause(text: str) -> tuple[str, str]:
         details = '\n'.join(block).strip('\n')
         return '\n'.join(message) or details, details
     meaningful = [line for line in lines if line.strip()]
-    errors = [line.strip() for line in meaningful if _ERROR_LINE.search(line)]
+    crash = crash_sentence(*crash_of(text))
+    if crash:
+        # Gmsh's own word on what went wrong stands before the end it met.
+        said = [line.strip() for line in meaningful
+                if re.match(r'\s*Error\s+:', line)]
+        return ('\n'.join([*said[-_CAUSE_LINES:], crash]),
+                '\n'.join(meaningful[-_DETAIL_LINES:]))
+    errors = [line.strip() for line in meaningful if _ERROR_LINE.search(line)
+              and not _START_BANNER.match(line)]
     if not errors:
         return '', '\n'.join(meaningful[-_DETAIL_LINES:])
     return ('\n'.join(errors[-_CAUSE_LINES:]),
@@ -314,6 +423,37 @@ def read_failure_cause(log) -> tuple[str, str]:
 SIGNAL_NAMES = {1: 'SIGHUP', 2: 'SIGINT', 4: 'SIGILL', 6: 'SIGABRT',
                 7: 'SIGBUS', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV',
                 13: 'SIGPIPE', 15: 'SIGTERM'}
+
+
+def outside_failure(job) -> str:
+    """Why a run ended for a reason outside the mesher, or ``''``.
+
+    DP-7667. *job* is the ``job`` of an execution payload. A WSL that does not
+    answer, a connection lost on the way and a program that never started are
+    known to the job; a log read for the cause, or a missing result file, says
+    something else about the same run. Both engines ask this first.
+    """
+    job = job if isinstance(job, Mapping) else {}
+    decoded = job.get('exit')
+    decoded = decoded if isinstance(decoded, Mapping) else {}
+    kind = str(decoded.get('kind') or job.get('error_category') or '')
+    reason = str(decoded.get('reason') or job.get('error') or '').strip()
+    if kind == 'launch':
+        return (reason if reason.startswith('could not be started')
+                else f'could not be started: {reason}').rstrip(': ')
+    if kind != 'transport':
+        return ''
+    reason = reason.removeprefix('transport-error:').strip().rstrip('.')
+    name = str(decoded.get('distribution') or '')
+    if 'WSL' not in reason:
+        reason = ('the connection to ' + ('WSL' if name else 'the program')
+                  + ' was lost' + (f' ({reason})' if reason else ''))
+    if 'WSL' not in reason:
+        return reason
+    if name and name not in reason:
+        reason = f'{reason} (distribution {name})'
+    return (f'{reason}. Check that WSL starts'
+            + (f' with "wsl -d {name}"' if name else '') + ', then run again')
 
 
 def exit_signal(returncode) -> int:
@@ -558,6 +698,10 @@ class RunResultHandle:
     #: strip said only "no mesh for this run", while the reason was in a run
     #: line the console cut off. Empty for a run that built a mesh.
     reason: str = ''
+    #: DP-7868. The run ended early and kept the stages it had finished.
+    kept: bool = False
+    #: DP-8008. An imported mesh: no run made it, and none was accepted.
+    imported: bool = False
 
     # -- producing side ---------------------------------------------------- #
 
@@ -618,7 +762,10 @@ class RunResultHandle:
                 finished_at=finished_at,
                        cell_count=_cell_count(payload),
                        surface_path=surface,
-                       reason=_failure_reason(payload))
+                       reason=_failure_reason(payload),
+                       kept=payload.get('earlier_mesh') != 'kept' and bool(
+                           payload.get('kept_stages')
+                           or payload.get('kept_mesh_pending')))
         # DP-7196. A run that built a mesh and still ended failed says why:
         # a refused publication (a folded periodic pair, DP-7131) left the
         # run line reading only "candidate" over the cells.
@@ -792,10 +939,17 @@ class RunResultHandle:
 
     def describe(self) -> str:
         """The line the viewport header shows above the picture."""
-        disposition = _DISPOSITION.get(self.verdict, self.verdict)
+        disposition = (_KEPT if self.kept else
+                       _DISPOSITION.get(self.verdict, self.verdict))
+        if (self.label and self.engine == 'snappy' and not self.run_id
+                and self.verdict == ACCEPTED):
+            disposition = _STEP_FINISHED
         name = self.run_name()
         # DP-6490. A labelled mesh no run claims is not given the word "run".
-        if self.label:
+        if self.imported:
+            when = _when_text(self.finished_at)
+            parts = [f'{self.label} {when}' if when else self.label]
+        elif self.label:
             parts = [self.label] + ([name] if name else []) + [disposition]
         else:
             parts = [name or 'run', disposition]
@@ -845,16 +999,29 @@ def first_sentence(text: str) -> str:
 
 
 def _check_note(payload: dict) -> str:
-    """DP-7130. ``'checkMesh: not runnable'`` when the run's own check says so."""
+    """DP-7130. The run's own check, when it found the mesh Poor or unusable.
+
+    DP-7375. In the word the strip uses. A run recorded without a level is
+    named only when its check failed.
+    """
+    from foammesh.core.quality.level import POOR, UNUSABLE, level_word
+
     check = payload.get('check_mesh')
     if not isinstance(check, dict) or not check.get('ran'):
         return ''
-    if (check.get('mesh_ok') is not False
-            and str(check.get('severity') or '') != 'blocking'):
+    if (check.get('mesh_ok') is not False and not check.get('stopped')
+            and str(check.get('severity') or '') != 'blocking'
+            and str(check.get('level') or '') not in (POOR, UNUSABLE)):
         return ''
     if check.get('check') == 'quality.su2_readiness':
         return 'SU2 readiness check: not ready'
-    return 'checkMesh: not runnable'
+    if check.get('stopped') and check.get('level') != UNUSABLE:
+        return 'the mesh check did not finish'                  # DP-8911
+    if not check.get('level'):
+        return 'checkMesh: failed'
+    if check['level'] not in (POOR, UNUSABLE):
+        return ''
+    return f"mesh check: {level_word(check['level'])}"
 
 
 def _published_case_root(payload: dict, case: Path) -> str:
@@ -933,6 +1100,23 @@ def _reopened_publication(case: Path, document: dict) -> dict:
     return dict(publication, destination=str(case / 'constant' / 'polyMesh'))
 
 
+def case_holds_another_mesh(case_path, document) -> bool:
+    """DP-7872. Whether the case's polyMesh cannot be this run's.
+
+    Only by what is recorded, never by the times of files or the clock: a
+    copy, an unpacked file, a FAT disk or a clock set back changes those and
+    not the mesh. A run that left no polyMesh in the case has none that is
+    there now. One an earlier mesh was put back over is marked by the restore
+    (``discarded``), which :func:`case_results` reads.
+    """
+    publication = (document or {}).get('publication')
+    if not isinstance(publication, dict) or not publication.get(
+            'no_case_mesh'):
+        return False
+    mesh = Path(case_path) / 'constant' / 'polyMesh'
+    return any((mesh / name).is_file() for name in ('points', 'points.gz'))
+
+
 def verdict_for_disposition(disposition: str, *, built: bool) -> str:
     """The verdict for one of ``core.gmsh.manifest``'s dispositions.
 
@@ -1003,8 +1187,26 @@ def _handle_from_manifest(case: Path, run_root: Path,
         case_path=case, engine=str(document.get('engine_id') or ''))
 
 
+def _any_mesh_in(case: Path) -> bool:
+    """Whether the case holds an OpenFOAM mesh of any kind: its own, one of a
+    region or a time, or one still split among the processors."""
+    return any((folder / name).is_file()
+               for pattern in ('constant/polyMesh', 'constant/*/polyMesh',
+                               '[0-9]*/polyMesh',
+                               'processor[0-9]*/constant/polyMesh',
+                               'processor[0-9]*/constant/*/polyMesh',
+                               'processor[0-9]*/[0-9]*/polyMesh')
+               for folder in case.glob(pattern)
+               for name in ('faces', 'faces.gz', 'points', 'points.gz'))
+
+
 def case_results(case_path) -> list:
-    """Every run this case still holds a manifest for, newest first."""
+    """Every run whose mesh this case still holds, newest first.
+
+    DP-8079. snappyHexMesh writes the case's own mesh and leaves none with
+    its run, so no such run is listed once an unlock has taken the mesh: the
+    case was opened under "Meshed with snappyHexMesh at 10:08 · accepted".
+    """
     case = Path(case_path)
     runs = case / 'foammesh' / 'runs'
     try:
@@ -1016,7 +1218,8 @@ def case_results(case_path) -> list:
         if not run_root.is_dir():
             continue
         document = _read_manifest(run_root)
-        if not document:
+        # DP-7643. A step was unlocked since: not a mesh of the case.
+        if not document or document.get('discarded'):
             continue
         stamp = str(document.get('finished_at')
                     or document.get('launched_at')
@@ -1024,7 +1227,15 @@ def case_results(case_path) -> list:
         found.append((stamp, run_root.name,
                       _handle_from_manifest(case, run_root, document)))
     found.sort(key=lambda row: (row[0], row[1]), reverse=True)
-    return [handle for _stamp, _name, handle in found]
+    handles = [handle for _stamp, _name, handle in found]
+    if (any(_meshed_in_place(handle) for handle in handles)
+            and not _any_mesh_in(case)):
+        handles = [item for item in handles if not _meshed_in_place(item)]
+    return handles
+
+
+def _meshed_in_place(handle) -> bool:
+    return handle.engine != 'gmsh' and handle.artifact_format == POLY_MESH
 
 
 def accepted_result(case_path, *, exclude_run: str = ''):
@@ -1032,14 +1243,130 @@ def accepted_result(case_path, *, exclude_run: str = ''):
 
     The separate accepted-result pointer of section 4.2: the newest run that
     was accepted *and* published. A rejected candidate never becomes this,
-    whatever it left behind in its own directory.
+    whatever it left behind in its own directory. An imported mesh is in its
+    place when the case holds one (DP-8008).
     """
+    imported = imported_result(case_path)
+    if imported is not None:
+        return imported
+    if _unfinished_mesh(case_path) is not None:
+        return None
     for handle in case_results(case_path):
         if exclude_run and handle.run_id == exclude_run:
+            continue
+        if _replaced(case_path, handle):
             continue
         if handle.verdict == ACCEPTED and handle.artifact_format == POLY_MESH:
             return handle
     return None
+
+
+def _replaced(case_path, handle) -> bool:
+    return case_holds_another_mesh(case_path, _read_manifest(
+        Path(case_path) / 'foammesh' / 'runs' / handle.run_id))
+
+
+def _unfinished_mesh(case_path) -> dict | None:
+    """The record of the case's mesh when a step of the snappy route wrote it
+    and no Run to end did, else ``None``.
+
+    DP-7868. A run's publication is honoured whenever the case has a
+    polyMesh, so the Snap mesh kept from a cancelled run was named as the
+    finished run before it, "accepted".
+    """
+    from foammesh.core.mesh import mesh_stage
+
+    entry = mesh_stage.read(case_path)
+    return entry if entry and entry.get('steps') and not entry.get(
+        'finished') else None
+
+
+def unfinished_result(case_path):
+    """The mesh a step of the snappy route left in the case, named by that
+    step, or ``None`` when a whole run or something else made the mesh."""
+    from foammesh.core.mesh.mesh_stage import STEP_NAMES
+
+    entry = _unfinished_mesh(case_path)
+    if entry is None:
+        return None
+    step = str(entry['steps'][-1])
+    name = STEP_NAMES.get(step, step)
+    if not _kept_from_stopped_run(case_path, step):
+        return stage_result(case_path, name,
+                            finished_at=str(entry.get('at') or ''))
+    return stage_result(case_path, KEPT_FROM_STOPPED.format(name),
+                        finished_at=str(entry.get('at') or ''),
+                        finished=False)
+
+
+#: The name of the stage a stopped or failed Run to end kept.
+KEPT_FROM_STOPPED = '{0}, kept from the stopped run'
+
+
+def _kept_from_stopped_run(case_path, step: str) -> bool:
+    """Whether *step* is the last one a Run to end kept that did not finish."""
+    try:
+        kept = json.loads((Path(case_path) / 'foammesh'
+                           / 'pipeline-resume.json').read_text(
+                               encoding='utf-8'))['kept']
+        if str(kept[-1]['stage']) != step:
+            return False
+        # DP-8630. An earlier mesh that ends at the same step, put back.
+        from foammesh.core.jobs import stage_snapshots
+        live = stage_snapshots.live_kept_stage(case_path)
+        return live is None or live[1] != step or live[0] == str(
+            kept[-1].get('revision') or live[0])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return False
+
+
+def imported_result(case_path):
+    """DP-8008. The mesh of the case when it was imported, named by its file,
+    or ``None``.
+
+    A run's publication is honoured whenever the case has a polyMesh, so a
+    mesh imported over a finished run was named as that run's, "accepted".
+    The import wrote down the mesh it brought, so this holds as well after a
+    restore, an undo, a change of mesher and in another copy of the case.
+    """
+    from foammesh.core.case import (
+        ArtifactHistoryStore, MeshOrigin, fingerprint_poly_mesh,
+        load_case_metadata)
+    from foammesh.core.case.artifact_history import import_of_mesh
+
+    case = Path(case_path)
+    mesh = case / 'constant' / 'polyMesh'
+    if not mesh.is_dir() or not ArtifactHistoryStore(case).path.is_file():
+        return None
+    try:
+        found = fingerprint_poly_mesh(mesh)
+    except (OSError, ValueError):
+        return None
+    try:
+        record = load_case_metadata(case)
+        if (record.mesh_origin is MeshOrigin.GENERATED
+                and record.mesh_fingerprint == found):
+            return None                 # a run made the same mesh since
+    except (OSError, ValueError):
+        pass
+    entry = import_of_mesh(case, found.digest)
+    if entry is None:
+        return None
+    return RunResultHandle(
+        verdict=ACCEPTED, case_root=str(case), artifact_path=str(mesh),
+        fingerprint=fingerprint_of(mesh), artifact_format=POLY_MESH,
+        label=_import_label(entry.details), finished_at=entry.timestamp,
+        imported=True)
+
+
+def _import_label(details: dict) -> str:
+    """``Imported from duct.msh``; a case folder by its own name."""
+    source = str(details.get('source_file') or details.get('source_case')
+                 or '').replace('\\', '/').rstrip('/')
+    parts = [part for part in source.split('/') if part]
+    while len(parts) > 1 and parts[-1] in ('polyMesh', 'constant'):
+        parts.pop()
+    return f'Imported from {parts[-1]}' if parts else 'Imported mesh'
 
 
 def unclaimed_case_mesh(case_path):
@@ -1059,6 +1386,45 @@ def unclaimed_case_mesh(case_path):
         artifact_format=POLY_MESH, label='mesh already in this case')
 
 
+def stage_result(case_path, label: str, *, finished_at: str = '',
+                 finished: bool = True) -> RunResultHandle:
+    """The mesh a snappyHexMesh stage left in the case, named by *label*.
+
+    DP-7599. A stage writes the case's own mesh and no run record, so the
+    line above the picture went on naming the last run: "no mesh for this
+    run - the run was cancelled" over the mesh a stage had just finished.
+    *finished* is False for the stage kept from a run that was stopped.
+    """
+    mesh = Path(case_path) / 'constant' / 'polyMesh'
+    return RunResultHandle(
+        engine='snappy', verdict=ACCEPTED if finished else CANDIDATE,
+        case_root=str(case_path), artifact_path=str(mesh),
+        fingerprint=fingerprint_of(mesh), artifact_format=POLY_MESH,
+        label=label, finished_at=finished_at)
+
+
+def kept_result(case_path, *, exclude_run: str = '',
+                root_mesh_stale: bool = False):
+    """DP-8591. The mesh the case still has after a run that made none, or
+    ``None``: never one a check refused, which is no mesh of the case."""
+    if root_mesh_stale and imported_result(case_path) is None:
+        unclaimed = unclaimed_case_mesh(case_path)
+        if unclaimed is not None:
+            return unclaimed
+    found = (accepted_result(case_path, exclude_run=exclude_run)
+             or unfinished_result(case_path))
+    if found is not None:
+        return found
+    # A finished run that wrote only Gmsh's own file (SU2, or no target).
+    for handle in case_results(case_path):
+        if (handle.run_id != exclude_run and handle.verdict == ACCEPTED
+                and handle.drawable):
+            if _replaced(case_path, handle):
+                break
+            return handle
+    return unclaimed_case_mesh(case_path)
+
+
 def result_on_open(case_path, *, root_mesh_stale=False):
     """What to draw when a case is opened, named by the run that made it.
 
@@ -1075,14 +1441,22 @@ def result_on_open(case_path, *, root_mesh_stale=False):
     is drawn on its own account, and never swapped for a run's native file,
     which holds the old mesh.
     """
+    imported = imported_result(case_path)
+    if imported is not None:
+        return imported
     if root_mesh_stale:
         unclaimed = unclaimed_case_mesh(case_path)
         if unclaimed is not None:
             return unclaimed
+    unfinished = unfinished_result(case_path)
+    if unfinished is not None and unfinished.drawable:
+        return unfinished
     accepted = accepted_result(case_path)
     if accepted is not None and accepted.drawable:
         return accepted
     for handle in case_results(case_path):
         if handle.drawable:
+            if _replaced(case_path, handle):
+                break
             return handle
     return unclaimed_case_mesh(case_path)

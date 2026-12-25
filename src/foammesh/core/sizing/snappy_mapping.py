@@ -10,10 +10,12 @@ group) get no proposal: the field reaches the mesh through keys v13 reads.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
 from foammesh.core.facade import feature_angle as angle_rules
+from foammesh.core.quantities import count_text
 
 from .proposals import Proposal
 
@@ -90,7 +92,11 @@ def base_cell_of(bounds, cells) -> float:
     return float(np.mean(edges))
 
 
-def base_grid(field, bounds, locked_cells=None, user_cell=None):
+def grid_badge(size: float, cells) -> str:
+    return f'field: {_mm(size)} -> {cells[0]} × {cells[1]} × {cells[2]}'
+
+
+def base_grid(field, bounds, locked_cells=None, user_cell=None, grid=None):
     """Row: Base grid cells. Returns ``(proposals, base_cell)``.
 
     ``locked_cells`` is the user's grid; it is respected, and every level
@@ -98,17 +104,39 @@ def base_grid(field, bounds, locked_cells=None, user_cell=None):
     cell of a grid the user typed or already ran (FIX-H): the proposals stay,
     as the badge the Base grid page offers, but Apply does not write them,
     so every level below is computed against the cell the mesh really has.
+    ``grid`` (DP-7530) is ``service.writer_grid``: the counts over the block
+    the writer makes. Without it the counts are over *bounds* alone, which is
+    that block only when it is flush with the bodies.
     """
     if locked_cells is not None:
         cells = tuple(int(item) for item in locked_cells)
         return [], base_cell_of(bounds, cells)
-    cells = base_grid_cells(bounds, field.hbulk)
-    cell = base_cell_of(bounds, cells)
+    if grid is not None:
+        cells, cell = tuple(grid['cells']), float(grid['cell'])
+    else:
+        cells = base_grid_cells(bounds, field.hbulk)
+        cell = base_cell_of(bounds, cells)
     if user_cell is not None and float(user_cell) > 0:
         cell = float(user_cell)
-    badge = (f'field: {_mm(field.hbulk)} -> '
-             f'{cells[0]} × {cells[1]} × {cells[2]}')
+    badge = grid_badge(field.hbulk, cells)
     rule = 'hbulk rounded so the bounding box divides into whole cells'
+    if grid is not None:
+        # DP-7530. ``size`` is kept with each of them, so they are counted
+        # again when the block changes. The target size goes with the counts:
+        # it is what the grid is written from where counts would fill a far
+        # field at the bulk size.
+        size = float(field.hbulk)
+        rows = [Proposal(BASE_MODE, grid['mode'],
+                         'the field gives the size of the cells', badge),
+                Proposal(BASE_X, cells[0], rule, badge),
+                Proposal(BASE_Y, cells[1], rule, badge),
+                Proposal(BASE_Z, cells[2], rule, badge)]
+        if not grid.get('typed_size'):
+            rows.append(Proposal(BASE_TARGET, size, 'the bulk size',
+                                 f'field: {_mm(size)}'))
+        for row in rows:
+            row.size = size
+        return rows, cell
     # GN25f. Cell counts are read only in counts mode: without this row the
     # applied 14 x 14 x 5 sat beside a target size that still made the grid.
     return ([Proposal(BASE_MODE, 'counts', 'the field gives cell counts', badge),
@@ -208,6 +236,66 @@ def feature_edge_level(edge_sizes, base_cell: float, surface: str) -> Proposal |
                     f'field: {_mm(h)} -> level {level}')
 
 
+#: DP-7532. The rule of :func:`no_edge_level`.
+NO_EDGES = 'no feature edge: the level of the surface'
+
+
+def no_edge_level(stats: dict, base_cell: float, surface: str) -> Proposal:
+    """The feature level of a surface with no feature edge: its own minimum.
+
+    DP-7532. Without a proposal the control kept its default of level 1, and
+    an open border of a part extracted on its own was refined for nothing.
+    """
+    level = level_for(base_cell, stats['size_p90'])
+    return Proposal(row_target(SURFACES, surface, 'featureEdgeRefinementLevel'),
+                    level, NO_EDGES, f'field: level {level}')
+
+
+#: DP-8155. The rule of the levels :func:`body_levels` raised.
+OF_THE_BODY = 'the level that puts the cells asked for across the body'
+
+
+def body_levels(rows, needs: dict) -> list[Proposal]:
+    """*rows* with the levels of the surfaces in *needs* no lower than these.
+
+    DP-8155. The field measures the gaps of the space the surfaces enclose,
+    not how thick a body in it is: a plate of 1 mm typed Cell zone was given
+    cells of 15.8 mm, and the zone would have been the duct. DP-8175: with
+    cells that lie in it, two across, the check of the mesh called it poor,
+    so a body gets the cells across that a gap gets. *needs* is
+    ``{surface: Place}`` (``geometry/zone_cells``). A gap increment is counted
+    from the maximum level, so it gives back what that one gained.
+    """
+    rows, at = list(rows), {}
+    for index, row in enumerate(rows):
+        at[row.target] = index
+    for surface, need in needs.items():
+        def raised(element, level, surface=surface, need=need):
+            target = row_target(SURFACES, surface, element)
+            old = rows[at[target]].value if target in at else 0
+            if target in at and old >= level:
+                return 0
+            made = Proposal(target, level, OF_THE_BODY,
+                            f'field: {_mm(need.thickness or need.size)} thick '
+                            f'-> level {level} ({_mm(need.size)})')
+            if target in at:
+                rows[at[target]] = made
+            else:
+                at[target] = len(rows)
+                rows.append(made)
+            return level - old
+
+        raised('surfaceRefinement.minimumLevel', need.level)
+        gained = raised('surfaceRefinement.maximumLevel', need.level)
+        if need.edges:
+            raised('featureEdgeRefinementLevel', need.level)
+        gap = at.get(row_target(SURFACES, surface, 'gapLevelIncrement'))
+        if gained and gap is not None:
+            rows[gap] = replace(rows[gap],
+                                value=max(0, rows[gap].value - gained))
+    return rows
+
+
 def included_angle(feature_angle: float, surface: str) -> Proposal:
     value = angle_rules.included_angle(feature_angle)
     return Proposal(row_target(SURFACES, surface, 'includedAngle'), value,
@@ -215,8 +303,28 @@ def included_angle(feature_angle: float, surface: str) -> Proposal:
                     f'field: {value:g} deg')
 
 
+def gap_size(stats: dict, largest=None) -> float | None:
+    """The feature size of a surface that faces a gap, ``None`` without one.
+
+    DP-7534. The tool answers its largest size (*largest*) where it found no
+    gap and -1 where it measured none; neither is the size of a gap.
+    """
+    feature = stats.get('feature_size_p10')
+    if feature is None or not math.isfinite(feature) or feature <= 0 \
+            or feature >= 1e29:
+        return None
+    if largest and feature >= float(largest) * (1.0 - 1e-6):
+        return None
+    return float(feature)
+
+
+def largest_size(field) -> float | None:
+    """The largest size the field was allowed to give."""
+    return (getattr(field, 'settings', None) or {}).get('hmax')
+
+
 def gap_level_increment(stats: dict, base_cell: float, nodes_per_gap: int,
-                        surface: str) -> Proposal | None:
+                        surface: str, largest=None) -> Proposal | None:
     """``max(0, round(log2(h_max_level / max(feature_size_p10, size_min))))``.
 
     Only where O4 is finite on that surface and the thin-region rule is on
@@ -233,8 +341,8 @@ def gap_level_increment(stats: dict, base_cell: float, nodes_per_gap: int,
     pipe with its feature size clamped to hMax) adds nothing. The nearest level
     is used, as on the other level rows.
     """
-    feature = stats.get('feature_size_p10')
-    if not nodes_per_gap or feature is None or not math.isfinite(feature)             or feature <= 0 or feature >= 1e29:
+    feature = gap_size(stats, largest)
+    if not nodes_per_gap or feature is None:
         return None
     high = max_level(base_cell, stats)
     h_level = cell_size_at(base_cell, high)
@@ -295,7 +403,8 @@ def distance_bands(distances_by_level: dict, surface: str) -> list[Proposal]:
     ramp = [[float(distance), int(level)] for level, distance in ordered]
     return [Proposal(ramp_target(surface), ramp,
                      'distance where the field reaches baseCell / 2^level',
-                     f'field: {len(ramp)} bands to {_mm(ramp[-1][0])}')]
+                     f'field: {count_text(len(ramp), "band")} to '
+                     f'{_mm(ramp[-1][0])}')]
 
 
 def ramp_target(key: str) -> str:
@@ -332,7 +441,7 @@ def distance_to_level(field, origins, directions, base_cell: float,
 def snap_features(feature_edge_count: int) -> list[Proposal]:
     """Explicit feature snap when O5 is non-empty, implicit otherwise."""
     explicit = feature_edge_count > 0
-    badge = (f'field: {feature_edge_count} feature edges' if explicit
+    badge = (f'field: {count_text(feature_edge_count, "feature edge")}' if explicit
              else 'field: no feature edges')
     rule = 'explicit when O5 is non-empty, implicit otherwise'
     return [Proposal(FEATURE_SNAPPING,
@@ -389,11 +498,9 @@ def wall_gaps(field, nodes_per_gap: int) -> dict:
         return {}
     gaps = {}
     for name, stats in field.per_surface().items():
-        feature = stats.get('feature_size_p10')
-        if feature is None or not math.isfinite(feature) or feature <= 0 \
-                or feature >= 1e29:
-            continue
-        gaps[name] = float(feature) * int(nodes_per_gap)
+        feature = gap_size(stats, largest_size(field))
+        if feature is not None:
+            gaps[name] = feature * int(nodes_per_gap)
     return gaps
 
 
@@ -512,9 +619,8 @@ def thin_region_warnings(field, layer_totals: dict) -> list[dict]:
     warnings = []
     stats = field.per_surface()
     for patch, total in layer_totals.items():
-        feature = (stats.get(patch) or {}).get('feature_size_p10')
-        if feature is None or not math.isfinite(feature) or total <= 0 \
-                or feature >= 1e29:
+        feature = gap_size(stats.get(patch) or {}, largest_size(field))
+        if feature is None or total <= 0:
             continue
         if feature < 2.0 * total:
             warnings.append({'patch': patch, 'feature_size': feature,

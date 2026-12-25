@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 from foammesh.core.project import Event
 from foammesh.view.theming.metrics import FORM_MARGIN
 from foammesh.support.tasks import spawn
+from widgets.progress_dialog import localTasks
 
 
 #: An operation id: dotted lower-case words (``workflow.run_stage``).
@@ -39,7 +40,46 @@ def _operation_titles() -> dict[str, str]:
     return titles
 
 
-def job_display_name(name: str) -> str:
+#: DP-8301. What a snappy run is doing, by the step or the program of its
+#: job. The names are the nodes of `core/execution/dag.py`.
+STAGE_TEXTS = {
+    'blockMesh': 'Making the base grid',
+    'surfaceFeatures': 'Extracting feature edges',
+    'decomposePar': 'Splitting the case for the workers',
+    'castellation': 'Castellation: refining and removing cells',
+    'snap': 'Snapping the cells to the surfaces',
+    'layers': 'Adding boundary layers',
+    'snappyHexMesh': 'Meshing with snappyHexMesh',
+    'checkMesh': 'Checking the mesh',
+    'reconstructSnap': 'Joining the parts of the workers',
+    'reconstructPar': 'Joining the parts of the workers',
+    'createNonConformalCouples': 'Coupling the interfaces',
+}
+#: DP-8458. The programs of an export, by the start of their names. The
+#: progress of the export beside it says which part it is at.
+EXPORT_TEXTS = {
+    'authored export: ': 'Exporting the mesh',
+    'FoamMesh file export: ': 'Checking the exported mesh',
+    'foamMeshToFluent': 'Exporting the mesh',
+    'foamFormatConvert ': 'Converting the case files',
+}
+#: DP-8754. The checks that follow checkMesh.
+CHECK_TEXTS = {
+    'quality.fidelity': 'Comparing the mesh with the geometry',
+    'quality.resolution': 'Counting the cells across the geometry',
+    'quality.summary': 'Putting the quality checks together',
+}
+_PIPELINE = 'workflow.pipeline.'
+#: Operations that run one step, which their job names beside its name.
+_STEP_RUNS = ('workflow.run_stage',)
+
+
+def stage_text(stage: str) -> str:
+    """The words for one step of a run, or ``''`` when it has none."""
+    return STAGE_TEXTS.get(str(stage or '').rstrip('0123456789'), '')
+
+
+def job_display_name(name: str, stage: str = '') -> str:
     """Words for a person for a job's name.
 
     DP-7073. A job started by a facade operation is named by its id, and the
@@ -47,8 +87,18 @@ def job_display_name(name: str) -> str:
     stays the job's name everywhere else (run records, the local API); only
     the status line says it in words: the operation's own title, or
     "Working" for an id without one. Program names (snappyHexMesh) stand.
+    DP-8301: a step of a run is said by what it does.
     """
     text = str(name or '')
+    if text.startswith(_PIPELINE):
+        return stage_text(text[len(_PIPELINE):]) or 'Working'
+    if text in CHECK_TEXTS:
+        return CHECK_TEXTS[text]
+    if text in _STEP_RUNS and stage_text(stage):
+        return stage_text(stage)
+    for start, words in EXPORT_TEXTS.items():
+        if text.startswith(start):
+            return words
     if not _OPERATION_ID.match(text):
         return text
     return _operation_titles().get(text) or 'Working'
@@ -59,6 +109,8 @@ class _ActiveJob:
     name: str
     started: float
     cancelling: bool = False
+    #: DP-8301. The step the job runs, where its name does not say it.
+    step: str = ''
     #: Latest progress line, so a long job says what it is doing rather than
     #: only how long it has been doing it. A surface check once ran for over
     #: seven hours showing nothing but a rising clock.
@@ -75,8 +127,10 @@ class JobProgressTracker:
     _jobs: dict[str, _ActiveJob] = field(default_factory=dict)
     _order: list[str] = field(default_factory=list)
 
-    def on_started(self, job_id: str, name: str, *, now: float | None = None):
-        self._jobs[job_id] = _ActiveJob(name, time.monotonic() if now is None else now)
+    def on_started(self, job_id: str, name: str, *, now: float | None = None,
+                   step: str = ''):
+        self._jobs[job_id] = _ActiveJob(
+            name, time.monotonic() if now is None else now, step=step)
         self._order.append(job_id)
 
     def on_cancel_requested(self, job_id: str):
@@ -123,7 +177,7 @@ class JobProgressTracker:
         if job_id is None:
             return ''
         job = self._jobs[job_id]
-        name = job_display_name(job.name)
+        name = job_display_name(job.name, job.step)
         if job.stage:
             name = f'{name} — {job.stage}'
         if job.cancelling:
@@ -148,6 +202,11 @@ class JobProgressTracker:
         if hours:
             return f'{hours:d}:{minutes:02d}:{remainder:02d}'
         return f'{minutes:d}:{remainder:02d}'
+
+
+def _leave(unsubscribes):
+    while unsubscribes:
+        unsubscribes.pop()()
 
 
 class JobProgressWidget(QWidget):
@@ -188,16 +247,18 @@ class JobProgressWidget(QWidget):
             events.subscribe(Event.JOB_FAILED, self._onFinished),
             events.subscribe(Event.JOB_CANCELLED, self._onFinished),
         ]
+        # DP-7966. A window that goes without its close event leaves as well.
+        self.destroyed.connect(
+            lambda *_args, gone=self._unsubscribes: _leave(gone))
+        localTasks().changed.connect(self._otherTaskChanged)         # DP-8458
         self.hide()
 
     def shutdown(self):
-        for unsubscribe in self._unsubscribes:
-            unsubscribe()
-        self._unsubscribes = []
+        _leave(self._unsubscribes)
         self._timer.stop()
 
-    def _onStarted(self, *, job_id, name, **_kwargs):
-        self._tracker.on_started(job_id, name)
+    def _onStarted(self, *, job_id, name, stage='', **_kwargs):
+        self._tracker.on_started(job_id, name, step=str(stage or ''))
         self._timer.start()
         self._refresh()
 
@@ -228,9 +289,25 @@ class JobProgressWidget(QWidget):
             self._timer.stop()
         self._refresh()
 
+    @staticmethod
+    def _taskOfTheJob():
+        """DP-8458. The progress window shown beside this one whose Cancel
+        stops the job too, or None."""
+        dialog = localTasks().current()
+        return (dialog if dialog is not None and dialog.stopsJobs
+                and dialog.isCancelable() else None)
+
+    def _otherTaskChanged(self):
+        if self._tracker.active:
+            self._refresh()
+
     def _cancelCurrent(self):
         job_id = self._tracker.current_job_id
         if job_id is None:
+            return
+        task = self._taskOfTheJob()
+        if task is not None:
+            task.requestCancel()
             return
         self._tracker.on_cancel_requested(job_id)
         self._refresh()
@@ -248,6 +325,10 @@ class JobProgressWidget(QWidget):
 
         if budget_module.cancel(job_id):
             return
+        # DP-8452. Nor does the manager know a step of the Gmsh session.
+        from foammesh.core.jobs import session_actions
+        if session_actions.cancel(job_id):
+            return
         await self._jobManager.cancel(job_id)
 
     def _refresh(self):
@@ -260,4 +341,6 @@ class JobProgressWidget(QWidget):
         idle = self._tracker.idle and not self._tracker.cancelling
         self._keepWaiting.setVisible(idle)
         self._cancel.setText(self.tr('Stop') if idle else self.tr('Cancel'))
+        # DP-8458. One Cancel for one thing; Stop answers "no output".
+        self._cancel.setVisible(idle or self._taskOfTheJob() is None)
         self.show()

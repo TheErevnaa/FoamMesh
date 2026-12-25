@@ -7,20 +7,24 @@ new case copy instead of changing the case that is open in FoamMesh.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 from foammesh.core.case import (
-    ArtifactState, CaseMetadata, CaseMetadataError, MeshOrigin, classify_case,
-    copy_case_directory, fingerprint_poly_mesh, load_case_metadata,
+    ArtifactState, CaseMetadataError, MeshOrigin,
+    adopt_unrecorded_workflow_mesh, classify_case, copy_case_directory,
+    fingerprint_poly_mesh, load_case_metadata, new_case_metadata,
     record_artifact_event, save_case_metadata, workflow_after_mesh_mutation,
 )
+from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
 from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
 from foammesh.core.quality import CheckMeshResult, MeshCheckService
 
 from .info import MeshInfo, MeshInfoService
+from .mesh_preview import cut_mesh_sentence
 from .recovery import MeshRecoveryPoint, MeshRecoveryService
 
 
@@ -202,11 +206,17 @@ class MeshRepairService:
             runs_in_copy=request.operation is RepairOperation.SUBSET_CELLS,
             configuration_path=config_path, configuration_text=config_text)
 
+    @replaces_case_mesh(first_case)
     async def run(self, case_path: str | Path, request: RepairRequest,
-                  *, subset_destination: str | Path | None = None, on_line=None) -> RepairRun:
+                  *, subset_destination: str | Path | None = None,
+                  timeout: float | None = None, on_line=None) -> RepairRun:
         source = Path(case_path).resolve()
         request.validate_prerequisites(source)
-        target, copied_from = self._target_case(source, request, subset_destination)
+        # DP-7970. A subset copies the whole case: off the window's thread.
+        target, copied_from = await asyncio.to_thread(
+            self._target_case, source, request, subset_destination)
+        # DP-7744. While the files are still the ones its run published.
+        adopt_unrecorded_workflow_mesh(target)
         before = self._info.inspect(target)
         recovery = self._recovery.snapshot(target, operation=f'repair:{request.operation.value}')
         utility = self._utilities.get(request.operation.utility_name)
@@ -222,7 +232,7 @@ class MeshRepairService:
         job_request = JobRequest(
             name=f'repair {request.operation.value}', argv=command, cwd=target,
             mutation=True, log_path=target / 'foammesh' / 'logs' / f'repair-{request.operation.value}.log',
-            timeout=300.0, cleanup_argv=cleanup_argv)
+            timeout=timeout, cleanup_argv=cleanup_argv)
         job = (await self._jobs.run(job_request) if on_line is None else
                await self._jobs.run(job_request, on_line=on_line))
         if job.status is not JobStatus.DONE:
@@ -235,6 +245,9 @@ class MeshRepairService:
             return RepairRun(request, target, job, recovery, True, before, None, copied_from=copied_from)
 
         try:
+            cut = cut_mesh_sentence(target / 'constant' / 'polyMesh')
+            if cut:                                            # DP-8938
+                raise ValueError(cut)
             after = self._info.inspect(target)
             self._record_mutation(target, request)
         except (OSError, ValueError, RuntimeError, CaseMetadataError) as error:
@@ -299,4 +312,4 @@ class MeshRepairService:
             authored_workflow_suspended=suspended,
             provenance=provenance,
         )
-        save_case_metadata(case, previous.evolve(**changes) if previous else CaseMetadata(**changes))
+        save_case_metadata(case, (previous or new_case_metadata(case)).evolve(**changes))

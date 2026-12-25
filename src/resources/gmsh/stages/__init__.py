@@ -9,12 +9,16 @@ in the same order with the same job.
 """
 from __future__ import annotations
 
+from .bodies_apart import BodiesApartStage
 from .build_follow import BuildFollowStage
+from .carried import CarriedStage
 from .common import (
     InvalidSurfaceMesh, Ledger, LayerCollision, LayerFold, LayerLanding,
-    LayerPlanRefusal, MeshFailure, SurfaceCrossing, TESTED_RECOMBINERS, _cavities,
-    _successors_of, invalid_surface_counts)
+    LayerPlanRefusal, LayerTip, MeshFailure, PoorSurfaceMesh, SurfaceCrossing,
+    TESTED_RECOMBINERS, _cavities, _successors_of, error_words,
+    invalid_surface_counts)
 from .controls import ControlsStage
+from .embedded import EmbeddedStage
 from .farfield import FarfieldStage
 from .geometry import GeometryStage
 from .healing import HealingStage
@@ -26,6 +30,7 @@ from .scopes import ScopeStage
 from .state import StageBase
 from .structuring import StructuringStage
 from .tagging import TaggingStage
+from .thin_faces import ThinFacesStage, failure_words, said_of
 
 
 class NullReporter:
@@ -40,5 +45,8 @@ class NullReporter:
 class StageRun(StageBase, GeometryStage, HealingStage, ScopeStage,
                FarfieldStage, StructuringStage, ControlsStage, LayersStage,
                PeriodicStage, TaggingStage, RecombinationStage,
-               BuildFollowStage, RolesStage):
+               BuildFollowStage, RolesStage, EmbeddedStage, ThinFacesStage,
+               CarriedStage, BodiesApartStage):
     """Every stage body, on the state they share."""
+
+    may_be_built_on = True                                  # DP-8906

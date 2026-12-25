@@ -7,10 +7,12 @@ from typing import NamedTuple
 import qasync
 import shiboken6
 
-from PySide6.QtCore import QCoreApplication, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import (
+    QCoreApplication, QEvent, QObject, QSignalBlocker, Qt, QTimer, Signal)
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QButtonGroup
 
+from foammesh.core import display_unit
 from foammesh.core.geometry.diagnostics.repair import (
     REPAIR_BANDS, TESSELLATED_ACTIONS,
 )
@@ -26,26 +28,34 @@ from PySide6.QtWidgets import (
 from widgets.fit_to_text import FlowLayout, fit_to_text
 
 from foammesh.app import app
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.outside_task import modal
-from foammesh.core.facade.errors import FacadeError
+from foammesh.core.facade.errors import FacadeError, was_cancelled
+from foammesh.view import closed_case
+from foammesh.view.case_change import AsBuilt
 from foammesh.view.facade_client import FailedResult, query, submit
 from foammesh.view.geometry.boundary_panel import BoundaryPanel
 from foammesh.view.geometry.feature_angle_panel import FeatureAnglePanel
-from foammesh.view.step_page import StepPage
+from foammesh.view.step_page import StepPage, open_session
 from foammesh.view.theming.metrics import (
     FORM_MARGIN, MARGIN_NONE, CompactDoubleSpinBox, CompactSpinBox,
     align_unit_column, autofit_table, unit_cell)
 from foammesh.view.theming.sheet_form import (LabelWidthWatcher, SheetForm,
                                                elide_combos,
                                                share_label_width)
+from foammesh.view.widgets.folded_note import FoldedNote
 from foammesh.view.widgets.folder_header import FolderHeader
 from foammesh.view.workflow_controls.lock_chip import (
     CONFIRM, LOCKED, LockChip, ReadOnlyGuard, unlock_ask_text)
 from foammesh.view.widgets.segmented_control import SegmentedControl
+from foammesh.view.widgets.table_filling import filling
 from foammesh.view.workflow_controls.field_widgets import LengthDoubleSpinBox
+from foammesh.view.workflow_controls.length_box import (
+    LengthPointsEdit, ModelLengthBox, length_cell)
 from foammesh.view.widgets.justification_dialog import JustificationDialog
 from widgets import async_message_box as messages
 from widgets.async_dialog import openDialog
+from widgets.progress_dialog import ProgressDialog
 
 #: Findings columns holding a number rather than a name (Count, Size).
 _NUMERIC_FINDING_COLUMNS = (2, 3)
@@ -70,7 +80,7 @@ _ACTION_NAMES = {
     'tess.orient': 'Point every triangle the same way',
     'tess.drop_fragments': 'Drop stray shell fragments',
     'tess.fill_holes': 'Fill holes in the surface',
-    'tess.fix_nonmanifold': 'Separate edges shared by too many triangles',
+    'tess.fix_nonmanifold': 'Remove loose fins',
     'tess.collapse_slivers': 'Collapse needle-thin triangles',
     'tess.detect_intersections': 'Find triangles that pass through each other',
     'cad.analyze': 'Check the solid for defects',
@@ -127,6 +137,17 @@ def repair_effect_text(preview: dict) -> tuple[bool, str]:
         sentences.append(
             'The new revision also leaves out the {0} the reader already '
             'discarded.'.format(count_text(dropped, 'zero-area facet')))
+    # DP-8887. How much of the surface goes with the fins.
+    fins = sum(int((item.get('detail') or {}).get('fins_removed') or 0)
+               for item in preview.get('entries') or ()
+               if isinstance(item.get('detail'), dict))
+    if fins:
+        sentences.append('{0} of loose fins {1} removed.'.format(
+            count_text(fins, 'triangle'), 'is' if fins == 1 else 'are'))
+    # DP-8060. Which small faces go, or that none is small enough.
+    small = (preview.get('small_faces') or {}).get('text')
+    if small:
+        sentences.append(display_unit.in_text(small))
     outcome = effect.get('outcome')
     if outcome == 'none':
         sentences.append('The surface is unchanged, so no new revision is '
@@ -137,8 +158,13 @@ def repair_effect_text(preview: dict) -> tuple[bool, str]:
 def _errorDetail(error) -> str:
     """The sentence a refused facade call carries, or the exception itself."""
     details = getattr(error, 'details', None) or {}
-    return str(details.get('error') or error)
+    return display_unit.in_text(details.get('error') or error)
 
+
+def _isStale(error) -> bool:
+    """DP-8102. Whether *error* says that the geometry is a newer one."""
+    return 'preview_stale' in (
+        str(error), str((getattr(error, 'details', None) or {}).get('error')))
 
 
 def wrapRefusalText(error) -> str:
@@ -191,13 +217,13 @@ class _ElidedLabel(QLabel):
     clearly cut, not where the column happens to end."""
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setPen(self.palette().windowText().color())
-        painter.drawText(
-            self.rect(), int(Qt.AlignmentFlag.AlignVCenter
-                             | Qt.AlignmentFlag.AlignLeft),
-            self.fontMetrics().elidedText(
-                self.text(), Qt.TextElideMode.ElideMiddle, self.width()))
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(
+                self.rect(), int(Qt.AlignmentFlag.AlignVCenter
+                                 | Qt.AlignmentFlag.AlignLeft),
+                self.fontMetrics().elidedText(
+                    self.text(), Qt.TextElideMode.ElideMiddle, self.width()))
 
     def minimumSizeHint(self):
         size = super().minimumSizeHint()
@@ -234,6 +260,25 @@ class _CurrentPageStack(QStackedWidget):
         if page is None:
             return super().sizeHint()
         return page.sizeHint()
+
+
+class _ChoicePage(QWidget):
+    """One choice of the stack above; it asks for no height while hidden.
+
+    DP-7942. The settings column asks the step for its height at the column's
+    width (DP-7079). Qt puts that question to every page of a stack, shown or
+    not, and past the stack itself: the hidden Wrap options answered 540 px
+    with Repair on screen, which needs 108, and the step scrolled.
+    """
+
+    def heightForWidth(self, width):                        # noqa: N802
+        return 0 if self.isHidden() else super().heightForWidth(width)
+
+    def minimumSizeHint(self):                              # noqa: N802
+        size = super().minimumSizeHint()
+        if self.isHidden():
+            size.setHeight(0)
+        return size
 
 
 class PreparationChoices(QWidget):
@@ -322,12 +367,32 @@ class PreparationVerdict(NamedTuple):
     message: str
 
 
+class _WholeText(QObject):
+    """DP-7946. Holds a wrapped label at the height of its lines: the page's
+    scroll area gave it less, and its first and last lines were cut."""
+
+    def __init__(self, label):
+        super().__init__(label)
+        label.installEventFilter(self)
+
+    def eventFilter(self, label, event):  # noqa: N802 (Qt name)
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.FontChange):
+            label.setMinimumHeight(label.heightForWidth(label.width()))
+        return False
+
+
 class GeometryRepairPage(StepPage):
     #: DP-301. Emitted by the control on a choice that finishes preparation.
     #: The shell owns the route out of a step -- settling the task this page
     #: hosts, and opening whichever row the engine says comes next -- so the
     #: page asks for that route rather than growing a second copy of it.
     proceedRequested = Signal()
+    #: DP-7867. What `hasUnsavedEdits` answers may have changed.
+    editsChanged = Signal()
+    #: DP-8102. The press that asked to go on wrote a repair first.
+    _justRepaired = False
+    #: DP-8257. Whether the case shown has yet to say how it was prepared.
+    _wayUnread = True
 
     def __init__(self, ui):
         widget = QWidget(ui.content)
@@ -336,6 +401,10 @@ class GeometryRepairPage(StepPage):
         ui.geometryRepairPage = widget
         super().__init__(ui, widget)
         self._report = None
+        self._readinessAsked = 0
+        self._readinessOwed = False
+        self._readinessCase = None
+        self._followsMesher = False
         self._lastSync = (False, False)
         self._repairPlan = None
         #: DP-300. What the page used to print into the column as indented
@@ -361,8 +430,9 @@ class GeometryRepairPage(StepPage):
         self._lockChip.setVisible(False)
         layout.addWidget(self._lockChip)
         self._readOnly = ReadOnlyGuard(
-            widget, exempt=lambda w: w is self._lockChip,
-            focus_target=lambda: self._lockChip.chip)
+            widget, exempt=self._staysLiveWhenLocked,
+            focus_target=lambda: self._lockChip.chip,
+            reason=self._lockReason)
         # Plan 32 section 4.1. The outline row is `3. Preparation` and the
         # page says the same word at its head. It is everything that has to
         # be true of the geometry before the chosen method can mesh it --
@@ -398,6 +468,14 @@ class GeometryRepairPage(StepPage):
         self._surfaceNamesHeader.setAccessibleDescription(self.tr(
             'Name, merge and split the boundaries the solver will see.'))
         layout.addWidget(self._surfaceNamesHeader)
+        # DP-7892. The names the mesh cannot carry as they are typed. The
+        # note was made for a task that has no page of its own, so nobody saw
+        # it. The open card says it under its list.
+        self._writtenNames = QLabel(widget)
+        self._writtenNames.setObjectName('surfaceNamesNote')
+        self._writtenNames.setWordWrap(True)
+        self._writtenNames.setVisible(False)
+        layout.addWidget(self._writtenNames)
         self._surfaceNamesToggle = QToolButton(widget)
         self._surfaceNamesToggle.setObjectName('surfaceNamesToggle')
         self._surfaceNamesToggle.setText(self.tr('Surface names'))
@@ -674,7 +752,7 @@ class GeometryRepairPage(StepPage):
         are inside the choice they belong to now, and nothing reserves height
         for rows it does not have.
         """
-        tab = QWidget(parent)
+        tab = _ChoicePage(parent)
         layout = QVBoxLayout(tab)
         # DP-344. This page and its two neighbours took the house margin
         # above the first row and below the last, inside a tab pane that
@@ -714,6 +792,7 @@ class GeometryRepairPage(StepPage):
             self.tr('Size'), self.tr('Severity'), self.tr('Repair actions')])
         self._findings.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._findings.setTabKeyNavigation(False)
         self._findings.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows)
         self._findings.setSelectionMode(
@@ -863,7 +942,7 @@ class GeometryRepairPage(StepPage):
             humanise_option(result.get('state', 'idle'))))
 
     def _buildWrapTab(self, parent):
-        tab = QWidget(parent)
+        tab = _ChoicePage(parent)
         layout = QVBoxLayout(tab)
         # DP-344, as on the Repair tab: no dead margin above the first
         # row or below the last.
@@ -894,7 +973,8 @@ class GeometryRepairPage(StepPage):
         self._wrapMode = QComboBox(tab)
         self._wrapMode.addItem(self.tr('External flow'), 'external')
         self._wrapMode.addItem(self.tr('Internal flow'), 'internal')
-        self._wrapSeeds = QLineEdit(tab)
+        # DP-7718. Typed in the project's unit, handed over in metres.
+        self._wrapSeeds = LengthPointsEdit(tab)
         self._wrapSeeds.setPlaceholderText('x,y,z; x,y,z')
         # DP-164. Every row ends with a unit column, whether or not the row
         # has a unit, so the boxes all end at one x -- the rule the
@@ -910,7 +990,7 @@ class GeometryRepairPage(StepPage):
                 (self.tr('Base resolution'), self._wrapResolution, 'cells'),
                 (self.tr('Maximum gap'), self._wrapGap, 'length'),
                 (self.tr('Maximum deviation'), self._wrapDeviation, 'length'),
-                (self.tr('Fluid seeds'), self._wrapSeeds, '')):
+                (self.tr('Fluid seeds'), self._wrapSeeds, 'length')):
             controls.addRow(label, self._lengthCell(control) if unit == 'length'
                             else unit_cell(control, unit))
         layout.addLayout(controls)
@@ -929,12 +1009,14 @@ class GeometryRepairPage(StepPage):
                         unit_cell(self._wrapMinComponent, 'cells'))
         advanced.addRow(self.tr('Smallest feature to preserve'),
                         self._lengthCell(self._wrapSmallestFeature))
+        # DP-7946. Over both columns, and never less tall than its lines.
         precedence = QLabel(self.tr(
-            'Automatic keeps Base resolution active. A positive value derives '
-            'the grid from the smallest feature and takes precedence.'),
-            self._wrapAdvanced)
+            'At 0 the base resolution sets the grid. A value here sets it '
+            'from the smallest feature instead.'), self._wrapAdvanced)
+        precedence.setObjectName('wrapPrecedence')
         precedence.setWordWrap(True)
-        advanced.addRow('', precedence)
+        self._wholeText = _WholeText(precedence)
+        advanced.addRow(precedence)
         align_unit_column((controls, advanced))
         # DP-300/DP-287. A fold that hides settings is a fold the reader has
         # to open to find out whether it matters. The band opens with the
@@ -970,6 +1052,7 @@ class GeometryRepairPage(StepPage):
         layout.addWidget(self._wrapPreview)
         self._wrapMessage = self._refusalLabel(tab)
         layout.addWidget(self._wrapMessage)
+        self._wrapAsBuilt = AsBuilt(tab)
         return tab
 
     def _wrapSizingParameters(self):
@@ -987,7 +1070,7 @@ class GeometryRepairPage(StepPage):
         happened: the decision was recorded, the page refreshed, and the tab it
         was pressed on said exactly what it had said before.
         """
-        tab = QWidget(parent)
+        tab = _ChoicePage(parent)
         layout = QVBoxLayout(tab)
         # DP-344, as on the Repair tab: no dead margin above the first
         # row or below the last.
@@ -1098,7 +1181,7 @@ class GeometryRepairPage(StepPage):
                         and finding.get('message')):
                     continue
                 told.add(str(finding.get('kind')))
-                text = str(finding['message'])
+                text = display_unit.in_text(finding['message'])
                 if text not in messages:
                     messages.append(text)
             stopped = (diagnostics.get('readiness') or {}).get(
@@ -1143,7 +1226,8 @@ class GeometryRepairPage(StepPage):
         if blocked is not None:
             blocked.setVisible(bool(fatal))
         if fatal:
-            state.setText(self._engineFatalSentence(fatal, engine))
+            state.setText(display_unit.in_text(
+                self._engineFatalSentence(fatal, engine)))
             return
         try:
             status = query(app.facadeClient, 'workflow.status').payload
@@ -1170,13 +1254,14 @@ class GeometryRepairPage(StepPage):
         control = LengthDoubleSpinBox(parent)
         control.setDecimals(8)
         control.setRange(0, 1e12 / control.per)
-        control.setSpecialValueText(self.tr('Automatic (from base resolution)'))
+        control.setSpecialValueText(self.tr('By resolution'))
+        control.setToolTip(self.tr('At 0 it follows the base resolution'))
         self._lengthBoxes.append(control)
         return control
 
     @staticmethod
     def _metres(control) -> float:
-        return control.value() * control.per
+        return control.metres()
 
     def _lengthCell(self, control):
         """The box and a unit label that follows the display unit."""
@@ -1190,11 +1275,11 @@ class GeometryRepairPage(StepPage):
         from foammesh.core import display_unit
         try:
             for control in self._lengthBoxes:
-                metres = control.value() * control.per
+                metres = control.metres()
                 blocked = control.blockSignals(True)
                 control.per = display_unit.metres_per_unit()
                 control.setRange(0, 1e12 / control.per)
-                control.setValue(metres / control.per)
+                control.setMetres(metres)
                 control.blockSignals(blocked)
             for label in self._lengthLabels:
                 label.setText(display_unit.current())
@@ -1219,6 +1304,25 @@ class GeometryRepairPage(StepPage):
 
     def isReadOnly(self) -> bool:
         return self._readOnly.isLocked()
+
+    def _staysLiveWhenLocked(self, widget) -> bool:
+        """DP-8007. A locked page still folds and unfolds, as every other
+        page does: that changes what is on screen, never a setting."""
+        return (widget is self._lockChip
+                or isinstance(widget, (FolderHeader, FoldedNote))
+                or bool(widget.property('foammeshLiveWhenLocked')))
+
+    def _lockReason(self) -> str:
+        """DP-8007. What a refused press says: a job holds the page, or the
+        step is finished, in the words of the other locked pages."""
+        from foammesh.core.facade.facade import locked_message
+
+        manager = getattr(getattr(app, 'window', None), '_stepManager', None)
+        job = getattr(manager, 'stepHeldByJob', None)
+        if callable(job) and job():
+            return self.tr('The preparation cannot be changed while a job is '
+                           'running.')
+        return locked_message([self.tr('Preparation')], 'finished')
 
     def lockChip(self):
         return self._lockChip
@@ -1252,6 +1356,7 @@ class GeometryRepairPage(StepPage):
 
         engine_id = str(engine_id or '')
         if engine_id == self._engineId:
+            self._rereadHealing()
             return
         self._engineId = engine_id
         wanted = engine_holds(engine_id, *WHEN_GMSH)
@@ -1265,12 +1370,40 @@ class GeometryRepairPage(StepPage):
             panel.setEmbedded(True)
             self._healingLayout.addWidget(panel)
             self._healingPanel = panel
-        elif wanted:
-            # DP-339. A refresh keeps an uncommitted edit.
-            self._healingPanel.reload(discard_pending=False)
+            panel.dirtyChanged.connect(
+                lambda _dirty: self.editsChanged.emit())
+        else:
+            self._rereadHealing()
         self._healingHeader.setVisible(wanted)
         self._healingBody.setVisible(
             wanted and self._healingHeader.isChecked())
+
+    def _rereadHealing(self) -> None:
+        """DP-7649. Show what the case stores in the healing section.
+
+        It was read again only when the mesher changed, so it showed neither
+        an undo, a connected program's change nor the next case opened in
+        the window. DP-339: a refresh keeps an uncommitted edit.
+        """
+        if self._healingPanel is not None:
+            self._healingPanel.reload(discard_pending=False)
+
+    def followStoredValues(self) -> None:
+        """DP-7649. The case changed with this page on screen."""
+        self._syncEngine()
+
+    def forgetTypedValues(self) -> None:
+        """DP-7649. The case is closed: what was typed and not saved goes
+        with it. It was written into the next case opened in the window."""
+        if self._healingPanel is not None:
+            self._healingPanel.dropPending()
+        # DP-8168. So do the way chosen, the wrap's numbers and what was
+        # found: Use as-is stood in the next project, over the findings of
+        # its geometry, and Proceed took that geometry unrepaired.
+        self._choices.setCurrentIndex(0)
+        self._wayUnread = True
+        self._wrapAsBuilt.putBack()
+        self._dropShownResult()
 
     def healingPanel(self):
         """The import and healing editors, or None while none are needed."""
@@ -1300,6 +1433,12 @@ class GeometryRepairPage(StepPage):
         """The page's own save writes the section (the footer awaits it)."""
         return await self.savePendingHealing()
 
+    def hasUnsavedEdits(self) -> bool:
+        return self.hasPendingHealingEdits()
+
+    def saveRefusal(self) -> str:
+        return str(getattr(self._healingPanel, 'last_save_refusal', '') or '')
+
     def _syncEngine(self) -> None:
         """Ask which mesher the case has and follow it.
 
@@ -1317,6 +1456,63 @@ class GeometryRepairPage(StepPage):
     def load(self):
         self._loaded = True
         self.refresh()
+
+    def holdReport(self, on: bool) -> None:
+        """DP-8103. No report is asked for while geometry is on its way into
+        the case. It was asked for between an import and the rows of what was
+        imported, and those waited 40 to 80 s until a large surface was
+        checked. The report left out is asked for when the hold ends."""
+        held = getattr(self, '_reportHolds', 0)
+        self._reportHolds = max(0, held + (1 if on else -1))
+        if not self._reportHolds and getattr(self, '_reportOwed', False):
+            # Next turn: a cancelled import still shows the files before it.
+            QTimer.singleShot(0, self._widget, weak_slot(self._askOwedReport))
+
+    def _askOwedReport(self) -> None:
+        if (getattr(self, '_reportHolds', 0)
+                or not getattr(self, '_reportOwed', False)):
+            return
+        self._reportOwed = False
+        if self._loaded:
+            self.refresh()
+
+    def _checkingShown(self, task) -> None:
+        """DP-8103. A check that takes a while is seen: whatever is changed
+        or pressed meanwhile waits for it."""
+        if task is None:
+            return
+        sign = ProgressDialog(self._widget, self.tr('Preparation'),
+                              openDelay=1000, onViewport=True)
+        sign.setLabelText(self.tr('Checking the geometry…'))
+        sign.open()
+
+        def done(_task):
+            if shiboken6.isValid(sign):
+                sign.close()
+                sign.deleteLater()
+        task.add_done_callback(done)
+
+    def _followMesher(self) -> None:
+        """DP-8114. The verdict is on one mesher: read it again when the case
+        gets the other, by the form, by Undo or by another program."""
+        if self._followsMesher:
+            return
+        from foammesh.view.engine_context import engine_context
+        try:
+            engine_context(app).engineChanged.connect(self._mesherChanged)
+        except Exception:                                    # noqa: BLE001
+            return
+        self._followsMesher = True
+
+    def _mesherChanged(self, *_args) -> None:
+        client = app.facadeClient
+        if (not shiboken6.isValid(self._widget) or client is None
+                or not client.has_case()):
+            return
+        # Not one moment more under the name of the mesher before.
+        self._readinessNote.setText(self.tr('Checking the geometry…'))
+        if self._widget.isVisible():
+            self.refresh()          # shown again, the page asks by itself
 
     async def show(self, isWorkingStep: bool, batchRunning: bool):
         self.refresh()
@@ -1351,11 +1547,30 @@ class GeometryRepairPage(StepPage):
                     errors.append(name)
         return errors or counted
 
+    def _reasonsWithoutFinding(self, state) -> str:
+        """DP-8389. Why a geometry is in *state* though none of its checks
+        found anything: one with no triangles was "Blocked: The findings
+        listed above" over a list without one error."""
+        said = []
+        for item in (self._report or {}).get('geometries', ()):
+            diagnostics = item.get('diagnostics') or {}
+            readiness = diagnostics.get('readiness') or {}
+            if readiness.get('state') != state or any(
+                    finding.get('count')
+                    for finding in diagnostics.get('findings') or ()):
+                continue
+            reasons = ' '.join(readiness.get('reasons') or ()).rstrip('.')
+            if reasons:
+                said.append(f'{item.get("name") or self.tr("geometry")}: '
+                            f'{reasons}')
+        return '; '.join(said)
+
     def _preparationRefusal(self, state, stale):
         """Why Proceed stayed here, what is wrong, and where it is fixed."""
         kinds = self._blockingFindingKinds()
         named = (', '.join(kinds) if kinds
-                 else self.tr('The findings listed above'))
+                 else self._reasonsWithoutFinding(state)
+                 or self.tr('The findings listed above'))
         if state == 'wrap_recommended':
             sentence = self.tr(
                 '{0}: a wrap is recommended before meshing. Build one on '
@@ -1373,7 +1588,7 @@ class GeometryRepairPage(StepPage):
                 'changed since it was taken. ') + sentence
         return sentence
 
-    def _acceptedAsIsSentence(self, stale, state='ready'):
+    def _acceptedAsIsSentence(self, stale, state='ready', repaired=False):
         """What was decided on the reader's behalf, said where they can see.
 
         Two states reach here. `ready` found nothing at all, and `repairable`
@@ -1385,6 +1600,9 @@ class GeometryRepairPage(StepPage):
         """
         # Plan 40 UXB1 (#14). This lands in the status bar, which a 1280 px
         # window cuts at about 90 characters; the revision is on the page.
+        if repaired:
+            # DP-8102. The press before this one repaired it.
+            return self.tr('The repaired geometry is accepted.')
         if stale:
             return self.tr(
                 'Geometry changed since the last decision: accepted as it '
@@ -1432,7 +1650,8 @@ class GeometryRepairPage(StepPage):
             return PreparationVerdict(False, False, stale, state,
                                       self._preparationRefusal(state, stale))
         return PreparationVerdict(False, True, stale, state,
-                                  self._acceptedAsIsSentence(stale, state))
+                                  self._acceptedAsIsSentence(
+                                      stale, state, self._justRepaired))
 
     async def acceptGeometryAsIs(self):
         """Record the as-is decision and freeze the revision. One press.
@@ -1449,13 +1668,42 @@ class GeometryRepairPage(StepPage):
         try:
             await app.facadeClient.run(
                 'geometry.preparation.decide', dict(parameters))
-            await app.facadeClient.run(
-                'geometry.prepared.create', {'preparation': dict(parameters)})
+            try:
+                await app.facadeClient.run(
+                    'geometry.prepared.create',
+                    {'preparation': dict(parameters)})
+            except FacadeError as error:
+                if not self._meshedFromPrepared(error):
+                    raise
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
+            if was_cancelled(error):
+                return self._preparingCancelled()
             detail = (getattr(error, 'details', None) or {}).get(
                 'error', str(error))
             return self._plainProceedRefusal(str(detail))
+        self._justRepaired = False
         return None
+
+    @staticmethod
+    def _preparingCancelled() -> str:
+        """DP-8113. The person cancelled: nothing is wrong, and the advice to
+        go to the Use as-is tab is not for them."""
+        return QCoreApplication.translate(
+            'GeometryRepairPage', 'Preparing the geometry was cancelled. The '
+            'geometry is as it was before; press Proceed to go on.')
+
+    @staticmethod
+    def _meshedFromPrepared(error) -> bool:
+        """DP-8003. Whether *error* refused to prepare geometry again that a
+        run already prepared and meshed: a locked step then protects the very
+        revision asked for, and nothing is left to do."""
+        if getattr(error, 'code', '') != 'task_locked':
+            return False
+        try:
+            return bool(query(app.facadeClient,
+                              'geometry.prepared.current').payload['selected'])
+        except (FacadeError, KeyError, OSError, RuntimeError, ValueError):
+            return False
 
     def _plainProceedRefusal(self, detail: str) -> str:
         """DP-7095. The refusal of the as-is decision, in words.
@@ -1489,6 +1737,8 @@ class GeometryRepairPage(StepPage):
         Use as-is pointer only where the person did not wrap and the reason
         does not already give it.
         """
+        if failure == GeometryRepairPage._preparingCancelled():
+            return failure
         reason = str(failure or '').strip().rstrip('.').rstrip()
         if getattr(self, '_justWrapped', False):
             return f'{reason}.' if reason else self.tr(
@@ -1637,6 +1887,26 @@ class GeometryRepairPage(StepPage):
         self._findings.setRowCount(0)
         self._report = None
 
+    def _dropPlan(self):
+        """DP-8102. Take the plan down with its cards and its result line, so
+        that the page offers the search again."""
+        self._repairPlan = None
+        self._clearPlanCards()
+        self._planEmpty.setText(self._planEmptyText(suggested=False))
+        self._repairReport.setText('')
+
+    def _planIsOld(self) -> bool:
+        """DP-8102. Whether the plan was made for a revision that is not the
+        current one: a repair, a restore or a connected program wrote another.
+        """
+        plan = self._repairPlan or {}
+        if plan.get('base_revision') is None:
+            return False
+        return not any(
+            item.get('geometry_id') == plan.get('geometry_id')
+            and int(item.get('revision') or 1) == int(plan['base_revision'])
+            for item in (self._report or {}).get('geometries', ()))
+
     def forgetRemovedGeometry(self):
         """Drop what this page drew from a geometry set that has changed.
 
@@ -1667,6 +1937,21 @@ class GeometryRepairPage(StepPage):
         self._boundaryPanel.setVisible(shown)
         if shown:
             self._boundaryPanel.refresh()
+        self._sayWrittenNames()
+
+    def _sayWrittenNames(self) -> None:
+        """DP-7892. Which names the mesh writes otherwise, while the card
+        that says it is folded."""
+        text = ''
+        if not self._surfaceNamesHeader.isChecked():
+            try:
+                text = str(query(app.facadeClient, 'geometry.patches.list')
+                           .payload.get('written_names') or '')
+            except (AttributeError, FacadeError, OSError, RuntimeError,
+                    ValueError):
+                text = ''                   # the readiness line says why
+        self._writtenNames.setText(text)
+        self._writtenNames.setVisible(bool(text))
 
     def boundaryPanel(self):
         """The boundary tools (Plan 43 LY13, D2)."""
@@ -1684,12 +1969,39 @@ class GeometryRepairPage(StepPage):
         # report is computed and written, which is the slowest thing this
         # page asks for. The report is fetched, and the redraw below happens
         # when it arrives, in the same order as before.
+        self._followMesher()
         self._syncEngine()
         self._featureAnglePanel.reload()
         if self._boundaryPanel.isVisibleTo(self._widget):
             self._boundaryPanel.refresh()
+        self._sayWrittenNames()
+        self._askReadiness()
+
+    def _askReadiness(self) -> None:
+        if getattr(self, '_reportHolds', 0):
+            self._reportOwed = True
+            return
+
+        self._readinessAsked = asked = self._readinessAsked + 1
+        waiting = getattr(self, '_readinessTask', None)
+        case = open_session(app.facadeClient)
+        if (waiting is not None and not waiting.done()
+                and case == self._readinessCase):
+            # DP-8265. One report is on its way: the next one is asked for
+            # when it has come, once for however many changes there were.
+            self._readinessOwed = True
+            return
+        self._readinessOwed = False
+        self._readinessCase = case
 
         def rendered(result):
+            if closed_case.left():
+                return                  # DP-8104: not of the case shown now
+            if asked != self._readinessAsked:
+                # DP-8114: a later one is on its way, or due now.
+                if self._readinessOwed:
+                    self._askReadiness()
+                return
             if isinstance(result, FailedResult):
                 self._readinessNote.setText(
                     self.tr('Readiness unavailable: {0}').format(result.message))
@@ -1700,6 +2012,7 @@ class GeometryRepairPage(StepPage):
 
         self._readinessTask = submit(
             app.facadeClient, 'geometry.readiness', {}, then=rendered)
+        self._checkingShown(self._readinessTask)
 
     async def readinessSettled(self):
         """Wait until the report the last `refresh()` asked for is drawn.
@@ -1711,15 +2024,55 @@ class GeometryRepairPage(StepPage):
         """
         import asyncio
 
+        self._askOwedReport()
         task = getattr(self, '_readinessTask', None)
-        if task is None:
+        while task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                return
+            # `submit` hands the result to `rendered` through `call_soon`.
+            await asyncio.sleep(0)
+            last, task = task, self._readinessTask
+            if task is last:
+                return
+
+    def _showTheWayTaken(self, geometries, state) -> None:
+        """DP-8257. A project prepared with Use as-is, or wrapped, came back
+        with Repair chosen and its findings as if nobody had decided. Once
+        for each case opened; what a person chooses after that stands. With
+        nothing to repair the two ways are one, and Repair stays. DP-8281: a
+        good wrap is always ready, and is shown all the same."""
+        if not self._wayUnread or not geometries:
+            return
+        self._wayUnread = False
+        if self._choices.currentIndex() != 0:
             return
         try:
-            await task
-        except asyncio.CancelledError:
+            preparation = query(app.facadeClient, 'workflow.status').payload[
+                'geometry_preparation']
+        except (FacadeError, KeyError, OSError, RuntimeError, ValueError):
             return
-        # `submit` hands the result to `rendered` through `call_soon`.
-        await asyncio.sleep(0)
+        if not preparation.get('current'):
+            return
+        ways = {self._wayOf(geometry) for geometry in geometries}
+        if 'wrapped' in ways:
+            self._choices.setCurrentIndex(1)
+        elif state != 'ready' and 'repaired' not in ways:
+            self._choices.setCurrentIndex(2)
+
+    @staticmethod
+    def _wayOf(geometry) -> str:
+        """'wrapped' or 'repaired', whichever was done last to the revision
+        that is current; a split or another facet size after it is neither."""
+        held = {one.get('revision'): one
+                for one in geometry.get('revisions', ())}
+        one = held.pop(geometry.get('revision'), None)
+        while one is not None:
+            if one.get('kind') in ('wrapped', 'repaired'):
+                return one['kind']
+            one = held.pop(one.get('parent_revision'), None)
+        return ''
 
     def _renderReadiness(self, report):
         """Draw the readiness report `refresh()` asked for (C31-12)."""
@@ -1748,6 +2101,7 @@ class GeometryRepairPage(StepPage):
         self._bodyTree.expandToDepth(1)
         state = self._worstState([
             item['diagnostics']['readiness']['state'] for item in geometries])
+        self._showTheWayTaken(geometries, state)
         # DP-114. One verdict used to answer for two engines that disagree
         # about what is fatal, and the banner did not say which one it meant.
         # MEASURED on `cyclone`: 54 free edges, graded `repairable`, meshed by
@@ -1772,57 +2126,62 @@ class GeometryRepairPage(StepPage):
         # it here, beside the table, not only in its row's tooltip.
         for told in self._toldFindings() or ():
             note += ' ' + told
-        self._readinessNote.setText(note)
+        if state in _JUSTIFIED_STATES:
+            unlisted = self._reasonsWithoutFinding(state)
+            note += f' {unlisted}.' if unlisted else ''
+        self._readinessNote.setText(display_unit.in_text(note))
         # DP-78. A finding used to arrive with no geometry attached, so on a
         # two-geometry case the row carrying `dropped_facets` and `tess.weld`
         # sat beside the farfield's rows looking like a property of the case.
         findings = [(item, finding) for item in geometries
                     for finding in item['diagnostics']['findings']
                     if finding['count'] or not finding.get('evaluated', True)]
-        self._findings.setRowCount(len(findings))
-        # DP-515. The owner column tells two geometries' rows apart; on one
-        # geometry it repeats one name down the table.
-        self._findings.setColumnHidden(0, len(geometries) < 2)
-        self._findings.setVisible(bool(findings))
-        self._findingsEmpty.setVisible(not findings)
-        for row, (owner, finding) in enumerate(findings):
-            evaluated = bool(finding.get('evaluated', True))
-            size = finding['characteristic_size']
-            # R7. A row that says `Not evaluated` also printed `0` in Count,
-            # so it asserted a measurement and denied taking one in the same
-            # line. A check that did not run has no count and no size; the
-            # dash says that, where `0` claimed a clean result.
-            values = (owner.get('name') or self.tr('geometry'),
-                      humanise_option(finding['kind']),
-                      '{0:,}'.format(finding['count']) if evaluated
-                      else '—',
-                      # DP-223. The unit travels with the number: this
-                      # column holds a length in one row and a count of
-                      # cells in the next, so no heading speaks for both.
-                      _sizeText(size, finding.get('characteristic_unit'))
-                      if evaluated and size is not None
-                      else '—',
-                      humanise_option(finding['severity'])
-                      if evaluated
-                      else self.tr('Not evaluated'),
-                      ', '.join(finding.get('repairable_by', ())))
-            # R77. `1728` small features on a 576-triangle surface is three
-            # per triangle, and reads as nonsense until you know the check
-            # counts *edges*. The check has always said so in its message --
-            # "1728 surface edge(s) are smaller than twice target cell size"
-            # -- and the table simply never showed it.
-            explanation = str(finding.get('message') or '')
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setData(Qt.ItemDataRole.UserRole, finding.get('locations', ()))
-                if explanation:
-                    item.setToolTip(explanation)
-                # DP-175. Count and Size are numbers, and numbers in a
-                # column are read by their last digit, not their first.
-                if column in _NUMERIC_FINDING_COLUMNS:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
-                                          | Qt.AlignmentFlag.AlignVCenter)
-                self._findings.setItem(row, column, item)
+        with filling(self._findings):
+            self._findings.setRowCount(len(findings))
+            # DP-515. The owner column tells two geometries' rows apart; on one
+            # geometry it repeats one name down the table.
+            self._findings.setColumnHidden(0, len(geometries) < 2)
+            self._findings.setVisible(bool(findings))
+            self._findingsEmpty.setVisible(not findings)
+            for row, (owner, finding) in enumerate(findings):
+                evaluated = bool(finding.get('evaluated', True))
+                size = finding['characteristic_size']
+                # R7. A row that says `Not evaluated` also printed `0` in Count,
+                # so it asserted a measurement and denied taking one in the same
+                # line. A check that did not run has no count and no size; the
+                # dash says that, where `0` claimed a clean result.
+                values = (owner.get('name') or self.tr('geometry'),
+                          humanise_option(finding['kind']),
+                          '{0:,}'.format(finding['count']) if evaluated
+                          else '—',
+                          # DP-223. The unit travels with the number: this
+                          # column holds a length in one row and a count of
+                          # cells in the next, so no heading speaks for both.
+                          _sizeText(size, finding.get('characteristic_unit'))
+                          if evaluated and size is not None
+                          else '—',
+                          humanise_option(finding['severity'])
+                          if evaluated
+                          else self.tr('Not evaluated'),
+                          ', '.join(finding.get('repairable_by', ())))
+                # R77. `1728` small features on a 576-triangle surface is three
+                # per triangle, and reads as nonsense until you know the check
+                # counts *edges*. The check has always said so in its message --
+                # "1728 surface edge(s) are smaller than twice target cell size"
+                # -- and the table simply never showed it.
+                explanation = display_unit.in_text(
+                    finding.get('message') or '')
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, finding.get('locations', ()))
+                    if explanation:
+                        item.setToolTip(explanation)
+                    # DP-175. Count and Size are numbers, and numbers in a
+                    # column are read by their last digit, not their first.
+                    if column in _NUMERIC_FINDING_COLUMNS:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                              | Qt.AlignmentFlag.AlignVCenter)
+                    self._findings.setItem(row, column, item)
         self._offerGeometries(geometries)
         with QSignalBlocker(self._revisionSelect):
             self._revisionSelect.clear()
@@ -1853,6 +2212,15 @@ class GeometryRepairPage(StepPage):
         self._revisionSelect.view().setMinimumWidth(widest + 40)
         self._revisionSelect.setToolTip(self._revisionSelect.currentText())
         self._updateAsIsState()
+        if self._planIsOld():
+            self._dropPlan()
+        if not self._lastSync[0]:
+            # DP-8102. A repaired geometry with nothing left to repair says
+            # so, where the search would stand.
+            self._planEmpty.setText(self._planEmptyText(
+                suggested=self._activeState() == 'ready' and any(
+                    item.get('kind') == 'repaired' and item.get('geometry_id')
+                    == self._activeGeometryId() for item in geometries)))
         # DP-300. The wrap estimate is a coarse voxelisation of the whole
         # surface; running it on every redraw of a page the reader may not
         # even open the Wrap choice on spent that time for nothing. It runs
@@ -2026,7 +2394,7 @@ class GeometryRepairPage(StepPage):
         self._planEmpty.setVisible(
             bool(self._planEmpty.text()) and not actions)
 
-    def _parameterEditor(self, parent, value):
+    def _parameterEditor(self, parent, value, name=''):
         """A typed control for one repair parameter, and how to read it back.
 
         PREP-03. Every parameter used to live in one cell of raw JSON that
@@ -2043,9 +2411,17 @@ class GeometryRepairPage(StepPage):
             control.setRange(-1_000_000_000, 1_000_000_000)
             control.setValue(value)
             return control, control.value
+        if name in _LENGTH_PARAMETERS and isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            # DP-7926. In the project's unit; the plan carries metres.
+            control = ModelLengthBox(parent)
+            control.setModelValue(value)
+            return control, control.modelValue
         if isinstance(value, float):
+            # DP-7246: the box holds the suggested value whole and shows a
+            # tolerance of a millimetre part (4e-9 m) as it is, not as 0.
             control = CompactDoubleSpinBox(parent)
-            control.setDecimals(8)
+            control.setDecimals(9)
             control.setRange(-1e12, 1e12)
             control.setValue(value)
             return control, control.value
@@ -2118,10 +2494,10 @@ class GeometryRepairPage(StepPage):
             form.setContentsMargins(0, 0, 0, 0)
             for name in sorted(shared):
                 value, users = shared[name]
-                control, read = self._parameterEditor(heading, value)
+                control, read = self._parameterEditor(heading, value, name)
                 control.setToolTip(self.tr('Used by: {0}').format(
                     ', '.join(_actionName(user) for user in users)))
-                form.addRow(_parameterLabel(name), control)
+                form.addRow(_parameterLabel(name), _withUnit(control))
                 readers[name] = read
             box.addLayout(form)
         return heading, readers
@@ -2136,9 +2512,9 @@ class GeometryRepairPage(StepPage):
         form.setContentsMargins(0, 0, 0, 0)
         readers = {}
         for action, name, value in specialist:
-            control, read = self._parameterEditor(body, value)
+            control, read = self._parameterEditor(body, value, name)
             control.setToolTip(_actionName(action))
-            form.addRow(_parameterLabel(name), control)
+            form.addRow(_parameterLabel(name), _withUnit(control))
             readers[(action, name)] = read
         header.setContents(body)
         return header, body, readers
@@ -2186,8 +2562,9 @@ class GeometryRepairPage(StepPage):
             form = SheetForm()
             form.setContentsMargins(0, 0, 0, 0)
             for name in own:
-                control, read = self._parameterEditor(card, parameters[name])
-                form.addRow(_parameterLabel(name), control)
+                control, read = self._parameterEditor(card, parameters[name],
+                                                      name)
+                form.addRow(_parameterLabel(name), _withUnit(control))
                 editors[name] = read
             box.addLayout(form)
         return card, {'action': action['action'], 'use': use,
@@ -2257,6 +2634,7 @@ class GeometryRepairPage(StepPage):
         return await self._previewRepairCore()
 
     async def _previewRepairCore(self):
+        self.clearRefusal()
         try:
             plan = self._editedPlan()
             preview = (await self._runPreparation(
@@ -2264,6 +2642,10 @@ class GeometryRepairPage(StepPage):
         except (TypeError, ValueError) as error:
             await modal(messages.warning,
                         self._widget, self.tr('Repair plan'), str(error))
+            return None
+        except (FacadeError, OSError) as error:
+            self._sayRepairRefused(
+                self.tr('The repairs were not previewed: {0}'), error)
             return None
         self._repairPlan = plan
         self._repairPlan['expected_preview_digest'] = preview.get('preview_digest')
@@ -2287,6 +2669,18 @@ class GeometryRepairPage(StepPage):
                 'unaffected.').format(count_text(
                     len(preview.get('entries') or ()), 'repair action')))
         return preview
+
+    def _sayRepairRefused(self, sentence, error):
+        """DP-8102. Say why a preview or a repair was refused. A plan of an
+        earlier revision can never run, so it goes."""
+        if _isStale(error):
+            self._dropPlan()
+            self.refresh()
+            self.showProceedRefusal(self.tr(
+                'The geometry changed after these repairs were found, so '
+                'nothing was written. Look for repairs again.'))
+            return
+        self._sayNotDone(error, sentence, _errorDetail)
 
     @qasync.asyncSlot()
     async def _applyRepairPlan(self):
@@ -2322,11 +2716,19 @@ class GeometryRepairPage(StepPage):
             await self._runPreparation('geometry.repair.apply',
                                        {'plan': self._repairPlan})
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
-            self.showProceedRefusal(self.tr(
-                'The repairs were not written: {0}').format(
-                    _errorDetail(error)))
+            self._sayRepairRefused(
+                self.tr('The repairs were not written: {0}'), error)
             return
+        # DP-8102. The plan was for the revision before this one.
+        self._dropPlan()
+        self._repairReport.setText(' '.join(filter(None, (
+            self.tr('{0} applied.').format(
+                count_text(len(preview['entries']), 'repair action')),
+            effect))))
+        self._justRepaired = True
         self.refresh()
+        # What Proceed may do is read off the report of the new revision.
+        await self.readinessSettled()
         # DP-301. The same route the footer takes: preparing the geometry is
         # what this step is for, so the press that prepares it finishes it.
         self.proceedRequested.emit()
@@ -2340,14 +2742,12 @@ class GeometryRepairPage(StepPage):
             parameters['max_gap'] = self._metres(self._wrapGap)
         if self._wrapDeviation.value() > 0:
             parameters['max_deviation'] = self._metres(self._wrapDeviation)
-        seeds = []
-        for value in self._wrapSeeds.text().split(';'):
-            if not value.strip():
-                continue
-            coordinates = [float(item.strip()) for item in value.split(',')]
-            if len(coordinates) != 3:
-                raise ValueError(self.tr('Each fluid seed must contain x, y and z.'))
-            seeds.append(coordinates)
+        try:
+            seeds = self._wrapSeeds.modelPoints()
+        except ValueError:                       # something typed is no number
+            seeds = [()]
+        if any(len(point) != 3 for point in seeds):
+            raise ValueError(self.tr('Each fluid seed must contain x, y and z.'))
         if seeds:
             parameters['fluid_seeds'] = seeds
         return parameters
@@ -2372,10 +2772,12 @@ class GeometryRepairPage(StepPage):
                 {'geometry_id': geometry_id, **parameters})).payload
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
             # DP-7093. A refused wrap says so, where the press was.
-            text = wrapRefusalText(error)
-            self._wrapPreview.setText(text)
-            self.showProceedRefusal(text)
+            # DP-8232. On one line: the read-out said it a second time.
+            self._wrapPreview.setText('')
+            self._sayNotDone(error, '{0}', wrapRefusalText)
             return None
+        # DP-7718. The refusal of the try before stood beside a good preview.
+        self.clearRefusal()
         self._wrapPreview.setText(self._wrapPreviewText(preview))
         return preview
 
@@ -2392,7 +2794,8 @@ class GeometryRepairPage(StepPage):
             text += self.tr(
                 ' (previewed on a {0}-cell grid; applied on {1})').format(
                     coarse.get('resolution'), coarse.get('applied_resolution'))
-        return text
+        return '\n'.join((text, *map(display_unit.in_text,
+                                     coarse.get('warnings', ()))))
 
     @qasync.asyncSlot()
     async def _applyWrap(self):
@@ -2415,23 +2818,33 @@ class GeometryRepairPage(StepPage):
                 'geometry.wrap.apply', {'geometry_id': geometry_id,
                                         **self._wrapParameters()})
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
-            self.showProceedRefusal(self.tr(
-                'The wrap was not written: {0}').format(
-                    wrapRefusalText(error)))
+            self._sayNotDone(error, self.tr(
+                'The wrap was not written: {0}'), wrapRefusalText)
             return
         self.refresh()
         # The proceed slot is asynchronous: the flag has to outlive the emit
         # and is cleared by the next repair or as-is press.
-        self._justWrapped = True
+        self._justWrapped, self._justRepaired = True, False
         self.proceedRequested.emit()
 
     def _wrapAcceptanceSummary(self, preview):
         coarse = preview['coarse_preview']
         transfer = coarse['patch_transfer']
         recovery = transfer.get('per_patch_recovery_fraction', {})
+        # DP-8051. The names of the surface list, one row for each surface,
+        # which can be made of more than one face.
+        names = coarse.get('patch_names') or {}
+        kept: dict = {}
+        for face in sorted(recovery, key=lambda each: (len(each), each)):
+            row = kept.setdefault(
+                names.get(face) or self.tr('Patch {0}').format(face), [0., 0.])
+            whole = transfer.get('source_patch_area', {}).get(face, 1.0)
+            row[0] += recovery[face] * whole
+            row[1] += whole
         patch_rows = '\n'.join(
-            self.tr('  Patch {0}: {1:.1%} area recovered').format(patch, fraction)
-            for patch, fraction in sorted(recovery.items()))
+            self.tr('  {0}: {1:.1%} area recovered').format(
+                name, area / max(whole, 1e-30))
+            for name, (area, whole) in kept.items())
         if not patch_rows:
             patch_rows = self.tr('  No named source patches were available.')
         grid = ''
@@ -2442,13 +2855,24 @@ class GeometryRepairPage(StepPage):
                 'applied on a {1}-cell grid, so its triangles, deviation and '
                 'patch recovery will differ.\n').format(
                     coarse.get('resolution'), coarse.get('applied_resolution'))
-        return self.tr(
+        budget = float(coarse.get('deviation_budget') or 0.0)
+        over = ''
+        if budget and coarse['deviation']['max'] > budget:
+            # DP-8051. 16.5 mm stood beside a budget of 7.143 mm, unsaid.
+            over = self.tr(
+                '  The maximum deviation is over the budget: part of the wrap '
+                'lies farther than that from your surface, as at sharp edges '
+                'or over a closed gap. The wrap is written all the same. To '
+                'have it refused, set Maximum deviation first.\n')
+        warnings = ''.join(f'{each}\n\n' for each in coarse.get('warnings', ()))
+        return warnings + self.tr(
             'Wrapping changes geometry.\n\n'
             'Coarse acceptance preview:\n'
             '{7}'
             '  Watertight: {0}\n'
             '  Triangles: {1:,}\n'
             '  Maximum deviation: {2} (budget {3})\n'
+            '{8}'
             '  Unassigned patch area: {4:.1%}\n'
             '  New-skin fraction: {5:.1%}\n'
             'Patch transfer:\n{6}\n\n'
@@ -2460,13 +2884,20 @@ class GeometryRepairPage(StepPage):
                 transfer.get('unassigned_area_fraction',
                              transfer.get('unassigned_fraction', 1.0)),
                 coarse['new_skin_fraction'],
-                patch_rows, grid)
+                patch_rows, grid, over)
 
     def _restoreRevision(self):
         selection = self._revisionSelect.currentData()
         if not selection:
             return
         geometry_id, revision = selection
+        def rolledBack(result):
+            self.refresh()
+            if isinstance(result, FailedResult):            # DP-7925
+                self.showProceedRefusal(self.tr(
+                    'The revision was not restored: {0}').format(
+                        result.message))
+
         def answered(answer):
             if answer == QMessageBox.StandardButton.Yes:
                 # C31-12. The rollback is scheduled and the redraw is its
@@ -2474,7 +2905,7 @@ class GeometryRepairPage(StepPage):
                 # before -- not on the GUI thread while it runs.
                 submit(app.facadeClient, 'geometry.repair.rollback', {
                     'geometry_id': geometry_id, 'target_revision': revision},
-                    then=lambda _result: self.refresh())
+                    then=rolledBack)
 
         messages.askQuestion(
             self._widget, self.tr('Restore geometry revision'),
@@ -2483,7 +2914,7 @@ class GeometryRepairPage(StepPage):
             QMessageBox.StandardButton.Cancel, then=answered)
 
     def _recordAsIs(self):
-        self._justWrapped = False
+        self._justWrapped = self._justRepaired = False
         # DP-126. Defence in depth for the disabled button: the facade
         # refuses this outright (DP-125), and asking for a justification it
         # will throw away is worse than saying so here.
@@ -2544,6 +2975,8 @@ class GeometryRepairPage(StepPage):
 
     def _asIsRecorded(self):
         """Redraw, then take the route the footer takes (DP-301)."""
+        if closed_case.left():
+            return                                              # DP-8104
         self.refresh()
         self.proceedRequested.emit()
 
@@ -2559,7 +2992,16 @@ class GeometryRepairPage(StepPage):
             label.setText('')
             label.setVisible(False)
 
-    def showProceedRefusal(self, text):
+    def _sayNotDone(self, error, sentence, words) -> None:
+        """Say that a repair or a wrap gave nothing: *sentence* with what
+        *words* makes of *error*, or that it was cancelled (DP-8113)."""
+        if was_cancelled(error):
+            self._repairReport.setText('')      # "Cancellation: Requested"
+            self.showProceedRefusal(str(error), 'info')
+        else:
+            self.showProceedRefusal(sentence.format(words(error)))
+
+    def showProceedRefusal(self, text, status='error'):
         """Say why nothing moved, beside the control that was pressed.
 
         DP-301. The footer says it in the status bar, which is where the
@@ -2567,11 +3009,19 @@ class GeometryRepairPage(StepPage):
         appears for ten seconds at the bottom of the window is not an answer
         to a press that happened somewhere else.
         """
+        if closed_case.silenced(text):                          # DP-8104
+            return
         self.clearRefusal()
         labels = self._messageLabels()
         index = self._choices.currentIndex()
         label = labels[index] if 0 <= index < len(labels) else labels[0]
-        label.setText(str(text))
+        if text == self._preparingCancelled():
+            status = 'info'
+        if label.property('foammeshStatus') != status:
+            label.setProperty('foammeshStatus', status)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        label.setText(display_unit.in_text(text))
         label.setVisible(True)
 
     def _freezePreparedGeometry(self, preparation, then=None):
@@ -2586,8 +3036,14 @@ class GeometryRepairPage(StepPage):
         because the decision itself stands whether or not the freeze did.
         """
         def frozen(result):
-            if isinstance(result, FailedResult):
+            if (isinstance(result, FailedResult)
+                    and not self._meshedFromPrepared(result.error)):
                 error = result.error
+                if was_cancelled(error):
+                    # DP-8113. Going on would prepare it again.
+                    self.refresh()
+                    self.showProceedRefusal(self._preparingCancelled())
+                    return
                 detail = (getattr(error, 'details', None) or {}).get(
                     'error', str(error))
                 messages.warning(
@@ -2611,14 +3067,21 @@ class GeometryRepairPage(StepPage):
 #: panel whose own number had been applied in millimetres (DP-520) -- and
 #: `Angular deflection deg`, the parameter's suffix read out as a word.
 _PARAMETER_LABELS = {
-    'linear_deflection': 'Linear deflection (m)',
+    'linear_deflection': 'Linear deflection',
     'angular_deflection_deg': 'Angular deflection (°)',
-    # DP-530. The sewing and fixing tolerance, in the metres the plan
-    # suggests it in and the healing backend now converts from. It stood
-    # unlabelled, and was applied in whatever unit the CAD reader handed
-    # back -- millimetres for a STEP, metres for a repaired revision.
-    'tolerance': 'Tolerance (m)',
 }
+
+#: The repair parameters that are lengths. The plan and the healing backend
+#: carry them in metres (DP-530); the box shows the project's unit, and the
+#: unit stands beside it (DP-7926).
+_LENGTH_PARAMETERS = frozenset({'linear_deflection', 'tolerance',
+                                'max_hole_size', 'hole_size'})
+
+
+def _withUnit(control):
+    """A length's box with its unit beside it; any other editor as it is."""
+    return length_cell(control) if isinstance(control, ModelLengthBox) \
+        else control
 
 
 def _parameterLabel(name: str) -> str:

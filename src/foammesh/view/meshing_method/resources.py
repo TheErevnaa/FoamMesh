@@ -198,11 +198,11 @@ async def write_to_case(client, resources: Resources | None = None) -> str:
     patch = case_patch(resources, client)
     if not patch:
         return ''
-    run = getattr(client, 'run', None)
-    if run is None:
+    write_down = getattr(client, 'write_down', None)
+    if write_down is None:
         return ''
     try:
-        await run('configuration.patch', {'patch': patch})
+        await write_down(patch)
     except Exception as error:                               # noqa: BLE001
         return f'The cores for this run could not be recorded: {error}'
     return ''

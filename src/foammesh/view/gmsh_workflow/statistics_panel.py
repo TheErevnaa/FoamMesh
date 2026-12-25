@@ -15,21 +15,64 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from foammesh.core import display_unit
 from foammesh.core.gmsh import element_quality
 from foammesh.core.quantities import aligned
 from foammesh.view.main_window.quality_histogram import QualityHistogram
+from foammesh.view.widgets.table_filling import filling
+from foammesh.view.widgets.answer_label import AnswerLabel
+
+
+#: ``QWIDGETSIZE_MAX``: a widget that never set a maximum height.
+_NO_MAXIMUM = 16777215
+
+
+class _ShortTable(QTableWidget):
+    """A table that asks for the height of its rows, up to its maximum.
+
+    DP-7173. In the Mesh quality tab each of the short tables was squeezed to
+    50 pixels, its heading and one row: a mesh with three patches showed one.
+    """
+
+    def __init__(self, columns: int, parent):
+        super().__init__(0, columns, parent)
+        for changed in (self.model().rowsInserted, self.model().rowsRemoved):
+            changed.connect(lambda *_a: self.updateGeometry())
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.maximumHeight() < _NO_MAXIMUM:
+            rows = (self.horizontalHeader().sizeHint().height()
+                    + self.verticalHeader().length() + 2 * self.frameWidth())
+            hint.setHeight(max(hint.height(),
+                               min(rows, self.maximumHeight())))
+        return hint
 
 
 def _table(parent, name: str, headings) -> QTableWidget:
-    table = QTableWidget(0, len(headings), parent)
+    table = _ShortTable(len(headings), parent)
     table.setObjectName(name)
     table.setHorizontalHeaderLabels(list(headings))
     table.verticalHeader().setVisible(False)
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setTabKeyNavigation(False)
     table.horizontalHeader().setSectionResizeMode(
         QHeaderView.ResizeMode.ResizeToContents)
     table.horizontalHeader().setStretchLastSection(True)
     return table
+
+
+def shown_measure(measure: str, dim) -> tuple:
+    """``(label, factor)``: what the reader sees of *measure* on *dim*-D
+    elements. A length, an area or a volume is in the project's unit, which
+    stands behind its label (DP-7718)."""
+    label = element_quality.labels().get(measure, measure)
+    power = element_quality.length_power(measure, dim)
+    if not power:
+        return label, 1.0
+    sign = {2: '²', 3: '³'}.get(power, '')
+    return (f'{label} ({display_unit.current()}{sign})',
+            1.0 / display_unit.metres_per_unit() ** power)
 
 
 def _number(value) -> str:
@@ -79,7 +122,7 @@ class GmshStatisticsPanel(QWidget):
         self._controller = controller
         self._client = client
         self._stats: dict = {}
-        self._plotted = ''
+        self._plotted, self._plotted_dim = '', None
         self.setObjectName('gmshStatisticsPanel')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -142,9 +185,8 @@ class GmshStatisticsPanel(QWidget):
         self._plugin.setVisible(False)
         layout.addWidget(self._plugin)
 
-        self._message = QLabel(self)
+        self._message = AnswerLabel(self)
         self._message.setObjectName('gmshStatisticsMessage')
-        self._message.setWordWrap(True)
         self._message.setVisible(False)
         layout.addWidget(self._message)
 
@@ -163,15 +205,24 @@ class GmshStatisticsPanel(QWidget):
         buttons.addStretch(1)
         layout.addLayout(buttons)
         self.clear()
+        display_unit.subscribe(self._on_display_unit)
+
+    def _on_display_unit(self) -> None:
+        """The project's unit changed: say the same sizes in it."""
+        if self._stats:
+            self._fill_info(self._stats)
+            self._fill_quality(self._stats)
+            if self._plotted:
+                self.plot(self._plotted, self._plotted_dim)
 
     # -- content ------------------------------------------------------------ #
 
     def clear(self) -> None:
-        self._stats = {}
+        self._stats, self._measuredNext = {}, False
         self._summary.setText(self.tr('No mesh has been generated yet.'))
         self._bounds.setText('')
         for table in (self._counts, self._quality, self._passes,
-                      self._plugin, self._groups):
+                      self._plugin, self._groups, self._geometry):
             table.setRowCount(0)
         self._groups.setVisible(False)
         self._histogram.clear()
@@ -220,22 +271,52 @@ class GmshStatisticsPanel(QWidget):
         self._visibleOnly.setChecked(bool(on))
 
     def geometryCounts(self) -> dict:
-        """``{'Points': n, ...}`` as the Geometry table shows them."""
-        return {self._geometry.item(row, 0).text(): int(
-            self._geometry.item(row, 1).text().replace(',', ''))
-            for row in range(self._geometry.rowCount())}
+        """``{'Points': n, ...}`` as the Geometry table shows them; ``None``
+        for a count that is not known now."""
+        counts = {}
+        for row in range(self._geometry.rowCount()):
+            text = self._geometry.item(row, 1).text().replace(',', '')
+            counts[self._geometry.item(row, 0).text()] = (
+                int(text) if text.isdigit() else None)
+        return counts
 
-    def _geometry_source(self) -> tuple:
-        """``(entities, hidden)`` of the model on screen, from the picker."""
+    def _session_entities(self):
+        """DP-7829. The ``(dim, tag)`` pairs of the model Gmsh holds; ``None``
+        when it cannot be asked now, which is not a model of nothing.
+
+        The picker exists only once the entity table was opened.
+        """
+        controller = self._controller()
+        session = getattr(controller, 'session', None)
+        if session is None or not session.alive:
+            return []
+        if session.busy:
+            return None
+        return [tuple(pair) for pair in session.call('model.getEntities')
+                or ()]
+
+    def _model_shown(self):
+        """The model a person picks in, or without one the session's."""
         try:
             from foammesh.view.gmsh_workflow.shared_pick import (
                 selection_service)
             source = selection_service().pick_source
             picker = source.picker() if source is not None else None
-            entities = picker.map.entities() if picker is not None else []
+            return (picker.map.entities() if picker is not None
+                    else self._session_entities())
         except Exception:                             # noqa: BLE001
-            entities = []
-        hidden = ()
+            return None
+
+    def _geometry_source(self) -> tuple:
+        """``(entities, hidden)``. ``None``: not known now.
+
+        DP-7829. The figures stand beside those of a mesh, so they are of the
+        model that mesh was made on: the entity table can hold the geometry
+        without its layers, or one that was changed since.
+        """
+        meshed = getattr(self._controller(), 'meshed_entities', None)
+        entities = (meshed() if self._stats and callable(meshed)
+                    else self._model_shown())
         try:
             from foammesh.app import app
             window = app.window
@@ -246,23 +327,36 @@ class GmshStatisticsPanel(QWidget):
         return entities, hidden
 
     def show_geometry(self, entities, hidden=()) -> dict:
-        """Fill the Geometry table from the model's ``(dim, tag)`` pairs."""
-        counts = geometry_counts(entities, hidden, self.visibleOnly())
+        """Fill the Geometry table from the model's ``(dim, tag)`` pairs
+        (``None``: not known, shown as a dash)."""
+        counts = (geometry_counts(entities, hidden, self.visibleOnly())
+                  if entities is not None
+                  else {dim: None for dim, _name in GEOMETRY_KINDS})
         self._geometry.setRowCount(len(GEOMETRY_KINDS))
         for row, (dim, name) in enumerate(GEOMETRY_KINDS):
             self._geometry.setItem(row, 0, QTableWidgetItem(self.tr(name)))
             self._geometry.setItem(row, 1, QTableWidgetItem(
-                f'{counts[dim]:,}'))
+                '\N{EN DASH}' if counts[dim] is None
+                else f'{counts[dim]:,}'))
         return counts
 
     def refreshGeometry(self) -> dict:
         entities, hidden = self._geometry_source()
+        self._geometry.horizontalHeaderItem(0).setText(
+            self.tr('Geometry of this mesh') if self._stats
+            else self.tr('Geometry'))
         return self.show_geometry(entities, hidden)
 
     def show_statistics(self, stats: dict) -> None:
         """Fill every table from *stats* (``element_quality.statistics``)."""
-        self._stats = dict(stats or {})
+        before, self._stats = self._stats, dict(stats or {})
         stats = self._stats
+        if self._mesh_of(before) != self._mesh_of(stats):
+            if not self._measuredNext:
+                # DP-7829: what Analyse measured was the mesh shown before
+                self._plugin.setRowCount(0)
+                self._plugin.setVisible(False)
+            self._measuredNext = False
         self._summary.setText(self.tr(
             '%s nodes, %s elements.') % (f"{stats.get('nodes', 0):,}",
                                          f"{stats.get('elements', 0):,}"))
@@ -289,30 +383,37 @@ class GmshStatisticsPanel(QWidget):
         measure = self._plotted or element_quality.STATISTICS_MEASURES[0]
         self.plot(measure)
 
+    @staticmethod
+    def _mesh_of(stats: dict) -> str:
+        """What tells one mesh from another in its statistics."""
+        return repr([stats.get(key) for key in (
+            'nodes', 'elements', 'counts', 'bounds', 'quality')])
+
     def _fill_info(self, stats: dict) -> None:
         """The Mesh info facts: bounds and the physical groups (FM-14)."""
         box = stats.get('bounds')
         if box:
             self._bounds.setText(self.tr(
-                'Bounds: min (%s), max (%s), span (%s).') % tuple(
-                    ', '.join(aligned(box[key]))  # DP-165
-                    for key in ('min', 'max', 'span')))
+                'Bounds: min (%s), max (%s), span (%s) %s.') % (*(
+                    ', '.join(aligned(map(display_unit.to_display, box[key])))
+                    for key in ('min', 'max', 'span')),  # DP-165
+                    display_unit.current()))
         else:
             self._bounds.setText('')
         groups = stats.get('groups') or []
-        self._groups.setRowCount(len(groups))
-        kinds = {'patch': self.tr('Patch (surface)'),
-                 'zone': self.tr('Zone (volume)')}
-        for row, group in enumerate(groups):
-            self._groups.setItem(row, 0, QTableWidgetItem(str(group['name'])))
-            self._groups.setItem(row, 1, QTableWidgetItem(
-                kinds.get(group['kind'], group['kind'])))
-            self._groups.setItem(row, 2, QTableWidgetItem(
-                f"{int(group['elements']):,}"))
+        with filling(self._groups):
+            self._groups.setRowCount(len(groups))
+            kinds = {'patch': self.tr('Patch (surface)'),
+                     'zone': self.tr('Zone (volume)')}
+            for row, group in enumerate(groups):
+                self._groups.setItem(row, 0, QTableWidgetItem(str(group['name'])))
+                self._groups.setItem(row, 1, QTableWidgetItem(
+                    kinds.get(group['kind'], group['kind'])))
+                self._groups.setItem(row, 2, QTableWidgetItem(
+                    f"{int(group['elements']):,}"))
         self._groups.setVisible(bool(groups))
 
     def _fill_quality(self, stats: dict) -> None:
-        labels = element_quality.labels()
         rows = []
         for dim, block in sorted((stats.get('quality') or {}).items(),
                                  reverse=True):
@@ -322,16 +423,16 @@ class GmshStatisticsPanel(QWidget):
                 rows.append((dim, name, spread))
         self._quality.setRowCount(len(rows))
         for row, (dim, name, spread) in enumerate(rows):
+            label, factor = shown_measure(name, dim)
             self._quality.setItem(row, 0, QTableWidgetItem(str(dim)))
-            self._quality.setItem(row, 1, QTableWidgetItem(
-                labels.get(name, name)))
+            self._quality.setItem(row, 1, QTableWidgetItem(label))
             for column, key in ((2, 'min'), (3, 'avg'), (4, 'max')):
                 self._quality.setItem(row, column, QTableWidgetItem(
-                    _number(spread[key])))
+                    _number(spread[key] * factor)))
             button = QPushButton(self._quality)
             button.setText(self.tr('Plot'))
             button.setObjectName(f'gmshStatisticsPlot_{dim}_{name}')
-            button.setAccessibleName(self.tr('Plot %s') % labels.get(name, name))
+            button.setAccessibleName(self.tr('Plot %s') % label)
             button.clicked.connect(
                 lambda _checked=False, which=name, d=dim: self.plot(which, d))
             self._quality.setCellWidget(row, 5, button)
@@ -346,8 +447,10 @@ class GmshStatisticsPanel(QWidget):
             self._histogram.clear()
             return
         self._plotted = measure
-        self._histogram.set_distribution(
-            element_quality.labels().get(measure, measure), shown)
+        self._plotted_dim = dim
+        label, factor = shown_measure(measure, dim)
+        self._histogram.set_distribution(label, dict(
+            shown, edges=[edge * factor for edge in shown['edges']]))
         self.plotRequested.emit(measure)
 
     def refreshButton(self) -> QPushButton:
@@ -360,10 +463,10 @@ class GmshStatisticsPanel(QWidget):
 
     def refresh(self) -> None:
         """Read the statistics of the mesh the viewport shows."""
-        self.refreshGeometry()
         controller = self._controller()
         if controller is None:
             self.clear()
+            self.refreshGeometry()
             return
         try:
             self.show_statistics(controller.statistics())
@@ -371,21 +474,37 @@ class GmshStatisticsPanel(QWidget):
         except Exception as error:                    # noqa: BLE001
             self.clear()
             self._say(str(error))
+        self.refreshGeometry()
 
     def analyse(self) -> None:
         """Run the AnalyseMeshQuality plugin and list what it measured."""
+        from foammesh.app import app
+        from foammesh.core.gmsh import run_mesh
+
         controller = self._controller()
         if controller is None:
             self._say(self.tr('There is no mesh yet; generate one first.'))
             return
         try:
             dim = 3 if '3' in (self._stats.get('quality') or {}) else 2
+            before = run_mesh.loaded(controller)
             result = controller.analyse(dim=dim)
         except Exception as error:                    # noqa: BLE001
             self._say(str(error))
             return
         self._say('')
         self.show_plugin(result)
+        if run_mesh.loaded(controller) not in (None, before):
+            # DP-7829: the session held no mesh and read the accepted run's,
+            # so the picture and the figures beside these are of that now
+            self._measuredNext = True
+            replaced = getattr(getattr(app, 'window', None),
+                               'sessionMeshReplaced', None)
+            if callable(replaced):
+                replaced()
+
+    #: The plugin measured the mesh that is about to be shown.
+    _measuredNext = False
 
     def thresholds(self):
         """The limits as stored on this page, as the gate derives them."""
@@ -423,6 +542,10 @@ class GmshStatisticsPanel(QWidget):
         # A session mesh has no batch run behind it to re-publish, so there
         # is nothing for Accept anyway to bind to.
         shown = dict(verdict.to_dict(), overridable=False)
+        doubt = getattr(controller, 'surface_doubt', str)()
+        if doubt:
+            # DP-8002. These limits pass meshes that checkMesh fails.
+            shown['meshWarnings'] = [doubt]
         self._say('')
         self.verdictReady.emit(shown)
         return shown
@@ -439,6 +562,11 @@ class GmshStatisticsPanel(QWidget):
                 f"{spread.get('elements', 0):,}"))
         self._plugin.setVisible(bool(measures))
 
+    def forgetCase(self) -> None:
+        self.clear()                    # DP-7933: the closed case's mesh
+        self._visibleOnly.setChecked(False)                  # DP-8168
+        self._say('')
+
     def _say(self, text: str) -> None:
-        self._message.setText(text)
+        self._message.setText(display_unit.in_text(text))
         self._message.setVisible(bool(text))

@@ -144,14 +144,14 @@ def construct_set(window, operation, objects=(), tools=(), values=None,
         raise ValueError(CONSTRUCT_BUSY)
     known = [op for ids in core.PHASES.values() for op in ids]
     if operation not in known:
-        raise ValueError('%s is not a Construct operation; choose one of %s'
+        raise ValueError('%s is not a Build solid operation; choose one of %s'
                          % (operation, ', '.join(known)))
     panel.selectOperation(operation)
     state = construct_state(panel)
     usable = {s['name']: s['usable'] for s in state['shapes']}
     for name in list(objects) + list(tools):
         if name not in usable:
-            raise ValueError('%s is not a shape in the Construct table'
+            raise ValueError('%s is not a shape in the Build solid table'
                              % name)
         if not usable[name]:
             raise ValueError('%s is a mesh: cannot be combined' % name)

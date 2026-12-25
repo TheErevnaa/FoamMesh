@@ -26,14 +26,18 @@ from PySide6.QtWidgets import (
     QStyleOptionComboBox, QVBoxLayout, QWidget)
 
 from widgets.new_project_widget import NewProjectWidget
-from widgets.selector_dialog import SelectorDialog, SelectorItem
+from widgets.selector_dialog import SelectorDialog
 from widgets.typed_edit import FloatEdit
 
+from foammesh.core import display_unit
 from foammesh.view.combo_items import set_item_enabled
 from foammesh.app import app
+from foammesh.core.case.project_files import case_name
 from foammesh.core.case.scratch import is_scratch_case, suggested_name
-from foammesh.core.mesh.extrusion_options import ExtrudeModel, ExtrudeOptions
-from foammesh.db.configurations_schema import CFDType
+from foammesh.core.facade.field_help import SettingHelp
+from foammesh.core.import_export.offered_place import fitting, folders_of
+from foammesh.core.mesh.extrusion_options import (
+    ExtrudeModel, ExtrudeOptions, plane_thickness_problem)
 from foammesh.view.workflow_controls.length_box import (
     ModelLengthBox, format_model_units, length_cell,
 )
@@ -41,7 +45,8 @@ from foammesh.view.theming.metrics import (
     FORM_MARGIN, align_form_columns, apply_form_metrics, place_unit)
 
 from .export_2D_region_widgets import (
-    Export2DPlaneRegionWidget, Export2DWedgeRegionWidget)
+    Export2DPlaneRegionWidget, Export2DWedgeRegionWidget, extruded_regions,
+    extruded_sides)
 
 
 #: Plan 28 WP3 / Plan 31 FC-F. The mesh-file formats the product offers, and
@@ -53,17 +58,19 @@ from .export_2D_region_widgets import (
 MESH_FORMATS = ('openfoam', 'su2', 'gmsh', 'vtk', 'cgns', 'med',
                 'unv', 'fluent', 'openfoam_format')
 
-#: Plan 43 LY13 (D10). The entries that rewrite the case where it is and
-#: so ask for no destination: ``fluent`` writes ``fluentInterface/`` inside
-#: the case, ``openfoam_format`` converts the case files between ASCII and
-#: binary in place. They sat on the menu route only; the Export page lists
-#: them with the other formats now.
+#: Plan 43 LY13 (D10). The entry that rewrites the case where it is and so
+#: asks for no destination: ``openfoam_format`` converts the case files
+#: between ASCII and binary in place. DP-8188: ``fluent`` was the other one;
+#: its file stayed in the hidden folder Close removes.
 #: DP-7039: the project file is not listed; Open in FoamFlow / SU2Flow
 #: saves it.
-IN_CASE = ('fluent', 'openfoam_format')
+IN_CASE = ('openfoam_format',)
 
 #: The values ``case.export.format_convert`` accepts for ``write_format``.
 WRITE_FORMATS = (('ascii', 'ASCII'), ('binary', 'Binary'))
+
+#: DP-8459. What stands in place of a reason that is not known yet.
+READING_THE_MESH = 'Reading the mesh…'
 
 #: DP-680. The formats whose export can replace an existing destination.
 OVERWRITABLE = ('openfoam', 'su2')
@@ -301,10 +308,9 @@ class FormatCombo(QComboBox):
         opt = QStyleOptionComboBox()
         self.initStyleOption(opt)
         opt.currentText = self.shownText()
-        painter = QStylePainter(self)
-        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
-        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
-        painter.end()
+        with QStylePainter(self) as painter:
+            painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+            painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
 
 
 class ExportForm(QWidget):
@@ -319,6 +325,7 @@ class ExportForm(QWidget):
         super().__init__(parent)
         self._entries = tuple(entries) or DEFAULT_ENTRIES
         self._recommended = recommended
+        self._reading = False                                   # DP-8459
         # DP-536. The destination this form offered, and whether the reader
         # has since typed over it. See `_offerDestination`.
         self._offering = False
@@ -372,6 +379,7 @@ class ExportForm(QWidget):
         layout.addWidget(self._refusal)
 
         self._pathWidget = NewProjectWidget(self, suffix=None)
+        self._pathWidget.setEmptyFolderFree(True)               # DP-8755
         # DP-154. The destination rows come from a Designer form with its
         # own margins and spacing; one metric for every form on the widget,
         # or the name row's editor sits a few px right of the format row's.
@@ -489,6 +497,7 @@ class ExportForm(QWidget):
         layout.setContentsMargins(0, FORM_MARGIN, 0, 0)
 
         self._boundaries = []
+        self._sides = '', ''
         self._planeRegions = []
         self._wedgeRegions = []
 
@@ -502,16 +511,10 @@ class ExportForm(QWidget):
         wedgeLayout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._wedgeBox)
 
-        for region in self._regionNames():
-            plane = Export2DPlaneRegionWidget(region)
-            plane.boundarySelectClicked.connect(self._selectBoundary)
-            planeLayout.addWidget(plane)
-            self._planeRegions.append(plane)
-            wedge = Export2DWedgeRegionWidget(region)
-            wedge.p1SelectClicked.connect(self._selectBoundary)
-            wedge.p2SelectClicked.connect(self._selectBoundary)
-            wedgeLayout.addWidget(wedge)
-            self._wedgeRegions.append(wedge)
+        self._planeSides, self._wedgeSides = QVBoxLayout(), QVBoxLayout()
+        planeLayout.addLayout(self._planeSides)
+        wedgeLayout.addLayout(self._wedgeSides)
+        self._showSides()
 
         planeForm = QFormLayout()
         apply_form_metrics(planeForm)
@@ -557,6 +560,38 @@ class ExportForm(QWidget):
                 edit)
             self._direction.append(edit)
 
+    def _showSides(self) -> None:
+        """A row of sides for each region the case has now.
+
+        DP-7844. The page is made before the case is meshed, often before it
+        has regions; the rows were those of that moment. DP-7875: a section
+        Gmsh meshed has its two sides filled in, in place of one that is no
+        boundary of the mesh any more, or was of the case before.
+        """
+        names = self._regionNames()
+        if names != tuple(row.rname() for row in self._planeRegions):
+            self._makeSides(names)
+        known = ([item.text for item in self._boundaries]
+                 if any(self._sides) else ())
+        for row in (*self._planeRegions, *self._wedgeRegions):
+            row.offerSides(*self._sides, known)
+
+    def _makeSides(self, names) -> None:
+        for row in (*self._planeRegions, *self._wedgeRegions):
+            row.setParent(None)
+            row.deleteLater()
+        self._planeRegions, self._wedgeRegions = [], []
+        for region in names:
+            plane = Export2DPlaneRegionWidget(region)
+            plane.boundarySelectClicked.connect(self._selectBoundary)
+            self._planeSides.addWidget(plane)
+            self._planeRegions.append(plane)
+            wedge = Export2DWedgeRegionWidget(region)
+            wedge.p1SelectClicked.connect(self._selectBoundary)
+            wedge.p2SelectClicked.connect(self._selectBoundary)
+            self._wedgeSides.addWidget(wedge)
+            self._wedgeRegions.append(wedge)
+
     def _regionNames(self) -> tuple:
         """The regions of this case, or none if there is no case to read.
 
@@ -567,24 +602,23 @@ class ExportForm(QWidget):
         """
         try:
             db = app.facadeClient.checkout()
-            names = tuple(region.value('name')
-                          for region in db.getElements('region').values())
-            self._boundaries = [
-                SelectorItem(geometry.value('name'), geometry.value('name'),
-                             gId)
-                for gId, geometry in db.getElements(
-                    'geometry',
-                    lambda i, e: e['cfdType'] == CFDType.BOUNDARY.value).items()]
+            names = extruded_regions(db)
+            self._boundaries, *self._sides = extruded_sides(db)
             return names
         except Exception:                                    # noqa: BLE001
             return ()
 
     def _connectSignalsSlots(self) -> None:
         self._pathWidget.pathChanged.connect(self._pathWasChanged)
-        for name in ('projectName', 'projectLocation'):
+        for name, title, words in (
+                ('projectName', self.tr('Project name'),
+                 self.tr('The name of the folder the mesh is written to.')),
+                ('projectLocation', self.tr('Project location'),
+                 self.tr('The folder that folder is made in.'))):
             field = self._pathWidget.findChild(QLineEdit, name)
             if field is not None:
                 field.textChanged.connect(self._destinationWasTyped)
+                field.help_descriptor = SettingHelp(name, title, words)
         self._format.currentIndexChanged.connect(self._formatWasChanged)
         self._dimension.currentIndexChanged.connect(self._dimensionChanged)
         self._overwrite.toggled.connect(self._pathWidget.setOverwriteAllowed)
@@ -600,15 +634,10 @@ class ExportForm(QWidget):
         chosen = -1
         self._format.clear()
         for index, entry in enumerate(self._entries):
-            label = entry['label']
-            if not entry.get('available'):
-                label = self.tr('{0}  (not available)').format(label)
-            self._format.addItem(label, entry['entry_id'])
+            self._format.addItem(entry['label'], entry['entry_id'])
             if not entry.get('available'):
                 set_item_enabled(self._format, index, False)
-            self._format.setItemData(
-                index, entry.get('reason') or entry.get('notes') or '',
-                Qt.ItemDataRole.ToolTipRole)
+            self._sayAvailability(index, entry)
             if entry['entry_id'] == recommended and entry.get('available'):
                 chosen = index
         if chosen < 0:
@@ -616,6 +645,41 @@ class ExportForm(QWidget):
                            if entry.get('available')), 0)
         self._format.setCurrentIndex(chosen)
         self._formatWasChanged(chosen)
+
+    def _sayAvailability(self, index: int, entry) -> None:
+        label = entry['label']
+        if not entry.get('available') and not self._reading:
+            label = self.tr('{0}  (not available)').format(label)
+        self._format.setItemText(index, label)
+        self._format.setItemData(
+            index, self._reasonNow(entry)
+            or display_unit.in_text(entry.get('notes') or ''),
+            Qt.ItemDataRole.ToolTipRole)
+
+    def _reasonNow(self, entry) -> str:
+        """Why *entry* cannot be written, or ``''``. DP-8459. While the mesh
+        is read, what is known is of the mesh before it, or of none."""
+        if self._reading:
+            return self.tr(READING_THE_MESH)
+        return ('' if entry.get('available')
+                else display_unit.in_text(entry.get('reason') or ''))
+
+    def setReading(self, reading: bool) -> None:
+        """DP-8459. Say that the mesh is being read, until :meth:`setEntries`
+        has what the case can be written as; the choice stays."""
+        reading = bool(reading)
+        if reading == self._reading:
+            return
+        self._reading = reading
+        for index, entry in enumerate(self._entries):
+            self._sayAvailability(index, entry)
+        self._format.setToolTip(self._format.currentText())
+        self._sayRefusal(self.selectedEntry())
+
+    def _sayRefusal(self, entry) -> None:
+        reason = self._reasonNow(entry) if entry else ''
+        self._refusal.setText(reason)
+        self._refusal.setVisible(bool(reason))
 
     def setEntries(self, entries, recommended: str = '') -> None:
         """Take a fresh answer from the facade's export registry."""
@@ -689,13 +753,9 @@ class ExportForm(QWidget):
 
     def _formatWasChanged(self, index: int) -> None:
         entry = self._entries[index] if 0 <= index < len(self._entries) else None
+        self._sayRefusal(entry)
         if entry is None:
-            self._refusal.setText('')
-            self._refusal.setVisible(False)
             return
-        reason = '' if entry.get('available') else (entry.get('reason') or '')
-        self._refusal.setText(reason)
-        self._refusal.setVisible(bool(reason))
         # R125. An OpenFOAM case is a folder that gets created; every other
         # format on this list is one file with an extension. The destination
         # preview said "folder" for both until it was told.
@@ -787,6 +847,8 @@ class ExportForm(QWidget):
         self._twoD.setVisible(bool(mode))
         self._planeBox.setVisible(mode == PLANE)
         self._wedgeBox.setVisible(mode == WEDGE)
+        if mode:
+            self._showSides()
 
     def _selectBoundary(self, widget) -> None:
         self._selector = SelectorDialog(self, self.tr('Select boundary'),
@@ -834,9 +896,11 @@ class ExportForm(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._offerDestination()
+        if self.dimensionality():
+            self._showSides()
 
     def _destinationWasTyped(self, *_args) -> None:
-        if not self._offering:
+        if not self._offering and not self._pathWidget.offeringName():
             self._destinationOwned = True
 
     def _offerDestination(self) -> None:
@@ -860,12 +924,26 @@ class ExportForm(QWidget):
             self._destinationOwned = False
         if self._destinationOwned:
             return
-        stem = suggested_name(case) if is_scratch_case(case) else case.name
+        if is_scratch_case(case):
+            stem = suggested_name(case)
+        else:
+            stem = case_name(case)
+            if stem != case.name:
+                # DP-8183. The folder offered below has the whole name.
+                stem = stem[:40].rstrip(' .')
         stem = _UNSAFE_NAME.sub('_', stem).strip() or 'case'
         self._offering = True
         try:
             location = self._pathWidget.findChild(QLineEdit, 'projectLocation')
-            if not is_scratch_case(case):
+            # DP-8172. A place in which the files fit.
+            scratch = is_scratch_case(case)
+            tail = '' if (self.selectedEntry() or {}).get(
+                'destination') == 'file' else self._offeredStem('')
+            offered, stem = fitting(
+                [location.text() if location is not None else case]
+                if scratch else folders_of(case), stem, tail=tail,
+                case=bool(tail), db=self._caseDb())
+            if not scratch:
                 # A scratch case lives in a folder the application throws
                 # away; an export put there would go with it.
                 # Plan 54 Addendum A (A4). A version file's case lives in a
@@ -873,7 +951,8 @@ class ExportForm(QWidget):
                 # offered in <project>/FoamMesh/exports/<model>-vN/.
                 from foammesh.core.case import project as projects
                 exports = projects.exports_folder(case)
-                offered = exports or case
+                if exports is not None:
+                    exports = None if offered == Path.home() else offered
                 # DP-7069. The exports folder is made by the first export;
                 # until then the row offers it rather than refusing it.
                 setter = getattr(self._pathWidget, 'setCreatableLocation',
@@ -882,14 +961,18 @@ class ExportForm(QWidget):
                     setter(exports)
                 if location is not None and location.text() != str(offered):
                     location.setText(str(offered))
-            name = self._unusedName(
-                Path(location.text()) if location is not None else case,
-                self._offeredStem(stem))
-            field = self._pathWidget.findChild(QLineEdit, 'projectName')
-            if field is not None and field.text() != name:
-                field.setText(name)
+            # DP-562, DP-7477. Numbered when it is taken; on a share that is
+            # found out on a worker thread.
+            self._pathWidget.offerName(self._offeredStem(stem))
         finally:
             self._offering = False
+
+    @staticmethod
+    def _caseDb():
+        try:
+            return app.facadeClient.checkout()
+        except Exception:                                    # noqa: BLE001
+            return None
 
     def _offeredStem(self, stem: str) -> str:
         """The name offered for *stem* in the chosen format (UXA7, #57).
@@ -906,25 +989,6 @@ class ExportForm(QWidget):
             return stem
         return f'{stem}_{fmt}'
 
-    def _unusedName(self, location: Path, name: str) -> str:
-        """*name*, or *name* numbered, whichever is not on disk yet (DP-562).
-
-        An offered name that is already there is offered only to be refused
-        in red beneath it -- which is what the page did right after its own
-        export wrote the folder it had offered.
-        """
-        entry = self.selectedEntry() or {}
-        suffix = (entry.get('suffix') or ''
-                  if entry.get('destination') == 'file' else '')
-        candidate, number = name, 1
-        try:
-            while (location / f'{candidate}{suffix}').exists():
-                number += 1
-                candidate = f'{name}_{number}'
-        except OSError:
-            return name
-        return candidate
-
     def destinationWasWritten(self) -> None:
         """The export this form described has been written (DP-562).
 
@@ -934,23 +998,23 @@ class ExportForm(QWidget):
         (the export record); the form moves on to a name that is free, so it
         describes the next export rather than refusing the last one.
         """
-        location = self._pathWidget.findChild(QLineEdit, 'projectLocation')
         field = self._pathWidget.findChild(QLineEdit, 'projectName')
         if self.overwrite():
             # DP-680. The reader chose to write here and will again; the
             # name they are overwriting is kept.
-            field = None
-        if location is not None and field is not None and field.text():
+            self._pathWidget.noteWritten()
+            return
+        if field is not None and field.text():
             # The folder stays where the reader put it; only the name moves,
             # to the next free number of the same name.
-            base = re.sub(r'_\d+$', '', field.text()) or field.text()
-            free = self._unusedName(Path(location.text()), base)
-            if free != field.text():
-                self._offering = True
-                try:
-                    field.setText(free)
-                finally:
-                    self._offering = False
+            # DP-7933: also when it was typed with the suffix of its file.
+            name, suffix = field.text(), (
+                self._pathWidget._nameSuffix())              # noqa: SLF001
+            if not (suffix and name.endswith(suffix)):
+                suffix = ''
+            stem = name[:len(name) - len(suffix)]
+            self._pathWidget.offerName(
+                (re.sub(r'_\d+$', '', stem) or stem) + suffix)
         self._pathWidget.revalidate()
 
     def validationMessage(self) -> str:
@@ -960,6 +1024,8 @@ class ExportForm(QWidget):
         """Why this form cannot be run yet, in one sentence, or ``''``."""
         entry = self.selectedEntry()
         if entry is not None and not entry.get('available'):
+            if self._reading:                                   # DP-8459
+                return self.tr(READING_THE_MESH)
             return str(entry.get('reason')
                        or self.tr('This format cannot be written from this '
                                   'case.'))
@@ -973,12 +1039,16 @@ class ExportForm(QWidget):
                 if not region.boundary():
                     return self.tr('Select boundary — {0}').format(
                         region.rname())
+            if plane_thickness_problem(self._thickness.modelValue()):
+                return self.tr('Thickness must be above 0.')     # DP-8883
         elif mode == WEDGE:
             for region in self._wedgeRegions:
                 if not region.p1():
                     return self.tr('Select P1 — {0}').format(region.rname())
                 if not region.p2():
                     return self.tr('Select P2 — {0}').format(region.rname())
+                if problem := region.sidesProblem():             # DP-8000
+                    return problem
             try:
                 self._angle.validate(self.tr('Angle'), low=0, high=90,
                                      lowInclusive=False, highInclusive=False)

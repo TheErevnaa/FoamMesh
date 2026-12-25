@@ -32,10 +32,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog,
                                QTableWidgetItem, QToolButton, QVBoxLayout,
                                QWidget)
 
+from foammesh.core import display_unit
 from foammesh.app import app
 from foammesh.core.facade.errors import FacadeError
 from foammesh.core.geometry.features.manifest import DEFAULT_FEATURE_ANGLE_DEG
 from foammesh.db.configurations_schema import GeometryType
+from foammesh.view import closed_case
 from foammesh.view.facade_client import FailedResult, query, submit
 from foammesh.view.geometry.feature_angle_panel import (project_feature_angle,
                                                      seed_from_project)
@@ -74,6 +76,11 @@ def built_model_reason(tr, built) -> str:
     build that replaced the model, said the same in the table and the tree."""
     rows = list(built.get('patches') or ())
     replaced = ', '.join(built.get('replaced') or ())
+    if not replaced:                                         # DP-8105
+        return str(tr(
+            '{0} boundaries of the model made with Build solid. Rename them '
+            'in the physical-group table of the geometry builder.')).format(
+                len(rows))
     return str(tr(
         '{0} boundaries of the model the geometry build made; it replaced '
         '{1}. Rename them in the physical-group table of the geometry '
@@ -165,6 +172,8 @@ class BoundaryOperations:
 
         def ran(result):
             nonlocal outcome
+            if closed_case.left():                              # DP-8104
+                return
             if isinstance(result, FailedResult):
                 # The refusal is written *after* the redraw, not before it:
                 # `refresh()` ends by setting this same label to the boundary
@@ -176,6 +185,10 @@ class BoundaryOperations:
                 return
             self.refresh()
             self.geometryChanged.emit()
+            # DP-7410. After the redraw, for the same reason as a refusal.
+            told = getattr(result, 'warnings', None)
+            if isinstance(told, (list, tuple)) and told:
+                self._say(' '.join(told))
             outcome = True
 
         submit(app.facadeClient, operation, parameters, then=ran)
@@ -404,15 +417,16 @@ class BoundaryActions(QWidget, BoundaryOperations):
 
         self._note = QLabel(self)
         self._note.setObjectName('geometryBoundaryNote')
-        # DP-B1. Not word-wrapped, and hidden while it says nothing: this
-        # page has to fit the navigation column with its folds shut, and a
-        # permanently mounted two-line note is height nothing is reading.
-        # DP-511. Elided rather than widening the column: a refusal longer
-        # than the list is cut at the edge and read in full as the tooltip.
+        # DP-B1. Hidden while it says nothing: this page has to fit the
+        # navigation column with its folds shut, and a permanently mounted
+        # two-line note is height nothing is reading.
+        # DP-8330. It wraps rather than widening the column: a longer
+        # sentence was cut at the edge ("Rename them in the p").
         self._note.setTextFormat(Qt.TextFormat.PlainText)
         self._note.setMinimumWidth(0)
         self._note.setSizePolicy(QSizePolicy.Policy.Ignored,
                                  QSizePolicy.Policy.Preferred)
+        self._note.setWordWrap(True)
         self._note.setVisible(False)
         layout.addWidget(self._note)
 
@@ -517,6 +531,9 @@ class BoundaryActions(QWidget, BoundaryOperations):
                 return None, None, self.tr(
                     'Select the body to split by angle (or one of its '
                     'surfaces).')
+            if not self._patches:                                # DP-8330
+                return None, None, self.tr(
+                    'There is no imported geometry to split.')
         elif len(chosen) != 1:
             return None, None, self.tr(
                 'Split by angle cuts one body: select one body, or surfaces '
@@ -559,9 +576,10 @@ class BoundaryActions(QWidget, BoundaryOperations):
             why = self._splitTarget()[2]
             self._angleAction.setEnabled(why is None)
             if why:
-                self._angleAction.setToolTip(why)
+                self._angleAction.setToolTip(display_unit.in_text(why))
 
     def _say(self, text, detail=None):
+        text = display_unit.in_text(text)
         self._note.setText(text)
         self._note.setToolTip(detail if detail is not None else text)
         self._note.setVisible(bool(text))
@@ -649,6 +667,7 @@ class BoundaryActions(QWidget, BoundaryOperations):
             payload = query(app.facadeClient, 'geometry.patches.list').payload
         except (FacadeError, OSError, RuntimeError, ValueError) as error:
             self._patches = []
+            self.selectionChanged()
             self._say(self.tr('Boundaries unavailable: {0}').format(error))
             return
         self._patches = list(payload.get('patches', []))
@@ -856,7 +875,7 @@ class BoundaryPanel(QWidget, BoundaryOperations):
     # -- what the operations ask of the host ------------------------------- #
 
     def _say(self, text):
-        self._patchNote.setText(text)
+        self._patchNote.setText(display_unit.in_text(text))
 
     def _featureAngleDegrees(self, then):
         then(float(self._featureAngle.value()))
@@ -872,6 +891,10 @@ class BoundaryPanel(QWidget, BoundaryOperations):
         if not getattr(self, '_featureAngleTyped', False):
             seed_from_project(self._featureAngle)
 
+    def forgetCase(self) -> None:
+        """DP-8168. The next project starts from its own feature angle."""
+        self._featureAngleTyped = False
+
     def refresh(self):
         self._seedAngleFromProject()
         try:
@@ -885,6 +908,7 @@ class BoundaryPanel(QWidget, BoundaryOperations):
         for button in (self._mergePatches, self._splitPatch,
                        self._splitByAngle, self._featureAngle):
             button.setEnabled(not built)
+        self._splitByAngle.setEnabled(bool(rows) and not built)  # DP-8330
         if built:
             self._showBuiltModel(built)
             return
@@ -909,6 +933,9 @@ class BoundaryPanel(QWidget, BoundaryOperations):
         else:
             self._patchNote.setText(self.tr('{0} boundaries.').format(
                 payload.get('count', len(rows))))
+        written = str(payload.get('written_names') or '')       # DP-7892
+        if written:
+            self._patchNote.setText(f'{self._patchNote.text()} {written}')
 
     def fitPatchTable(self) -> None:
         """Give the patch table the height of its rows (DP-6125).

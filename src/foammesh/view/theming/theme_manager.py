@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 
 from foammesh.support import gc_policy, heartbeat
+from foammesh.support.weak_slot import weak_slot
 
 from .palette import build_palette
 from . import appearance
@@ -252,10 +253,20 @@ class ThemeManager(QObject):
                 (now if shown else later).append(widget)
             except RuntimeError:                        # C++ side already gone
                 continue
+        # DP-8620. Qt keeps one cache of style rules for all sheets, by widget
+        # address, and drops a widget from it on the widget's `destroyed`. The
+        # cache goes with the last sheet, and with it every such tie; a widget
+        # kept out of the two calls still counts as tied, so the next cache
+        # was never told of its death, and a later change of sheet walked into
+        # the dead widget. A sheet of its own keeps the cache through the gap.
+        keeper = QWidget() if QApplication.allWidgets() else None
+        if keeper is not None:
+            keeper.setStyleSheet('QWidget {}')
         try:
             application.setStyleSheet('')
             application.setStyleSheet(sheet)
         finally:
+            del keeper
             for widget in unpolished:
                 widget.setAttribute(polished_flag, True)
             for widget in unstyled:
@@ -315,7 +326,7 @@ class ThemeManager(QObject):
         if self._drain_armed:
             return
         self._drain_armed = True
-        QTimer.singleShot(0, self, self._drain_tick)
+        QTimer.singleShot(0, self, weak_slot(self._drain_tick))
 
     def _drain_tick(self) -> None:
         self._drain_armed = False

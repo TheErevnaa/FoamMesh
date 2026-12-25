@@ -99,8 +99,9 @@ TASK_HELP = {
          'Drag a seed in the view, nudge it with Alt and an arrow key, or '
          'cut to it on a Section plane (Alt+O); Ctrl+Z undoes a placement '
          'while the editor is open.',
-         'Add an exclude point to take a space out of the mesh; a space '
-         'that also holds a region seed is kept.',
+         'Only the spaces that hold a region seed are meshed. An exclude '
+         'point names a space that must stay out: the run fails if that '
+         'space is in the mesh after all.',
          'If a surface meant to be watertight has a pinhole or comes in '
          'several parts, OpenFOAM treats it as open and drops the '
          'refinement regions and cell zones built on it, with a note in '
@@ -113,8 +114,8 @@ TASK_HELP = {
         'set here. The limits change the verdict, never the mesh: lower one '
         'and check again to judge the mesh you already have.',
         ('To judge against the mesher\'s own limits, FoamMesh writes '
-         'system/meshQualityDict from the limits on Refinement and Layers; '
-         'generate the case files again before it takes effect.',
+         'system/meshQualityDict from the limits on Refinement and Layers '
+         'each time the mesh is checked.',
          'Failed cells, faces and points are written to '
          'constant/polyMesh/sets.',
          'The check highlights draw the point sets and the problem-face '

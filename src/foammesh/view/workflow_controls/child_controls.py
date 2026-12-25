@@ -9,25 +9,33 @@ scalar configuration patch.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import isclose
+from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QMessageBox, QPushButton, QStyle, QStyleOptionHeaderV2, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QLabel, QMessageBox, QPushButton, QScrollArea, QStyle,
+    QStyleOptionHeaderV2, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 from foammesh.core.facade.field_adapters import EntityAdapter
 from foammesh.core.facade.fields import REGISTRY, FieldType
 from foammesh.app import app
 from foammesh.core.selection import SelectionKind, SelectionStatus
-from foammesh.view.facade_client import NoOpenCaseError, submit
+from foammesh.support.weak_slot import weak_slot
+from foammesh.view.facade_client import NoOpenCaseError, one_press, submit
 from foammesh.view.theming.metrics import GAP_TIGHT, MARGIN_TIGHT
 from foammesh.view.theming.status_colors import (
     style_tight_headings, style_tightest_headings)
 
 from foammesh.core import display_unit
+from foammesh.view.widgets.folder_header import open_folds_round
+from foammesh.view.widgets.name_column import fit_name_column
+from foammesh.view.widgets.row_buttons import offer_with_row
+from foammesh.view.widgets.table_filling import filling
 
 from .field_widgets import FieldEditor, _is_length
 from .labels import humanise_option
@@ -41,6 +49,13 @@ INERT_EDITOR_FIELDS: dict = {
     'gmsh.size_fields.controls': frozenset({'priority'}),
     'gmsh.surface_sizes.controls': frozenset({'priority'}),
     'gmsh.volume_controls.controls': frozenset({'priority'}),
+}
+
+#: DP-8088. Marks the program keeps in a row: read, but no choice, so never
+#: drawn and never named to a person.
+KEPT_MARKS: dict = {
+    'meshing.castellation.surface_refinements': frozenset({
+        'zone_inside_point_set'}),
 }
 
 
@@ -60,6 +75,39 @@ def element_descriptors(collection_id: str) -> dict:
     adapter = collection_adapter(collection_id)
     return {relative_id: field.descriptor
             for relative_id, field in adapter.fields.items()}
+
+
+#: DP-8505. What the scope catalogue was last published from in this turn of
+#: the window's loop, or None.
+_published = None
+
+
+def _forget_published() -> None:
+    global _published
+    _published = None
+
+
+def _published_state(case_path):
+    """What the scope catalogue is made from, or None when it cannot be told.
+
+    The database's content is held, not its id: an id can be handed on.
+    """
+    try:
+        db = app.facadeClient.session().state.db
+        current = Path(case_path, 'foammesh', 'geometry', 'prepared',
+                       'current.json')
+        stat = current.stat() if current.is_file() else None
+        return (app.selectionService, db, db._content, int(db._revision),
+                str(case_path), stat and (stat.st_mtime_ns, stat.st_size,
+                                          stat.st_ino))
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def _same_state(one, other) -> bool:
+    return (other is not None and all(a is b for a, b in
+                                      zip(one[:3], other[:3]))
+            and one[3:] == other[3:])
 
 
 class _NumericFloorHeader(QHeaderView):
@@ -305,14 +353,19 @@ class ChildControlPanel(QGroupBox):
     def __init__(self, facade_client, collection_id: str, title: str,
                  columns=(), parent=None, *, choices=None, annotations=None,
                  headings=None, unscoped_note=None, stretch=None,
-                 inline=False, short_headings=None):
+                 inline=False, short_headings=None, choice_sources=None):
         super().__init__(title, parent)
+        #: DP-7959. The name of the table: a page that writes it on a fold
+        #: over the table takes it off the table itself.
+        self._givenTitle = title
         #: Plan 41 GN18. An inline panel never blocks: its form opens inside
         #: the panel, a notice is a line under the table and a removal asks
         #: on a strip. The Gmsh route builds every panel this way.
         self._inline = bool(inline)
         self._inlineDialog = None
         self._inlineAccepted = None
+        #: DP-7835. What an open form held when it opened.
+        self._openValues = None
         self._client = facade_client
         self.collection_id = collection_id
         # R60/R152. Fields whose value is an opaque index the app can name --
@@ -322,6 +375,14 @@ class ChildControlPanel(QGroupBox):
         # usable control.
         self._choices = {key: list(value)
                          for key, value in dict(choices or {}).items() if value}
+        #: DP-7865. ``{key: options()}`` of the pickers over rows of another
+        #: table. Asked on every reading and whenever a form opens: that
+        #: table also changes without an edit made in it (a group the program
+        #: made, an undo, a connected program).
+        self._choiceSources = dict(choice_sources or {})
+        self._choices.update({key: options for key, source in
+                              self._choiceSources.items()
+                              if (options := list(source()))})
         # C31-11. Widgets the owning page wants shown *under* a field in the
         # editor, keyed by relative id -- the layer pattern's match preview is
         # the first. A field whose value only means something in relation to
@@ -396,6 +457,7 @@ class ChildControlPanel(QGroupBox):
         # still opens on one (it is offered only while one is selected).
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
         self.table.setAccessibleName(title)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
@@ -709,6 +771,21 @@ class ChildControlPanel(QGroupBox):
         """
         self._synchronizePreparedCase()
         self._followCatalogue()
+        self._followSources()
+
+    def _followSources(self) -> None:
+        """Offer again the pickers over another table whose rows changed.
+
+        DP-7865. As `_followCatalogue`: not under an open dialog, and nothing
+        is rebuilt while the rows are the ones already offered.
+        """
+        if self._dialog is not None and self._dialog.isVisible():
+            return
+        for key, source in self._choiceSources.items():
+            options = [tuple(option) for option in source()]
+            if options != [tuple(option)
+                           for option in self._choices.get(key, ())]:
+                self.set_choices(key, options)
 
     def _onCatalogueChanged(self, _state=None) -> None:
         """The catalogue moved; the pickers move with it."""
@@ -760,11 +837,21 @@ class ChildControlPanel(QGroupBox):
         project = getattr(app, 'project', None)
         if project is None:
             return
+        # DP-8505. Every table of a page asks as the page is read, some twice:
+        # one answer serves them all until the window is back in its loop.
+        global _published
+        state = _published_state(project.path)
+        if state is not None and _same_state(state, _published):
+            return
         try:
             app.selectionService.synchronize_prepared_case(
                 project.path, app.facadeClient.checkout())
         except (AttributeError, FileNotFoundError, OSError, ValueError):
-            pass
+            return
+        if state is not None:
+            if _published is None:
+                QTimer.singleShot(0, _forget_published)
+            _published = state
 
     # -- Plan 41 GN18: the non-modal way ------------------------------------ #
 
@@ -812,6 +899,7 @@ class ChildControlPanel(QGroupBox):
 
     def _tell(self, title: str, text: str) -> None:
         """Say *text*: a line in the panel inline, a box otherwise."""
+        self._lastTold = text
         if self._inline:
             self._notice.setText(f'{title}: {text}' if title else text)
             self._notice.setVisible(True)
@@ -829,20 +917,31 @@ class ChildControlPanel(QGroupBox):
         self._closeInline()
         self._inlineDialog = dialog
         self._inlineAccepted = accepted
+        self._openValues = self._formValues()
         dialog.finished.connect(self._inlineFinished)
         dialog.showDocked(self._editorHost)
         self._editorHost.setVisible(True)
+        # DP-8315. Opened over another form the host keeps its size, and its
+        # layout left the new form at the width of its own hint: OK stood
+        # outside the page.
+        layout = self._editorHost.layout()
+        layout.invalidate()
+        layout.activate()
 
     def _inlineFinished(self, result) -> None:
-        accepted = self._inlineAccepted
+        accepted, before = self._inlineAccepted, self._openValues
         target = self.editTarget()
         self._closeInline()
         if result == QDialog.DialogCode.Accepted and accepted is not None:
-            self._finishEdit(target, accepted)
+            self._finishEdit(target, accepted, before)
+            if self._inlineDialog is not None:
+                # Refused and open again: still not saved (DP-7835).
+                self._openValues = before
+        self._formClosed()
 
     def _closeInline(self) -> None:
         dialog, self._inlineDialog = self._inlineDialog, None
-        self._inlineAccepted = None
+        self._inlineAccepted = self._openValues = None
         self._editTarget = None                           # DP-6575
         if dialog is not None:
             try:
@@ -851,8 +950,109 @@ class ChildControlPanel(QGroupBox):
                 pass
         self._editorHost.setVisible(False)
 
+    # -- DP-7835: a form left open holds a row nobody saved ----------------- #
+
+    def _formOpenNow(self):
+        """The form open beside the page, or ``None``. A modal one is not:
+        nothing else can be pressed while it is up."""
+        return self._inlineDialog
+
+    def _formValues(self) -> dict:
+        values = {}
+        for key, editor in self._editors.items():
+            try:
+                values[key] = editor.value()
+            except Exception:  # noqa: BLE001 - an unreadable field is a value
+                values[key] = None
+        return values
+
+    def hasUnsavedEdit(self) -> bool:
+        """The open form holds something its OK has not written yet."""
+        return (self._formOpenNow() is not None
+                and self._formValues() != (self._openValues or {}))
+
+    def formPending(self) -> bool:
+        """The open form holds a row the case does not. The one question
+        `save_pending` and `_storeOpenRow` both ask, so they cannot differ."""
+        return self.hasUnsavedEdit() or bool(self._waitingForms())
+
+    def rowsPending(self) -> bool:
+        """Whether `settle_writes` has a row to store or to wait for."""
+        return self.formPending() or bool(self.__dict__.get('_pending_writes'))
+
+    def cancelEditor(self) -> None:
+        """Close an open form as Cancel would, if one is open."""
+        dialog = self._formOpenNow()
+        if dialog is not None:
+            dialog.reject()
+
+    def dropForms(self) -> None:
+        """Close the open form and forget the refused ones (DP-7978)."""
+        self._waiting = ()
+        self.cancelEditor()
+
+    def forgetCase(self) -> None:
+        """DP-8168. Nor is a form left open the next project's."""
+        self.dropForms()
+
+    def _storeOpenRow(self) -> str:
+        """Press OK on a form that was typed into; '' or why it stays open.
+
+        Proceed, Save and a run ask this. A point typed in the region form
+        was neither saved nor mentioned: the run used the point before it.
+        A form with nothing typed in it is no setting, and stays as it is.
+        """
+        if not self.formPending():
+            return ''
+        if not self.hasUnsavedEdit() and self._waitingForms():
+            # DP-7978. A refused row waits, and the form over it holds none.
+            told = self._waitingForms()[0][1]
+            self.cancelEditor()
+            self._openWaiting()
+            return self._whyFormStays(self._formOpenNow(), told)
+        dialog, opened = self._formOpenNow(), self._writesOpened
+        self._lastTold = ''
+        # Judged first: a form OK closes and then refuses loses its values.
+        if self._editedRowGone():
+            self._sayEditedRowGone()
+        elif self._validated_child_values() is not None:
+            dialog.accept()
+            if self._writesOpened > opened and self._formOpenNow() is None:
+                return ''
+        return self._whyFormStays(dialog)
+
+    def _whyFormStays(self, dialog, told='') -> str:
+        reason = told or self._lastTold
+        if not reason and dialog is not None:
+            reason = (dialog.lockedNote() or dialog.refusal.text()
+                      or dialog.liveProblem())
+        return self.tr('The form open in {0} was not saved: {1}').format(
+            self.tableName(),
+            reason or self.tr('answer the question it asks first.'))
+
+    def tableName(self) -> str:
+        """What the page calls this table, wherever it writes it (DP-7959)."""
+        return self.title() or self._givenTitle or self.accessibleName()
+
+    def revealForm(self) -> None:
+        """DP-7959. Scroll the page to the open form, when it is off it."""
+        form = self._formOpenNow()
+        if form is None or form.isWindow() or not form.isVisible():
+            return
+        area = form.parent()
+        while area is not None:
+            inside = area.widget() if isinstance(area, QScrollArea) else None
+            if inside is not None:
+                top = form.mapTo(inside, QPoint(0, 0)).y()
+                bar, room = area.verticalScrollBar(), area.viewport().height()
+                if not (bar.value() <= top and top + min(form.height(), room)
+                        <= bar.value() + room):
+                    bar.setValue(max(0, top - GAP_TIGHT))
+            area = area.parent()
+
     def _askRemoval(self, keys, question: str) -> None:
         self._confirmKeys = list(keys)
+        self._confirmCase = self._openCase()
         self._confirmText.setText(question)
         self._confirm.setVisible(True)
 
@@ -861,9 +1061,27 @@ class ChildControlPanel(QGroupBox):
         self._confirm.setVisible(False)
 
     def _confirmed(self) -> None:
+        self._checkConfirm()
         keys, self._confirmKeys = self._confirmKeys, []
         self._confirm.setVisible(False)
         self._removeKeys(keys)
+
+    #: The rows the removal strip asks about, and the case they are in.
+    _confirmKeys = ()
+    _confirmCase = ''
+
+    @staticmethod
+    def _openCase() -> str:
+        return str(getattr(getattr(app, 'project', None), 'path', '') or '')
+
+    def _checkConfirm(self) -> None:
+        """DP-7793. The question goes when it no longer fits: another case is
+        open, or other rows are selected. Left on the page, its Remove took
+        the row of that number out of the next case."""
+        if self._confirmKeys and (
+                self._confirmCase != self._openCase()
+                or self.selected_keys() != list(self._confirmKeys)):
+            self._dropConfirm()
 
     def editor_dialog(self):
         """The shared editor, built on first use.
@@ -884,6 +1102,7 @@ class ChildControlPanel(QGroupBox):
                 twoColumn=self.TWO_COLUMN_EDITOR,
                 fieldWidgets=self.editor_field_widgets())
             self._dialog.missingGuard = self.missingName
+            self._dialog.rowGuard = self.rowEditClash         # DP-7776
             for widget in self._annotations.values():
                 changed = getattr(widget, 'unreadChanged', None)
                 if changed is not None:
@@ -898,14 +1117,17 @@ class ChildControlPanel(QGroupBox):
         OK closed the form, the store answered "entity value failed
         validation", and every number typed was gone.
         """
-        editor = self._editors.get('name')
-        descriptor = self._descriptors.get('name')
-        if editor is None or not getattr(descriptor, 'required', True):
-            return ''
-        values = self.child_values()
-        if 'name' not in values or str(values['name'] or '').strip():
-            return ''
-        return self.tr('Type a name.')
+        values = None
+        # DP-7717: a band names its group, not itself.
+        for key in ('name', 'group_name'):
+            if key not in self._editors or not getattr(
+                    self._descriptors.get(key), 'required', True):
+                continue
+            values = self.child_values() if values is None else values
+            if key in values and not str(values[key] or '').strip():
+                return (self.tr('Choose a group.') if key in self._choices
+                        else self.tr('Type a name.'))
+        return ''
 
     def unread_rows(self) -> frozenset:
         """Plan 43 LY13 D1. Field keys the row being edited does not read.
@@ -926,6 +1148,7 @@ class ChildControlPanel(QGroupBox):
         # stays in the schema and the local API; the form leaves it out.
         out |= set(INERT_EDITOR_FIELDS.get(
             getattr(self, 'collection_id', None), ()))
+        out |= KEPT_MARKS.get(getattr(self, 'collection_id', None), set())
         return frozenset(out)
 
     def open_add_dialog(self) -> None:
@@ -950,6 +1173,7 @@ class ChildControlPanel(QGroupBox):
             # DP-595: a panel may start a new row from something other than
             # the schema default (see ``fresh_value``).
             editor.set_value(self.fresh_value(key, editor.descriptor))
+        self._openedRow = None                            # DP-7776
         dialog = self.editor_dialog()
         self.refreshRowNotes()
         # `set_value` blocks signals, so the rows do not re-evaluate on their
@@ -999,13 +1223,127 @@ class ChildControlPanel(QGroupBox):
         self.clearNotice()
         self.refreshChoices()
         self._load_selected()
+        self._showBeingStored(key)
         dialog = self.editor_dialog()
         self.refreshRowNotes()                            # DP-6676
         dialog.applyRelevance()
         dialog.refreshGuard()                             # DP-6620
         self.refreshScopeChips()
         self._openingTarget = ('edit', key)               # DP-6575
+        self._rememberOpened()                            # DP-7776
         self._run_editor(dialog, self.apply_selected)
+
+    # -- DP-7776: a row changed elsewhere while its form is open -------------- #
+
+    #: ``(key, the stored row, the values the form then held)``.
+    _openedRow = None
+    #: DP-7981. What this table was writing to that row as its form opened.
+    _openedWhileStoring: dict = {}
+
+    def _showBeingStored(self, key) -> None:
+        """DP-7981. A row opened again before its last OK is stored shows
+        what that OK writes; the stored row does not have it yet."""
+        self._openedWhileStoring = {}
+        for write in tuple(self.__dict__.get('_pending_writes') or ()):
+            form = write.get('form')
+            if form is not None and form['target'] == ('edit', key):
+                self._restoreForm(form)
+                self._openedWhileStoring.update(form['values'])
+
+    def _rememberOpened(self) -> None:
+        index = self._selected_index()
+        self._openedRow = None if index < 0 else (
+            self.selected_key(), dict(self._rows[index]), self.child_values())
+
+    def rowEditClash(self) -> str:
+        """What OK would undo of the row as it is stored now, or ``''``.
+
+        DP-7776. OK writes every setting of the row, so a setting a connected
+        program or another page had changed since the form opened went back to
+        what it was. A setting not touched here takes the stored value; one
+        changed in both places is said once, and the next OK stores this
+        form's.
+        """
+        said = []
+        for widget in self._annotations.values():
+            taken = getattr(widget, 'takenElsewhere', None)
+            if callable(taken):
+                said += [self.tr('%1 was given to another group elsewhere.'
+                                 ).replace('%1', name) for name in taken()]
+        said += self._settingClashes()
+        if not said:
+            return ''
+        return ' '.join(said) + ' ' + self.tr(
+            'Press OK again to store what this form shows, or Cancel to keep '
+            'what the project holds.')
+
+    def _settingClashes(self) -> list:
+        if self._openedRow is None:
+            return []
+        key, before, opened = self._openedRow
+        try:
+            stored = next((row for row in self._read_rows()
+                           if str(row.get('__key__')) == str(key)), None)
+        except Exception:                                    # noqa: BLE001
+            stored = None
+        if stored is None:
+            return []                       # removed: `_sayEditedRowGone`
+        changed = {
+            name for name, editor in self._editors.items()
+            if not _same_value(
+                stored.get(name, editor.descriptor.default),
+                before.get(name, editor.descriptor.default))
+            and not (name in self._openedWhileStoring and _same_value(
+                stored.get(name), self._openedWhileStoring[name]))}
+        if not changed:
+            return []
+        from .child_editor_dialog import relevance_rules
+
+        shown = self.child_values()
+        edited = {name for name, value in shown.items()
+                  if not _same_value(value, opened.get(name))}
+        both = {name for name in changed & edited
+                if not _same_value(stored.get(name), shown[name])}
+        # A row that became another kind reads other settings: what was typed
+        # here may not be one of them.
+        kinds = {name for name, _branches in
+                 relevance_rules(self.collection_id)}
+        if edited and changed & kinds:
+            both |= changed
+        for name in changed - edited - both:
+            self._editors[name].set_value(stored.get(
+                name, self._editors[name].descriptor.default))
+        if changed - edited - both:
+            self.refreshRowNotes()
+            self.editor_dialog().applyRelevance()
+        now = self.child_values()
+        self._openedRow = (key, stored, {
+            name: value if name in edited else now.get(name, value)
+            for name, value in opened.items()})
+        said = []
+        unseen = KEPT_MARKS.get(self.collection_id, ())
+        for name in self._editors:
+            if name not in both or name in unseen:
+                continue
+            there, here = self._valueWords(name, stored.get(name)), \
+                self._valueWords(name, shown[name])
+            unset = self.tr('no value')
+            said.append(self.tr(
+                '%1 was changed elsewhere (%2 there, %3 here).').replace(
+                    '%1', _field_label(name, self._descriptors.get(name))
+                ).replace('%2', there or unset).replace('%3', here or unset))
+        return said
+
+    def _valueWords(self, name: str, value) -> str:
+        """*value* as the table shows it, a length with its unit."""
+        if isinstance(value, bool):
+            return self.tr('on') if value else self.tr('off')
+        text, _tip = self._cell_text(name, value)
+        descriptor = self._descriptors.get(name)
+        if (text and descriptor is not None and _is_length(descriptor)
+                and _as_metres(value) is not None):
+            return display_unit.typed_length(_as_metres(value))
+        return text
 
     # -- DP-6575: the open editor keeps its row ------------------------------ #
 
@@ -1022,17 +1360,195 @@ class ChildControlPanel(QGroupBox):
 
     def _selectionChanged(self) -> None:
         """A row selected: load it, unless an editor is open (DP-6575)."""
+        self._checkConfirm()
         if self.editTarget() is not None:
             return
         self._load_selected()
 
-    def _finishEdit(self, target, accepted) -> None:
-        """Run *accepted* (OK) for the row the editor was opened on."""
-        self._finishingTarget = target
+    def _finishEdit(self, target, accepted, before=None) -> None:
+        """Run *accepted* (OK) for the row the editor was opened on.
+
+        *before*: the values the form opened on, for a form that is opened
+        again when the row is refused (DP-7943).
+        """
+        # DP-8013. The next form fills the list of surfaces anew, so a group
+        # that comes back from behind it came without the ones ticked in it.
+        membership = getattr(self, 'membership', None)
+        form = {'target': target, 'accepted': accepted, 'before': before,
+                'values': self._formValues(), 'row': self._openedRow,
+                'case': self._openCase(),
+                'ticked': (None if membership is None
+                           else membership.checked())}
+        opened, self._lastTold = self._writesOpened, ''
+        self._finishingTarget, self._finishingForm = target, form
         try:
             accepted()
         finally:
-            self._finishingTarget = None
+            self._finishingTarget = self._finishingForm = None
+        if self._lastTold and self._writesOpened == opened:
+            self._openAgain(form, self._lastTold)
+
+    # -- DP-7943: a refused row goes back into its form ---------------------- #
+
+    #: What opens the form being finished again, and the one a write is from.
+    _finishingForm = _writingForm = None
+    _openingTarget = _finishingTarget = None
+    #: How many refused rows went back into their form.
+    _openedAgain = 0
+
+    def _runForm(self, form, operation: str, parameters: dict) -> None:
+        """`_run` for the row of *form* (None: written without one)."""
+        self._writingForm = form
+        try:
+            self._run(operation, parameters)
+        finally:
+            self._writingForm = None
+
+    def _mayOpenAgain(self) -> bool:
+        return not self.isEditing() and self.editTarget() is None
+
+    # -- DP-7978: a refused row that cannot open now waits for the table ----- #
+
+    #: ``(form, reason)`` of the rows refused while another form was open.
+    _waiting = ()
+
+    def _waitingForms(self) -> list:
+        """The refused rows of this case that wait for their form."""
+        case = self._openCase() if self._waiting else ''
+        self._waiting = tuple(one for one in self._waiting
+                              if one[0]['case'] == case)
+        return list(self._waiting)
+
+    def _openWaiting(self) -> None:
+        """Open the first of them, once nothing else is open here."""
+        try:
+            waiting = self._waitingForms()
+            if not waiting or not self._mayOpenAgain():
+                return
+        except RuntimeError:                    # the panel has gone
+            return
+        self._waiting = tuple(waiting[1:])
+        self._openAgain(*waiting[0])
+
+    def _formClosed(self) -> None:
+        """A form closed, on OK or on Cancel: the page is told."""
+        self._openWaiting()
+        host = self.parent()
+        while host is not None:
+            tell = getattr(host, 'child_form_closed', None)
+            if callable(tell):
+                tell(self)
+                return
+            host = host.parent()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if (event.type() == QEvent.Type.EnabledChange and self._waiting
+                and self.isEnabled()):
+            QTimer.singleShot(0, self, weak_slot(self._openWaiting))
+
+    # -- DP-7949: what a form holds, kept for a crash ------------------------ #
+
+    def typedForms(self) -> list:
+        """Every form of this table that holds what the case does not: the
+        open one, those on their way to the case and those that wait."""
+        held = []
+        target = self.editTarget() or (
+            self._openedOn if self._formOpenNow() is not None else None)
+        if target is not None and getattr(self, '_adjusting', None) is None:
+            membership = getattr(self, 'membership', None)
+            ticked = membership.checked() if membership is not None else None
+            if membership is not None and ticked == membership._initial:
+                ticked = None
+            values = self._formValues()
+            if ticked is not None or values != self._openValues:
+                held.append({'target': target, 'before': self._openValues,
+                             'values': values, 'row': self._openedRow,
+                             'ticked': ticked})
+        case = self._openCase()
+        return held + [
+            write['form'] for write in self.__dict__.get('_pending_writes')
+            or () if write.get('form') and write['form']['case'] == case
+        ] + [form for form, _reason in self._waitingForms()]
+
+    def putTypedForm(self, form: dict, reason: str) -> None:
+        """*form*, as `typedForms` answered it, opens again as soon as this
+        table is on screen and no other form of it is open."""
+        kind = form['target'][0]
+        self._waiting = (*self._waitingForms(), ({
+            **form, 'case': self._openCase(),
+            'accepted': (self.add_child if kind == 'add'
+                         else self.apply_selected)}, reason))
+        # DP-8235. The form stood behind a closed fold, and nothing said so.
+        open_folds_round(self)
+        if self._pageOnScreen():
+            self._openWaiting()
+        else:
+            self._pageWidget().installEventFilter(self)
+
+    def _pageWidget(self):
+        """What this table is on. Some tables are never drawn themselves:
+        the page lists their rows (the refinement groups)."""
+        return self.parentWidget() or self
+
+    def _pageOnScreen(self) -> bool:
+        return self._pageWidget().isVisible()
+
+    def _openWaitingOnScreen(self) -> None:
+        if self._pageOnScreen():
+            self._pageWidget().removeEventFilter(self)
+            self._openWaiting()
+
+    def _openAgain(self, form, reason: str) -> bool:
+        """Open *form* with what was typed in it and why it was refused.
+
+        OK closes the form and the row is written after that, so a row the
+        case refused took everything typed with it. False, with nothing
+        done, for a write that came from no form or in another case. With
+        another form open by now it waits for that one to close (DP-7978).
+        """
+        if form is None or form['case'] != self._openCase():
+            return False
+        if not self._mayOpenAgain():
+            self._waiting = (*self._waitingForms(), (form, reason))
+            return False
+        self._restoreForm(form)
+        dialog = self.editor_dialog()
+        self.refreshRowNotes()
+        dialog.applyRelevance()
+        dialog.refreshGuard()
+        self.refreshScopeChips()
+        self._openedRow = form['row']
+        self._openingTarget = form['target']
+        self._openedAgain += 1
+        self._lastTold = reason
+        dialog.sayRefusal(reason)
+        self._run_editor(dialog, form['accepted'])
+        if form['before'] is not None and (
+                self._formOpenNow() is not None
+                or self.editTarget() is not None):
+            self._openValues = form['before']           # still not saved
+        return True
+
+    def _restoreForm(self, form) -> None:
+        for key, value in form['values'].items():
+            editor = self._editors.get(key)
+            if editor is not None and editor.value() != value:
+                editor.set_value(value)
+        ticked = form.get('ticked')
+        if ticked is not None:
+            self.membership.load(form['target'][1])
+            self.membership.setChecked(ticked)
+
+    def _groupStored(self, write, group, ticked) -> None:
+        """The group of *write* is stored and its surfaces were refused: the
+        form opened again edits that group, so OK adds no second one."""
+        form = write.get('form')
+        if form is not None:
+            key = next((key for key in self._rowKeys()
+                        if str(key) == str(group)), group)
+            form.update(target=('edit', key), accepted=self.apply_selected,
+                        row=None, ticked=ticked)
 
     def _editedKey(self):
         """The row an Edit's OK writes: the one the editor opened on (not the
@@ -1079,12 +1595,15 @@ class ChildControlPanel(QGroupBox):
             self._editTarget = target
             return
         self._editTarget = target
+        self._openValues = self._formValues()             # DP-7949
 
         def finished(result) -> None:
+            before = self._openValues
             if self._editTarget is target:
-                self._editTarget = None
+                self._editTarget = self._openValues = None
             if result == QDialog.DialogCode.Accepted:
-                self._finishEdit(target, accepted)
+                self._finishEdit(target, accepted, before)
+            self._formClosed()
 
         # Plan 50 IP19 (DP-6360). Still modal, but opened without a nested
         # event loop: *accepted* runs when the dialog closes on OK.
@@ -1159,32 +1678,36 @@ class ChildControlPanel(QGroupBox):
         # before them: re-selecting a row further down makes the catalogue
         # speak, and that must find the table already up to date.
         self._tableScopeDrawn = self._tableScopeState()
-        self.table.setRowCount(len(self._rows))
-        for index, row in enumerate(self._rows):
-            waiting = self._awaitsItsSides(row)
-            scope_problem = '' if waiting else self._scope_problem(row)
-            for column, key in enumerate(self._columns):
-                value = row.get(key, '')
-                display, detail = self._cell_text(key, value)
-                if column == 0 and scope_problem:
-                    display = self.tr('Needs scope: %s') % display
-                item = QTableWidgetItem(display)
-                if detail:
-                    item.setToolTip(detail)
-                elif waiting and column == 0:
-                    item.setToolTip(self.tr(
-                        'Its sides are set. They are checked when the '
-                        'geometry is prepared.'))
-                if scope_problem:
-                    item.setForeground(QColor('#ff5f56'))
-                    item.setToolTip(scope_problem)
-                    item.setStatusTip(scope_problem)
-                if column == 0:
-                    # DP-1029. The row's key rides on its own item, so what
-                    # Remove and Edit act on is read off the row selected.
-                    item.setData(Qt.ItemDataRole.UserRole,
-                                 row.get('__key__', index))
-                self.table.setItem(index, column, item)
+        # DP-7793. Asked again once the rows are drawn and selected.
+        asked, self._confirmKeys = self._confirmKeys, []
+        with filling(self.table):
+            self.table.setRowCount(len(self._rows))
+            for index, row in enumerate(self._rows):
+                waiting = self._awaitsItsSides(row)
+                scope_problem = '' if waiting else self._scope_problem(row)
+                for column, key in enumerate(self._columns):
+                    display, detail = self._row_cell_text(key, row)
+                    if column == 0 and scope_problem:
+                        display = self.tr('Needs scope: %s') % display
+                    item = QTableWidgetItem(display)
+                    if self.NAMES_ARE_READ and column == self._stretch:
+                        item.setToolTip(display)
+                    if detail:
+                        item.setToolTip(detail)
+                    elif waiting and column == 0:
+                        item.setToolTip(self.tr(
+                            'Its sides are set. They are checked when the '
+                            'geometry is prepared.'))
+                    if scope_problem:
+                        item.setForeground(QColor('#ff5f56'))
+                        item.setToolTip(scope_problem)
+                        item.setStatusTip(scope_problem)
+                    if column == 0:
+                        # DP-1029. The row's key rides on its own item, so what
+                        # Remove and Edit act on is read off the row selected.
+                        item.setData(Qt.ItemDataRole.UserRole,
+                                     row.get('__key__', index))
+                    self.table.setItem(index, column, item)
         empty = not self._rows
         self.table.setAccessibleDescription(
             self._emptyDescription if empty else '')
@@ -1199,6 +1722,9 @@ class ChildControlPanel(QGroupBox):
             self.table.selectRow(keys.index(selected))
         elif self._rows and not self.table.selectedItems():
             self.table.selectRow(0)
+        self._syncRowButtons()
+        self._confirmKeys = asked
+        self._checkConfirm()
         # DP-6575. The re-selection above does not reach an open form
         # (`_selectionChanged`); a row it edits that is gone is said.
         if self._inline and self._editedRowGone():
@@ -1241,6 +1767,9 @@ class ChildControlPanel(QGroupBox):
     MIN_VISIBLE_ROWS = 2
 
     def eventFilter(self, watched, event):                   # noqa: N802
+        if (event.type() == QEvent.Type.Show and self._waiting
+                and watched is self._pageWidget()):           # DP-7949
+            QTimer.singleShot(0, self, weak_slot(self._openWaitingOnScreen))
         if (event.type() == QEvent.Type.Resize
                 and watched is self.table.viewport()
                 and self._headings_fitted != self._heading_inputs()):
@@ -1267,12 +1796,19 @@ class ChildControlPanel(QGroupBox):
 
     def _syncRowButtons(self) -> None:
         """Add / Edit / Remove as the rows, the selection and the lock allow."""
-        empty = not self._rows
         locked = self._rowsLocked
         selected = len(self.selected_keys())
         self._add.setEnabled(not locked)
-        self._edit.setEnabled(not empty and not locked and selected <= 1)
-        self._remove.setEnabled(not empty and not locked)
+        # DP-8988. With no row selected both did nothing, unsaid.
+        offer_with_row(self._edit, bool(selected))
+        offer_with_row(self._remove, bool(selected))
+        if selected > 1:
+            self._edit.setEnabled(False)
+            self._edit.setToolTip(self.tr('Choose one row to edit'))
+        if locked:                  # the lock gives its own reason
+            for button in (self._edit, self._remove):
+                button.setEnabled(False)
+                button.setToolTip('')
 
     def setRowsLocked(self, locked: bool, note: str = '') -> None:
         """Refuse row edits while the step that owns this table is locked.
@@ -1380,6 +1916,12 @@ class ChildControlPanel(QGroupBox):
         if changed:
             header.resizeSections()
             self._fit_table_height()
+        if self.NAMES_ARE_READ:
+            fit_name_column(self.table, self._stretch)
+
+    #: DP-8950. True where the stretched column names the rows: it keeps the
+    #: width of its names and the table scrolls sideways.
+    NAMES_ARE_READ = False
 
     _headings_fitted = None
 
@@ -1429,6 +1971,10 @@ class ChildControlPanel(QGroupBox):
     def _is_scope_field(self, key: str) -> bool:
         return key == 'scope_token' or key.endswith('_scope_token')
 
+    def _row_cell_text(self, key: str, row: dict) -> tuple[str, str]:
+        """`_cell_text` for a panel whose cell depends on the whole row."""
+        return self._cell_text(key, row.get(key, ''))
+
     def _cell_text(self, key: str, value) -> tuple[str, str]:
         """What one cell shows, and what its tooltip adds.
 
@@ -1449,7 +1995,7 @@ class ChildControlPanel(QGroupBox):
             # under a millimetre heading.
             metres = _as_metres(value)
             if metres is not None:
-                text = display_unit.format_length(metres, unit=False)
+                text = display_unit.typed_length(metres, unit=False)
         detail = self._cellDetails.get(key)
         if detail is not None:
             # DP-1251. A page-supplied tooltip, the level's cell size.
@@ -1559,6 +2105,10 @@ class ChildControlPanel(QGroupBox):
         row = self._rows[index]
         for key, editor in self._editors.items():
             editor.set_value(row.get(key, editor.descriptor.default))
+        fit = getattr(getattr(self, '_openDialog', None),
+                      '_fitVectorRows', None)
+        if callable(fit):           # DP-8485: it hears of no value set here
+            fit()
         scopes = tuple(
             str(row.get(key) or '')
             for key in self._descriptors
@@ -1648,10 +2198,11 @@ class ChildControlPanel(QGroupBox):
         # silently dropped or rejected as a missing entity.
         if self._refuseWhileLocked():
             return
+        form = self._finishingForm
         values = self._validated_child_values()
         if values is not None:
-            self._confirmChildValues(values, lambda values: self._run(
-                f'{self.collection_id}.create', {'fields': values}))
+            self._confirmChildValues(values, lambda values: self._runForm(
+                form, f'{self.collection_id}.create', {'fields': values}))
 
     def apply_selected(self) -> None:
         # DP-6575. The row the editor was opened on, not the one selected now.
@@ -1663,10 +2214,11 @@ class ChildControlPanel(QGroupBox):
             return
         if self._refuseWhileLocked():
             return
+        form = self._finishingForm
         values = self._validated_child_values()
         if values is not None:
-            self._confirmChildValues(values, lambda values: self._run(
-                f'{self.collection_id}.patch',
+            self._confirmChildValues(values, lambda values: self._runForm(
+                form, f'{self.collection_id}.patch',
                 {'entity_id': str(key), 'fields': values}))
 
     def _confirmChildValues(self, values, then) -> None:
@@ -1674,6 +2226,8 @@ class ChildControlPanel(QGroupBox):
 
         A panel that asks first (a pair that does not touch, a transform that
         does not map) overrides this and asks without a nested event loop.
+        No opens the form again (DP-7988): OK had closed it, and everything
+        typed in it was gone.
         """
         then(values)
 
@@ -1684,10 +2238,10 @@ class ChildControlPanel(QGroupBox):
         if self._refuseWhileLocked():
             return
         question = (
-            self.tr('Remove the selected item? Downstream mesh artifacts '
-                    'become stale.') if len(keys) == 1 else
-            self.tr('Remove the %n selected items? Downstream mesh artifacts '
-                    'become stale.', '', len(keys)))
+            self.tr('Remove the selected item? The mesh made from it '
+                    'is then out of date.') if len(keys) == 1 else
+            self.tr('Remove the %n selected items? The mesh made from them '
+                    'is then out of date.', '', len(keys)))
         if self._inline:
             self._askRemoval(keys, question)
             return
@@ -1703,8 +2257,10 @@ class ChildControlPanel(QGroupBox):
                 self, self.tr('Remove items'), question, then=answered)
 
     def _removeKeys(self, keys) -> None:
-        for key in keys:
-            self._run(f'{self.collection_id}.remove', {'entity_id': str(key)})
+        with one_press(self._client, f'{self.collection_id}.remove'):
+            for key in keys:
+                self._run(f'{self.collection_id}.remove',
+                          {'entity_id': str(key)})
 
     def _run(self, operation: str, parameters: dict) -> None:
         # C31-12. Create/patch/remove of a child row is scheduled rather than
@@ -1721,8 +2277,9 @@ class ChildControlPanel(QGroupBox):
             self.childrenChanged.emit()
             self._close_write(write, True)
 
-        self._track_write(write, submit(self._client, operation, parameters,
-                                        then=ran))
+        with one_press(self._client, operation):
+            self._track_write(write, submit(
+                self._client, operation, parameters, then=ran))
 
     # -- Plan 37 UF3 DP-1035: the row writes the workflow has to hear of --
 
@@ -1739,7 +2296,9 @@ class ChildControlPanel(QGroupBox):
             future = asyncio.get_running_loop().create_future()
         except RuntimeError:
             future = None
-        write = {'future': future, 'closed': False}
+        write = {'future': future, 'closed': False,
+                 'form': self._writingForm}
+        self._writesOpened += 1
         pending = self.__dict__.setdefault('_pending_writes', [])
         pending.append(write)
         return write
@@ -1770,7 +2329,14 @@ class ChildControlPanel(QGroupBox):
             from .lock_refusal import locked_titles, refusal_message
             text = refusal_message(
                 result, self.tr('The facade rejected the change.'))
-            if locked_titles(result) is not None:
+            waited = len(self._waitingForms())
+            if self._openAgain(write.get('form'), text):
+                pass                        # said in the form (DP-7943)
+            elif len(self._waitingForms()) > waited:
+                self._tell(self.tr('Not saved'), self.tr(
+                    '{0} What was typed is kept: its form opens again when '
+                    'the one open now is closed.').format(text))
+            elif locked_titles(result) is not None:
                 self._tell(self.tr('Step locked'), text)
             else:
                 self._tell(self.tr('Operation failed'), text)
@@ -1786,19 +2352,34 @@ class ChildControlPanel(QGroupBox):
         if future is not None and not future.done():
             future.set_result(bool(ok))
 
+    #: Why the last `settle_writes` answered no, for the message shown.
+    last_write_refusal = ''
+    #: How many row writes were started, and what `_tell` last said.
+    _writesOpened, _lastTold = 0, ''
+
     async def settle_writes(self) -> bool:
         """Wait for the row writes in flight; False if one was refused.
 
         Only the writes pending when this is called are waited on, and a
         refusal already reported to the user does not hold up a later press.
+        A form typed into and left open is one of them (DP-7835).
         """
         import asyncio
+        self.last_write_refusal = self._storeOpenRow()
+        if self.last_write_refusal:
+            return False
         pending = [write['future'] for write in
                    list(self.__dict__.get('_pending_writes') or ())
                    if write['future'] is not None]
         if not pending:
             return True
+        again = self._openedAgain
         results = await asyncio.gather(*pending, return_exceptions=True)
+        if self._openedAgain > again:
+            self.last_write_refusal = self._whyFormStays(self.editor_dialog())
+        elif self._waitingForms():
+            self.last_write_refusal = self._whyFormStays(
+                None, self._waitingForms()[0][1])
         return all(result is True for result in results)
 
     #: Collections scoped to volume regions rather than surface groups.
@@ -1835,8 +2416,8 @@ class ChildControlPanel(QGroupBox):
                     'scope is selected.')
             if entity.status is not SelectionStatus.VALID:
                 return self.tr(
-                    'This row references a stale or missing prepared geometry '
-                    'scope.')
+                    'This row uses a surface or body that has changed or '
+                    'is gone.')
         return ''
 
     def _validated_child_values(self):
@@ -1861,8 +2442,8 @@ class ChildControlPanel(QGroupBox):
             if entity.status is not SelectionStatus.VALID:
                 self._tell(
                     self.tr('Geometry scope unavailable'),
-                    self.tr('The selected scope is stale or missing. Re-prepare '
-                            'the geometry and choose a valid scope.'))
+                    self.tr('The selected scope has changed or is gone. Prepare '
+                            'the geometry again and choose another scope.'))
                 return None
             selected.append(entity.stable_id)
         if selected:
@@ -1881,6 +2462,22 @@ def _document(client) -> Mapping:
     if callable(view):
         return view().data()
     return client.configuration()
+
+
+def _same_value(left, right) -> bool:
+    """Whether two readings of one setting are the same value (DP-7776).
+
+    An editor answers 4 or 0.001 where the store holds '4' or '1e-3'.
+    """
+    left, right = _plain(left), _plain(right)
+    if left == right or (left in (None, '') and right in (None, '')):
+        return True
+    if isinstance(left, bool) or isinstance(right, bool):
+        return str(left).lower() == str(right).lower()
+    try:
+        return isclose(float(left), float(right), rel_tol=1e-9)
+    except (TypeError, ValueError):
+        return str(left) == str(right)
 
 
 def _plain(value):

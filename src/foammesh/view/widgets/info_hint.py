@@ -77,21 +77,20 @@ class InfoHint(QLabel):
     def paintEvent(self, _event):
         if not self._full:
             return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        colour = self.palette().color(QPalette.ColorRole.Highlight)
-        if self.hasFocus():
-            p.setPen(QPen(colour, 1.0, Qt.PenStyle.DotLine))
-            p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
-        box = QRectF(2.5, 2.5, _SIDE - 1, _SIDE - 1)
-        p.setPen(QPen(colour, 1.3))
-        p.drawEllipse(box)
-        font = QFont(self.font())
-        font.setBold(True)
-        font.setPixelSize(10)
-        p.setFont(font)
-        p.drawText(box, Qt.AlignmentFlag.AlignCenter, 'i')
-        p.end()
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            colour = self.palette().color(QPalette.ColorRole.Highlight)
+            if self.hasFocus():
+                p.setPen(QPen(colour, 1.0, Qt.PenStyle.DotLine))
+                p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
+            box = QRectF(2.5, 2.5, _SIDE - 1, _SIDE - 1)
+            p.setPen(QPen(colour, 1.3))
+            p.drawEllipse(box)
+            font = QFont(self.font())
+            font.setBold(True)
+            font.setPixelSize(10)
+            p.setFont(font)
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, 'i')
 
 
 def with_hint(widget, hint: InfoHint, parent=None, stretch: bool = True):

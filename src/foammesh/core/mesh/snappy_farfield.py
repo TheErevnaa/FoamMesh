@@ -49,6 +49,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from foammesh.core.quantities import place_text
+
 from . import farfield_spec
 from .exclude_points import ERROR, WARNING, Finding, Report, triangles
 
@@ -175,6 +177,57 @@ def geometry_entry(surface) -> dict:
             'radius': _number(surface['radius'])}
 
 
+#: DP-8949. The edges of the outer domain, as feature snapping reads them. In
+#: a folder of their own, so that nothing takes them for the feature edges
+#: Feature edges extracted from the parts.
+EDGES_FILE = 'outerDomain/far_field.eMesh'
+#: Straight pieces of a cylinder's rim: 1e-5 of its radius off the circle.
+RIM_PIECES = 720
+
+
+def edge_lines(primitive) -> tuple[list, list]:
+    """``(points, edges)``: the twelve edges of a box or the two rims of a
+    cylinder; empty for a sphere, which has none."""
+    shape = primitive['shape']
+    if shape == 'box':
+        low, high = primitive_bounds(primitive)[::2], primitive_bounds(
+            primitive)[1::2]
+        points = [tuple((high if corner >> axis & 1 else low)[axis]
+                        for axis in range(3)) for corner in range(8)]
+        return points, [(corner, corner | 1 << axis) for corner in range(8)
+                        for axis in range(3) if not corner >> axis & 1]
+    if shape != 'cylinder':
+        return [], []
+    axis = np.array(primitive['axis'], dtype=float)
+    axis /= np.linalg.norm(axis)
+    across = np.cross(axis, np.eye(3)[int(np.argmin(np.abs(axis)))])
+    across /= np.linalg.norm(across)
+    angle = np.linspace(0.0, 2.0 * math.pi, RIM_PIECES, endpoint=False)
+    ring = float(primitive['radius']) * (
+        np.outer(np.cos(angle), across)
+        + np.outer(np.sin(angle), np.cross(axis, across)))
+    base = np.array(primitive['base'], dtype=float)
+    points = np.vstack([base + ring,
+                        base + axis * float(primitive['length']) + ring])
+    return [tuple(point) for point in points.tolist()], [
+        (rim + n, rim + (n + 1) % RIM_PIECES)
+        for rim in (0, RIM_PIECES) for n in range(RIM_PIECES)]
+
+
+def edges_text(primitive) -> str:
+    """The ``featureEdgeMesh`` file of :func:`edge_lines`, or ``''``."""
+    points, edges = edge_lines(primitive)
+    if not edges:
+        return ''
+    rows = [
+        'FoamFile', '{', '    format      ascii;',
+        '    class       featureEdgeMesh;', '    object      far_field;', '}',
+        '', str(len(points)), '(',
+        *('(%.12g %.12g %.12g)' % point for point in points), ')',
+        '', str(len(edges)), '(', *('(%d %d)' % edge for edge in edges), ')']
+    return '\n'.join(rows) + '\n'
+
+
 def refinement_entry() -> dict:
     """Its ``refinementSurfaces`` entry: a boundary patch at the base level.
 
@@ -265,13 +318,13 @@ def cells_across(primitive, cell) -> float:
 
 
 def _fmt_bounds(bounds) -> str:
-    return '[' + ', '.join(
-        f'{bounds[2 * axis]:.6g}..{bounds[2 * axis + 1]:.6g}'
-        for axis in range(3)) + ']'
+    return ', '.join(
+        f'{name} {bounds[2 * axis]:.6g} to {bounds[2 * axis + 1]:.6g} m'
+        for axis, name in enumerate('xyz'))
 
 
 def _fmt(point) -> str:
-    return '(' + ' '.join(f'{float(value):.6g}' for value in point) + ')'
+    return place_text(point)
 
 
 # -- points ------------------------------------------------------------------ #

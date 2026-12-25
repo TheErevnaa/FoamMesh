@@ -1,7 +1,6 @@
 """Plan 48 GM4: the Export page's honesty controls, on the local API.
 
-Plain remote control of what a person has on the Export page, nothing
-agent-specific:
+Plain remote control of what a person has on the Export page:
 
 ``gmsh.export.matrix``
     The measured target compatibility matrix the page reads (section 4.9.1):
@@ -29,6 +28,7 @@ from pathlib import Path
 from foammesh.core.facade.errors import (
     PreconditionFailedError, ValidationFailedError,
 )
+from foammesh.core.facade.file_names import named_to_write
 from foammesh.core.facade.operations import OperationDescriptor
 from foammesh.core.facade.policy import ImpactClass
 from foammesh.core.facade.results import OperationResult
@@ -345,26 +345,32 @@ def _gates():
     return _GATES
 
 
-def authorize_export(session, command, target: str | None = 'native') -> dict:
+def authorize_export(session, command, target: str | None = 'native',
+                     summary=None) -> dict:
     """DP-6559. The surface-intent gate, then the export authorisation.
 
     Called before anything is written. Returns the qualification stamp the
     result carries. *target* is what the intent is judged for (``native``:
     a file carrying the mesh's named groups and no solver coupling); ``None``
     skips the intent gate, for a file that is not the case's mesh (a CVT
-    surface).
+    surface). *summary* stands in for the quality summary of the case where
+    the file is not the mesh that was judged.
     """
     gates = _gates()
     if target is not None:
         gates._export_intent_gate(session, target)
+    if summary is not None:
+        return gates._require_export_authorization(session, command, summary)
     return gates._require_export_authorization(session, command)
 
 
 async def _write(session, command) -> OperationResult:
+    from foammesh.core.gmsh.execution import _gmsh_section
     from foammesh.core.gmsh.export_service import ExportRefused, MeshExporter
     params = command.parameters
     writers = _writers()
     item = _writer(params['writer'])
+    named_to_write(params['path'])
     refused = form_only_refusal(item.id)
     if refused:
         operation, _what = FORM_ONLY_WRITERS[item.id]
@@ -372,11 +378,32 @@ async def _write(session, command) -> OperationResult:
             'error': 'written_by_the_export_form', 'writer': item.id,
             'operation': operation})
     # DP-6559. Authorised and intent-checked before the destination exists.
-    qualification = authorize_export(session, command, 'native')
+    from foammesh.core.gmsh import run_mesh as rm
+    from foammesh.core.gmsh.session_generate import registered_controller
+    held = registered_controller(session)
+    if rm.loaded(held) or rm.edited(held):                      # DP-8974
+        from foammesh.core.facade.stage_history import refuse_an_old_mesh
+        refuse_an_old_mesh(session)
+    # DP-8922. The run was judged, not what was made of its mesh since.
+    changed_here = rm.edited_note(registered_controller(session))
+    qualification = authorize_export(
+        session, command, 'native', {'stale': True} if changed_here else None)
     controller = _controller(session)
+    from foammesh.core.import_export.fluent_zones import region_kinds
     exporter = MeshExporter(
         lambda: controller.session,
-        overrides=lambda: _effective_options(session))   # DP-6546
+        overrides=lambda: _effective_options(session),   # DP-6546
+        kinds=region_kinds(session.state.db),            # DP-7845
+        section=_gmsh_section(session.state.db).get('dimensionality'),
+        doubt=getattr(controller, 'surface_doubt', None))
+    if rm.loaded(controller) or rm.edited(controller):
+        # DP-7500. The session may have opened the run's mesh before the mesh
+        # in the case was changed.
+        changed = await asyncio.to_thread(
+            rm.mesh_changed_refusal, session.case_path)
+        if changed:
+            raise PreconditionFailedError(
+                changed, details={'error': 'mesh_changed_after_run'})
     options = dict(params.get('options') or {})
     convert = list(params.get('convert') or ())
     destination = str(Path(str(params['path'])).expanduser().resolve())
@@ -399,6 +426,8 @@ async def _write(session, command) -> OperationResult:
     except writers.catalogue.OptionRefusal as error:
         raise ValidationFailedError(str(error)) from error
     payload = dict(outcome.to_dict())
+    if changed_here:
+        payload['notes'] = [*(payload.get('notes') or ()), changed_here]
     if not payload.get('problems'):
         from foammesh.core.facade.domain_operations import DomainOperations
         DomainOperations._record_export_intent(session, 'native', destination)
@@ -419,6 +448,10 @@ def _run_mesh_not_loaded(session, reason: str) -> dict | None:
         return None
     from foammesh.core.gmsh import run_mesh as rm
     try:
+        changed = rm.mesh_changed_refusal(session.case_path)
+        if changed:                                          # DP-7500
+            return {'message': changed,
+                    'details': {'error': 'mesh_changed_after_run'}}
         run = rm.accepted_mesh(Path(session.case_path))
     except Exception:                                        # noqa: BLE001
         return None

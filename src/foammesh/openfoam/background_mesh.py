@@ -185,11 +185,11 @@ class GradingSpec:
                 if item[2] <= 0:
                     problems.append(
                         f'{what}: segment {index + 1} has expansion ratio '
-                        f'{item[2]:g}; blockMesh needs a positive ratio')
+                        f'{item[2]:g}; it must be positive')
         elif self.ratio <= 0:
             problems.append(
                 f'{what}: expansion ratio {self.ratio:g} is not positive, so '
-                'blockMesh cannot grade this direction')
+                'this direction cannot be graded')
         return tuple(problems)
 
     def render(self) -> str:
@@ -498,6 +498,8 @@ class BoundaryFace:
     authored: bool = False
     #: The block-local face label this came from, for the manifest.
     origin_label: str = ''
+    #: DP-7810. The name as it was typed; *name* is the word written for it.
+    typed: str = ''
 
     def render(self) -> str:
         faces = ' '.join(
@@ -621,7 +623,7 @@ class BackgroundTopology:
                     f'block {number} is inside out at '
                     f'{agreeing(len(bad), "corner")} '
                     f'{", ".join(str(i) for i in bad)}: the hex vertex order '
-                    'gives a non-positive Jacobian, so blockMesh would build '
+                    'gives a non-positive Jacobian, so OpenFOAM would build '
                     'cells with negative volume')
 
         found.extend(self._interface_problems())
@@ -690,7 +692,7 @@ class BackgroundTopology:
                         found.append(
                             f'blocks {previous[0]} and {number} share the edge '
                             f'between vertices {a} and {b} but divide it into '
-                            f'{previous[1]} and {n} cells; blockMesh needs '
+                            f'{previous[1]} and {n} cells; OpenFOAM needs '
                             'the subdivisions on a shared face to match')
                         continue
                     if faces is None:
@@ -711,7 +713,7 @@ class BackgroundTopology:
                         found.append(
                             f'blocks {earlier[0]} and {number} share the edge '
                             f'between vertices {a} and {b} but grade it '
-                            'differently, so blockMesh cannot join them. '
+                            'differently, so OpenFOAM cannot join them. '
                             "Start and end follow each block's own vertex "
                             'order: a block turned round needs the opposite '
                             'side (End instead of Start) to match')
@@ -742,7 +744,7 @@ class BackgroundTopology:
         for number, edge in enumerate(self.edges, start=1):
             if edge.kind not in EDGE_KINDS:
                 found.append(
-                    f'curved edge {number} asks for {edge.kind!r}; blockMesh '
+                    f'curved edge {number} asks for {edge.kind!r}; OpenFOAM '
                     f'reads {", ".join(sorted(EDGE_KINDS))}')
                 continue
             if (edge.start < 0 or edge.end < 0
@@ -755,7 +757,7 @@ class BackgroundTopology:
                 found.append(
                     f'curved edge {number} curves vertices {edge.start} and '
                     f'{edge.end}, which are not the ends of any block edge, '
-                    'so blockMesh would ignore it')
+                    'so OpenFOAM would ignore it')
             if not edge.points:
                 found.append(f'curved edge {number} carries no points')
             elif edge.kind == 'arc' and len(edge.points) != 1:
@@ -816,7 +818,7 @@ class BackgroundTopology:
                 for number, label in owners[key]:
                     labels.append(f'block {number} {label}')
             found.append(
-                'these outer faces belong to no named patch, so blockMesh '
+                'these outer faces belong to no named patch, so OpenFOAM '
                 'would put them in a generated defaultFaces patch: '
                 + ', '.join(sorted(labels)))
         return tuple(found)
@@ -857,6 +859,8 @@ class BackgroundTopology:
                 'naming': 'authored' if patch.authored else 'generated',
                 'origin': 'background',
                 'block_face': patch.origin_label,
+                **({'display_name': patch.typed}
+                   if patch.typed and patch.typed != patch.name else {}),
             }
             for patch in self.boundary
         )
@@ -1058,6 +1062,38 @@ def block_grading(item, axis: str) -> GradingSpec:
     return parse_grading(_read(item, f'grading{axis}'))
 
 
+def written_names(names) -> dict[str, str]:
+    """``{name typed: name written}`` for the boundaries of one background mesh.
+
+    DP-7810. The names went into blockMeshDict as typed: a space, a slash or a
+    leading digit stopped blockMesh, and a letter with a mark on it made a
+    mesh the export could not read. They are written as the names of surfaces
+    are. Of two names that make one word the second is numbered; one name
+    typed twice stays one, for the check of the topology to refuse.
+    """
+    from foammesh.core.geometry.prepared import solver_stem
+
+    names = list(dict.fromkeys(name for name in names if name))
+    words: dict[str, str] = {}
+    for name in sorted(names, key=lambda name: solver_stem(name) != name):
+        word = stem = solver_stem(name)
+        number = 2
+        while word in words.values():
+            word, number = f'{stem}_{number}', number + 1
+        words[name] = word
+    return words
+
+
+def typed_names(document) -> list[str]:
+    """The names of the background boundaries of *document*, as typed."""
+    base = (document or {}).get('baseGrid') or {}
+    if base.get('blocks'):
+        rows = (base.get('patches') or {}).values()
+        return [str(row.get('name') or '').strip() for row in rows]
+    return [str(value or '').strip() or label for label, value
+            in (base.get('boundaryNames') or {}).items()]
+
+
 def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
     """Build an authored multiblock topology, or ``None`` if none was authored.
 
@@ -1093,6 +1129,8 @@ def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
             parse_points(_read(item, 'points'))))
 
     boundary = []
+    words = written_names(str(_read(item, 'name', '') or '').strip()
+                          for item in _records(base_grid('patches')))
     for item in _records(base_grid('patches')):
         faces = tuple(
             tuple(parse_indices(chunk, expected=4))
@@ -1100,7 +1138,7 @@ def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
         role = str(_read(item, 'category', '') or '')
         name = str(_read(item, 'name', '') or '').strip()
         boundary.append(BoundaryFace(
-            name=name,
+            name=words.get(name, name), typed=name,
             patch_type=str(_read(item, 'type', 'patch') or 'patch'),
             faces=faces,
             group=str(_read(item, 'group', '') or '').strip(),
@@ -1112,7 +1150,7 @@ def from_records(base_grid, *, scale=1) -> 'BackgroundTopology | None':
         first = str(_read(item, 'master', '') or '').strip()
         second = str(_read(item, 'slave', '') or '').strip()
         if first and second:
-            merge.append((first, second))
+            merge.append((words.get(first, first), words.get(second, second)))
 
     return BackgroundTopology(vertices, blocks, edges, boundary, merge,
                               scale=scale)

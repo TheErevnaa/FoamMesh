@@ -29,7 +29,3 @@ Goal: mesh a classic bluff body in a far-field domain.
 foammesh mesh ahmed.stl -o ahmed_case/
 ```
 Inspect the QA dashboard: max non-orthogonality < 65, max skewness < 4.
-
-## Agent shortcut
-Ask the agent for an **external_aero** strategy; it proposes the far-field box,
-body refinement, wake box, feature edges, and layers — review and accept.

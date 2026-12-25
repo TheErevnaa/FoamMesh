@@ -20,6 +20,7 @@ import json
 import subprocess
 
 from foammesh.core import solver_environment
+from foammesh.support.error_words import without_class
 
 from .launch_profiles import (
     BUILD_BUNDLE_RELATIVE, BUILD_ID, BUILD_REQUIRED_OPTION,
@@ -224,14 +225,16 @@ class GmshRuntimeProbe:
 
     def _probe_by_session(self, profile):
         """Probe by starting the resident session (one launch, GN1)."""
+        from foammesh.core.gmsh.launch_profiles import GmshProfileError
         from foammesh.core.gmsh.session import (
             GmshSessionCrashed, start_idle_session)
         try:
             session = start_idle_session(
                 profile, start_timeout=self.timeout_seconds)
-        except (GmshSessionCrashed, OSError):
+        except (GmshSessionCrashed, GmshProfileError, OSError):
             # Not importable, no distribution, a bad interpreter: the identity
-            # probe still names which of those it is.
+            # probe still names which of those it is. DP-8582: a user folder
+            # with a space in its name is refused by a missing distribution.
             return None
         return self._report_from_payload(profile, session.hello)
 
@@ -304,7 +307,7 @@ class GmshRuntimeProbe:
         if payload.get('error'):
             category = GmshFailureCategory(
                 payload.get('category') or GmshFailureCategory.PROBE_FAILED.value)
-            reason = str(payload['error'])
+            reason = without_class(payload['error'])
             if category is GmshFailureCategory.NOT_INSTALLED:
                 reason = (
                     f'Gmsh is not importable by {profile.python} in '

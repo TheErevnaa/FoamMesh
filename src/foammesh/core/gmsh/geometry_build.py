@@ -17,13 +17,18 @@ expressions are kept as typed and only evaluated into the call.
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import json
+import logging
 import math
 import operator
-import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from foammesh.core.quantities import names_text
+from foammesh.support.utils import replace_retrying
 
 #: Field kinds.
 NUMBER, INTEGER, BOOLEAN, CHOICE, ENTITIES, TEXT = (
@@ -209,11 +214,37 @@ _QUADTRI = (
     _f('quadtri', 'QuadTri transition (built-in kernel)', CHOICE, '',
        choices=('', 'add_verts', 'no_new_verts'),
        help='Join a recombined layer to an unstructured neighbour with '
-            'pyramids and tetrahedra: add_verts (QuadTriAddVerts) or '
-            'no_new_verts (QuadTriNoNewVerts). Built-in kernel only.'),
+            'pyramids and tetrahedra, with points added for them '
+            '(QuadTriAddVerts) or without (QuadTriNoNewVerts). Built-in '
+            'kernel only.'),
     _f('scale_last', 'Scale the last layer (built-in kernel)', BOOLEAN,
        False, help='ScaleLastLayer: the last layer follows the size of the '
                    'surface mesh. Built-in kernel only.'))
+
+#: DP-8964. What a person reads for a choice; its own name goes to Gmsh.
+CHOICE_WORDS = {
+    'add_verts': 'Add points', 'no_new_verts': 'Add no points',
+    'one_group': 'Both faces in one patch', 'pair': 'A patch for each face',
+    'box': 'Box', 'sphere': 'Sphere', 'cylinder': 'Cylinder',
+    'PolarSphere': 'Polar sphere',
+    'ParametricSurface': 'Parametric surface',
+    'DiscreteTrihedron': 'Discrete trihedron',
+    'CorrectedFrenet': 'Corrected Frenet',
+    'ConstantNormal': 'Constant normal', 'GuideAC': 'Guide AC',
+    'GuidePlan': 'Guide plan', 'GuideACWithContact': 'Guide AC with contact',
+    'GuidePlanWithContact': 'Guide plan with contact',
+    'ChordLength': 'Chord length', 'IsoParametric': 'Isoparametric'}
+#: What a blank choice stands for, by the field; else 'Gmsh default'.
+BLANK_WORDS = {'quadtri': 'None', 'type': 'Gmsh default (Curved)',
+               'trihedron': 'Gmsh default (Discrete trihedron)'}
+
+
+def choice_words(spec, value) -> str:
+    """The words the form shows for *value*, one of ``spec.choices``."""
+    if not value:
+        return BLANK_WORDS.get(spec.name, 'Gmsh default')
+    return CHOICE_WORDS.get(value, value)
+
 
 #: The Gmsh filling styles (``addBSplineFilling`` / ``addBezierFilling``).
 FILLING_TYPES = ('', 'Stretch', 'Curved', 'Coons')
@@ -305,8 +336,8 @@ OPERATIONS = (
               'Points',
               (_f('shape', 'Geometry', CHOICE, 'Sphere',
                   choices=PARAMETRIC_GEOMETRIES,
-                  help='Sphere and PolarSphere take the centre and the '
-                       'radius; ParametricSurface takes x(u, v), y(u, v) '
+                  help='Sphere and Polar sphere take the centre and the '
+                       'radius; Parametric surface takes x(u, v), y(u, v) '
                        'and z(u, v). Points are then placed on it by '
                        '"Point on a geometry" with its number.'),
                _f('x', 'Centre X', default=0.0, optional=True, length=True),
@@ -416,7 +447,7 @@ OPERATIONS = (
               (_f('loops', 'Curve loop (2 to 4 B-spline curves)', INTEGER, ''),
                _f('type', 'Filling type', CHOICE, '',
                   choices=FILLING_TYPES,
-                  help='Blank or Curved: the most rounded patch; Stretch: '
+                  help='Curved: the most rounded patch; Stretch: '
                        'the flattest; Coons: a rounded patch with less '
                        'depth (every curve needs at least 4 control '
                        'points).')),
@@ -425,7 +456,7 @@ OPERATIONS = (
               (_f('loops', 'Curve loop (2 to 4 Bezier curves)', INTEGER, ''),
                _f('type', 'Filling type', CHOICE, '',
                   choices=FILLING_TYPES,
-                  help='Blank or Curved: the most rounded patch; Stretch: '
+                  help='Curved: the most rounded patch; Stretch: '
                        'the flattest; Coons: a rounded patch with less '
                        'depth.')), 'G-04'),
     Operation('bspline_surface', 'B-spline surface from control points',
@@ -522,7 +553,7 @@ OPERATIONS = (
                            'Fixed', 'Frenet', 'ConstantNormal', 'Darboux',
                            'GuideAC', 'GuidePlan', 'GuideACWithContact',
                            'GuidePlanWithContact'),
-                  help='Blank: the Gmsh default (DiscreteTrihedron).')),
+                  help='How the profile is turned along the path.')),
               'G-07'),
     Operation('thrusections', 'Loft through sections', 'Shapes',
               (_f('section1', 'Section 1 curves', ENTITIES, (), dim=1),
@@ -691,8 +722,8 @@ OPERATIONS = (
                _f('nz', 'Direction Z', default=1.0),
                _f('naming', 'Front and back patches', CHOICE, 'one_group',
                   choices=('one_group', 'pair'),
-                  help='one_group: both faces in one patch (the OpenFOAM '
-                       'empty pair); pair: front and back apart.'),
+                  help='One patch for both faces is the empty patch '
+                       'OpenFOAM takes; or front and back apart.'),
                _f('front_back_name', 'Patch name (both faces)', TEXT,
                   'frontAndBack', optional=True),
                _f('front_name', 'Front patch name (pair)', TEXT, 'front',
@@ -776,6 +807,28 @@ def available(kernel: str) -> tuple:
 # From a typed form to the session call
 # --------------------------------------------------------------------------- #
 
+#: DP-8454. The lists in which a minus means something: the curve is walked
+#: from its end to its start, the surface looks the other way.
+_DIRECTED = {('curve_loop', 'curves'), ('surface_from_curves', 'curves'),
+             ('surface_loop', 'surfaces'),
+             ('volume_from_surfaces', 'surfaces')}
+
+
+def takes_direction(op_id: str, name: str) -> bool:
+    return (op_id, name) in _DIRECTED
+
+
+def number_refusal(tag: int, directed: bool) -> str:
+    """Why *tag* is no number of an entity here, or ``''`` (DP-8454)."""
+    if tag > 0 or tag and directed:
+        return ''
+    if not tag:
+        return 'the numbers of the entities start at 1, and 0 was given'
+    return ('%d has a minus, which stands for a direction and has a meaning '
+            'only for the curves and the surfaces of a loop; give %d'
+            % (tag, -tag))
+
+
 def _entity_list(op, spec, raw) -> list:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         raw = [raw]
@@ -805,6 +858,9 @@ def _entity_list(op, spec, raw) -> list:
             raise BuildRefusal('%s takes %s, but a %s was picked'
                                % (spec.title, _dim_word(spec.dim, True),
                                   _dim_word(dim)))
+        reason = number_refusal(int(tag), takes_direction(op.id, spec.name))
+        if reason:
+            raise BuildRefusal('%s: %s' % (spec.title, reason))
         out.append((int(dim), int(tag)))
     return out
 
@@ -864,7 +920,9 @@ def plan(op_id: str, values: dict, parameters: Parameters | None = None
             if raw not in spec.choices and not (raw is None
                                                 and '' in spec.choices):
                 raise BuildRefusal('%s must be one of %s'
-                                   % (spec.title, ', '.join(spec.choices)))
+                                   % (spec.title, ', '.join(
+                                       choice_words(spec, choice)
+                                       for choice in spec.choices)))
             sent[spec.name] = raw if raw is not None else ''
         elif spec.kind == TEXT:
             text = str(raw if raw is not None else '').strip()
@@ -901,7 +959,57 @@ def plan(op_id: str, values: dict, parameters: Parameters | None = None
     return op.kind, sent
 
 
+#: DP-8363. ``primitive: (sizes, is it stood on an axis, what it needs)``.
+_SIZES = {
+    'rectangle': (('dx', 'dy'), False,
+                  'a rectangle needs a width and a height above zero'),
+    'disk': (('rx',), False, 'a disk needs a radius above zero'),
+    'box': (('dx', 'dy', 'dz'), False,
+            'a box needs a length above zero in X, Y and Z'),
+    'wedge': (('dx', 'dy', 'dz'), False,
+              'a wedge needs a length above zero in X, Y and Z'),
+    'sphere': (('r',), False, 'a sphere needs a radius above zero'),
+    'cylinder': (('r',), True, 'a cylinder needs a radius above zero, and '
+                               'an axis (dX, dY, dZ) that is not zero'),
+    'cone': ((), True, 'a cone needs one radius above zero and none below '
+                       'it, and an axis (dX, dY, dZ) that is not zero'),
+    'torus': (('r1', 'r2'), False, 'a torus needs two radii above zero'),
+}
+
+
+def size_refusal(op_id: str, sent: dict, *, backwards: bool = True) -> str:
+    """Why a primitive of these sizes is no shape, or ``''`` (DP-8363).
+
+    MEASURED: OpenCASCADE makes a box of 2 x 0 x 0 m without a word, and the
+    file written of it holds nothing. *backwards*: a length may be drawn
+    against its axis, as the kernel allows.
+    """
+    row = _SIZES.get(op_id)
+    if row is None:
+        return ''
+    sizes, stands, said = row
+
+    def bad(name):
+        value = sent.get(name) or 0.0
+        return value == 0 or (value < 0 and not (
+            backwards and name in ('dx', 'dy', 'dz')))
+
+    radii = [sent.get(name) or 0.0 for name in ('r1', 'r2')]
+    if any(bad(name) for name in sizes) \
+            or (stands and not any(sent.get(k) for k in ('dx', 'dy', 'dz'))) \
+            or (op_id == 'cone' and (min(radii) < 0 or max(radii) <= 0)):
+        return said
+    if op_id == 'wedge' and (sent.get('ltx') or 0.0) < 0 and not backwards:
+        return 'the top length of a wedge must not be below zero'
+    if 'angle' in sent and not sent['angle'] > 0:
+        return 'the sweep angle must be above zero'
+    return ''
+
+
 def _check(op, sent) -> None:
+    refusal = size_refusal(op.id, sent)
+    if refusal:
+        raise BuildRefusal(refusal)
     if 'layer_table' in sent:
         from foammesh.core.gmsh import layer_preview
         try:
@@ -1042,7 +1150,7 @@ def save_roles(case_path, rows) -> None:
     scratch = target.with_suffix('.json.tmp')
     scratch.write_text(json.dumps({'schema_version': 1, 'roles': list(rows)},
                                   indent=2), encoding='utf-8')
-    os.replace(scratch, target)
+    replace_retrying(scratch, target)
 
 
 def role_categories(rows) -> dict:
@@ -1150,7 +1258,43 @@ def _load_build_model(case_path) -> dict:
             encoding='utf-8'))
     except (OSError, ValueError):
         return {}
-    return document if isinstance(document, dict) else {}
+    if not isinstance(document, dict):
+        return {}
+    for row in document.get('surfaces') or ():
+        # DP-8377. Saved after an imported surface was renamed, with the name
+        # it had before; "face_3" is a number, no name anybody gave.
+        if (isinstance(row, dict) and row.get('imported')
+                and not row.get('base') and row.get('group') is None
+                and row.get('name') != row['imported']
+                and not re.fullmatch(r'face_\d+', str(row['imported']))):
+            row['was'], row['name'] = [row.get('name')], row['imported']
+    return document
+
+
+def follow_imported_names(case_path, names) -> bool:
+    """DP-8377. Imported surfaces were renamed, ``{old name: new name}``: the
+    saved surfaces of the built model have the new names at once, for the
+    pages, except where a group names the surface. True when it changed."""
+    document = _load_build_model(case_path)
+    rows = [row for row in document.get('surfaces') or ()
+            if isinstance(row, dict)]
+    before = json.dumps(document)
+    for row in rows:
+        old = row.get('imported')
+        if old not in names:
+            continue
+        row['imported'] = names[old]
+        base = row.get('base')
+        if base and base[0] == old:
+            row['base'] = [names[old], base[1]]
+        elif not base and row.get('name') == old:
+            row['name'] = names[old]
+    replaced = [names.get(name, name)
+                for name in document.get('replaced') or ()]
+    if not rows or json.dumps({**document, 'replaced': replaced}) == before:
+        return False
+    save_replaced(case_path, replaced, rows, document.get('volumes'))
+    return True
 
 
 def load_replaced(case_path) -> list:
@@ -1159,13 +1303,35 @@ def load_replaced(case_path) -> list:
     return sorted({str(n) for n in names or () if str(n).strip()})
 
 
+logger = logging.getLogger(__name__)
+_build_watchers: list = []
+
+
+def watch_builds(told):
+    """DP-8105. Call *told* with the case folder after every change of a
+    built model, on the thread that made it; returns what stops it."""
+    _build_watchers.append(told)
+
+    def stop() -> None:
+        if told in _build_watchers:
+            _build_watchers.remove(told)
+    return stop
+
+
 def load_built_surfaces(case_path) -> list:
     """DP-5717. ``[{'tag', 'name', 'group'}]``: the surfaces of the model
     the geometry build left, named as the run names them
     (``stages.build_follow.built_surface_name``). Empty when the build
-    replaced nothing: the prepared patches are then still the model's."""
+    replaced nothing: the prepared patches are then still the model's.
+
+    DP-8105. A model made only with Build solid replaced nothing and has no
+    other surfaces: the prepared ones are of the solid that stands for it,
+    and layers asked for on those were refused by the run."""
+    from .execution import is_only_a_build
+
     document = _load_build_model(case_path)
-    if not document.get('replaced'):
+    if not document.get('surfaces') or not (
+            document.get('replaced') or is_only_a_build(case_path)):
         return []
     rows = []
     for row in document.get('surfaces') or ():
@@ -1178,27 +1344,62 @@ def load_built_surfaces(case_path) -> list:
         group = row.get('group')
         rows.append({'tag': tag, 'name': str(row['name']).strip(),
                      'group': int(group) if isinstance(group, int) else None})
+        if row.get('imported'):
+            rows[-1]['imported'] = str(row['imported'])
     return rows
 
 
-def built_patches(case_path) -> list:
+def built_patches(case_path, categories=None) -> list:
     """DP-5717. ``(patch name, category)`` of the built model, one per name,
     in tag order; a name a preset declared publishes with its role's
     category (front/back ``empty``), the rest are walls. Empty when the
-    build replaced nothing."""
-    categories = role_categories(load_roles(case_path))
-    out, seen = [], set()
-    for row in sorted(load_built_surfaces(case_path), key=lambda r: r['tag']):
-        if row['name'] in seen:
-            continue
-        seen.add(row['name'])
-        out.append((row['name'], categories.get(row['name'], 'wall')))
-    return out
+    build replaced nothing. *categories* are those of the imported patches.
+    """
+    return _with_categories(case_path, load_built_surfaces(case_path),
+                            categories)
 
 
-def built_model(case_path) -> dict:
+def _with_categories(case_path, rows, categories=None) -> list:
+    """``(patch name, category)`` of *rows*, one per name, in tag order.
+
+    DP-8143: a name that says so (``outlet_y``) is no wall, for the page as
+    for the run; an imported surface keeps the category it has."""
+    from .layer_targets import boundary_category, publishable_category
+
+    stored = {**(categories or {}), **role_categories(load_roles(case_path))}
+    out = {}
+    for row in sorted(rows, key=lambda r: r['tag']):
+        name = str(row['name'])
+        if name not in out:
+            said = publishable_category(boundary_category(name))
+            out[name] = stored.get(name) or (
+                said if said != 'unclassified'
+                else stored.get(row.get('imported')) or 'wall')
+    return list(out.items())
+
+
+def model_surfaces(case_path, categories=None) -> tuple:
+    """DP-8143. The surfaces of a model that was built on, imported ones
+    included: ``({imported name: the name its surface has now}, {patch name:
+    category}, the names of the surfaces that were built)``; *categories* are
+    those of the imported patches."""
+    from .execution import geometry_build_steps
+
+    rows = [row for row in _load_build_model(case_path).get('surfaces') or ()
+            if isinstance(row, dict) and str(row.get('name') or '').strip()]
+    if not rows or not geometry_build_steps(case_path):
+        return {}, {}, []
+    return ({str(row['imported']): str(row['name']) for row in rows
+             if row.get('imported')},
+            dict(_with_categories(case_path, rows, categories)),
+            list(dict.fromkeys(str(row['name']) for row in rows
+                               if not row.get('imported'))))
+
+
+def built_model(case_path, categories=None) -> dict:
     """DP-5717. What the window lists in place of the prepared patches once
-    the project's geometry build replaced them, or ``{}``.
+    the project's geometry build replaced them, or where the build is the
+    whole model (DP-8105: ``replaced`` is empty then), or ``{}``.
 
     ``{'replaced': [...], 'patches': [{'name', 'category', 'surfaces'}]}``:
     one row per patch name of the built model, as the run names it, with
@@ -1227,11 +1428,13 @@ def built_model(case_path) -> dict:
     return {'replaced': load_replaced(case_path),
             'patches': [{'name': name, 'category': category,
                          'surfaces': counts.get(name, 1)}
-                        for name, category in built_patches(case_path)]}
+                        for name, category
+                        in built_patches(case_path, categories)]}
 
 
-def save_replaced(case_path, names, surfaces=None) -> None:
-    """Keep what the build replaced and, with it, the surfaces it left."""
+def save_replaced(case_path, names, surfaces=None, volumes=None) -> None:
+    """Keep what the build replaced and, with it, the surfaces and the
+    volumes it left."""
     target = replaced_path(case_path)
     names = sorted({str(n) for n in names or () if str(n).strip()})
     if not names and not surfaces:
@@ -1242,27 +1445,39 @@ def save_replaced(case_path, names, surfaces=None) -> None:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     scratch = target.with_suffix('.json.tmp')
-    document = {'schema_version': 2, 'replaced': names}
+    # 3 (DP-7986): each surface carries its box and area, so its name goes
+    # to that surface and not to another one with the same number.
+    document = {'schema_version': 3, 'replaced': names}
     if surfaces:
         document['surfaces'] = [dict(row) for row in surfaces]
+    if volumes:
+        document['volumes'] = [dict(row) for row in volumes]
     scratch.write_text(json.dumps(document, indent=2), encoding='utf-8')
-    os.replace(scratch, target)
+    replace_retrying(scratch, target)
 
 
 def follow_built_names(case_path, groups) -> bool:
     """A rename in the physical-group table renames the built surface the
     group holds. *groups* is ``(dim, tag, name[, entities])``; a surface
     follows the group that holds it (DP-5725), or, when *groups* carry no
-    entities, the group of its recorded tag. True when it changed."""
+    entities, the group of its recorded tag. True when it changed.
+
+    DP-8064. A group a person made comes over the ones of the build
+    (:func:`_name_by_own_groups`)."""
     document = _load_build_model(case_path)
     rows = document.get('surfaces') or []
-    table = [g for g in _group_rows(groups) if g[0] == 2]
+    before = json.dumps(rows)
+    own = own_groups(case_path)
+    for row in rows:
+        if isinstance(row, dict) and row.get('base'):
+            row['name'], row['group'] = row.pop('base')
+    table = [g for g in _group_rows(groups)
+             if g[0] == 2 and (2, g[1]) not in own]
     holders = {}
     for _dim, tag, name, held in table:
         for surface in held or ():
             holders.setdefault(surface, (tag, name))
     by_tag = {tag: name for _d, tag, name, held in table if held is None}
-    changed = False
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -1274,12 +1489,228 @@ def follow_built_names(case_path, groups) -> bool:
             name = by_tag.get(group) if isinstance(group, int) else None
             if name is None:
                 continue
-        if name != row.get('name') or group != row.get('group'):
-            row['name'], row['group'] = name, group
-            changed = True
+        row['name'], row['group'] = name, group
+    _name_by_own_groups(rows, own)
+    changed = json.dumps(rows) != before
     if changed:
-        save_replaced(case_path, document.get('replaced'), rows)
+        save_replaced(case_path, document.get('replaced'), rows,
+                      document.get('volumes'))
     return changed
+
+
+def own_groups(case_path) -> dict:
+    """DP-8064. ``{(dim, tag): (name, picked)}``: the physical groups a
+    person made or changed, as ``session_entities.OwnGroups`` keeps them."""
+    from .session_entities import OwnGroups
+
+    return OwnGroups(case_path).held
+
+
+def _same_box(one, other) -> bool:
+    near = 1e-9 + 2e-6 * max(map(abs, (*one, *other)))
+    return all(abs(a - b) <= near for a, b in zip(one, other))
+
+
+def _picked_row(rows, tag, box):
+    """The row of *rows* a person picked as surface *tag* with *box*, or
+    ``None``. The window's model and the run's number one surface
+    differently beside an import (DP-8084), so the box comes first."""
+    fit = [row for row in rows
+           if row.get('box') and _same_box(row['box'], box)]
+    row = next((row for row in fit if row.get('tag') == tag), None)
+    if row is None and len(fit) == 1:
+        row = fit[0]
+    if row is None:
+        row = next((row for row in rows if row.get('tag') == tag
+                    and not row.get('box')), None)
+    return row
+
+
+def _name_by_own_groups(rows, own, before=()) -> None:
+    """DP-8064. Give the built surfaces of *rows* the names of the groups a
+    person made on them. A surface is in one patch: the group made last has
+    it. ``base`` keeps the name and the group it had, for when that group is
+    taken away again; rows read anew from a model that holds the group have
+    it from *before*, the rows in their place."""
+    based = {row['tag']: row['base'] for row in before
+             if isinstance(row, dict) and row.get('base')}
+    rows = [row for row in rows if isinstance(row, dict)]
+    for (dim, group), (name, picked) in own.items():
+        if dim != 2:
+            continue
+        for tag, box, *_rest in picked:
+            row = _picked_row(rows, tag, box)
+            if row is None:
+                continue
+            if 'base' not in row:
+                row['base'] = (
+                    based.get(row['tag']) or [f"face_{row['tag']}", None]
+                    if row.get('name') == name
+                    else [row.get('name'), row.get('group')])
+                if row['base'][1] is None and row.get('imported'):
+                    row['base'][0] = row['imported']            # DP-8377
+            row['name'], row['group'] = name, group
+
+
+def save_read_surfaces(case_path, names, surfaces, volumes=None) -> None:
+    """:func:`save_replaced` for surfaces just read from the model, with
+    the groups a person made on them (DP-8064)."""
+    surfaces = [dict(row) for row in surfaces or ()]
+    _name_by_own_groups(surfaces, own_groups(case_path),
+                        _load_build_model(case_path).get('surfaces') or ())
+    save_replaced(case_path, names, surfaces, volumes)
+
+
+def built_volumes(case_path) -> list:
+    """DP-8105. ``[{'tag', 'name', 'box', 'size'}]`` for every volume of a
+    model made only with Build solid, named as its region in a run."""
+    own = {row['tag']: row['name'] for row in own_volume_rows(case_path)}
+    return [{**row, 'name': own.get(row.get('tag'), row.get('name'))}
+            for row in _load_build_model(case_path).get('volumes') or ()
+            if isinstance(row, dict)]
+
+
+def own_volume_rows(case_path) -> list:
+    """DP-8064. ``[{'tag', 'name', 'box'}]`` for every volume a person put
+    in a group, for the regions of the run of a built model."""
+    return [{'tag': int(tag), 'name': name, 'box': list(box)}
+            for (dim, _group), (name, picked) in own_groups(case_path).items()
+            if dim == 3 for tag, box, *_rest in picked]
+
+
+def own_groups_note(case_path) -> str:
+    """DP-8064. Which groups a person made are not in the mesh of a run, and
+    why; ``''`` when all of them are."""
+    from .execution import geometry_build_steps
+
+    own = own_groups(case_path)
+    if not own:
+        return ''
+    built = bool(geometry_build_steps(case_path))
+    surfaces = built_surface_rows(case_path)
+    region = {row['tag']: row['name'] for row in own_volume_rows(case_path)}
+    out = {}
+    one = 'a %s is in one %s, that of the group made last'
+    seen: dict = {}
+    last = {(tag, tuple(box)): name
+            for (dim, _group), (name, picked) in own.items() if dim == 2
+            for tag, box, *_rest in picked}
+    for (dim, _group), (name, picked) in own.items():
+        if dim < 2:
+            reason = ('a mesh has patches of surfaces and regions of volumes; '
+                      'the edges of a 2D mesh are named in Edge names')
+        elif not built:
+            reason = ('the surfaces of an imported geometry are named in the '
+                      'surface table on Geometry' if dim == 2 else
+                      'the volumes of an imported geometry are named in the '
+                      'volume list on Geometry')
+        else:
+            for tag, box, *_rest in picked:
+                if dim == 2:
+                    # no row: not read from a model yet; the picks tell
+                    row = _picked_row(surfaces, tag, box) or {
+                        'name': last[tag, tuple(box)]}
+                    seen.setdefault(row.get('tag'), tag)
+                    now = row['name']
+                else:
+                    now = region.get(tag, name)
+                if now != name:
+                    out.setdefault(
+                        one % (('surface', 'patch') if dim == 2
+                               else ('volume', 'region')), []).append(
+                        '%r (%s %d is in %r)' % (
+                            name, 'surface' if dim == 2 else 'volume', tag,
+                            now))
+            continue
+        out.setdefault(reason, []).append(repr(name))
+    # DP-8084. A group of the build itself is dropped the same way, and the
+    # type a preset gave its patch goes with it.
+    types = role_categories(load_roles(case_path)) if built else {}
+    lost = []
+    for row in _load_build_model(case_path).get('surfaces') or ():
+        base = row.get('base') if isinstance(row, dict) else None
+        if (not built or not base or row.get('name') == base[0]
+                or (2, base[1]) in own):
+            continue
+        if not isinstance(base[1], int) and (
+                # DP-8377. Nor is a name given in the surface table silently
+                # left out; the numbers of an import are no such names.
+                base[0] != row.get('imported')
+                or re.fullmatch(r'(?i)face_?\d+', str(base[0]))):
+            continue
+        out.setdefault(one % ('surface', 'patch'), []).append(
+            '%r (surface %d is in %r)' % (
+                base[0], seen.get(row['tag'], row['tag']), row['name']))
+        kind = types.get(base[0], 'wall')
+        if kind != types.get(row['name'], 'wall'):
+            lost.append('The type of %r is %s, not %s as that of %r.' % (
+                row['name'], types.get(row['name'], 'wall'), kind, base[0]))
+    return ' '.join(['Not in the mesh of a run: %s, because %s.' % (
+        names_text(names), reason) for reason, names in out.items()]
+        + list(dict.fromkeys(lost)))
+
+
+def built_surface_rows(case_path) -> list:
+    """DP-7986. The saved surfaces of the built model for the run's job:
+    tag, name and group, and the box and area a file of 1.1.19 or newer has.
+    The run gives a name only to the surface its row fits."""
+    names = built_surface_names(case_path)
+    own = own_groups(case_path)
+    rows = []
+    for row in _load_build_model(case_path).get('surfaces') or ():
+        if not isinstance(row, dict) or str(row.get('tag')) not in names:
+            continue
+        kept = {'tag': int(row['tag']), 'name': names[str(row['tag'])],
+                'group': row.get('group')}
+        if row.get('base'):
+            kept['own'] = True          # named by a group a person made
+            kept['was'] = [str(row['base'][0])]
+        elif row.get('was'):            # unless another surface has it now
+            kept['was'] = [name for name in map(str, row['was'])
+                           if name not in names.values()]
+        if row.get('imported'):
+            kept['imported'] = str(row['imported'])
+        box = row.get('box')
+        if (isinstance(box, list) and len(box) == 6
+                and all(isinstance(v, (int, float)) for v in box)):
+            size = row.get('size')
+            kept.update(box=box, size=size if isinstance(
+                size, (int, float)) else None)
+        rows.append(kept)
+    # DP-8084: every name such a surface had, for a selection made by name
+    for (dim, _group), (name, picked) in own.items():
+        for tag, box, *_rest in picked if dim == 2 else ():
+            row = _picked_row(rows, tag, box)
+            if row and row.get('own') and name != row['name'] \
+                    and name not in row['was']:
+                row['was'].append(name)
+    return rows
+
+
+def followed_selection(case_path, wanted, present) -> list:
+    """DP-8391. The walls picked by name as a run reads them now: a wall
+    whose surface a person put in another group goes by that group's name.
+    The rule of the run's ``replaced_layer_patches``; *present* are the
+    names the model has (or a function that gives them, asked if needed)."""
+    names = list(dict.fromkeys(wanted or ()))
+    if not names:
+        return names
+    for row in built_surface_rows(case_path):
+        name, was = str(row['name']), set(row.get('was') or ()) & set(names)
+        if not was:
+            continue
+        present = set(present() if callable(present) else present)
+        if name not in present:
+            continue
+        gone = was - present
+        out = []
+        for one in names:
+            if one in gone:
+                one = name
+            if one not in out:
+                out.append(one)
+        names = out if name in out else out + [name]
+    return names
 
 
 def built_surface_names(case_path) -> dict:
@@ -1299,12 +1730,15 @@ def built_surface_names(case_path) -> dict:
 
 def replaced_layer_note(patches, replaced) -> str:
     """What a person is told when ticked layer walls were replaced."""
-    lost = [name for name in patches or () if name in set(replaced or ())]
+    from foammesh.core.quantities import names_text
+
+    gone = set(replaced or ())
+    lost = [name for name in patches or () if name in gone]
     if not lost:
         return ''
     return ('The geometry build replaced %s, so no boundary layer grows '
             'there: the run drops %s.' % (
-                ', '.join(lost), 'it' if len(lost) == 1 else 'them'))
+                names_text(lost), 'it' if len(lost) == 1 else 'them'))
 
 
 @dataclass
@@ -1323,15 +1757,150 @@ class BuildStep:
     #: The number a Parametric geometry step made (DP-5558); a point on a
     #: geometry names it.
     geometry: int | None = None
+    #: What was sent to Gmsh, as the op log holds it.
+    sent: dict = field(default_factory=dict)
+    #: The curves or surfaces of a loop as the step took them, in order and
+    #: direction (DP-8454).
+    taken: list = field(default_factory=list)
+
+
+# -- the steps of a project that is opened again (DP-8058) ----------------- #
+#
+# The op log is the build: a run and a new Gmsh process play its steps. What
+# a person typed and what each step made are not in it, so they are kept
+# beside it, in ``<case>/foammesh/gmsh/build_steps.json``.
+STEPS_FILE = 'build_steps.json'
+
+
+def _as_logged(sent) -> str:
+    return json.dumps({k: v for k, v in dict(sent or {}).items()
+                       if k != 'operands'}, sort_keys=True, default=str)
+
+
+def save_steps(case_path, steps) -> None:
+    target = Path(case_path) / 'foammesh' / 'gmsh' / STEPS_FILE
+    if not steps:
+        target.unlink(missing_ok=True)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    scratch = target.with_suffix('.json.tmp')
+    scratch.write_text(json.dumps(
+        {'schema_version': 1, 'steps': [asdict(step) for step in steps]},
+        indent=1, default=str), encoding='utf-8')
+    replace_retrying(scratch, target)
+
+
+def load_steps(case_path) -> list:
+    """The steps of the op log, each as it was typed when it is the one that
+    was kept; else as Gmsh was sent it."""
+    from .execution import geometry_build_steps
+
+    logged = geometry_build_steps(case_path)
+    if not logged:
+        return []
+    try:
+        kept = json.loads((Path(case_path) / 'foammesh' / 'gmsh' / STEPS_FILE)
+                          .read_text(encoding='utf-8'))['steps']
+    except (OSError, ValueError, KeyError, TypeError):
+        kept = []
+    steps = []
+    for index, entry in enumerate(logged):
+        try:
+            step = BuildStep(**kept[index])
+            if (operation(step.op_id).kind != entry['kind']
+                    or _as_logged(step.sent) != _as_logged(entry['params'])):
+                raise ValueError('another step')
+            step.created = tuple(tuple(c) for c in step.created)
+        except (IndexError, TypeError, ValueError):
+            step = _step_of_log(entry)
+        if step is not None:
+            steps.append(step)
+    return steps
+
+
+def _step_of_log(entry):
+    sent = {k: v for k, v in entry['params'].items() if k != 'operands'}
+    kernel = sent.get('kernel', DEFAULT_KERNEL)
+    op = next((op for op in OPERATIONS if op.kind == entry['kind'] and all(
+        sent.get(name) == value for name, value in op.fixed)), None)
+    if op is None:
+        return None
+    values = {k: v for k, v in sent.items() if k != 'kernel'}
+    values.update({'section%d' % n: row for n, row in enumerate(
+        values.pop('sections', ()), 1)})
+    counts = values.pop('layer_counts', None)
+    if counts:
+        values['layer_table'] = ', '.join('%d@%r' % row for row in zip(
+            counts, values.pop('layer_heights')))
+    for spec in op.fields:                    # what was picked, as picked
+        if spec.kind == ENTITIES and spec.name in values:
+            picked = values[spec.name]
+            values[spec.name] = [
+                (spec.dim, item) if isinstance(item, int) else tuple(item)
+                for item in (picked if isinstance(picked, (list, tuple))
+                             else [picked])]
+    return BuildStep(op.id, op.title, (), kernel=kernel, values=values,
+                     parameter=values.get('name', '')
+                     if op.id == 'parameter' else '', sent=sent)
+
+
+def refuse_while_meshed(case_path, changed: str, *,
+                        task_id: str = 'gmsh.describe_geometry') -> None:
+    """DP-7902. Refuse a change to what the next run plays while the mesh in
+    the case was made from it.
+
+    The build steps, the names of the built surfaces, the patch roles and a
+    size field's grid file are files of the live model, not settings, so no
+    settings edit brings them to the lock of the step. Only a published
+    result refuses: with Proceed alone nothing is meshed yet.
+    """
+    if case_path is None:
+        return
+    workflow = Path(case_path) / 'foammesh' / 'workflow'
+    if not any(workflow.glob('*-publications.json')):
+        return
+    from foammesh.core.engine.registry import ENGINE_REGISTRY
+    from foammesh.core.facade.facade import _raise_locked
+    from foammesh.core.workflow.task_state_store import EngineTaskStateStore
+
+    descriptor = ENGINE_REGISTRY.get('gmsh').workflow_descriptor()
+    if task_id in EngineTaskStateStore(
+            case_path, descriptor).published_locked_tasks():
+        _raise_locked('gmsh', descriptor, {task_id: [changed]}, {task_id},
+                      case_path)
+
+
+def is_meshed(case_path) -> bool:
+    """Whether a published mesh was made from the model of the case."""
+    try:
+        refuse_while_meshed(case_path, 'geometry')
+    except Exception as error:                           # noqa: BLE001
+        if getattr(error, 'code', '') != 'task_locked':
+            raise
+        return True
+    return False
+
+
+#: DP-8292. What "Remove last command" calls a script it takes back.
+SCRIPT_TITLES = {'session.script': 'the Python script',
+                 'session.geo_lines': 'the .geo lines'}
 
 
 class GeometryBuilder:
     """Runs build operations on a session and remembers what was built."""
 
+    #: The project the steps belong to (its controller sets it).
+    case_path = None
+    #: DP-8682. The steps are being built again on another kernel: who shows
+    #: the model is told once, when the last one is there.
+    _remaking = False
+
     def __init__(self, session_provider, parameters: Parameters | None = None):
         self._session_provider = session_provider
         self.parameters = parameters or Parameters()
         self.steps: list = []
+        #: Whether the model's steps were read from the project (DP-8058).
+        self.stored = False
         self._kernel = DEFAULT_KERNEL
         #: Scripts set aside when the kernel was changed: (kernel, steps).
         self.archive: list = []
@@ -1345,10 +1914,68 @@ class GeometryBuilder:
         #: the owner can bring the prepared geometry in again before the
         #: steps are built again, in the batch run's order.
         self.on_restart = None
+        #: DP-8178: called when only the shapes of the model were made again.
+        self.on_remade = None
+        #: Asked for after a step that cuts bodies back (DP-8324).
+        self.on_shaped = None
+        #: DP-8552. ``as_a_run(name)``: what is done in it can be cancelled.
+        self.as_a_run = lambda _name: contextlib.nullcontext()
 
     @property
     def kernel(self) -> str:
         return self._kernel
+
+    def take_stored_steps(self) -> None:
+        """DP-8058. The build of a project that was opened again."""
+        self.steps = load_steps(self.case_path)
+        self.stored = any(s.op_id != 'parameter' for s in self.steps)
+        for step in self.steps:
+            if step.op_id != 'parameter':
+                self._kernel = step.kernel
+            if step.parameter:
+                try:
+                    self.parameters.set(step.parameter,
+                                        step.values.get('value'))
+                except BuildRefusal:
+                    pass
+
+    def learn(self, index: int, result) -> None:
+        """Step *index* was built again: what it made, where that was not
+        kept with the project."""
+        step = self.steps[index] if index < len(self.steps) else None
+        if step is None or not result or step.created or step.entities:
+            return
+        step.created = tuple(tuple(c) for c in result.get('created') or ())
+        step.entities = dict(result.get('entities') or {})
+        step.loop, step.geometry = result.get('loop'), result.get('geometry')
+        step.taken = list(result.get('taken') or ())
+        self.keep_steps()
+
+    def keep_steps(self) -> None:
+        """Save the steps with the project; call it when they changed."""
+        if self.case_path is not None:
+            save_steps(self.case_path, self.steps)
+
+    def drop_steps(self, start: int) -> None:
+        """Forget the steps from *start* on: the model has them no more."""
+        for step in self.steps[start:]:
+            if step.parameter:
+                self.parameters.remove(step.parameter)
+        del self.steps[start:]
+        self.keep_steps()
+
+    def refuse_if_meshed(self, what: str, *, built_only: bool = False
+                         ) -> None:
+        """DP-7902. :func:`refuse_while_meshed` for a step of this project;
+        *built_only*: a project with no build steps has nothing to change."""
+        case = self.case_path or self._roles_case()
+        if case is None:
+            return
+        if built_only and not self.steps:
+            from .execution import geometry_build_steps
+            if not geometry_build_steps(case):
+                return
+        refuse_while_meshed(case, 'geometry (%s)' % what)
 
     def reimport_preview(self, kernel: str) -> dict:
         """What a change to *kernel* would do with the built steps.
@@ -1388,6 +2015,7 @@ class GeometryBuilder:
                                % ', '.join(KERNELS))
         if kernel == self._kernel:
             return {'kernel': kernel, 'cleared': False}
+        self.refuse_if_meshed('geometry kernel', built_only=True)
         built = [s for s in self.steps if s.op_id != 'parameter']
         if built and not confirm:
             preview = self.reimport_preview(kernel)
@@ -1414,14 +2042,22 @@ class GeometryBuilder:
         self.archive.append((self._kernel, tuple(old)))
         origin = self._kernel
         self.steps = []
+        self.keep_steps()
         self._set_roles([])
+        # DP-7986: the surfaces it named went with the model
+        self._set_replaced(None)
         self._kernel = kernel
         result = {'kernel': kernel, 'cleared': True}
         if reimport:
-            result.update(self._reimport(old))
+            self._remaking = True
+            try:
+                result.update(self._reimport(old))
+            finally:
+                self._remaking = False
         else:
             result.update({'reimported': [], 'refused': []})
         result['from'] = origin
+        self._model_changed()
         result['entities_before'] = before
         result['entities'] = (
             dict(self.steps[-1].entities) if self.steps else
@@ -1467,7 +2103,7 @@ class GeometryBuilder:
             if spec.kind == ENTITIES:
                 items = []
                 for entity in raw or ():
-                    dim, tag = int(entity[0]), int(entity[1])
+                    dim, tag = int(entity[0]), abs(int(entity[1]))
                     new = maps['entity'].get((dim, tag))
                     if (new is None and step.op_id == 'delete'
                             and (dim, tag) not in maps.setdefault(
@@ -1481,7 +2117,7 @@ class GeometryBuilder:
                             'the %s kernel has made'
                             % (spec.title, _dim_word(dim), tag,
                                KERNEL_TITLES[self._kernel]))
-                    items.append((dim, new))
+                    items.append((dim, -new if int(entity[1]) < 0 else new))
                 out[spec.name] = items
             elif spec.kind == INTEGER and spec.name in TAG_LISTS:
                 if raw is None or str(raw).strip() == '':
@@ -1522,25 +2158,54 @@ class GeometryBuilder:
             maps[space][int(old.loop)] = int(new.loop)
         return '; '.join(notes)
 
+    def _scripts_run(self) -> int:
+        """DP-8292. How many scripts made something on the model there is:
+        they are commands to take back beside the steps."""
+        case = self.case_path or self._roles_case()
+        if case is None:
+            return 0
+        from .session import read_op_log
+
+        count = 0
+        for entry in read_op_log(case):
+            if entry.get('op') in ('clear', 'session.clear_model'):
+                count = 0
+            count += entry.get('op') in SCRIPT_TITLES
+        return count
+
     def remove_last(self, count: int = 1) -> dict:
-        """"Remove last script command": take back the last *count* steps.
+        """"Remove last command": take back the last *count* commands, build
+        steps and scripts, in the order they were run.
 
         The session empties the model and runs the rest of its log again; the
         result says what it removed and the entity counts after.
         """
-        geometry = [i for i, s in enumerate(self.steps)]
-        if not geometry:
+        scripts = self._scripts_run()
+        self.refuse_if_meshed('remove last command', built_only=not scripts)
+        there = len(self.steps) + scripts
+        if not there:
             raise BuildRefusal('there is no command to remove')
-        if count > len(geometry):
-            raise BuildRefusal('only %d commands have been built'
-                               % len(geometry))
+        if count > there:
+            raise BuildRefusal('only %d commands have been built' % there)
         session = self._session_provider()
         try:
-            result = session.call('session.script_trim', count=int(count))
+            with self.as_a_run('Remove last command'):
+                result = session.call('session.script_trim', count=int(count))
         except Exception as error:                       # noqa: BLE001
             raise BuildRefusal(_clean(error)) from error
-        removed = self.steps[-count:]
-        del self.steps[-count:]
+        # DP-8292. The session says what went: a script is no step of the
+        # list, and the last step stayed on the model when one was run last.
+        gone = result.get('removed') or [{'op': 'session.build'}] * count
+        steps = sum(row.get('op') == 'session.build' for row in gone)
+        first = len(self.steps) - steps
+        titles = iter([step.title for step in self.steps[first:]])
+        removed = [SCRIPT_TITLES.get(row.get('op')) or next(titles, '')
+                   for row in gone]
+        self.drop_steps(first)
+        if result.get('remade') and self.on_remade is not None:
+            self.on_remade()
+        elif self.on_shaped is not None:
+            self.on_shaped()
         self.prune_roles()
         # DP-5716. The session rebuilt the model from the rest of its log and
         # followed those builds again; the trim reply says what they replaced.
@@ -1548,11 +2213,9 @@ class GeometryBuilder:
         if self.steps and isinstance(result, dict):
             followed = result.get('followed') or {}
         self._set_replaced(followed.get('replaced'),
-                           followed.get('surfaces'))
-        for step in removed:
-            if step.parameter:
-                self.parameters.remove(step.parameter)
-        return {'removed': [s.title for s in removed],
+                           followed.get('surfaces'), followed.get('volumes'))
+        self._model_changed()
+        return {'removed': removed, 'steps_removed': steps,
                 'entities': dict(result.get('entities') or {}),
                 'session': result}
 
@@ -1586,6 +2249,7 @@ class GeometryBuilder:
     def run(self, op_id: str, values: dict) -> BuildStep:
         kind, kwargs = plan(op_id, values, self.parameters)
         op = operation(op_id)
+        self.refuse_if_meshed(op.title)
         reason = unavailable(op_id, self._kernel)
         if reason:
             raise BuildRefusal(reason)
@@ -1605,25 +2269,65 @@ class GeometryBuilder:
                          result.get('loop'), self._kernel,
                          kwargs['name'] if op_id == 'parameter' else '',
                          values=copy.deepcopy(dict(values)),
-                         geometry=result.get('geometry'))
+                         geometry=result.get('geometry'),
+                         sent=dict(kwargs),
+                         taken=list(result.get('taken') or ()))
         self.steps.append(step)
+        self.keep_steps()
+        if kind in ('fillet', 'chamfer', 'defeature', 'boolean') \
+                and self.on_shaped is not None:
+            self.on_shaped()
         if 'followed' in result:
             followed = result.get('followed') or {}
             self._set_replaced(followed.get('replaced'),
-                               followed.get('surfaces'))
+                               followed.get('surfaces'),
+                               followed.get('volumes'))
         declared = (result.get('roles') or {}).get('declared')
         if declared:
             step.roles = dict(result['roles'])
             self._add_roles(op_id, len(self.steps), declared)
+        self._model_changed()
         return step
+
+    def _model_changed(self) -> None:
+        """DP-8105. Tell who shows the case that its built model is another.
+
+        With the last command removed the solid that stands for the model
+        goes at once: Preparation is no longer done for it."""
+        case = self._roles_case()
+        if case is None or self._remaking:
+            return
+        from .execution import has_built_model, stand_for_build
+
+        try:
+            if not has_built_model(case):
+                stand_for_build(case)
+        except (OSError, ValueError):
+            logger.warning('the solid that stands for the built model was '
+                           'not removed', exc_info=True)
+        for told in list(_build_watchers):
+            try:
+                told(str(case))
+            except Exception:                            # noqa: BLE001
+                logger.warning('a listener of the geometry build failed',
+                               exc_info=True)
 
     # -- what the build replaced (DP-5716) ---------------------------------- #
 
-    def _set_replaced(self, names, surfaces=None) -> None:
+    def take_followed(self, followed) -> None:
+        """DP-7986. Keep the surfaces of a model that was made again (a
+        re-import, a checkpoint) in place of the ones of the model before;
+        *followed* is empty when that model has no build."""
+        followed = followed or {}
+        self._set_replaced(followed.get('replaced'), followed.get('surfaces'),
+                           followed.get('volumes'))
+        self._model_changed()
+
+    def _set_replaced(self, names, surfaces=None, volumes=None) -> None:
         self._replaced = sorted({str(n) for n in names or ()})
         case = self._roles_case()
         if case is not None:
-            save_replaced(case, self._replaced, surfaces)
+            save_read_surfaces(case, self._replaced, surfaces, volumes)
 
     def replaced_names(self) -> list:
         """The prepared patch names the build has taken off the model."""
@@ -1637,7 +2341,9 @@ class GeometryBuilder:
     # -- declared boundary roles (Plan 48 WG, DP-4215) ------------------- #
 
     def _roles_case(self):
-        return getattr(self, '_kernel_case', None)
+        # DP-8064: the first is set when the build page or its operations ask
+        # for the builder; the group table alone has the second
+        return getattr(self, '_kernel_case', None) or self.case_path
 
     def _set_roles(self, rows) -> None:
         self._roles = [dict(r) for r in rows]
@@ -1679,9 +2385,19 @@ class GeometryBuilder:
         *groups* is ``(dim, tag, name[, entities])`` for every group of the
         model. A row whose group is gone is dropped; one whose group has
         another name now takes that name. A row saved before rows carried
-        their surfaces takes them from the built surfaces of its name."""
+        their surfaces takes them from the built surfaces of its name.
+
+        DP-7902. While a mesh is published the names stay those it was made
+        with: this is a read, and what it kept went to the next run and to
+        the export of the mesh."""
         case = self._roles_case()
         rows = self.roles()
+        try:
+            self.refuse_if_meshed('patch names')
+        except Exception as error:                         # noqa: BLE001
+            if getattr(error, 'code', '') != 'task_locked':
+                raise
+            return rows
         if case is not None and any(not r.get('surfaces') for r in rows):
             built = _load_build_model(case).get('surfaces') or ()
             for row in rows:
@@ -1712,6 +2428,8 @@ class GeometryBuilder:
             raise BuildRefusal(
                 '%s can publish as %s, not %r' % (
                     name, ', '.join(allowed), category))
+        if row.get('category') != category:
+            self.refuse_if_meshed('patch roles')
         row['category'] = category
         self._set_roles(rows)
         return row

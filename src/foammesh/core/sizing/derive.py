@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import math
 
+from foammesh.core import display_unit
+
 PRESETS = ('coarse', 'medium', 'fine')
 CUSTOM = 'custom'
 DEFAULT_PRESET = 'medium'
@@ -142,7 +144,8 @@ def first_layer_height(length: float, wall_cell: float) -> float:
 
 
 def derive_sizes(preset, bounds=None, *, diagonal=None, typed=None,
-                 smallest_feature=None, field=None) -> SizeProposal | None:
+                 smallest_feature=None, field=None,
+                 section_body=None) -> SizeProposal | None:
     """Propose sizes for *preset* from the model's extent.
 
     ``bounds`` is ``(xmin, xmax, ymin, ymax, zmin, zmax)``; ``diagonal``
@@ -153,6 +156,8 @@ def derive_sizes(preset, bounds=None, *, diagonal=None, typed=None,
     it knows; see :func:`apply_field_source`. ``smallest_feature`` (metres, from the readiness report) lowers the wall
     cell so no feature is smaller than one wall cell. ``None`` when the extent
     is unusable, so a caller says why rather than meshing at an invented scale.
+    ``section_body`` (metres) is the diagonal of the holes a flat section is
+    sized by (DP-8940).
     """
     token = normalise_preset(preset) or DEFAULT_PRESET
     spans = None
@@ -188,7 +193,7 @@ def derive_sizes(preset, bounds=None, *, diagonal=None, typed=None,
                 wall = feature
         except (TypeError, ValueError):
             pass
-    target = pick('gmsh_target_size', diagonal / divisor)
+    target = pick('gmsh_target_size', (section_body or diagonal) / divisor)
     minimum = pick('gmsh_minimum_size', target.value / 10.0)
     layer = pick('first_layer_height', first_layer_height(diagonal, wall))
     cells = 0
@@ -253,6 +258,10 @@ def apply_field_source(proposal: SizeProposal, field, *, typed=None,
 
 
 def _length_text(metres: float) -> str:
+    # DP-8009. In the project's unit, as the fields beside it.
+    text = display_unit.short_length(metres, elsewhere=True)
+    if text is not None:
+        return text
     if metres >= 1.0:
         return f'{metres:.3g} m'
     if metres >= 1.0e-3:
@@ -268,10 +277,13 @@ def _count_text(count: int) -> str:
     return str(count)
 
 
-def readout_text(proposal: SizeProposal | None) -> str:
+def readout_text(proposal: SizeProposal | None, *, gmsh: bool = False) -> str:
     """"Background cell 7.5 mm, walls 1.9 mm, ~120 k background cells"."""
     if proposal is None:
         return 'Import a geometry to see the sizes this choice gives.'
+    if gmsh:                # DP-8204: it has no background grid and no levels
+        return ('Target size '
+                f'{_length_text(proposal.gmsh_target_size.value)}')
     parts = [f'Background cell {_length_text(proposal.background_cell.value)}',
              f'walls {_length_text(proposal.wall_cell.value)}']
     if proposal.background_cells:

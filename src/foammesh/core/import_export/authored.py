@@ -7,7 +7,8 @@ and history are owned here rather than by the view.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import logging
 import re
 import shutil
 import uuid
@@ -15,28 +16,43 @@ from pathlib import Path
 
 from foammesh.support.openfoam.constants import CASE_DIRECTORY_NAME, Directory
 from foammesh.support.openfoam.polymesh import isPolyMesh, removeVoidBoundaries
-from foammesh.support.utils import rmtree
+from foammesh.support.utils import move_retrying, rmtree
 from resources import resource
 
+from foammesh.core.engine.interface_intent import joined_bodies
 from foammesh.core.import_export import path_bytes, record_export_event
 from foammesh.core.import_export import couplings as couplings_module
 from foammesh.core.import_export import zone_split
 from foammesh.core.import_export.split_leftovers import SplitLeftovers
-from foammesh.core.import_export import jump_surfaces
+from foammesh.core.import_export import jump_surfaces, placement
 from foammesh.core.import_export.handoff import (
-    HandoffVerificationError, project_document, write_openfoam_handoff)
+    HandoffVerificationError, _region_records, extrusion_sides,
+    imported_mesh, inside_points, project_document, read_boundary,
+    snapshot_project, spoken_notes, write_openfoam_handoff)
+from foammesh.core.geometry.surface_work import _short_turns
 from foammesh.core.import_export.region_zones import (
-    CELL_ZONES, ORIGINAL_CELL_ZONES, RegionZoneError, SPLIT_CELL_ZONES,
+    CELL_ZONES, RegionZoneError, SPLIT_CELL_ZONES,
     decomposed_region_plan, keep_cell_zones, name_solid_zones, nest_zones,
-    prepare_region_zones, region_zones_dict, require_solid_zones,
-    restore_cell_zones)
+    prepare_region_zones, recover_cell_zones, region_zones_dict,
+    require_solid_zones, restore_cell_zones, set_zones_aside,
+    zones_for_the_split)
+from foammesh.core.import_export.inner_zones import (
+    touched_regions, zone_names_of, zones_by_region)
 from foammesh.core.import_export.export_regions import (
-    are_solids, export_regions)
+    are_solids, display_name, export_regions, region_words)
+from foammesh.core.export.source_mesh import cells_without_volume
+from foammesh.core.mesh import mesh_stage, transform_record
+from foammesh.core.mesh.extrusion_options import (
+    ExtrudeModel, RegionSidesError, SameSidesError, require_side_on_plane,
+    wedge_axis, wedge_sides_problem)
+from foammesh.core.quality import asked_zones
+from foammesh.core.quantities import agreeing, count_text, names_text
 from foammesh.core.run_result import read_failure_cause
 from foammesh.db.configurations_schema import CFDType, RegionType
 from foammesh.openfoam.file_system import FileSystem
 from foammesh.openfoam.constant.region_properties import RegionProperties
-from foammesh.core.jobs import JobRequest, JobStatus
+from foammesh.core.jobs import JobRequest, JobStatus, pipeline_cancel
+from foammesh.core.jobs.stage_snapshots import carry_level0_edge
 from foammesh.core.openfoam_runtime import LaunchProfileError
 from foammesh.openfoam.system.collapse_dict import CollapseDict
 from foammesh.openfoam.system.extrude_mesh_dict import ExtrudeMeshDict
@@ -45,6 +61,8 @@ from foammesh.settings.local_settings import LocalSettings
 from foammesh.core.gmsh.manifest import accepted_run_layout
 from foammesh.openfoam import decomposition
 from foammesh.openfoam.working_format import ascii_fixups, working_case_binary
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -73,6 +91,12 @@ class _WrittenCase:
     #: both, so the case's stored report describes the exported mesh. Empty
     #: when any step changed the mesh.
     kept_from: str = ''
+    #: DP-7502. The surfaces a 2D export made its two sides of
+    #: (``handoff.extrusion_sides``).
+    extrusion: tuple = ()
+    #: DP-8034. One sentence for each body asked for as a cell zone that the
+    #: mesh holds no cells for (``asked_zones.export_notes``).
+    missing_zones: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -113,6 +137,44 @@ def _removeRegionZoneFile(path) -> None:
         shutil.rmtree(path, ignore_errors=True)
     else:
         restore_cell_zones(path)
+
+
+def _removeRegionZoneFiles(paths) -> None:
+    """Remove everything written for the region split, whatever is refused.
+
+    DP-7806. One that could not be removed left every one after it, and with
+    them the zones of the mesh's other pieces.
+    """
+    refused = None
+    for path in paths:
+        try:
+            _removeRegionZoneFile(path)
+        except OSError as error:
+            refused = refused or error
+    if refused is not None:
+        raise refused
+
+
+async def _offTheLoop(work, *args, undo=None, **kwargs):
+    """Read a mesh, or write beside it, without holding the window.
+
+    DP-8353. The desktop's loop is the window's own: at 337 thousand cells
+    each stretch of such reading held it for more than three seconds. The
+    work runs in a thread that hands over often. When the export is cancelled
+    its end is awaited first, so that what it wrote is known and removed;
+    *undo* is given what it returned.
+    """
+    def run():
+        with _short_turns():
+            return work(*args, **kwargs)
+    task = asyncio.ensure_future(asyncio.to_thread(run))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        if undo is not None and not task.exception():
+            undo(task.result())
+        raise
 
 
 def _setNames(folder):
@@ -164,26 +226,6 @@ def _writeRegionSolvers(case_root, regions) -> None:
         text.rstrip() + f'\n\nregionSolvers\n{{\n{entries}}}\n', encoding='utf-8')
 
 
-def _boundaryNames(path) -> set[str]:
-    """The patch names in one ``polyMesh/boundary`` file."""
-    path = Path(path)
-    if not path.is_file():
-        return set()
-    text = path.read_text(encoding='utf-8', errors='replace')
-    body = text[text.index('(', text.index('FoamFile') if 'FoamFile' in text else 0):]
-    names, depth, word = set(), 0, ''
-    for token in re.findall(r'[{}]|[^\s{}();]+', body):
-        if token == '{':
-            if depth == 0 and word:
-                names.add(word)
-            depth += 1
-        elif token == '}':
-            depth -= 1
-        elif depth == 0:
-            word = token
-    return names
-
-
 def _exportedMeshes(exported, regions) -> dict:
     """``{region: polyMesh/boundary}`` of the exported case (``None`` alone
     for a single-region case)."""
@@ -193,11 +235,159 @@ def _exportedMeshes(exported, regions) -> dict:
             for region in regions.values()}
 
 
+def _emptyPatchesToKeep(exported, regions, db, source_case) -> frozenset:
+    """DP-8090. The patches snappyHexMesh left with no faces, when Keep
+    patches is On: the export dropped them, whatever the option said.
+
+    Read before a later step makes empty patches of its own. A mesh of
+    several regions keeps none: splitMeshRegions makes the patches of each
+    region again, and which region an empty one belongs to is not known.
+    """
+    from foammesh.core.import_export.foammesh_records import engine_of
+
+    if len(regions) > 1 or engine_of(db, source_case) != 'snappy':
+        return frozenset()
+    empty = frozenset(entry['name'] for entry
+                      in read_boundary(exported.polyMeshPath())
+                      if not entry.get('nFaces'))
+    if not empty:
+        return empty
+    value = db.getValue('snappyAdvanced/keepPatches')
+    return empty if getattr(value, 'value', value) == 'on' else frozenset()
+
+
+def _leaveOutEmptyZones(exported, regions, project, source_case) -> None:
+    """DP-8965. The face zones that only named cells for snappyHexMesh."""
+    from foammesh.core.import_export.foammesh_records import engine_of
+    from foammesh.core.import_export.handoff import _foam_word
+    from foammesh.core.mesh import empty_zones
+
+    try:
+        if engine_of(project, source_case) != 'snappy':
+            return
+        rows = (project_document(project).get('geometry') or {}).values()
+        names = {name for row in rows if (name := row.get('name'))}
+        names |= {_foam_word(name) for name in names}
+        empty_zones.leave_out(
+            _exportedPolyMeshes(exported, regions).values(),
+            cell_zones=names, own=names)
+    except Exception:  # noqa: BLE001 - an empty zone changes no cell
+        logger.warning('empty face zones not left out', exc_info=True)
+
+
 def _exportedPolyMeshes(exported, regions) -> dict:
     """``{region: polyMesh directory}`` of the exported case (``None``
     alone for a single-region case). DP-6678 (R19)."""
     return {region: Path(path).parent
             for region, path in _exportedMeshes(exported, regions).items()}
+
+
+def _strayFaces(exported, regions, project, case_path) -> list[str]:
+    """DP-8948. The faces of a region on a boundary of another one go to its
+    own boundary beside them; what is said of those that stay."""
+    from foammesh.core.mesh import stray_faces
+
+    try:
+        return stray_faces.in_the_split(
+            _exportedPolyMeshes(exported, regions),
+            stray_faces.owned_boundaries(project_document(project),
+                                         case_path))
+    except Exception:  # noqa: BLE001 - the mesh is as the split left it
+        logger.warning('stray faces not looked for', exc_info=True)
+        return ['Whether a region holds faces of the boundary of another '
+                'region was not checked: the exported mesh could not be '
+                'read.']
+
+
+def _requireSidesOfEveryRegion(regions, boundaries) -> None:
+    """DP-7745. Every region of a 2D export is extruded, and each one once.
+
+    A region left out was exported in 3D beside the 2D ones, a region the
+    case has not was handed to extrudeMesh, and of two entries for the only
+    region the second was dropped.
+    """
+    named = [region for region, _source, _exposed in boundaries]
+    if len(regions) < 2:
+        if len(boundaries) > 1:
+            raise RegionSidesError(
+                'The mesh is one region, so a 2D export takes one entry '
+                f'of boundaries; {len(boundaries)} were given.')
+        return
+    shown = {str(region.value('name')): display_name(region)
+             for region in regions.values()}
+    several = 'The mesh has several regions, and a 2D export extrudes each: '
+    unknown = [name for name in dict.fromkeys(named) if name not in shown]
+    if unknown:
+        raise RegionSidesError(
+            f'{several}no region is called {_quoted(unknown)}. The regions '
+            f'are {_quoted(shown.values())}.')
+    missing = [name for word, name in shown.items() if word not in named]
+    if missing:
+        raise RegionSidesError(
+            f'{several}no side is given for {_quoted(missing)}. Give the '
+            'side to extrude from for each region.')
+    twice = [shown[word] for word in dict.fromkeys(named)
+             if named.count(word) > 1]
+    if twice:
+        raise RegionSidesError(
+            f'{several}more than one entry is given for {_quoted(twice)}. '
+            'Give one for each region.')
+
+
+def _requireTwoSidesOfAWedge(regions, boundaries, options) -> None:
+    """DP-8000. Refuse a wedge given one boundary as both of its sides."""
+    if getattr(options, 'model', None) is not ExtrudeModel.WEDGE:
+        return
+    shown = {str(region.value('name')): display_name(region)
+             for region in regions.values()}
+    for region, source, exposed in boundaries:
+        problem = wedge_sides_problem(source, exposed, (
+            shown.get(region, region) if len(regions) > 1 else ''))
+        if problem:
+            raise SameSidesError(problem)
+
+
+def _quoted(names) -> str:
+    return names_text(f'"{name}"' for name in names)
+
+
+def _requireSidesOnPlanes(case_root, parallel, boundaries, options) -> None:
+    """DP-7742. Refuse a 2D mesh from a boundary OpenFOAM reads wrongly."""
+    model = getattr(options, 'model', None)
+    if not isinstance(model, ExtrudeModel):
+        return
+    places = ([_mesh_at(Path(case_root) / f'processor{index}')
+               for index in range(parallel.np())]
+              if parallel.isParallelOn() else [_mesh_at(case_root)])
+    pieces = [place / Directory.POLY_MESH_DIRECTORY_NAME
+              for place in places if place is not None]
+    for _region, source, _exposed in boundaries:
+        require_side_on_plane(pieces, source, model)
+
+
+def _outwardOptions(exported, regions, boundary, options):
+    """DP-7486. *options* with the wedge axis pointing the way that extrudes
+    out of the exported mesh; the wedge is the same either way."""
+    if getattr(options, 'model', None) is not ExtrudeModel.WEDGE:
+        return options
+    region, source, _exposed = boundary
+    meshes = _exportedPolyMeshes(exported, regions)
+    return replace(options, axis=wedge_axis(
+        meshes.get(region) or meshes[None], source, options.point,
+        options.axis, options.angle))
+
+
+def _refuseCellsWithoutVolume(exported, regions) -> None:
+    """DP-7486. No solver runs a mesh with a cell of zero or negative volume."""
+    for region, directory in _exportedPolyMeshes(exported, regions).items():
+        count = cells_without_volume(directory)
+        if count:
+            where = f' of the region {region}' if region else ''
+            raise RuntimeError(
+                f'{count_text(count, "cell")}{where} '
+                f'{agreeing(count, "has", "have")} no volume or '
+                f'{agreeing(count, "is", "are")} inside out, and no solver '
+                'can run that mesh; nothing has been exported')
 
 
 def _coupleLabels(zone_splits, jump_splits) -> dict:
@@ -361,7 +551,8 @@ def _removeExportedCase(destination, *, keep_folder: bool) -> None:
         # in the destination (createNonConformalCouples, through WSL) keeps
         # the folder in use for a moment after it ends, about 0.15 s, and
         # the removal above passes over what it cannot remove. The folder
-        # is asked for again, for one second at most.
+        # is asked for again. DP-8755: a program stopped by a Cancel kept
+        # it for longer than the second this waited.
         import time
         deadline = time.monotonic() + _FOLDER_RELEASE_SECONDS
         while destination.exists() and time.monotonic() < deadline:
@@ -370,7 +561,7 @@ def _removeExportedCase(destination, *, keep_folder: bool) -> None:
 
 
 #: DP-6678. How long a failed export waits for its folder to be let go.
-_FOLDER_RELEASE_SECONDS = 1.0
+_FOLDER_RELEASE_SECONDS = 10.0
 
 
 def _extrusionBoundaries(boundaries, options) -> list:
@@ -398,9 +589,9 @@ def _extrusionBoundaries(boundaries, options) -> list:
         triples.append(tuple(item))
     if not triples:
         raise ValueError(
-            'a 2-D export needs the boundary to extrude from: boundaries is '
-            'empty, so there is no patch to extrude; nothing has been '
-            'exported.')
+            'A 2D mesh is extruded from a boundary of the mesh, and none was '
+            'chosen. Select the boundary of the mesh, or of each of its '
+            'regions, and export again. Nothing has been exported.')
     return triples
 
 
@@ -416,9 +607,12 @@ def _mesh_pieces(case_path) -> int:
     pieces = 0
     while _mesh_at(case_root / f'processor{pieces}') is not None:
         pieces += 1
-    if pieces:
-        return pieces
-    return 1 if _mesh_at(case_root) is not None else 0
+    whole = _mesh_at(case_root) is not None
+    if pieces and whole:
+        from foammesh.core.mesh.mesh_preview import pieces_left_over
+        if pieces_left_over(case_root):
+            return 1        # DP-8685. What a stopped run left is not the mesh.
+    return pieces or int(whole)
 
 
 #: DP-6689. The refusal code of an export asked of a case that holds no
@@ -593,6 +787,20 @@ def _pieces_predate_case_mesh(case_path) -> bool:
 #: ``export:<entry_id>``; ``history.query`` hands them back under
 #: ``artifacts``.
 EXPORT_EVENT_PREFIX = 'export:'
+#: The mesh handed over inside the project file.
+PROJECT_FILE_EVENT = 'export:foammesh'
+
+
+def _storedCheckStop(case_path) -> list:
+    """DP-8911. How the Quality step's checkMesh ended if not well."""
+    from foammesh.core.quality.checkmesh_service import MeshCheckService
+    try:
+        report = MeshCheckService.load_report(case_path)
+    except (OSError, ValueError):
+        return []
+    if report is None or report.stale or not report.result.stopped:
+        return []
+    return [report.result.to_dict()['level_line']]
 
 
 def _storedExtraCheckWarnings(case_path) -> list:
@@ -609,17 +817,22 @@ def _storedExtraCheckWarnings(case_path) -> list:
 
 
 def _dropPieces(case_root) -> None:
-    """DP-7074. Remove the processor cases, the dictionary that was
-    written only to join them, and the map of which processor held each
-    cell (``cellProc``, which reconstructPar writes beside the joined mesh;
-    MEASURED on ERE-5), from an exported case that now holds the joined
-    mesh."""
+    """DP-7074. Remove the processor cases and the dictionary that was
+    written only to join them from an exported case that now holds the
+    joined mesh."""
     case_root = Path(case_root)
     for path in sorted(case_root.glob('processor*')):
         if path.is_dir():
             rmtree(path)
     (case_root / 'system' / 'decomposeParDict').unlink(missing_ok=True)
-    constant = case_root / Directory.CONSTANT_DIRECTORY_NAME
+
+
+def _dropCellMap(case_root) -> None:
+    """Remove the map of which processor held each cell (``cellProc``, which
+    reconstructPar writes beside the mesh it joins; MEASURED on ERE-5) from
+    an exported case. DP-9013: also from one that was copied from the joined
+    mesh of the case, which has the map of its run."""
+    constant = Path(case_root) / Directory.CONSTANT_DIRECTORY_NAME
     for mesh in (constant / Directory.POLY_MESH_DIRECTORY_NAME,
                  *constant.glob('*/' + Directory.POLY_MESH_DIRECTORY_NAME)):
         for name in ('cellProc', 'cellProc.gz'):
@@ -662,7 +875,7 @@ def export_layout_details(source: str, run_id: str, cores, decomposed=None
             'meshed_on_cores': count}
 
 
-def export_record(entries) -> dict:
+def export_record(entries, *, project_file: bool = False) -> dict:
     """What the last export of this case wrote, and which run it came from.
 
     DP-244. The record has existed since DP-229 -- destination, the accepted
@@ -679,6 +892,11 @@ def export_record(entries) -> dict:
     step records ``mesh_layout_run_id``; ``_copy_native_su2`` records the same
     identifier as ``run_id``. A reader that knew only one spelling would tell
     an SU2 user that no run was recorded.
+
+    DP-7600. The mesh handed over inside the project file is not where the
+    mesh was exported to: it is written after every export, and the page named
+    the .foammesh for a folder the person had just chosen. *project_file*
+    takes it in too.
     """
     latest = None
     for entry in entries or ():
@@ -686,6 +904,8 @@ def export_record(entries) -> dict:
             continue
         operation = str(entry.get('operation') or '')
         if not operation.startswith(EXPORT_EVENT_PREFIX):
+            continue
+        if operation == PROJECT_FILE_EVENT and not project_file:
             continue
         # A refused export is not where the mesh went.
         if str(entry.get('status') or 'applied') not in ('applied', 'ok'):
@@ -734,6 +954,25 @@ def export_destination_missing(record) -> bool:
         return False
 
 
+def _checkCancelled(session, job=None) -> None:
+    """DP-7747. End the export when Cancel was pressed.
+
+    The programs of an export were stopped by Cancel; the work between them
+    was not known to it, so it answered that nothing was running, or the
+    export went on after the program it had stopped.
+
+    DP-8458. *job* is the program that has just ended: one stopped by itself
+    was told as a program that failed.
+    """
+    if job is not None:
+        pipeline_cancel.program_stopped(job, session.case_path)
+        if job.status is JobStatus.CANCELLED:
+            raise pipeline_cancel.PipelineCancelled('the export was cancelled')
+    token = pipeline_cancel.current(session.case_path)
+    if token is not None:
+        token.check()
+
+
 class AuthoredExportService:
     OUTPUT_TIME = 4
 
@@ -753,12 +992,16 @@ class AuthoredExportService:
         else:
             launch = self._capabilities.command(
                 utility, arguments, cwd=cwd)
+        _checkCancelled(session)
+        run = pipeline_cancel.current(session.case_path)
         log_path = session.storage_path / 'logs' / f'authored-export-{utility}.log'
         job = await session.jobs.run(JobRequest(
             name=f'authored export: {utility}', argv=launch.argv, cwd=cwd,
             mutation=True, log_path=log_path,
-            timeout=900, cleanup_argv=launch.cleanup_argv),
+            cleanup_argv=launch.cleanup_argv,
+            **({} if run is None else {'cancelled': lambda: run.cancelled})),
             on_line=on_line)
+        _checkCancelled(session, job)
         if job.status is not JobStatus.DONE:
             # DP-540 (MA24-02). MEASURED on S6: the modal said only "process
             # exited with code 1" while the log held OpenFOAM's one sentence
@@ -767,14 +1010,15 @@ class AuthoredExportService:
             cause, _details = read_failure_cause(log_path)
             message = (f'{utility} failed during authored export: '
                        f'{job.error or job.status.value}')
-            if cause:
+            if cause and cause not in message:
                 message += f'\nOpenFOAM: {cause}'
             if log_path.is_file():
                 message += f'\nLog: {log_path}'
             raise RuntimeError(message)
 
     async def _requireRegionZones(self, session, file_system, regions,
-                                  parallel, on_line=None, *, inner=()):
+                                  parallel, on_line=None, *, inner=(),
+                                  bodies=None):
         """Cell zones for the region split, or a refusal that says why.
 
         DP-538/DP-539 (MA24-02). Returns what was written for the split from
@@ -791,8 +1035,9 @@ class AuthoredExportService:
         under its name: nothing is made, and a mesh whose zones are not the
         regions is refused, saying which.
 
-        DP-6678. *inner* names the cell zones that lie inside a region; they
-        are no region, and ``_nestZoneBodies`` counts them with theirs.
+        DP-6678. *inner* names the cell zones that lie inside a region, each
+        with the regions it may lie in (DP-7809); they are no region, and
+        ``_nestZoneBodies`` counts them with theirs.
         """
         if are_solids(regions):
             names = [region.value('name') for region in regions.values()]
@@ -800,12 +1045,14 @@ class AuthoredExportService:
                         for index in range(parallel.np())]
                        if parallel.isParallelOn()
                        else [self._meshSourcePath(file_system)])
-            try:
+            def require():
                 for source in sources:
                     if source is not None:
                         require_solid_zones(
                             source / Directory.POLY_MESH_DIRECTORY_NAME, names,
                             inner=inner)
+            try:
+                await _offTheLoop(require)
             except RegionZoneError as error:
                 raise RuntimeError(
                     f'the mesh cannot be split into its regions: {error}'
@@ -814,7 +1061,8 @@ class AuthoredExportService:
             # split under the region's own name; the mesher's file is put
             # back after the split (``_removeRegionZoneFile``).
             written = []
-            try:
+
+            def name():
                 for source in sources:
                     if source is not None:
                         made = name_solid_zones(
@@ -822,11 +1070,16 @@ class AuthoredExportService:
                             inner=inner)
                         if made is not None:
                             written.append(made)
+            try:
+                await _offTheLoop(name)
             except BaseException:
-                for path in written:
-                    _removeRegionZoneFile(path)
+                _removeRegionZoneFiles(written)
                 raise
             return written
+        if inner:
+            return await self._zonesAroundInner(
+                session, self._sourceMeshes(file_system, parallel), regions,
+                inner, bodies)
         if parallel.isParallelOn():
             return await self._requireDecomposedRegionZones(
                 session, file_system, regions, parallel, on_line)
@@ -834,15 +1087,44 @@ class AuthoredExportService:
         if source is None:
             return []
         # Lazy: the points are read only when the mesh has no zones.
-        seeds = ((region.value('name'), region.vector('point'))
-                 for region in regions.values())
+        # DP-7740. They are typed where the geometry is; the mesh may have
+        # been scaled, moved or turned since.
+        frame = transform_record.load(session.case_path)
+        seeds = ((region.value('name'), transform_record.moved_point(
+            frame, region.vector('point'))) for region in regions.values())
         try:
-            written = prepare_region_zones(
-                source / Directory.POLY_MESH_DIRECTORY_NAME, seeds)
+            written = await _offTheLoop(
+                prepare_region_zones,
+                source / Directory.POLY_MESH_DIRECTORY_NAME, seeds,
+                undo=lambda made: _removeRegionZoneFiles(
+                    [] if made is None else [made]))
         except RegionZoneError as error:
             raise RuntimeError(
                 f'the mesh cannot be split into its regions: {error}') from error
         return [] if written is None else [written]
+
+    @staticmethod
+    async def _zonesAroundInner(session, meshes, regions, inner,
+                                bodies) -> list:
+        """DP-7809. The regions' zones of a mesh with zones inside them."""
+        frame = transform_record.load(session.case_path)       # DP-7740
+        seeds = [(region.value('name'), transform_record.moved_point(
+            frame, region.vector('point'))) for region in regions.values()]
+        written = []
+
+        def write():
+            for mesh, zones in zip(meshes, zones_by_region(
+                    meshes, seeds, inner, bodies) or ()):
+                written.append(zones_for_the_split(mesh, zones))
+        try:
+            await _offTheLoop(write)
+        except RegionZoneError as error:
+            raise RuntimeError(
+                f'the mesh cannot be split into its regions: {error}') from error
+        except BaseException:
+            _removeRegionZoneFiles(written)
+            raise
+        return written
 
     async def _requireDecomposedRegionZones(self, session, file_system,
                                             regions, parallel, on_line):
@@ -852,12 +1134,13 @@ class AuthoredExportService:
             if source is None:
                 return []
             meshes.append(source / Directory.POLY_MESH_DIRECTORY_NAME)
-        seeds = [(region.value('name'), region.vector('point'))
-                 for region in regions.values()]
+        frame = transform_record.load(session.case_path)       # DP-7740
+        seeds = [(region.value('name'), transform_record.moved_point(
+            frame, region.vector('point'))) for region in regions.values()]
         try:
             # DP-5751. A mesher's zones are completed and named by region,
             # as the serial export does (``complete_region_zones``).
-            plan = decomposed_region_plan(meshes, seeds)
+            plan = await _offTheLoop(decomposed_region_plan, meshes, seeds)
         except RegionZoneError as error:
             raise RuntimeError(
                 f'the mesh cannot be split into its regions: {error}') from error
@@ -865,25 +1148,22 @@ class AuthoredExportService:
             return []
         case_root = file_system.caseRoot()
         dictionary = case_root / 'system' / REGION_ZONES_DICT
-        dictionary.write_text(region_zones_dict(*plan), encoding='ascii',
-                              newline='\n')
         written = [dictionary]
         # DP-6678. The sets the mesher left beside its mesh stay there.
         sets_before = {}
-        for mesh in meshes:
-            zones = mesh / CELL_ZONES
-            if zones.is_file():
-                shutil.copyfile(zones, mesh / ORIGINAL_CELL_ZONES)
-            written.append(zones)
-            sets_before[mesh / 'sets'] = _setNames(mesh / 'sets')
         try:
+            dictionary.write_text(region_zones_dict(*plan), encoding='ascii',
+                                  newline='\n')
+            for mesh in meshes:
+                set_zones_aside(mesh)
+                written.append(mesh / CELL_ZONES)
+                sets_before[mesh / 'sets'] = _setNames(mesh / 'sets')
             await self._run(
                 session, 'topoSet',
                 ('-dict', f'system/{REGION_ZONES_DICT}'),
                 cwd=case_root, parallel=parallel, on_line=on_line)
         except BaseException:
-            for path in [*written, *_setsMadeSince(sets_before)]:
-                _removeRegionZoneFile(path)
+            _removeRegionZoneFiles([*written, *_setsMadeSince(sets_before)])
             raise
         return [*written, *_setsMadeSince(sets_before)]
 
@@ -905,14 +1185,7 @@ class AuthoredExportService:
         date, so the caller's clean-up removes what stands. Returns the
         arguments of the split.
         """
-        sources = ([self._meshSourcePath(file_system, index)
-                    for index in range(parallel.np())]
-                   if parallel.isParallelOn()
-                   else [self._meshSourcePath(file_system)])
-        for source in sources:
-            if source is None:
-                continue
-            poly_mesh = source / Directory.POLY_MESH_DIRECTORY_NAME
+        for poly_mesh in self._sourceMeshes(file_system, parallel):
             try:
                 written.append(nest_zones(poly_mesh, nested))
             except RegionZoneError as error:
@@ -971,6 +1244,15 @@ class AuthoredExportService:
                 else file_system.processorPath(processorNo, False))
         return _mesh_at(root, self.OUTPUT_TIME)
 
+    def _sourceMeshes(self, file_system, parallel) -> list[Path]:
+        """The ``polyMesh`` of the finished mesh, or of each piece of it."""
+        sources = ([self._meshSourcePath(file_system, index)
+                    for index in range(parallel.np())]
+                   if parallel.isParallelOn()
+                   else [self._meshSourcePath(file_system)])
+        return [source / Directory.POLY_MESH_DIRECTORY_NAME
+                for source in sources if source is not None]
+
     def _sourceFingerprint(self, file_system) -> str:
         """DP-7225. The fingerprint of the serial mesh the export copies,
         or ``''`` when it cannot be read."""
@@ -1008,6 +1290,16 @@ class AuthoredExportService:
                 source / Directory.POLY_MESH_DIRECTORY_NAME,
                 destination / Directory.POLY_MESH_DIRECTORY_NAME)
 
+    def _dropStagedMesh(self, file_system, parallel) -> None:
+        """DP-7806. Remove the copy ``_stageMesh`` made: a failed export left
+        a second mesh in the case, in a time directory of its own."""
+        for index in (range(parallel.np()) if parallel.isParallelOn()
+                      else (None,)):
+            try:
+                rmtree(file_system.timePath(self.OUTPUT_TIME, index))
+            except OSError:
+                pass            # what the export failed over is said instead
+
     def _regionMeshRoot(self, file_system, regions, index=None):
         """Where splitMeshRegions left the per-region meshes.
 
@@ -1035,12 +1327,12 @@ class AuthoredExportService:
             item.name for candidate in candidates if candidate.is_dir()
             for item in candidate.iterdir()
             if isPolyMesh(item / Directory.POLY_MESH_DIRECTORY_NAME)})
-        names = ', '.join(str(region.value('name'))
+        names = names_text(str(region.value('name'))
                           for region in regions.values())
         raise RuntimeError(
-            f'nothing to export{where}: splitMeshRegions produced no mesh '
+            f'nothing to export{where}: OpenFOAM made no mesh '
             f'for the region {probe} (the regions: {names}); '
-            + (f'it wrote region meshes named {", ".join(found)}, which are '
+            + (f'it wrote region meshes named {names_text(found)}, which are '
                f'not the regions. Mesh the case again so its cell zones are '
                f'named as its regions'
                if found else 'it wrote no region mesh at all'))
@@ -1079,11 +1371,16 @@ class AuthoredExportService:
                 exported.triSurfacePath() / surfaceFileName(name))
 
         progress('Processing Cell Zones')
+        # DP-7740. The volumes are typed where the geometry is: the cells
+        # are picked with the mesh there, and the mesh is moved back.
+        frame = transform_record.load(session.case_path)
         if len(regions) == 1:
             zones.write()
-            await self._run(
-                session, 'createZones', cwd=exported.caseRoot(),
-                on_line=on_line)
+            with placement.in_geometry_frame(
+                    (exported.polyMeshPath() for _one in (0,)), frame):
+                await self._run(
+                    session, 'createZones', cwd=exported.caseRoot(),
+                    on_line=on_line)
             return
         for region in regions.values():
             name = region.value('name')
@@ -1106,9 +1403,11 @@ class AuthoredExportService:
                 continue
             await exported.createRegionSystemDirectory(name)
             zones.setRegion(name).write()
-            await self._run(
-                session, 'createZones', ('-region', name),
-                cwd=exported.caseRoot(), on_line=on_line)
+            with placement.in_geometry_frame(
+                    (exported.polyMeshPath(name) for _one in (0,)), frame):
+                await self._run(
+                    session, 'createZones', ('-region', name),
+                    cwd=exported.caseRoot(), on_line=on_line)
 
     async def _convertToAscii(self, session, exported, regions, progress,
                               on_line, parallel=None):
@@ -1140,8 +1439,9 @@ class AuthoredExportService:
         processors = [path / Directory.CONSTANT_DIRECTORY_NAME
                       for path in sorted(case_root.glob('processor*'))
                       if path.is_dir()]
-        serial = bool(binary_meshes(constant))
-        pieces = any(binary_meshes(path) for path in processors)
+        serial, pieces = await _offTheLoop(lambda: (             # DP-8756
+            bool(binary_meshes(constant)),
+            any(binary_meshes(path) for path in processors)))
         if not serial and not pieces:
             return
         progress('Converting the mesh to ASCII')
@@ -1153,16 +1453,47 @@ class AuthoredExportService:
             await self._run(session, 'foamFormatConvert', arguments,
                             cwd=case_root, parallel=parallel,
                             on_line=on_line)
-        left = [path for root in (constant, *processors)
-                for path in ascii_fixups(root)]
+        left = await _offTheLoop(lambda: [
+            path for root in (constant, *processors)
+            for path in ascii_fixups(root)])
         if left:
-            names = ', '.join(
+            names = names_text(
                 str(path.relative_to(Path(exported.caseRoot())))
                 for path in left)
             raise RuntimeError(
                 f'foamFormatConvert ran but the exported mesh is still binary '
                 f'in {names}; the export is refused rather than written in a '
                 'format FoamFlow and the earlier exports do not use.')
+
+    @staticmethod
+    def _zonesOfTheMesher(exported, regions, zones, splits,
+                          nested) -> list:
+        """The drawn cell zones ``createZones`` must not make here.
+
+        DP-7801. ``createZones`` picks the cells whose centre is inside the
+        drawn shape, and a zone made again replaces the one of the mesh. It
+        stood in for a sliding zone the mesh did not hold: the interface was
+        then cut along a staircase of cells. A sliding zone is therefore the
+        mesh's own or refused (``zone_split.settle``), and a zone the mesh
+        holds keeps the cells its faces were cut around. In a case of
+        several regions that is a zone of *nested*, kept inside its region;
+        any other is lost when the mesh is split and is made again, as before.
+        DP-8224. A porous body drawn in one of two regions was made again
+        though its zone was kept, with 65 cells for the 64 in its faces.
+        """
+        found = {item.cell_zone for item in splits if item.split}
+        drawn = zones.names()
+        if not drawn:
+            return sorted(found)
+        for region, poly_mesh in _exportedPolyMeshes(exported, regions).items():
+            held = zone_split.held_cell_zones(poly_mesh)
+            for name in drawn:
+                zone = zone_split.resolve_cell_zone(name, held)
+                if zone and (len(regions) < 2
+                             or region in (nested.get(name),
+                                           nested.get(zone))):
+                    found.add(name)
+        return sorted(found)
 
     async def _splitZoneInterfaces(self, session, exported, splits,
                                    progress, on_line):
@@ -1294,8 +1625,8 @@ class AuthoredExportService:
                               for name in made)]
         if missing:
             raise RuntimeError(
-                'createNonConformalCouples ran but the exported mesh holds no '
-                f'coupled patch for {", ".join(missing)}; nothing coupled '
+                'OpenFOAM joined the interfaces but the exported mesh holds no '
+                f'coupled patch for {names_text(missing)}; nothing coupled '
                 'them, so the case is not exported as if it did.')
         labels = {**couplings_module.default_labels(couplings),
                   **dict(labels or {})}
@@ -1328,11 +1659,16 @@ class AuthoredExportService:
     async def run(self, session, destination: str | Path, *, boundaries=(),
                   options=None, on_line=None, on_progress=None) -> dict:
         destination = Path(destination)
-        written = await self._writeCase(
-            session, destination, boundaries=boundaries, options=options,
-            on_line=on_line, on_progress=on_progress)
+        token = pipeline_cancel.start(session.case_path)     # DP-7747
+        try:
+            written = await self._writeCase(
+                session, destination, boundaries=boundaries, options=options,
+                on_line=on_line, on_progress=on_progress)
+        finally:
+            pipeline_cancel.finish(token)
         handoff = written.handoff
-        notes = _coverageNotes(written.coverage)
+        notes = [*written.missing_zones,
+                 *_coverageNotes(written.coverage), *spoken_notes(handoff)]
         entry = record_export_event(
             session.case_path, entry_id='openfoam', destination=destination,
             total_bytes=path_bytes(destination), warnings=notes,
@@ -1378,7 +1714,7 @@ class AuthoredExportService:
         here, on the thread that owns it, and the thread is given that
         reading (``handoff.snapshot_project``).
         """
-        from foammesh.core.import_export import foammesh_export
+        from foammesh.core.import_export import export_press, foammesh_export
         from foammesh.core.import_export import foammesh_records as records
         from foammesh.core.import_export.handoff import snapshot_project
 
@@ -1399,13 +1735,17 @@ class AuthoredExportService:
                 f'been exported.')
         # Beside the destination, so it is on the disk the person chose and
         # the runtime is pointed at the folder it would be for a case export.
-        staging = destination.parent / (
-            f'.{destination.stem}.foammesh-staging-{uuid.uuid4().hex[:12]}')
+        staging = destination.with_name(f'.staging-{uuid.uuid4().hex[:8]}')
+        token = pipeline_cancel.start(session.case_path)     # DP-7747
         try:
             written = await self._writeCase(
                 session, staging, boundaries=boundaries, options=options,
                 on_line=on_line, on_progress=on_progress, sidecar=False)
-            project = snapshot_project(written.db)
+            token.check()
+            project = replace(
+                snapshot_project(written.db),
+                unfinished=mesh_stage.export_note(
+                    session.case_path, written.db))
             # R13. Read on the thread that owns the project: what the
             # project says about sizing and layers.
             engine = records.engine_of(written.db, session.case_path)
@@ -1416,6 +1756,7 @@ class AuthoredExportService:
             check_mesh = await self._checkExported(
                 session, staging, on_line=on_line,
                 kept_from=written.kept_from)
+            token.check()
             progress('Writing the FoamMesh file')
             packed = await asyncio.to_thread(
                 self._packFoamMesh, staging, destination,
@@ -1424,16 +1765,30 @@ class AuthoredExportService:
                 foamcad=foammesh_export.foamcad_origin(project),
                 check_mesh=check_mesh, expansion=expansion,
                 provenance={'sizing': sizing},
-                mesh_layout=written.mesh_layout)
+                mesh_layout=written.mesh_layout,
+                extrusion=written.extrusion, check=token.check)
+            token.check()
+            kept = None
+            if deliver is not None:
+                progress('Updating the project file')
+
+                def keep(packed):
+                    # DP-7935. From here a Cancel is too late.
+                    export_press.commit(token)
+                    return deliver(packed)
+                kept = await asyncio.to_thread(keep, destination)
         finally:
-            _removeExportedCase(staging, keep_folder=False)
-        kept = None
-        if deliver is not None:
-            progress('Updating the project file')
-            kept = await asyncio.to_thread(deliver, destination)
+            pipeline_cancel.finish(token)
+            await _offTheLoop(_removeExportedCase, staging,
+                              keep_folder=False)
+        if kept is not None:
             destination = Path(kept['path'])
+            # DP-7765. The project went into the file after it was packed.
+            packed = replace(packed, path=destination,
+                             total_bytes=destination.stat().st_size)
         handoff = packed.summary()
-        notes = _coverageNotes(written.coverage)
+        notes = [*written.missing_zones,
+                 *_coverageNotes(written.coverage), *spoken_notes(handoff)]
         entry = record_export_event(
             session.case_path, entry_id=foammesh_export.ENTRY_ID,
             destination=destination, total_bytes=packed.total_bytes,
@@ -1460,7 +1815,7 @@ class AuthoredExportService:
     @staticmethod
     def _packFoamMesh(staging, destination, *, source_case, db, couplings,
                       foamcad, check_mesh, expansion, provenance,
-                      mesh_layout=None):
+                      mesh_layout=None, extrusion=(), check=None):
         """Measure, describe and pack the staged case (a worker thread).
 
         The layer records are matched to the exported patches, so they are
@@ -1483,7 +1838,8 @@ class AuthoredExportService:
             staging, destination, source_case=source_case, db=db,
             couplings=couplings, foamcad=foamcad, check_mesh=check_mesh,
             layers=layers or None, layer_record=layer_record,
-            provenance=provenance, mesh_layout=mesh_layout)
+            provenance=provenance, mesh_layout=mesh_layout,
+            extrusion=extrusion, check=check)
 
     async def _checkExported(self, session, case_root, *, on_line=None,
                              kept_from: str = '') -> dict:
@@ -1496,6 +1852,7 @@ class AuthoredExportService:
         """
         from foammesh.core.import_export import foammesh_records as records
         from foammesh.core.import_export.handoff import mesh_regions
+        from foammesh.core.quality.check_stopped import settle_job
         from foammesh.core.quality.checkmesh_parser import parse_checkmesh
         from foammesh.core.quality.checkmesh_service import (
             checkmesh_flags, checkmesh_request)
@@ -1515,10 +1872,9 @@ class AuthoredExportService:
         # The project's thresholds and extended checks, without anything
         # that writes into the staged case (sets, surfaces, fields) or reads
         # a dictionary the exported case does not hold (-meshQuality).
-        from dataclasses import replace as _replace
         try:
-            request = _replace(
-                checkmesh_request(session.state.db, session.case_path),
+            request = checkmesh_request(
+                session.state.db, session.case_path,
                 write_sets=False, write_all_fields=False,
                 write_surfaces=False, mesh_quality=False)
             flags = checkmesh_flags(request=request)
@@ -1540,8 +1896,11 @@ class AuthoredExportService:
             job = await session.jobs.run(JobRequest(
                 name='FoamMesh file export: checkMesh', argv=launch.argv,
                 cwd=case_root, mutation=False, log_path=log_path,
-                timeout=1800, cleanup_argv=launch.cleanup_argv),
+                cleanup_argv=launch.cleanup_argv),
                 on_line=on_line)
+            # DP-7747. A checkMesh stopped by Cancel is no report: what it
+            # had printed was kept as the check of this mesh.
+            _checkCancelled(session, job)
             output = job.output or ''
             if (not output or job.output_truncated) and log_path.is_file():
                 output = log_path.read_text(encoding='utf-8',
@@ -1552,8 +1911,10 @@ class AuthoredExportService:
                     reason=f'checkMesh gave no output on region {name} '
                            f'({job.error or job.status.value}); {why}')
             parsed = parse_checkmesh(output)
+            if job.status is not JobStatus.DONE:
+                settle_job(parsed, job)                         # DP-8911
             results[name] = parsed.to_dict()
-            if kept_from and len(regions) == 1:
+            if kept_from and len(regions) == 1 and not parsed.stopped:
                 # DP-7225. Kept against the case's own mesh, so the next
                 # export of the same mesh reuses it.
                 await asyncio.to_thread(
@@ -1587,11 +1948,30 @@ class AuthoredExportService:
         case_root = _case_root(session.case_path)
         file_system = FileSystem(session.case_path, case_root=case_root)
         parallel = _exportLayout(session)
-        progress = on_progress or (lambda _message: None)
+
+        def progress(message):
+            _checkCancelled(session)
+            if on_progress is not None:
+                on_progress(message)
         mesh_layout = _meshLayout(parallel, db)
 
         # DP-6058. On Gmsh the regions are the typed solids.
         regions = export_regions(db)
+        # DP-7743. A 2-D export names its regions as the person sees them.
+        words = region_words(regions)
+        if options is not None:
+            boundaries = [(words.get(name, name), *patches)
+                          for name, *patches in boundaries]
+        # DP-7502. The final check is told which surfaces became the sides.
+        extrusion = (extrusion_sides(
+            boundaries, getattr(getattr(options, 'model', None), 'value', ''))
+                     if options is not None else ())
+        if options is not None:
+            _requireSidesOfEveryRegion(regions, boundaries)
+            _requireTwoSidesOfAWedge(regions, boundaries, options)
+            # DP-7742. Before anything is staged or launched.
+            await asyncio.to_thread(_requireSidesOnPlanes, case_root,
+                                    parallel, boundaries, options)
         # Plan 49 SR4. The couplings the mesher recorded for after the split
         # -- read here so the preflight below knows every utility this
         # export will launch into the destination before it stages anything.
@@ -1603,19 +1983,41 @@ class AuthoredExportService:
         # a porous body): its interface is made in the destination, after
         # the mesh is there. What that cannot build is refused here, in
         # words and with its code, before anything is staged or launched.
-        zone_splits = zone_split.project_splits(
+        # DP-7508. An imported mesh was not made with the zones and sheets of
+        # the project, so there is nothing of them to split in it.
+        imported = imported_mesh(session.case_path)
+        # DP-8034. A body asked for as a cell zone that the mesh has none of
+        # is named in the hand-off and in what the export says.
+        missing_zones = [] if imported else await asyncio.to_thread(
+            asked_zones.export_notes, project_document(db), case_root)
+        zone_splits = [] if imported else zone_split.project_splits(
             project_document(db), session.case_path,
-            region_count=len(regions))
+            region_count=len(regions), region_words=words)
         # DP-7074. A split changes the mesh after it was reconstructed; the
         # export ships the joined mesh only, so nothing is cut again.
         # DP-6678 (R19). A jump surface (a fan, a porous sheet): its pair of
         # patches is made in the destination too, in the region that holds
         # its faces.
-        jump_splits = jump_surfaces.project_jumps(
+        jump_splits = [] if imported else jump_surfaces.project_jumps(
             project_document(db), session.case_path)
         # DP-6678. In a case of several regions the zone is kept inside
         # its region when the mesh is split into them (``_nestZoneBodies``).
-        nested = zone_split.nested_zones(zone_splits)
+        # DP-7809. A zone no interface names stays in its region too; which
+        # region that is may only show in the mesh (``zone_split.place``).
+        nested, inner, bodies = {}, [], {}
+        if len(regions) > 1:
+            # DP-7806. What an export the program ended in left in the mesh.
+            recover_cell_zones(case_root)
+        if len(regions) > 1 and not imported:
+            held = zone_names_of(self._sourceMeshes(file_system, parallel))
+            joined = joined_bodies(db)
+            inner = zone_split.inner_zones(
+                project_document(db), session.case_path, zone_splits,
+                held=held, region_words=words, joined=joined)
+            if inner:
+                bodies = zone_split.zones_of_regions(
+                    project_document(db), session.case_path, held=held,
+                    region_words=words, joined=joined)
         # DP-562 (0924 rerun). The destination the Export page shows is the
         # case: ``FileSystem(destination)`` put the case one folder deeper, in
         # ``<destination>/case`` -- the project layout of the application this
@@ -1626,6 +2028,9 @@ class AuthoredExportService:
         # since the case is made by replacing that folder, a folder that
         # already holds something is refused before anything is staged.
         _requireEmptyDestination(destination)
+        # DP-8755. Asked before the runtime is: a name with a space in it is
+        # made a folder there, and then stayed as one of the person's.
+        existed = destination.exists()
         # DP-553. The cell zones are made in the destination, so whether
         # ``createZones`` will run there is known, and checked, up front. A
         # tri-surface volume is regenerated only from its own ``<name>.stl``
@@ -1636,10 +2041,13 @@ class AuthoredExportService:
             name for name in zones.triSurfaceVolumes()
             if (file_system.triSurfacePath() / surfaceFileName(name)).is_file()]
         zones.build(surfaces)
+        # DP-8756. The first bytes of every file of the mesh are read. Opening
+        # a large file just written can take seconds, and held the window.
+        binary = await _offTheLoop(working_case_binary, case_root)
+        _checkCancelled(session)
         self._requireReachableDestination(destination, (
             *(('reconstructPar',) if parallel.isParallelOn() else ()),
-            *(('foamFormatConvert',) if working_case_binary(case_root)
-              else ()),
+            *(('foamFormatConvert',) if binary else ()),
             *(('createZones',) if zones.isBuilt() else ()),
             *(('createNonConformalCouples',) if couplings else ()),
             *(name for name in zone_split.utilities(zone_splits)
@@ -1666,16 +2074,37 @@ class AuthoredExportService:
             # but cannot name them. The zones are made from the region
             # points here, or the export is refused with the reason, before
             # OpenFOAM is started.
-            zones_written = await self._requireRegionZones(
-                session, file_system, regions, parallel, on_line,
-                inner=tuple(nested))
-            progress('Splitting Mesh Regions')
             try:
+                zones_written = await self._requireRegionZones(
+                    session, file_system, regions, parallel, on_line,
+                    inner={item.zone: item.may_lie_in(
+                        [region.value('name') for region in regions.values()])
+                        for item in inner}, bodies=bodies)
+            except RuntimeError as error:
+                if not isinstance(error.__cause__, RegionZoneError):
+                    raise
+                # DP-8913. A mesh whose steps have not all run is told so
+                # first; its regions are cut out in the castellation.
+                missing = mesh_stage.missing_steps(session.case_path, db)
+                if not missing:
+                    raise
+                note = mesh_stage.export_note(session.case_path, db)
+                raise RuntimeError(
+                    f'{note} It has no regions to split into yet: finish the '
+                    f'mesh, then export it.' if 'castellation' in missing
+                    else f'{note} {error}') from error
+            try:
+                progress('Splitting Mesh Regions')
                 split_by = ('-cellZonesOnly',)
-                if nested:
+                if inner:
+                    nested = zone_split.place(inner, await _offTheLoop(
+                        touched_regions,
+                        self._sourceMeshes(file_system, parallel),
+                        [item.zone for item in inner]))
                     zones_written = list(zones_written)
-                    split_by = self._nestZoneBodies(
-                        file_system, parallel, zones_written, nested)
+                    split_by = await _offTheLoop(
+                        self._nestZoneBodies, file_system, parallel,
+                        zones_written, nested)
                 await self._run(
                     session, 'splitMeshRegions', split_by,
                     cwd=case_root, parallel=parallel, on_line=on_line)
@@ -1685,11 +2114,14 @@ class AuthoredExportService:
                 raise
             finally:
                 # The native mesh is left as the mesher wrote it.
-                for path in zones_written:
-                    _removeRegionZoneFile(path)
+                _removeRegionZoneFiles(zones_written)
         else:
             progress('Copying Files')
-            await self._stageMesh(file_system, parallel)
+            try:
+                await self._stageMesh(file_system, parallel)
+            except BaseException:
+                self._dropStagedMesh(file_system, parallel)
+                raise
         # DP-7225. Which mesh a one-region serial export was copied from,
         # so the final check can be the case's own when nothing below
         # changes the mesh's shape.
@@ -1708,7 +2140,6 @@ class AuthoredExportService:
         # empty folder that was there before is left there, empty. The
         # hand-off check refusing (HandoffVerificationError) keeps the case
         # and its sidecar on purpose, so the verdict can be read beside it.
-        existed = destination.exists()
         try:
             destination.mkdir(parents=True, exist_ok=True)
             exported.createCase(resource.file('openfoam/case'))
@@ -1716,7 +2147,10 @@ class AuthoredExportService:
                 RegionProperties(exported.caseRoot(), db).build().write()
                 _writeRegionSolvers(exported.caseRoot(), regions)
 
-            progress('Exporting Files')
+            if on_progress is not None:
+                # DP-7747. No place to end at: the mesh staged in the
+                # meshing case has to be moved out of it first.
+                on_progress('Exporting Files')
             output_path = (self._regionMeshRoot(file_system, regions)
                            if len(regions) > 1 and not parallel.isParallelOn()
                            else file_system.timePath(self.OUTPUT_TIME))
@@ -1731,10 +2165,11 @@ class AuthoredExportService:
                         root = self._regionMeshRoot(file_system, regions, index)
                         constant.mkdir()
                         for region in regions.values():
-                            shutil.move(root / region.value('name'), constant)
+                            move_retrying(root / region.value('name'), constant)
                     else:
-                        shutil.move(file_system.timePath(self.OUTPUT_TIME, index),
-                                    constant)
+                        move_retrying(
+                            file_system.timePath(self.OUTPUT_TIME, index),
+                            constant)
                 # DP-229. ``reconstructPar`` reads ``system/decomposeParDict``
                 # from the case it is pointed at, and the exported case template
                 # (``src/resources/openfoam/case``) carries no such file, so the
@@ -1755,20 +2190,42 @@ class AuthoredExportService:
                 # saved joined: the pieces were only the way to the joined
                 # mesh, and every later step works on that one.
                 await asyncio.to_thread(_dropPieces, exported.caseRoot())
+                joined = self._meshSourcePath(file_system)
+                if len(regions) <= 1 and joined is not None:
+                    # DP-9013. reconstructPar joins cellLevel and pointLevel,
+                    # not the cell size they count from.
+                    await asyncio.to_thread(
+                        carry_level0_edge,
+                        joined / Directory.POLY_MESH_DIRECTORY_NAME,
+                        exported.polyMeshPath())
             elif len(regions) > 1:
                 for region in regions.values():
-                    shutil.move(output_path / region.value('name'), exported.constantPath())
+                    move_retrying(output_path / region.value('name'), exported.constantPath())
             else:
-                shutil.move(output_path / Directory.POLY_MESH_DIRECTORY_NAME,
-                            exported.polyMeshPath())
+                move_retrying(
+                    output_path / Directory.POLY_MESH_DIRECTORY_NAME,
+                    exported.polyMeshPath())
+            await asyncio.to_thread(_dropCellMap, exported.caseRoot())
 
             # Plan 50 IP15 (DP-6424): a binary working case is converted, not
             # copied, before any later step reads or rewrites the exported mesh.
             await self._convertToAscii(session, exported, regions, progress,
                                        on_line)
+            if len(regions) > 1 and not imported and not are_solids(regions):
+                # DP-8948. A face of one region on a boundary of another.
+                missing_zones = [*missing_zones, *await _offTheLoop(
+                    _strayFaces, exported, regions, snapshot_project(db),
+                    session.case_path)]
+            # DP-8090. A 2D mesh is made again from one patch, and an
+            # imported one was not made with the option.
+            keep = (frozenset() if options is not None or imported
+                    else _emptyPatchesToKeep(exported, regions, db,
+                                             session.case_path))
 
             kept = (self._keepZoneBodies(exported, regions, nested)
                     if nested else ())
+            zones.leaveOut(self._zonesOfTheMesher(
+                exported, regions, zones, zone_splits, nested))
             await self._createCellZones(
                 session, file_system, exported, zones, surfaces, regions,
                 progress, on_line, keep=kept)
@@ -1797,23 +2254,41 @@ class AuthoredExportService:
                     labels=_coupleLabels(zone_splits, jump_splits)) or []
             # Read back from disk: a split or a couple that did not happen
             # refuses the export here, and what did is the hand-off's record.
-            couplings = [*couplings, *zone_split.verify(
+            couplings = [*couplings, *await _offTheLoop(
+                zone_split.verify,
                 zone_splits, self._zoneMeshes(exported, zone_splits))]
             if jump_splits:
                 # A case with no jump surface asks nothing of the exported
                 # case here: no path is read for it.
-                couplings = [*couplings, *jump_surfaces.verify(
-                    jump_splits, _exportedPolyMeshes(exported, regions))]
+                couplings = [*couplings, *await _offTheLoop(
+                    jump_surfaces.verify, jump_splits,
+                    _exportedPolyMeshes(exported, regions))]
             # DP-6678. Each record carries what was measured for it, so the
             # hand-off says it on the relation.
             couplings = couplings_module.with_coverage(couplings, coverage)
 
             if options is not None:
+                if len(regions) > 1 and not imported:
+                    # DP-7740. The final check cannot ask this of a slice.
+                    points = inside_points(session.case_path,
+                                           _region_records(db))
+                    faults = points and await asyncio.to_thread(
+                        placement.region_faults,
+                        _exportedPolyMeshes(exported, regions), points)
+                    wrong = [said for _name, said, sure in faults or ()
+                             if sure]
+                    if wrong and not are_solids(regions):
+                        raise RuntimeError(
+                            ' '.join(wrong)
+                            + ' Nothing has been exported.')
                 progress('Extruding Mesh')
                 if len(regions) > 1:
                     for region_name, first, second in boundaries:
                         await exported.createRegionSystemDirectory(region_name)
-                        ExtrudeMeshDict(exported).build(first, second, options).write()
+                        turned = _outwardOptions(
+                            exported, regions, (region_name, first, second),
+                            options)
+                        ExtrudeMeshDict(exported).build(first, second, turned).write()
                         await self._run(
                             session, 'extrudeMesh',
                             ('-region', region_name, '-dict',
@@ -1830,8 +2305,10 @@ class AuthoredExportService:
                             session, 'collapseEdges', ('-region', region_name),
                             cwd=exported.caseRoot(), on_line=on_line)
                 else:
+                    turned = _outwardOptions(
+                        exported, regions, boundaries[0], options)
                     ExtrudeMeshDict(exported).build(
-                        boundaries[0][1], boundaries[0][2], options).write()
+                        boundaries[0][1], boundaries[0][2], turned).write()
                     await self._run(
                         session, 'extrudeMesh', cwd=exported.caseRoot(),
                         on_line=on_line)
@@ -1843,13 +2320,20 @@ class AuthoredExportService:
                         session, 'collapseEdges', (),
                         cwd=exported.caseRoot(), on_line=on_line)
 
+            await asyncio.to_thread(_refuseCellsWithoutVolume, exported,
+                                    regions)
             # Only the staged time directory is ours to delete; when
             # splitMeshRegions wrote into `constant` that is the source case's own
             # directory, and the region meshes have already been moved out of it.
             if output_path == file_system.timePath(self.OUTPUT_TIME):
                 rmtree(output_path)
             rmtree(exported.polyMeshPath() / 'sets')
-            removeVoidBoundaries(exported.caseRoot())
+            removeVoidBoundaries(exported.caseRoot(),
+                                 **({'keep': keep} if keep else {}))
+            if not imported:                                    # DP-8965
+                await _offTheLoop(
+                    _leaveOutEmptyZones, exported, regions,
+                    snapshot_project(db), session.case_path)
             # Plan 49 SR6. The hand-off sidecar and the final check, as a separate
             # step after the export has finished: it reads what is on disk and
             # changes none of it, writes constant/foammesh_handoff.json, and
@@ -1857,16 +2341,28 @@ class AuthoredExportService:
             # authored roles and relations.
             # DP-6678. What only an extra checkMesh check found at the
             # Quality step is listed in the sidecar's warnings by name.
-            handoff = write_openfoam_handoff(
-                exported.caseRoot(), source_case=session.case_path, db=db,
+            # DP-8353. The project is read here, on the thread that owns it.
+            handoff = (await _offTheLoop(
+                write_openfoam_handoff,
+                exported.caseRoot(), source_case=session.case_path,
+                db=replace(snapshot_project(db),
+                           unfinished=mesh_stage.export_note(
+                               session.case_path, db)),
                 couplings=couplings, mesh_layout=mesh_layout,
+                extrusion=extrusion,
                 check_warnings=await asyncio.to_thread(
-                    _storedExtraCheckWarnings, session.case_path),
-            ).summary() if sidecar else None
+                    _storedExtraCheckWarnings, session.case_path)
+                + missing_zones,
+                check_stopped=await asyncio.to_thread(
+                    _storedCheckStop, session.case_path),
+            )).summary() if sidecar else None
         except HandoffVerificationError:
             raise
         except BaseException:
-            _removeExportedCase(destination, keep_folder=existed)
+            await _offTheLoop(_removeExportedCase, destination,
+                              keep_folder=existed)
+            if len(regions) == 1:
+                self._dropStagedMesh(file_system, parallel)
             raise
         finally:
             # DP-6678. Finished or failed, the meshing case holds nothing
@@ -1874,8 +2370,10 @@ class AuthoredExportService:
             if leftovers is not None:
                 leftovers.remove()
         return _WrittenCase(
+            missing_zones=tuple(missing_zones),
             handoff=handoff, couplings=couplings, db=db,
             coverage=tuple(coverage), mesh_layout=mesh_layout,
+            extrusion=extrusion,
             kept_from=kept_from if not coverage else '',
             layout=export_layout_details(
                 parallel.source, parallel.run_id, parallel.np(), False))

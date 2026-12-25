@@ -238,7 +238,9 @@ CONTROLS = _register(
     SnappyControl('castellation/excludePoints', WRITER, CASTELLATED,
                   'outsidePoints',
                   note='the spaces removed at castellation; refinementParameters'
-                       '.C reads the list in metres. Empty writes nothing'),
+                       '.C reads the list in metres. Empty writes nothing, '
+                       'and so does a case with a region point, which keeps '
+                       'only the spaces of its region points'),
 
     # -- snapping -------------------------------------------------------- #
     SnappyControl('snap/nSmoothPatch', WRITER, SNAP, 'nSmoothPatch'),
@@ -321,8 +323,9 @@ CONTROLS = _register(
                   note='left unwritten while it is unset; v13 then uses 90 '
                        'degrees'),
     SnappyControl('addLayers/mergeFaces', WRITER, LAYERS, 'mergeFaces',
-                  note='left unwritten while it is DEFAULT; v13 then merges '
-                       'only on patches being given layers'),
+                  note='off unless changed; left unwritten while it is '
+                       'DEFAULT: v13 then merges only on patches being given '
+                       'layers'),
     SnappyControl(
         'addLayers/meshShrinker', WRITER, LAYERS, 'meshShrinker',
         note='displacementMedialAxis is the only mover v13 registers'),

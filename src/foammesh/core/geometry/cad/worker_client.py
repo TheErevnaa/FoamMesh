@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -150,9 +149,10 @@ def call(operation: str, parameters: dict, *, label: str = '',
     copies what it keeps before leaving.
     """
     from foammesh.core.jobs import local_worker
+    from foammesh.support import temp_folders
 
     label = label or operation
-    output = Path(tempfile.mkdtemp(prefix='foammesh-cad-'))
+    output = temp_folders.make('cad')
     try:
         outcome = local_worker.run_worker_sync(
             operation,

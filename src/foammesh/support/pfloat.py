@@ -7,6 +7,7 @@ import sys
 from lxml.builder import E
 
 from foammesh.support import field_complaint
+from foammesh.support.validation import readNumber
 
 
 class PFloat():
@@ -28,7 +29,7 @@ class PFloat():
         # other text goes to the safe quantity evaluator, so `10 mm`, `0.5*12`
         # and `=diag/40` can be typed. The text is kept as typed.
         try:
-            value = float(self._text)
+            value = readNumber(self._text)
         except ValueError as error:
             try:
                 from foammesh.core import quantity_expr

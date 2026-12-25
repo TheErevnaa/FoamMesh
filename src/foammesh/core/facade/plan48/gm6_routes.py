@@ -1,7 +1,7 @@
 """Plan 48 GM6: sweeps and structured meshing on the local API.
 
-Plain remote control of what the window's build and Structure panels do,
-nothing agent-specific.  The sweep operations themselves (an extrusion with a
+Plain remote control of what the window's build and Structure panels do.
+The sweep operations themselves (an extrusion with a
 layer table, a picked direction or axis, QuadTri / ScaleLast, extrusion along
 the normals, the 2D-case and wedge presets) are operations of
 ``gmsh.geometry.build``; this file adds what surrounds them:
@@ -285,6 +285,7 @@ def _structured(apply):
         panel = pa3_routes.window_panel(session, 'structure')
         done = dict(done)
         if apply:
+            _controller(session).structured_directly = True      # DP-7735
             # DP-5738 (DP-4216): the press is kept as the row it stands for
             if panel is not None:
                 done['row'] = panel.keep_structured(dim, tags, angle,
@@ -314,11 +315,15 @@ async def _hex_dominant(session, command) -> OperationResult:
     except (TypeError, ValueError):
         raise ValidationFailedError(
             'level and conformity must be whole numbers') from None
+    from foammesh.core.facade.plan48 import pa3_routes
+    ops = pa3_routes._structure_ops(session, command)       # noqa: SLF001
+
+    def work(_call):
+        return _controller(session).hex_dominant(               # DP-7937
+            ops, level, conformity)
+
     try:
-        done = await asyncio.to_thread(
-            _with_session, session,
-            lambda call: structure.hex_dominant_on_session(
-                call, level, conformity))
+        done = await asyncio.to_thread(_with_session, session, work)
     except Exception as error:                           # noqa: BLE001
         raise _refusal(error) from error
     return _result(session, command, done)

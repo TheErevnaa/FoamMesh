@@ -45,6 +45,9 @@ FEATURE_ANGLE_RANGE = (0, 180)
 #: 180 at none, so neither is a split a person means to ask for.
 FEATURE_ANGLE_BOX = feature_angle.IMPORT_SPLIT_BOX
 
+#: A widget without a greatest height (Qt's QWIDGETSIZE_MAX).
+_NO_LIMIT = 16777215
+
 #: Every geometry suffix the file picker offers, for a dropped file. A
 #: FoamCAD model, the native format, comes first.
 GEOMETRY_SUFFIXES = ('.foamcad', '.stl', '.obj', '.step', '.stp', '.iges',
@@ -80,6 +83,13 @@ def parseFeatureAngle(text) -> int:
     if not low <= value <= high:
         raise refusal
     return value
+
+
+def _lockReason() -> str:
+    """DP-8656. Why the open case takes no geometry file now, or ''."""
+    ask = getattr(getattr(app, 'facadeClient', None), 'geometry_refusal', None)
+    said = ask('geometry.import') if callable(ask) else ''
+    return said if isinstance(said, str) else ''
 
 
 class ImportDialog(QDialog):
@@ -142,7 +152,10 @@ class ImportDialog(QDialog):
             pass
 
         # DP-6596. The empty Files box said nothing about what goes in it.
-        self._filesHint = QLabel(self.tr(
+        #: DP-8656. Why no geometry file can be imported now, or ''. Said as
+        #: the dialog opens; a FoamCAD model may still make a case of its own.
+        self._locked = _lockReason()
+        self._filesHint = QLabel(self._locked or self.tr(
             'No files chosen. Press Select, or drop FoamCAD, STL, OBJ, STEP, '
             'IGES or BREP files here.'), self._ui.files.viewport())
         self._filesHint.setObjectName('filesHint')
@@ -250,13 +263,22 @@ class ImportDialog(QDialog):
     def eventFilter(self, watched, event):
         if (watched is self._ui.files.viewport()
                 and event.type() == QEvent.Type.Resize):
-            self._filesHint.setGeometry(watched.rect().adjusted(8, 8, -8, -8))
+            self._refreshFilesHint()
         return super().eventFilter(watched, event)
 
     def _refreshFilesHint(self):
         self._filesHint.setGeometry(
             self._ui.files.viewport().rect().adjusted(8, 8, -8, -8))
-        self._filesHint.setVisible(self._ui.files.count() == 0)
+        empty = self._ui.files.count() == 0
+        self._filesHint.setVisible(empty)
+        # DP-8027. The empty box took the height a tall window had to spare,
+        # 190 px, while the rows below it were out of sight.
+        around = self._ui.files.contentsMargins()
+        self._ui.files.setMaximumHeight(
+            max(self._filesHint.heightForWidth(self._filesHint.width())
+                + 16 + around.top() + around.bottom(),
+                self._ui.files.minimumSizeHint().height())
+            if empty else _NO_LIMIT)
 
     @staticmethod
     def _droppedFiles(mime):
@@ -319,6 +341,9 @@ class ImportDialog(QDialog):
         if model is not None:
             self._receiveFoamCad(model, len(files) - 1)
             return
+        if self._locked:
+            messages.warning(self, self.tr('Import geometry'), self._locked)
+            return
         self._ui.files.clear()
         for f in files:
             self._ui.files.addItem(QListWidgetItem(f))
@@ -331,6 +356,25 @@ class ImportDialog(QDialog):
                           if path.suffix.lower() in MEASURABLE}
         self._suggestUnit()
         self._showSize()
+        self._growToFit()
+
+    def _growToFit(self):
+        """DP-7601. Make room for what choosing the files put on the sheet.
+
+        The unit hint and the size line appear then, and the sheet kept its
+        size: "Split surface" stood in 57 of the 76 pixels it needs. It never
+        gets smaller here, so a size the person gave it stays.
+        """
+        layout = self.layout()
+        layout.activate()
+        wanted = self.size().expandedTo(self.sizeHint())
+        if layout.hasHeightForWidth():
+            wanted.setHeight(max(wanted.height(),
+                                 layout.totalHeightForWidth(wanted.width())))
+        screen = self.screen()
+        if screen is not None:
+            wanted = wanted.boundedTo(screen.availableSize())
+        self.resize(wanted.expandedTo(self.size()))
 
     def _receiveFoamCad(self, path, leftOut=0):
         """A FoamCAD model was chosen or dropped: the window loads it.
@@ -393,6 +437,8 @@ class ImportDialog(QDialog):
                 '{0} is a FoamCAD model. It is loaded on its own, with its '
                 'names, regions and pairs, not imported as a geometry file.'
             ).format(model.name)
+        if self._locked:
+            return self._locked
         if self._ui.splitSurface.isChecked():
             try:
                 parseFeatureAngle(self.featureAngle())
@@ -464,6 +510,7 @@ class ImportDialog(QDialog):
         refinement level that makes no sense.
         """
         self._suggested = None
+        self._apart = []
         paths = self.files()
         selfDescribing = all(
             path.suffix.lower() in SELF_DESCRIBING for path in paths)
@@ -472,27 +519,49 @@ class ImportDialog(QDialog):
             self._ui.unitHint.setText('')
             return
 
-        diagonal = None
-        for path in paths:
-            # The boxes read when the files were chosen (DP-1182), so the
-            # file is not read a second time for the hint.
-            box = (self._measured[path] if path in self._measured
-                   else _fileBounds(path))
-            diagonal = _diagonalOf(box)
-            if diagonal is not None:
-                break
+        # The boxes read when the files were chosen (DP-1182), so no file is
+        # read a second time for the hint. All of them together: they get one
+        # unit, and the smallest of them may come first (DP-8385).
+        boxes = {path: self._measured[path] if path in self._measured
+                 else _fileBounds(path) for path in paths}
+        diagonal = _diagonalOf(union_bounds(
+            box for box in boxes.values() if box is not None))
         if diagonal is None:
             self._ui.unitHint.setText('')
             return
-        suggestion = suggest_unit(diagonal)
+        suggestion = suggest_unit(diagonal, _modelDiagonal())
         self._suggested = (suggestion, diagonal)
+        self._apart = _tooSmallBeside(boxes, diagonal)
         if suggestion.unit in UNIT_TO_M:
             index = self._ui.unit.findData(suggestion.unit)
             if index >= 0:
                 self._ui.unit.setCurrentIndex(index)
-        self._ui.unitHint.setText(
+        self._showSuggestion(suggestion)
+
+    def _showSuggestion(self, suggestion):
+        self._showHint(
             suggestion.message if suggestion.confident
             else self.tr('{0} Please check.').format(suggestion.message))
+
+    def _showHint(self, text):
+        """DP-8472. *text*, and after it the files whose own size does not
+        fit the others in the unit now chosen: a file in metres chosen with
+        files in millimetres came in as 0.005 mm without a word."""
+        if self._apart:
+            _suggestion, diagonal = self._suggested
+            unit = self._ui.unit.currentData()
+            shown = ', '.join(
+                f'{name} ({format_length_in(size, unit)})'
+                for name, size in self._apart[:3])
+            if len(self._apart) > 3:
+                shown += self.tr(' and {0} more').format(len(self._apart) - 3)
+            text = self.tr(
+                '{0} Very small beside the rest ({1}): {2}. All files here '
+                'get one unit; a file in another unit has to be imported on '
+                'its own. Please check.').format(
+                    text.removesuffix(self.tr(' Please check.')),
+                    format_length_in(diagonal, unit), shown)
+        self._ui.unitHint.setText(text)
 
     def _refreshHint(self, *_args):
         """DP-6125. The hint follows the unit now chosen, not the guess.
@@ -505,12 +574,29 @@ class ImportDialog(QDialog):
             return
         suggestion, diagonal = held
         chosen = self._ui.unit.currentData()
-        if chosen == suggestion.unit or chosen not in UNIT_TO_M:
+        if chosen == suggestion.unit:
+            self._showSuggestion(suggestion)
             return
-        self._ui.unitHint.setText(self.tr(
+        if chosen not in UNIT_TO_M:
+            return
+        self._showHint(self.tr(
             'Diagonal {0} read as {1}. FoamMesh guessed {2}; check which '
             'is right.').format(
                 format_length_in(diagonal, chosen), chosen, suggestion.unit))
+
+
+#: DP-8472. Below this share of the size of all files together a file is
+#: likely in another unit: the units offered are a factor 1000 apart, and a
+#: body may be a few times smaller or larger than what it stands beside.
+_APART = 0.003
+
+
+def _tooSmallBeside(boxes, diagonal) -> list:
+    """``[(name, diagonal)]`` of the files of *boxes* that are very small
+    beside *diagonal*, the size of all of them together."""
+    sizes = ((path.name, _diagonalOf(box)) for path, box in boxes.items())
+    return [(name, size) for name, size in sizes
+            if size and size < _APART * diagonal]
 
 
 def format_length_in(raw_diagonal, unit) -> str:
@@ -521,7 +607,11 @@ def format_length_in(raw_diagonal, unit) -> str:
 
 def _fileBounds(path):
     """The box of one STL/OBJ file in file units, or ``None``."""
+    import math
+
     from vtkmodules.vtkIOGeometry import vtkOBJReader, vtkSTLReader
+
+    from foammesh.core.geometry.importers.stl_importer import readable_stl
 
     suffix = Path(path).suffix.lower()
     if suffix == '.stl':
@@ -531,12 +621,19 @@ def _fileBounds(path):
     else:
         return None
     try:
-        reader.SetFileName(str(path))
-        reader.Update()
+        if suffix == '.stl':
+            with readable_stl(path) as readable:                   # DP-7431
+                reader.SetFileName(str(readable))
+                reader.Update()
+        else:
+            reader.SetFileName(str(path))
+            reader.Update()
         data = reader.GetOutput()
         if data is None or data.GetNumberOfPoints() == 0:
             return None
-        return tuple(float(value) for value in data.GetBounds())
+        box = tuple(float(value) for value in data.GetBounds())
+        # DP-8864: a corner that is no number has no size to show.
+        return box if all(map(math.isfinite, box)) else None
     except Exception:                                          # noqa: BLE001
         # A file the reader cannot open is the import's problem to report,
         # not the unit hint's. Fall through and leave the combo alone.
@@ -550,6 +647,13 @@ def _diagonalOf(bounds):
         return None
     x0, x1, y0, y1, z0, z1 = bounds
     return math.dist((x0, y0, z0), (x1, y1, z1))
+
+
+def _modelDiagonal():
+    """DP-8385. The diagonal of the model of the case in metres, or None."""
+    from foammesh.view.workflow_controls.effective_values import model_bounds
+
+    return _diagonalOf(union_bounds([model_bounds()]))
 
 
 def _diagonal(paths):

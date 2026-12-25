@@ -6,12 +6,15 @@ import math
 from pathlib import Path
 
 from foammesh.core.case import (
-    ArtifactState, CaseMetadata, CaseMetadataError, MeshOrigin, classify_case,
-    fingerprint_poly_mesh, load_case_metadata, save_case_metadata,
+    ArtifactState, CaseMetadataError, MeshOrigin,
+    adopt_unrecorded_workflow_mesh, classify_case, fingerprint_poly_mesh,
+    load_case_metadata, new_case_metadata, save_case_metadata,
     record_artifact_event, workflow_after_mesh_mutation,
 )
+from foammesh.core.case.mesh_guard import first_case, replaces_case_mesh
 from foammesh.core.jobs import JobManager, JobRequest, JobResult, JobStatus
 
+from . import moved_pairs, transform_record
 from .recovery import MeshRecoveryPoint, MeshRecoveryService
 from .info import MeshBounds, MeshInfo, MeshInfoService
 
@@ -245,9 +248,16 @@ class MeshTransformService:
                          if help_text is not None else TransformPointsProfile(True))
         self._info = MeshInfoService()
 
+    @replaces_case_mesh(first_case)
     async def run(self, case_path: str | Path, request: MeshTransformRequest,
-                  *, on_line=None) -> MeshTransformRun:
+                  *, timeout: float | None = None, on_line=None
+                  ) -> MeshTransformRun:
         case = Path(case_path).resolve()
+        refused = moved_pairs.refusal(case, request)           # DP-7741
+        if refused:
+            raise ValueError(refused)
+        # DP-7744. While the files are still the ones its run published.
+        adopt_unrecorded_workflow_mesh(case)
         before = fingerprint_poly_mesh(case / 'constant' / 'polyMesh')
         before_info = self._info.inspect(case)
         recovery = self._recovery.snapshot(case, operation=request.operation)
@@ -263,7 +273,7 @@ class MeshTransformService:
         job_request = JobRequest(
             name=f'transformPoints {request.operation}', argv=command, cwd=case,
             mutation=True, log_path=case / 'foammesh' / 'logs' / 'transformPoints.log',
-            timeout=300.0)
+            timeout=timeout)
         job = (await self._jobs.run(job_request) if on_line is None else
                await self._jobs.run(job_request, on_line=on_line))
         if job.status is not JobStatus.DONE:
@@ -275,6 +285,9 @@ class MeshTransformService:
                 recovery_status='restored')
             return MeshTransformRun(job, recovery, restored=True, before=before_info)
         try:
+            moved_pairs.move_boundary(
+                case / 'constant' / 'polyMesh',
+                transform_record.request_matrix(request))
             self._record_mutation(case, request)
             after_info = self._info.inspect(case)
         except (OSError, ValueError, RuntimeError) as error:
@@ -318,7 +331,6 @@ class MeshTransformService:
         provenance['last_mesh_mutation'] = request.operation
         # Plan 39 VI5: the frame the mesh is now in, so a distance to the
         # geometry is measured against the geometry moved the same way.
-        from . import transform_record
         provenance[transform_record.RECORD_KEY] = transform_record.dump(
             transform_record.compose(
                 transform_record.parse(
@@ -333,7 +345,7 @@ class MeshTransformService:
             provenance=provenance,
         )
         save_case_metadata(
-            case, previous.evolve(**changes) if previous else CaseMetadata(**changes))
+            case, (previous or new_case_metadata(case)).evolve(**changes))
 
 
 def _render_vector(vector) -> str:

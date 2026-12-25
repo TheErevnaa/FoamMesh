@@ -1,10 +1,16 @@
 """Plan 40 UXA1: the Mesh size control on Mesh setup."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6.QtWidgets import (
     QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget)
 
-from foammesh.view.facade_client import submit
+from foammesh.core import display_unit
+from foammesh.core.sizing.proposals import _same as same_value
+from foammesh.view.engine_context import (
+    ENGINE_FIELD, WHEN_GMSH, WHEN_SNAPPY, engine_holds)
+from foammesh.view.facade_client import query, submit
 
 from foammesh.view.workflow_controls.field_group_page import FieldGroupPage
 
@@ -43,6 +49,7 @@ class MeshSizePage(FieldGroupPage):
     # -- physics presets (Plan 40 UXD8) -------------------------------------- #
 
     def _buildPresets(self) -> None:
+        from foammesh.core.facade.fields import REGISTRY
         from foammesh.core.presets import preset_titles
 
         row = QWidget(self)
@@ -50,6 +57,8 @@ class MeshSizePage(FieldGroupPage):
         layout.setContentsMargins(0, 0, 0, 0)
         self._presetBox = QComboBox(row)
         self._presetBox.setObjectName('physicsPresetBox')
+        self._presetBox.help_descriptor = REGISTRY.get(
+            'mesh.physics_preset')                           # DP-8174
         self._presetBox.setAccessibleName(self.tr('Physics preset'))
         self._presetBox.addItem(self.tr('None'), '')
         for key, title in preset_titles().items():
@@ -122,17 +131,50 @@ class MeshSizePage(FieldGroupPage):
         if key == self._storedPhysicsPreset():
             return None
         return submit(self._client, 'configuration.patch',
-                      {'patch': {self.PRESET_FIELD: key}})
+                      {'patch': {self.PRESET_FIELD: key}},
+                      then=self._presetStored)
+
+    def _presetStored(self, result) -> None:
+        """DP-7925. A refused preset says so; it read as written."""
+        if getattr(result, 'status', 'accepted') == 'accepted':
+            return
+        self._presetResult.setText(self.tr('Not saved: {0}').format(
+            getattr(result, 'message', '')
+            or self.tr('The facade rejected the edit.')))
+        self._presetResult.setVisible(True)
+
+    def forgetCase(self) -> None:
+        """DP-7933. What Apply preset filled was in the case that closed."""
+        if getattr(self, '_presetResult', None) is not None:
+            self._presetResult.setText('')
+            self._presetResult.setVisible(False)
 
     def presetPlan(self, key: str):
-        """What ``key`` would write now: untouched fields only."""
-        from foammesh.core.presets import PRESETS, plan_preset
+        """What ``key`` would write now: untouched fields only.
 
-        ids = tuple(field_id for field_id, _ in PRESETS[key].values)
-        current = self._client.field_values(ids)
-        defaults = {field_id: self._client.descriptor(field_id).default
-                    for field_id in ids}
-        return plan_preset(key, current, defaults)
+        DP-8959. Of those, the fields of the mesher in use that no locked
+        step holds.
+        """
+        from foammesh.core.presets import plan_for_case
+
+        plan = plan_for_case(
+            key, self._client.field_values,
+            lambda field_id: self._client.descriptor(field_id).default
+        ).for_mesher(self._otherMesher())
+        locked = getattr(self._client, 'locked_fields', None)
+        return plan if locked is None else plan.past_locks(
+            locked(tuple(plan.fill)))
+
+    def _otherMesher(self) -> str:
+        """How the ids of the mesher not used here begin (DP-8927)."""
+        from foammesh.core.presets.physics import (
+            GMSH_LEAVES_OUT, SNAPPY_LEAVES_OUT)
+
+        engine = self._client.field_values((ENGINE_FIELD,)).get(ENGINE_FIELD)
+        engine = str(getattr(engine, 'value', engine))
+        return (SNAPPY_LEAVES_OUT if engine_holds(engine, *WHEN_SNAPPY)
+                else GMSH_LEAVES_OUT if engine_holds(engine, *WHEN_GMSH)
+                else '')
 
     def applyPreset(self, key=None):
         """Write the chosen preset's untouched fields and list them."""
@@ -146,7 +188,7 @@ class MeshSizePage(FieldGroupPage):
         if not plan.fill:
             return None
         return submit(self._client, 'configuration.patch',
-                      {'patch': dict(plan.fill)})
+                      {'patch': dict(plan.fill)}, then=self._presetStored)
 
     # -- what the control reads --------------------------------------------- #
 
@@ -155,23 +197,88 @@ class MeshSizePage(FieldGroupPage):
             values = self._client.field_values(self.TYPED_FIELDS)
         except Exception:                                   # noqa: BLE001
             return {}
-        return {key: value for key, value in values.items()
-                if value not in (None, '')}
+        found = {key: value for key, value in values.items()
+                 if value not in (None, '')}
+        written = self._sizedValues() if found else {}
+        return {key: value for key, value in found.items()
+                if key not in written or not same_value(value, written[key])}
+
+    def _sizedValues(self) -> dict:
+        """``{control: value}`` that Apply of the automatic sizing wrote.
+
+        DP-7536. Such a value is not one a person typed, as long as the
+        control still holds it.
+        """
+        try:
+            rows = query(self._client,
+                         'sizing.proposals.get').payload['proposals']
+            return {row['target']: row['applied'] for row in rows
+                    if row.get('source') == 'field'
+                    and row.get('applied') is not None}
+        except Exception:                                   # noqa: BLE001
+            return {}
+
+    def _meshedCell(self, bounds):
+        """``(cell, cells, wall cell)`` the open route meshes with now.
+
+        DP-7536. On the snappyHexMesh route the cell and the count are those
+        of the grid that will be written, counts typed or proposed included.
+        ``None`` where the choice above says it.
+        """
+        from foammesh.core.mesh import background_estimate
+        from foammesh.view.snappy_workflow import background_estimate_label
+
+        try:
+            if self._pending:
+                db = self._client.checkout()
+                background_estimate_label.overlay(db, self._pending)
+            else:
+                db = self._client.view()
+            found = background_estimate.estimate(db, bounds, available_bytes=0)
+        except Exception:                                   # noqa: BLE001
+            return None
+        cell = found and (found.near_cell or found.cell)
+        if not cell:
+            return None
+        levels = [int(float(value)) for target, value in
+                  self._sizedValues().items()
+                  if target.endswith('.surfaceRefinement.maximumLevel')]
+        return cell, found.cells, (
+            cell / 2 ** max(levels) if levels else None)
 
     def proposal(self):
         from foammesh.core.sizing import derive_sizes, effective_preset
+        from foammesh.view.workflow_controls.effective_values import (
+            section_body)
 
         stored = (self._pending.get('mesh.size_preset')
                   or self._storedPreset())
         typed = self.typedSizes()
-        base = typed.get('meshing.base_grid.target_cell_size')
-        target = typed.get('gmsh.global_sizing.target_size')
         bounds = self.modelBounds()
-        return (derive_sizes(
-            stored, bounds,
-            typed={'background_cell': base, 'gmsh_target_size': target})
-            if bounds is not None else None), effective_preset(
-                stored, tuple(typed.values()))
+        found = None
+        if bounds is not None:
+            try:
+                values = self._client.field_values(
+                    (*self.TYPED_FIELDS, ENGINE_FIELD))
+            except Exception:                               # noqa: BLE001
+                values = {}
+            base, target, engine = (values.get(key) for key in (
+                *self.TYPED_FIELDS, ENGINE_FIELD))
+            engine = str(getattr(engine, 'value', engine))
+            meshed = self._meshedCell(bounds) if engine_holds(
+                engine, *WHEN_SNAPPY) else None
+            cell = (meshed[0] if meshed
+                    else target if engine_holds(engine, *WHEN_GMSH)
+                    else base)
+            found = derive_sizes(stored, bounds, typed={
+                'background_cell': cell, 'gmsh_target_size': target},
+                section_body=section_body(self._client))
+            if found is not None and meshed:
+                found = replace(
+                    found, background_cells=meshed[1],
+                    wall_cell=(replace(found.wall_cell, value=meshed[2])
+                               if meshed[2] else found.wall_cell))
+        return found, effective_preset(stored, tuple(typed.values()))
 
     def _storedPreset(self):
         try:
@@ -182,15 +289,10 @@ class MeshSizePage(FieldGroupPage):
 
     def modelBounds(self):
         """The model's extent as ``(xmin, xmax, ymin, ymax, zmin, zmax)``."""
-        try:
-            from foammesh.app import app
-            manager = getattr(getattr(app, 'window', None),
-                              'geometryManager', None)
-            surfaces = getattr(manager, 'getSurfaceBounds', None)
-            extent = surfaces() if surfaces is not None else None
-            return None if extent is None else tuple(extent.toTuple())
-        except Exception:                                   # noqa: BLE001
-            return None
+        from foammesh.view.workflow_controls.effective_values import (
+            model_bounds)
+
+        return model_bounds()
 
     def showEvent(self, event) -> None:
         # 2026-12-15 GUI audit: the line was written when the page was built,
@@ -222,18 +324,33 @@ class MeshSizePage(FieldGroupPage):
         """The *Apply preset* button."""
         self._presetApply.click()
 
+    def _onGmsh(self) -> bool:
+        try:
+            engine = self._client.field_values((ENGINE_FIELD,)).get(
+                ENGINE_FIELD)
+        except Exception:                                   # noqa: BLE001
+            return False
+        return engine_holds(str(getattr(engine, 'value', engine)),
+                            *WHEN_GMSH)
+
     def _refreshReadout(self) -> None:
-        from foammesh.core.sizing import CUSTOM, readout_text
+        from foammesh.core.sizing import (
+            CUSTOM, DEFAULT_PRESET, normalise_preset, readout_text)
+        from foammesh.core.naming import humanise_option
 
         readout = getattr(self, '_readout', None)
         if readout is None:
             return
         proposal, effective = self.proposal()
-        text = readout_text(proposal)
+        text = readout_text(proposal, gmsh=self._onGmsh())
         if effective == CUSTOM:
+            # DP-7536. The rest follow the stored choice, not always Medium.
+            stored = normalise_preset(self._pending.get('mesh.size_preset')
+                                      or self._storedPreset())
+            followed = DEFAULT_PRESET if stored in (None, CUSTOM) else stored
             text += ('  Custom: a size you typed is kept; the rest follow '
-                     'Medium.')
-        readout.setText(text)
+                     f'{humanise_option(followed)}.')
+        readout.setText(display_unit.in_text(text))
 
     def reload(self, *, discard_pending: bool = True) -> None:
         super().reload(discard_pending=discard_pending)
@@ -253,3 +370,8 @@ class MeshSizePage(FieldGroupPage):
         super()._on_changed(field_id, value)
         self._refreshReadout()
         self.apply()
+
+    def _applyRefused(self) -> None:
+        # DP-7352. Written the moment it is chosen, so a refused choice (the
+        # step it sizes is locked) goes back to the stored one.
+        self.reload()

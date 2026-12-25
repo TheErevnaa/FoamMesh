@@ -166,6 +166,58 @@ class BoundaryRayLocator:
         return None, None
 
 
+#: Cells whose corners are looked up at once; more only takes more memory.
+CELLS_AT_ONCE = 500_000
+
+
+def _faces_of_cells(mesh, count):
+    """``(starts, faces)``: the faces of each cell, the owned ones first."""
+    owner = np.asarray(mesh.owner, dtype=np.int64)
+    neighbour = np.asarray(mesh.neighbour, dtype=np.int64)
+    cell_of = np.concatenate([owner, neighbour])
+    face_of = np.concatenate([np.arange(len(owner)),
+                              np.arange(len(neighbour))])
+    faces = face_of[np.argsort(cell_of, kind='stable')]
+    counts = np.bincount(cell_of, minlength=count)
+    return np.concatenate([[0], np.cumsum(counts)]), faces
+
+
+def _corners_of_cells(starts, faces, offsets, face_vertices, point_count):
+    """``(starts, points)``: the points of each cell once, in the order its
+    faces name them."""
+    found, sizes = [], []
+    for first in range(0, len(starts) - 1, CELLS_AT_ONCE):
+        last = min(first + CELLS_AT_ONCE, len(starts) - 1)
+        mine = faces[starts[first]:starts[last]]
+        lengths = offsets[mine + 1] - offsets[mine]
+        begins = np.cumsum(lengths) - lengths
+        vertices = face_vertices[
+            np.repeat(offsets[mine] - begins, lengths)
+            + np.arange(int(lengths.sum()))]
+        cells = np.repeat(
+            np.repeat(np.arange(last - first), np.diff(starts[first:last + 1])),
+            lengths)
+        _same, at = np.unique(cells * point_count + vertices,
+                              return_index=True)
+        at.sort()
+        found.append(vertices[at])
+        sizes.append(np.bincount(cells[at], minlength=last - first))
+    corners = np.concatenate(found) if found else np.empty(0, np.int64)
+    counts = np.concatenate(sizes) if sizes else np.empty(0, np.int64)
+    return np.concatenate([[0], np.cumsum(counts)]), corners
+
+
+def _cell_array(starts, ids):
+    from vtkmodules.util.numpy_support import numpy_to_vtkIdTypeArray
+    from vtkmodules.vtkCommonDataModel import vtkCellArray
+
+    cells = vtkCellArray()
+    cells.SetData(*(numpy_to_vtkIdTypeArray(
+        np.ascontiguousarray(values, dtype=np.int64), deep=True)
+        for values in (starts, ids)))
+    return cells
+
+
 class VolumeCellLocator:
     """``point -> cell id`` over the published volume mesh.
 
@@ -176,7 +228,7 @@ class VolumeCellLocator:
     """
 
     def __init__(self, mesh):
-        from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+        from vtkmodules.vtkCommonCore import vtkPoints
         from vtkmodules.vtkCommonDataModel import (
             VTK_POLYHEDRON, vtkStaticCellLocator, vtkUnstructuredGrid,
         )
@@ -187,34 +239,19 @@ class VolumeCellLocator:
         vtk_points.SetData(numpy_to_vtk(points, deep=True))
         grid = vtkUnstructuredGrid()
         grid.SetPoints(vtk_points)
-        grid.Allocate(int(mesh.cell_count))
 
-        owner = np.asarray(mesh.owner, dtype=np.int64)
-        neighbour = np.asarray(mesh.neighbour, dtype=np.int64)
+        # DP-8754. Whole arrays, not one cell after the other. Both cells of
+        # a face name the one face.
+        count = int(mesh.cell_count)
         offsets = np.asarray(mesh.face_offsets, dtype=np.int64)
         face_vertices = np.asarray(mesh.face_vertices, dtype=np.int64)
-        cell_of = np.concatenate([owner, neighbour])
-        face_of = np.concatenate([np.arange(len(owner)),
-                                  np.arange(len(neighbour))])
-        order = np.argsort(cell_of, kind='stable')
-        counts = np.bincount(cell_of, minlength=int(mesh.cell_count))
-        starts = np.concatenate([[0], np.cumsum(counts)])
-        sorted_faces = face_of[order]
-
-        # VTK's polyhedron cell is given as a face stream: the face count,
-        # then each face as its vertex count followed by its vertex ids.
-        stream_ids = vtkIdList()
-        for cell in range(int(mesh.cell_count)):
-            faces = sorted_faces[starts[cell]:starts[cell + 1]]
-            stream: list[int] = [int(len(faces))]
-            for face in faces:
-                ids = face_vertices[offsets[face]:offsets[face + 1]].tolist()
-                stream.append(len(ids))
-                stream.extend(ids)
-            stream_ids.SetNumberOfIds(len(stream))
-            for index, value in enumerate(stream):
-                stream_ids.SetId(index, int(value))
-            grid.InsertNextCell(VTK_POLYHEDRON, stream_ids)
+        starts, faces = _faces_of_cells(mesh, count)
+        corner_starts, corners = _corners_of_cells(
+            starts, faces, offsets, face_vertices, len(points))
+        grid.SetPolyhedralCells(
+            numpy_to_vtk(np.full(count, VTK_POLYHEDRON, np.uint8), deep=True),
+            _cell_array(corner_starts, corners),
+            _cell_array(starts, faces), _cell_array(offsets, face_vertices))
 
         self.grid = grid
         self._locator = vtkStaticCellLocator()
@@ -239,7 +276,7 @@ def _required_cells(features) -> int | None:
 
 
 def _feature_elements(features, vertices, triangles) -> dict:
-    elements = {}
+    elements, mean_edge = {}, None
     for item in features:
         geometry = getattr(item, 'geometry', None) or {}
         if geometry.get('kind') not in (None, 'polyline'):
@@ -247,8 +284,11 @@ def _feature_elements(features, vertices, triangles) -> dict:
         points = polyline_points(item)
         if len(points) < 2:
             continue
+        if mean_edge is None:                                   # DP-8754
+            lengths = assessment.edge_lengths(vertices, triangles)
+            mean_edge = float(lengths.mean()) if lengths.size else 0.0
         elements[str(item.feature_uuid)] = assessment.elements_along(
-            points, vertices, triangles)
+            points, vertices, triangles, mean_edge=mean_edge)
     return elements
 
 

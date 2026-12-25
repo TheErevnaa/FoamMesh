@@ -11,7 +11,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QFormLayout, QGroupBox, QLabel, QVBoxLayout)
 
-from foammesh.view.theming.metrics import CompactDoubleSpinBox, unit_cell
+from foammesh.view.workflow_controls.length_box import DistanceBox, length_cell
 
 
 class SurfaceRowsBox(QGroupBox):
@@ -30,25 +30,22 @@ class SurfaceRowsBox(QGroupBox):
         self._stats.setWordWrap(True)
         layout.addWidget(self._stats)
         form = QFormLayout()
-        self._tolerance = CompactDoubleSpinBox()
+        self._tolerance = DistanceBox(0.0, 1.0e6, 0.01)
         self._tolerance.setObjectName('surfaceTolerance')
-        self._tolerance.setDecimals(4)
-        self._tolerance.setRange(0.0, 1.0e6)
-        self._tolerance.setSingleStep(0.01)
         self._tolerance.setAccessibleName(self.tr('Tolerance'))
         self._tolerance.setToolTip(self.tr(
             'Faces within this distance of the reference count as on it'))
         form.addRow(self.tr('Tolerance ±'),
-                    unit_cell(self._tolerance, 'mm'))
+                    length_cell(self._tolerance))
         layout.addLayout(form)
         self._tolerance.valueChanged.connect(
-            lambda value: self.toleranceChanged.emit(float(value)))
+            lambda _v: self.toleranceChanged.emit(self.tolerance()))
         self.setVisible(False)
 
     def tolerance(self) -> float:
-        return float(self._tolerance.value())
+        return self._tolerance.mm()
 
-    def toleranceBox(self) -> CompactDoubleSpinBox:
+    def toleranceBox(self) -> DistanceBox:
         return self._tolerance
 
     def statsText(self) -> str:
@@ -56,9 +53,7 @@ class SurfaceRowsBox(QGroupBox):
 
     def adoptTolerance(self, value: float) -> None:
         """Show a tolerance edited elsewhere, without a signal."""
-        self._tolerance.blockSignals(True)
-        self._tolerance.setValue(abs(float(value)))
-        self._tolerance.blockSignals(False)
+        self._tolerance.showMm(abs(float(value)))
 
     def showDeviation(self, spec, tolerance: float) -> None:
         """Show the deviation figures of a legend spec."""

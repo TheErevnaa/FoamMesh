@@ -21,7 +21,7 @@ class CaseService:
         fingerprint = (fingerprint_poly_mesh(classification.poly_mesh_path)
                        if classification.poly_mesh_path else None)
         metadata = (load_case_metadata(path)
-                    if classification.kind is CaseKind.FOAMMESH_CASE else None)
+                    if classification.metadata_path is not None else None)
         return resolve_workflow(metadata, fingerprint)
 
     def adopt_raw_mesh(self, path: str | Path):

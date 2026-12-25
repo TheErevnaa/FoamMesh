@@ -11,11 +11,13 @@ and is what the API/CLI use to generate a case.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import difflib
 import json
 import logging
 import math
+import mmap
 import os
 import re
 import shutil
@@ -27,10 +29,16 @@ from uuid import uuid4
 from . import background_mesh
 from .dict_format import format_dictionary_file
 from foammesh.core.layer_patterns import (
-    PatternError, matching_patches, quoted_key)
-from foammesh.core.quantities import agreeing, count_text, format_group
-from foammesh.core.mesh import fine_zone
-from foammesh.core.mesh.zone_names import cell_zone_word  # noqa: F401 - CHT2: one rule, re-exported
+    CORRECT_THE_PATTERN, PatternError, matching_patches, quoted_key,
+    unmatched_alternatives)
+from foammesh.core.meshing.layers_default import is_no_wall
+from foammesh.core.quantities import (
+    agreeing, count_text, format_group, names_text, place_text)
+from foammesh.core.mesh import body_bore, fine_zone
+from foammesh.core.naming import split_words
+from foammesh.support.error_words import error_words
+from foammesh.core.mesh.zone_names import (  # noqa: F401 - CHT2: one rule, re-exported
+    cell_zone_names, cell_zone_word, cell_zone_words, shape_word)
 from .snappy_controls import (
     BACKGROUND_PATCH_GROUP, BOUNDARY_FACES, DEBUG_FLAGS, WRITE_FLAGS)
 from .target import FoamTarget, DEFAULT_TARGET, mesh_quality_controls
@@ -41,6 +49,16 @@ logger = logging.getLogger(__name__)
 
 #: CHT1. The characters ``word::valid`` refuses (OpenFOAM ``word.H``).
 _NOT_IN_A_WORD = re.compile(r"""[\s"'/;{}]""")
+
+
+#: DP-8123. The opening line of an STL solid that is followed by a facet.
+_DRAWN_SOLID = re.compile(
+    rb'^[ \t]*solid[ \t]+([^\r\n]*)\r?\n(?=\s*facet)', re.I | re.M)
+
+
+def _words(name) -> str:
+    """DP-8733. ``subsetBoxMin`` as "subset box min"."""
+    return ' '.join(split_words(name)).lower()
 
 
 def foam_word(name) -> str:
@@ -88,9 +106,12 @@ class DictionaryManifest:
     configuration_sha256: str | None = None
     stage_sha256: dict[str, str] | None = None
     warnings: tuple[dict[str, object], ...] = ()
+    #: Who set the cell limit written (``CaseBuilder.cell_limit_source``).
+    cell_limit_source: str | None = None
 
     def to_dict(self) -> dict:
         return {
+            'cell_limit_source': self.cell_limit_source,
             'schema_version': 2,
             'target': self.target,
             'files': list(self.files),
@@ -158,6 +179,23 @@ def _stl_solid_blocks(path) -> dict:
                 name = None
                 current = []
     return blocks
+
+
+def _drawn_solids(path) -> set:
+    """The names of the solids of an ASCII STL that have a triangle.
+
+    Empty for any other file. One search of the file and not a line by line
+    read, because every case is staged through this.
+    """
+    path = Path(path)
+    if path.suffix.lower() != '.stl' or not path.stat().st_size:
+        return set()
+    with path.open('rb') as stream, mmap.mmap(
+            stream.fileno(), 0, access=mmap.ACCESS_READ) as content:
+        if content[:5].lower() != b'solid':
+            return set()
+        return {match.group(1).strip().decode('utf-8', 'replace')
+                for match in _DRAWN_SOLID.finditer(content)}
 
 
 def group_manifest_path(case_dir) -> Path:
@@ -331,7 +369,7 @@ class CaseBuilder:
                            path, exc_info=True)
             raise ValueError(
                 f'The configuration collection {path} could not be read '
-                f'({type(error).__name__}: {error}), so the mesh '
+                f'({error_words(error)}), so the mesh '
                 f'dictionaries cannot be written.') from error
 
     @staticmethod
@@ -365,7 +403,31 @@ class CaseBuilder:
                 return value
         return None
 
+    #: The reading :meth:`_one_reading` holds, or ``None`` outside it.
+    _reading: dict | None = None
+
+    @contextlib.contextmanager
+    def _one_reading(self):
+        """Read the configuration once for every fingerprint taken inside.
+
+        DP-7663. Each stage's fingerprint writes the whole configuration as
+        text and reads it back; six stages in a row held the window for up to
+        0.9 s at the end of a run, for one and the same configuration.
+        """
+        if self._reading is not None:
+            yield
+            return
+        self._reading = {}
+        try:
+            self._reading = {'sha256': self._configuration_sha256(),
+                             'document': self._configuration_document()}
+            yield
+        finally:
+            self._reading = None
+
     def _configuration_sha256(self) -> str:
+        if self._reading and 'sha256' in self._reading:
+            return self._reading['sha256']
         try:
             value = self.db.toYaml()
         except Exception:
@@ -373,6 +435,8 @@ class CaseBuilder:
         return hashlib.sha256(str(value).encode('utf-8')).hexdigest()
 
     def _configuration_document(self) -> dict:
+        if self._reading and 'document' in self._reading:
+            return self._reading['document']
         try:
             import yaml
             document = yaml.safe_load(self.db.toYaml())
@@ -406,7 +470,8 @@ class CaseBuilder:
                 str(key): {
                     **{name: value.get(name) for name in names},
                     **{name: value.get(name) for name in roles
-                       if value.get(name) not in (None, '')}}
+                       if value.get(name) not in (None, '')},
+                    **self._shape_option_fingerprint(value)}
                 for key, value in geometry.items()
                 if isinstance(value, dict)
             }
@@ -473,6 +538,12 @@ class CaseBuilder:
         # keeps the fingerprint it recorded.
         if self._default_clearance_in_force():
             block_mesh['defaultClearanceCells'] = self.DEFAULT_CLEARANCE_CELLS
+        # DP-7266. An Auto cell size is worked out from the Mesh size choice.
+        if self._target_mode() and self._typed_target() is None:
+            from foammesh.db.configurations_schema import MeshSizePreset
+            preset = self._enum_value(self._v('mesh/sizePreset'))
+            if preset not in (None, '', MeshSizePreset.MEDIUM.value):
+                block_mesh['sizePreset'] = preset
         payloads = {
             'blockMesh': block_mesh,
             'surfaceFeatures': {
@@ -544,11 +615,19 @@ class CaseBuilder:
             if pieces:
                 payloads[stage]['feature_pieces'] = pieces
         if stage in ('castellation', 'snappyHexMesh'):
+            # DP-7266. The surface search settings and snappyHexMesh's own
+            # output switches, as the dictionary renders them and only when
+            # there are any.
+            options = {**self._surface_option_fingerprint(),
+                       **self._advanced_options()}
+            if options:
+                payloads[stage]['options'] = options
             # Plan 49 SR4. A relation decides which surfaces are cut as
             # zones, baffles or left out; only when there are any.
             relations = document.get('surfaceRelations')
             if relations:
-                payloads[stage]['surfaceRelations'] = relations
+                payloads[stage]['surfaceRelations'] = (
+                    self._relation_fingerprint(relations))
         if stage in ('blockMesh', 'castellation', 'snappyHexMesh'):
             # Plan 37 UF14. The farfield's shape, dimensions, transform and
             # role, and the geometry extent an auto centre follows -- the
@@ -567,6 +646,57 @@ class CaseBuilder:
         return hashlib.sha256(encoded).hexdigest()
 
     @staticmethod
+    def _relation_fingerprint(relations: dict) -> dict:
+        """DP-7804. The pairs with every field there is, as a project that
+        was opened holds them: a pair just made is stored without the fields
+        that have their default."""
+        from foammesh.db.configurations_schema import surfaceRelation
+        from foammesh.support.simple_db.simple_schema import (
+            ValidationError, validateData)
+
+        full = {}
+        for key, row in relations.items():
+            try:
+                full[str(key)] = validateData(
+                    row, surfaceRelation, fillWithDefault=True)
+            except (ValidationError, TypeError, ValueError):
+                full[str(key)] = row
+        return full
+
+    @staticmethod
+    def _shape_option_fingerprint(row: dict) -> dict:
+        """DP-7266. The optional numbers a geometry row's entry is written
+        from: a cylinder's bore, and the zone point once it is set."""
+        found = {}
+        try:
+            if float(row.get('innerRadius') or 0) > 0:
+                found['innerRadius'] = row.get('innerRadius')
+        except (TypeError, ValueError):
+            pass
+        if row.get('zoneInsidePointSet') in (True, 'True', 'true'):
+            found['zoneInsidePoint'] = row.get('zoneInsidePoint')
+        # DP-7805. A boundary someone stated on a drawn shape is a wall, the
+        # one it was given by default is not.
+        if (row.get('gType') == 'surface'
+                and row.get('shape') in CaseBuilder._CLOSED_PRIMITIVE_SHAPES
+                and row.get('surfaceRole') == 'externalBoundary'
+                and row.get('intentOrigin') in ('authored', 'imported')):
+            found['statedBoundary'] = True
+        return found
+
+    def _surface_option_fingerprint(self) -> dict:
+        """DP-7266. What `_geometry_dictionary` writes for every surface that
+        the user can change: nothing while all of it is at its default."""
+        found = dict(self._surface_search_options())
+        surface_type = self._tri_surface_type()
+        if surface_type != 'triSurface':
+            found['type'] = surface_type
+        gap = self._gap_width()
+        if gap is not None:
+            found['gap'] = gap
+        return found
+
+    @staticmethod
     def _feature_angles(refinement_surfaces) -> dict:
         """``{row: includedAngle}`` -- the part of the refinement-surface rows
         surfaceFeaturesDict reads (see :meth:`_surface_angle`)."""
@@ -580,12 +710,39 @@ class CaseBuilder:
     def _stage_is_current(self, stage: str, record: dict) -> bool:
         """Whether the recorded run of ``stage`` still matches its inputs."""
         recorded = record.get('input_sha256')
+        if stage == 'blockMesh' and not self._same_block_extent(
+                record.get('block_extent')):
+            return False
         if recorded == self.stage_input_sha256(stage):
             return True
         # Plan 37 UF20. A run recorded before the surfaceFeatures fingerprint
         # was narrowed carries the wide one; unchanged inputs still match it.
         return (stage == 'surfaceFeatures' and
                 recorded == self.stage_input_sha256(stage, narrow=False))
+
+    def _block_extent(self) -> list | None:
+        """DP-7353. The box the background block is built on, which follows
+        the part, or a box of its own whose corners the ``baseGrid`` settings
+        do not hold. ``None`` for blocks written by hand, which are settings.
+
+        Kept beside the fingerprint, not in it: a grid recorded before this
+        has none, and stays current.
+        """
+        try:
+            if self._authored_background() is not None:
+                return None
+            box = self._effective_bbox()
+            return None if box is None else list(self._bbox_tuple(box))
+        except Exception:  # noqa: BLE001 - the writer reports the settings
+            return None
+
+    def _same_block_extent(self, recorded) -> bool:
+        now = self._block_extent()
+        if not recorded or now is None or len(recorded) != len(now):
+            return True
+        # Bounds read through single precision differ in the seventh digit.
+        near = 1e-6 * max(abs(float(value)) for value in (*recorded, *now))
+        return all(abs(float(a) - b) <= near for a, b in zip(recorded, now))
 
     @staticmethod
     def _bbox_tuple(bbox) -> tuple[float, float, float, float, float, float]:
@@ -716,6 +873,38 @@ class CaseBuilder:
                  'group': '', 'role': snappy_farfield.CATEGORY,
                  'naming': 'generated', 'origin': 'farfield',
                  'block_face': f'farfield {farfield.shape}'}]
+
+    def _farfield_edges(self) -> str:
+        """DP-8949. The edges file of the outer domain, or ``''``."""
+        from foammesh.core.mesh import snappy_farfield
+
+        farfield = self._farfield()
+        return ('' if farfield is None
+                else snappy_farfield.edges_text(farfield.primitive))
+
+    def _farfield_feature_files(self) -> list:
+        """DP-8949. The corners and edges of the outer domain were cut: a
+        ``searchableBox`` brings no edges for explicit feature snapping. Level
+        0 is the domain's own, so no cell is added there."""
+        from foammesh.core.mesh import snappy_farfield
+
+        return ([{'file': f'"{snappy_farfield.EDGES_FILE}"', 'level': 0}]
+                if self._farfield_edges() else [])
+
+    def stage_farfield_edges(self, case_dir) -> None:
+        """Write the file `_farfield_feature_files` names, or remove it."""
+        from foammesh.core.mesh import snappy_farfield
+
+        path = (Path(case_dir) / 'constant' / 'triSurface'
+                / snappy_farfield.EDGES_FILE)
+        text = self._farfield_edges()
+        if not text:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(text, encoding='utf-8')
+        replace_retrying(temporary, path)
 
     def _farfield_cell(self, bounds) -> float | None:
         """The background cell edge a block of *bounds* would get, quietly.
@@ -982,9 +1171,26 @@ class CaseBuilder:
                 'near_cells': near_cells, 'uniform_cells': uniform_cells}
 
     def _authored_background(self):
-        return background_mesh.from_records(
+        topology = background_mesh.from_records(
             lambda name: self._elements(f'baseGrid/{name}'),
             scale=self.authored_scale())
+        if topology is not None:
+            self._say_written_names(
+                topology.boundary, 'meshing.base_grid.patches')
+        return topology
+
+    def _say_written_names(self, faces, field_id: str) -> None:
+        """DP-7810. Which background boundaries the mesh calls otherwise."""
+        from foammesh.core.geometry.prepared import written_names_note
+
+        names = [(face.typed, face.name) for face in faces
+                 if face.typed and face.typed != face.name]
+        if names:
+            self.warn('base_grid.boundary_names.written',
+                      written_names_note(names), field_id=field_id,
+                      requested=', '.join(typed for typed, _name in names),
+                      applied=', '.join(name for _typed, name in names),
+                      severity='info')
 
     def authored_scale(self) -> str:
         """The ``scale`` hand-written vertices are written with: the user's.
@@ -1453,9 +1659,9 @@ class CaseBuilder:
         unique = sorted(set(angles))
         if len(unique) > 1:
             raise ValueError(
-                f'Foundation 13 surfaceFeatures applies one includedAngle per '
-                f'surface file; split {surface["file"]} into per-group sources '
-                f'or use one angle (configured: {unique})')
+                f'Feature edges takes one included angle for each surface '
+                f'file. Split {surface["file"]} into one file for each group, '
+                f'or use one angle (set: {unique})')
         return unique[0] if unique else fallback
 
     def _surface_feature_level(self, surface: dict) -> int:
@@ -1846,6 +2052,14 @@ class CaseBuilder:
         except Exception:                                   # noqa: BLE001
             return diagonal_divisor(None)
 
+    def _has_farfield(self) -> bool:
+        from foammesh.core.mesh import snappy_farfield
+
+        try:
+            return snappy_farfield.active(self.db) is not None
+        except Exception:                                   # noqa: BLE001
+            return True         # refused where it is written
+
     def _auto_target_cell_size(self, b) -> float:
         """The base cell an unset ("Auto") target size stands for (DP-669).
 
@@ -1865,11 +2079,20 @@ class CaseBuilder:
                 'base-grid target cell size is Auto, and the background '
                 'block has no extent to derive it from; type a target cell '
                 'size')
+        source = 'background block' if zone is None else 'fine zone'
+        rule = f'the {source} diagonal (/ {divisor:g})'
+        if zone is None and not self._has_farfield():
+            fits = body_bore.largest_cell(                  # DP-8967
+                self.db, (b.xmin, b.xmax, b.ymin, b.ymax, b.zmin, b.zmax),
+                size, self._bounding_hex6_key() is None)
+            if fits is not None:
+                size = fits
+                rule = (f'the width of the body, for {body_bore.CELLS_ACROSS} '
+                        'cells across it in a base grid of at most '
+                        f'{body_bore.MOST_CELLS:,} cells')
         self.warn(
             'base_grid.target_cell_size.auto',
-            f'target cell size {size:.4g} m derived from the '
-            f'{"background block" if zone is None else "fine zone"} '
-            f'diagonal (/ {divisor:g}); type a size '
+            f'target cell size {size:.4g} m derived from {rule}; type a size '
             f'to override it',
             field_id='meshing.base_grid.target_cell_size',
             requested='Auto', applied=size, severity='info')
@@ -1885,9 +2108,12 @@ class CaseBuilder:
         an intended inlet, outlet or wall.
         """
         patches = []
+        typed = {label: str(self._v(f'baseGrid/boundaryNames/{label}', '')
+                            or '').strip() for label, _faces in BOUNDARY_FACES}
+        words = background_mesh.written_names(
+            name or label for label, name in typed.items())
         for label, faces in BOUNDARY_FACES:
-            authored_name = str(
-                self._v(f'baseGrid/boundaryNames/{label}', '') or '').strip()
+            authored_name = typed[label]
             role = str(self._enum_value(
                 self._v(f'baseGrid/boundaryCategories/{label}',
                         'unclassified')) or 'unclassified')
@@ -1900,7 +2126,7 @@ class CaseBuilder:
                     f'Name it, so the delivered boundary says whose {role} it '
                     f'is rather than offering {label} as one.')
             patches.append(background_mesh.BoundaryFace(
-                name=authored_name or label,
+                name=words[authored_name or label], typed=authored_name,
                 patch_type=str(self._enum_value(
                     self._v(f'baseGrid/boundaryTypes/{label}', 'patch'))),
                 faces=(tuple(int(item) for item in faces.strip('()').split()),),
@@ -1908,6 +2134,8 @@ class CaseBuilder:
                 role=role,
                 authored=bool(authored_name),
                 origin_label=label))
+        self._say_written_names(
+            patches, 'meshing.base_grid.boundary_names.x_min')
         return tuple(patches)
 
     def background_topology(self):
@@ -2025,13 +2253,16 @@ class CaseBuilder:
         # snappy looks it up under the geometry{} entry name -- which is the
         # same string, the staged file stem, in both dictionaries.
         for name, mode in self._span_closeness_surfaces().items():
+            if name in self._whole_files():
+                d[name] = {'surfaces': [f'"{name}.stl"'],
+                           'includedAngle': 0}
             entry = d.get(name)
             if entry is None:
                 continue
             entry.setdefault('closeness', {})['pointCloseness'] = True
             self.warn(
                 'refinement.region.span_closeness',
-                f'{name} is refined by {mode}, so surfaceFeatures is asked '
+                f'{name} is refined by {mode}, so Feature edges is asked '
                 f'for its point-closeness field as well as its feature edges; '
                 f'snappyHexMesh reads that field before it starts and stops '
                 f'if it is missing',
@@ -2131,7 +2362,7 @@ class CaseBuilder:
             self.warn(
                 'surfaceFeatures.verboseObj.orphan',
                 'verbose OBJ output was requested without OBJ output, and '
-                'surfaceFeatures only writes the verbose files alongside the '
+                'OpenFOAM only writes the verbose files alongside the '
                 'plain ones, so nothing extra would be written; the key was '
                 'left out',
                 field_id='surfaceFeatures/verboseObj',
@@ -2156,7 +2387,7 @@ class CaseBuilder:
                 self.warn(
                     'surfaceFeatures.addFeatures.first_surface',
                     f'the added feature edges join the feature set of '
-                    f'{first} only: surfaceFeatures adds them per extraction '
+                    f'{first} only: OpenFOAM adds them per extraction '
                     f'entry, and adding them to every surface would snap '
                     f'each one to the same extra edges',
                     field_id='surfaceFeatures/addFeaturesFile',
@@ -2185,37 +2416,17 @@ class CaseBuilder:
                 number = float(str(raw).strip())
             except (TypeError, ValueError):
                 raise ValueError(
-                    f'surfaceFeatures {key} {axis} is {raw!r}, which is not '
+                    f'Feature edges: {_words(key)} {axis} is {raw!r}, which is not '
                     f'a number') from None
             if not math.isfinite(number):
                 raise ValueError(
-                    f'surfaceFeatures {key} {axis} is {raw!r}, which is not '
+                    f'Feature edges: {_words(key)} {axis} is {raw!r}, which is not '
                     f'a finite number')
             values.append(number)
         return tuple(values)
 
     def _vector_text(self, vector) -> str:
         return '(' + ' '.join(self._foam_number(v) for v in vector) + ')'
-
-    def _warn_unscaled_frame(self, what: str) -> None:
-        """Say which frame the subset is in when the two frames differ."""
-        scale = self._v('snappyGeometry/scale', None)
-        try:
-            scaled = (scale is not None and str(scale).strip() != ''
-                      and abs(float(scale) - 1.0) > 1e-12)
-        except (TypeError, ValueError):
-            scaled = False
-        if not scaled or any(
-                w.get('code') == 'surfaceFeatures.subset.unscaled_frame'
-                for w in self.warnings):
-            return
-        self.warn(
-            'surfaceFeatures.subset.unscaled_frame',
-            f'the feature subset {what} is in the staged surface file\'s own '
-            f'coordinates: surfaceFeatures reads the file as it is, without '
-            f'the geometry scale {scale} snappyHexMesh applies',
-            field_id='surfaceFeatures/subsetBox',
-            requested=str(scale), applied='unscaled', severity='warning')
 
     def _surface_feature_subset_box(self):
         """``(key, '(min) (max)')`` for the chosen box, or ``None``.
@@ -2234,7 +2445,7 @@ class CaseBuilder:
         inverted = [axis for axis, a, b in zip('xyz', low, high) if a > b]
         if inverted:
             raise ValueError(
-                f'the surfaceFeatures {kind} is inverted in '
+                f'Feature edges: the {_words(kind)} is inverted in '
                 f'{", ".join(inverted)}: its minimum is above its maximum, '
                 f'and OpenFOAM 13 would keep no feature edges at all without '
                 f'saying so')
@@ -2243,12 +2454,11 @@ class CaseBuilder:
         if flat:
             self.warn(
                 'surfaceFeatures.subset.flat_box',
-                f'the surfaceFeatures {kind} has no thickness in '
+                f'Feature edges: the {_words(kind)} has no thickness in '
                 f'{", ".join(flat)}, so it keeps only the edges whose '
                 f'midpoints lie exactly on it',
                 field_id='surfaceFeatures/subsetBoxMax',
                 requested=text, applied=text, severity='warning')
-        self._warn_unscaled_frame('box')
         return kind, text
 
     def _surface_feature_subset_plane(self):
@@ -2266,9 +2476,8 @@ class CaseBuilder:
         normal = self._surface_feature_vector('subsetPlaneNormal', (1, 0, 0))
         if math.sqrt(sum(n * n for n in normal)) < 1e-300:
             raise ValueError(
-                'the surfaceFeatures subset plane normal has zero length; '
+                'Feature edges: the subset plane normal has zero length; '
                 'OpenFOAM 13 stops with a fatal error on it')
-        self._warn_unscaled_frame('plane')
         return {'planeType': 'pointAndNormal',
                 'point': self._vector_text(point),
                 'normal': self._vector_text(normal)}
@@ -2835,7 +3044,13 @@ class CaseBuilder:
                 if old.name not in keep and (
                         stem in stems or stem.startswith('surface_')):
                     old.unlink(missing_ok=True)
+                    self._drop_edges_of(old)
         return written
+
+    def _drop_edges_of(self, surface: Path) -> None:
+        """The edges file of a staged *surface* goes with it (DP-8147)."""
+        for suffix in ('.eMesh', '.eMesh.gz'):
+            surface.with_name(surface.stem + suffix).unlink(missing_ok=True)
 
     def interface_pairs(self) -> list[dict]:
         """The project's surface relations, in group-manifest shape.
@@ -2905,7 +3120,7 @@ class CaseBuilder:
                            exc_info=True)
             raise ValueError(
                 f'The surface relations could not be read for the hand-off '
-                f'manifest ({type(error).__name__}: {error}), so the mesh '
+                f'manifest ({error_words(error)}), so the mesh '
                 f'dictionaries cannot be written.') from error
 
     def _manifest_binding_keys(self) -> dict[str, str] | None:
@@ -2927,7 +3142,7 @@ class CaseBuilder:
                            exc_info=True)
             raise ValueError(
                 f'The prepared surface groups could not be bound to the '
-                f'configuration ({type(error).__name__}: {error}), so the '
+                f'configuration ({error_words(error)}), so the '
                 f'mesh dictionaries cannot be written.') from error
 
     def _bound_patch_uuids(self) -> dict[str, str]:
@@ -3100,6 +3315,52 @@ class CaseBuilder:
         if errors:
             raise ValueError('; '.join(finding.message for finding in errors))
 
+    def _seeds_leave_them_out(self, castellated, excludes, seeds) -> bool:
+        """Whether the exclude points are kept from snappyHexMesh, and why
+        (said).
+
+        DP-7983. The region points alone leave out every space closed off
+        from them. Given the exclude points too, snappyHexMesh keeps every
+        piece without one, and the region point still wins in a space with
+        both. MEASURED on v13: cut-off cells of the excluded space stayed
+        along its walls (a ball in a box: one piece of 440 cells and many of
+        one), and two closed rooms then stopped in Layers ("Multiple outside
+        loops"); without the points both cases ended well, with the same
+        cells in the wanted space. With a face zone it stops at once
+        (DP-7977). So the points are written only when no region point says
+        what to keep, and the mesh is tested for their spaces after the run
+        (``core/quality/excluded_spaces``).
+
+        A project with no region keeps them, also where the import's
+        suggested point stands in for one: that is a guess, often inside the
+        body, and the exclude points are what the person said. Only a face
+        zone, on which that pair stops, still leaves them out there.
+        """
+        if not seeds:
+            return False
+        if self._elements('region'):
+            why = 'because the case has region points'
+        elif any(isinstance(entry, dict) and (entry.get('faceZone') or any(
+                isinstance(part, dict) and part.get('faceZone')
+                for part in (entry.get('regions') or {}).values()))
+                for entry in castellated['refinementSurfaces'].values()):
+            why = 'which stops when a case has exclude points and zones'
+        else:
+            return False
+        names = ', '.join(name for name, _point in excludes)
+        one = len(excludes) == 1
+        self.warn(
+            'exclude.not_written',
+            f'The exclude {"point" if one else "points"} {names} '
+            f'{"is" if one else "are"} not passed to snappyHexMesh, {why}. '
+            f'Only the spaces that hold a region point are kept, so '
+            f'{"an" if one else "every"} excluded space that is closed off '
+            f'from them is left out of the mesh. The mesh is tested for it '
+            f'after the run, and the run fails if the space is in it.',
+            field_id='meshing.castellation.exclude_points',
+            requested=names, applied='(region points only)')
+        return True
+
     def _fluid_seeds(self) -> tuple[tuple, ...]:
         """Every material point the project defines, in Region page order.
 
@@ -3129,11 +3390,15 @@ class CaseBuilder:
                                key, exc_info=True)
                 raise ValueError(
                     f'The material point of region {key} could not be read '
-                    f'({type(error).__name__}: {error}), so the mesh '
+                    f'({error_words(error)}), so the mesh '
                     f'dictionaries cannot be written.') from error
         if seeds:
             return tuple(seeds)
-        if self.prepared_geometry is not None:
+        # DP-8991. A dry pass knows no point yet: the run puts a region into
+        # the space it finds, not at the middle of the geometry, and is judged
+        # again then.
+        if (self.prepared_geometry is not None
+                and not self.__dict__.get('_dry_pass')):
             seed = self.prepared_geometry.manifest.get('fluid_seed')
             if seed is not None:
                 # DP-582 (field audit 0924 snappy-front D9). The import's
@@ -3144,9 +3409,9 @@ class CaseBuilder:
                 self.warn(
                     'region.seed.suggested',
                     'No fluid region is defined, so the material point was '
-                    "taken from the import's suggestion ("
-                    + ', '.join(f'{float(value):g}' for value in seed)
-                    + '), the centre of the geometry. For an external flow '
+                    "taken from the import's suggestion "
+                    + place_text(seed)
+                    + ', the centre of the geometry. For an external flow '
                     'that point is inside the body and snappy keeps the '
                     'wrong side. Add a region on the Region page.',
                     field_id='regions.items',
@@ -3174,8 +3439,9 @@ class CaseBuilder:
     #: DP-2639. Staged surfaces read once per file revision.
     _staged_surface_cache: dict = {}
 
-    def _staged_surfaces(self) -> list:
-        """The staged triSurface files as polydata, for `_surface_room`."""
+    def _staged_surfaces(self, *, named=False) -> list:
+        """The staged triSurface files as polydata, for `_surface_room`;
+        *named*, each behind its surface's name."""
         if not self.case_dir:
             return []
         folder = Path(self.case_dir) / 'constant' / 'triSurface'
@@ -3202,8 +3468,23 @@ class CaseBuilder:
                     continue       # no room measured, not a failed write
                 CaseBuilder._staged_surface_cache[key] = polydata
             if polydata is not None and polydata.GetNumberOfPoints():
-                found.append(polydata)
+                found.append((surface['name'], polydata) if named
+                             else polydata)
         return found
+
+    def _large_room(self, point) -> float | None:
+        """DP-8152. `_surface_room` of a large geometry, beside the window."""
+        from foammesh.core.mesh import seed_work
+
+        if not self.case_dir:
+            return None
+        folder = Path(self.case_dir) / 'constant' / 'triSurface'
+        paths = [folder / str(surface.get('file') or '')
+                 for surface in self.surfaces]
+        return seed_work.room(point, [
+            path for path in paths
+            if path.suffix.lower() == '.stl' and path.is_file()],
+            self.case_dir)
 
     @staticmethod
     def _surface_room(point, surfaces) -> float | None:
@@ -3260,9 +3541,11 @@ class CaseBuilder:
             if clearance is None or clearance.relative >= MIN_CLEARANCE:
                 written.append(seed)
                 continue
-            if surfaces is None:
-                surfaces = self._staged_surfaces()
-            room = self._surface_room(point, surfaces)
+            room = self._large_room(point)
+            if room is None:
+                if surfaces is None:
+                    surfaces = self._staged_surfaces()
+                room = self._surface_room(point, surfaces)
             nudge = nudge_seed(point, grid, level, room)
             name = names[index] if index < len(names) else f'seed {index + 1}'
             axis = 'xyz'[clearance.axis]
@@ -3327,14 +3610,21 @@ class CaseBuilder:
         return volume if kind == 'volume' else None
 
     def _zone_name(self, volume) -> str:
-        """The cell zone a volume row stands for, checked as a word."""
+        """The cell zone a volume row stands for, written as a word."""
         name = str(self._item_value(volume, 'name', '') or '')
-        if not name.replace('_', '').replace('.', '').isalnum():
+        if not cell_zone_word(name):    # CHT1: a digit-led name, made a word
             raise ValueError(
-                f'{name!r} is not a valid OpenFOAM cell zone name; a zone '
-                f'name is a word, so it may not contain spaces or '
-                f'punctuation other than _ and .')
-        return cell_zone_word(name)     # CHT1: a digit-led name, made a word
+                f'{name!r} is not a valid OpenFOAM cell zone name; give the '
+                'volume a name')
+        # DP-7808. Two names that make one word are written as two zones.
+        words = cell_zone_words(cell_zone_names({'geometry': {
+            key: {field: self._enum_value(self._item_value(row, field))
+                  for field in ('gType', 'cfdType', 'name')}
+            for key, row in self._elements('geometry').items()}}))
+        return words.get(name) or cell_zone_word(name)
+
+    #: DP-8086. Set by `_refinement_surfaces`.
+    _zone_refusals: list = []
 
     def _refinement_surfaces(self) -> dict:
         result: dict[str, dict] = {}
@@ -3361,7 +3651,937 @@ class CaseBuilder:
             from foammesh.core.mesh import snappy_farfield
             result[snappy_farfield.GEOMETRY_KEY] = (
                 snappy_farfield.refinement_entry())
+        self._say_bodies_without_their_zone(result)
+        # Raised where the dictionary is written; others only read the names.
+        self._zone_refusals = (self._faces_open_to_the_block(intent)
+                               + self._zone_bodies_out_of_reach(result))
+        self._zone_points_clear_of_shapes(result)
+        self._zone_refusals += self._zones_with_walls_all_round(result)
+        self._say_regions_in_drawn_walls(result)
+        self._say_overlapping_zones(result)
         return result
+
+    #: ``_faces_open_to_the_block`` of the cases already read.
+    _open_faces_cache: dict = {}
+
+    def _faces_open_to_the_block(self, intent) -> list:
+        """The refusal of the internal faces of each body that have nothing of
+        the mesh behind them.
+
+        DP-8944. snappyHexMesh goes through an internal face. MEASURED on a
+        case of one box with all its faces internal: the background block was
+        meshed, with none of the walls, and given as the mesh.
+        """
+        from foammesh.db import surface_intent as model
+
+        document = intent.document
+        rows = document.get('geometry') or {}
+        faces = {}
+        for key, row in rows.items():
+            if (model._is_surface(row) and row.get('path')
+                    and intent.role(key) in model.ZONE_FACE_ROLES):
+                faces.setdefault(model._text(row.get('volume')), []).append(
+                    str(key))
+        refused = []
+        for volume, own in faces.items():
+            try:
+                walls = self._judged_zone(intent, 'walls', volume, ())
+            except Exception as error:  # noqa: BLE001 - judged when made
+                logger.info('the faces of %s were not judged: %s',
+                            volume, error)
+                continue
+            names = [str(rows[key].get('name')) for key in rows
+                     if str(key) in own and str(key) in walls]
+            if not names:
+                continue
+            one = len(names) == 1
+            refused.append(SurfaceRoleRefusal(
+                ', '.join(names), f'{"it is an" if one else "they are"} '
+                f'internal {"face" if one else "faces"}, and nothing that is '
+                f'meshed lies on {"its" if one else "their"} other side, so '
+                'the mesh would go through and fill the background block',
+                f'On the Geometry page make {"it an" if one else "them"} '
+                f'external {"boundary" if one else "boundaries"}. If the '
+                'space around the body is to be meshed, put the point of a '
+                'region there.'))
+        return refused or self._zone_faces_in_part(intent)
+
+    def _held_triangles(self, rows):
+        """What says that the shapes of the case are the ones read before."""
+        read = self.db.geometryPolyData
+        return tuple(
+            (str(key), str(row['path']), read(row['path']).GetMTime())
+            if row.get('path') else
+            (str(key), json.dumps(row, sort_keys=True, default=str))
+            for key, row in rows.items() if isinstance(row, dict))
+
+    def _zones_with_walls_all_round(self, surfaces) -> list:
+        """Name the cells of an imported body that is a cell zone and has no
+        face inside the mesh.
+
+        DP-8944. The zone on the only solid keeps its walls, so none of its
+        surfaces can carry the cell zone. Its cells are the ones the point of
+        a region in it reaches, and :meth:`_name_zone_parts` writes them.
+        Where no point lies in it the mesh would not hold the zone: the
+        refusals of those are returned. DP-8960. One that an interface joins
+        to the space of a region is reached through it: snappyHexMesh gives a
+        shared face the cell zone of one side only.
+        """
+        from foammesh.core.geometry import clear_point, zone_cells, zone_faces
+        from foammesh.db import surface_intent as model
+
+        parts = self.__dict__.setdefault('_zone_parts', [])
+        several = len(self._elements('region')) > 1
+        refused = []
+        made = {entry.get('cellZone') for entry in surfaces.values()}
+        seeds = None
+        for key, volume in self._elements('geometry').items():
+            if (self._item_value(volume, 'gType') != 'volume'
+                    or self._item_value(volume, 'shape') != 'triSurfaceMesh'
+                    or str(self._enum_value(self._item_value(
+                        volume, 'cfdType')) or '') != 'cellZone'
+                    or self._zone_name(volume) in made):
+                continue
+            if seeds is None:
+                seeds = self._seeds_off_faces(self._fluid_seeds())
+            skin = self._body_triangles(str(key)) if seeds else None
+            if skin is None:
+                continue
+            held = (zone_cells.inside(clear_point.wall_of(*skin)[0], seeds)
+                    if seeds else ())
+            found = [tuple(map(float, seed))
+                     for seed, holds in zip(seeds, held) if holds]
+            name = str(self._item_value(volume, 'name'))
+            intent = self._surface_intent()
+            joined = any(
+                intent.role(surface) in model.INTERFACE_ROLES
+                for surface in zone_faces.bounding_surfaces(
+                    intent.document, str(key)))
+            if not found and joined and seeds and not several:
+                point = self._body_inside_point(str(key))
+                found = [tuple(map(float, point))] if point else []
+            if found and not several:       # several name their own cells
+                parts.append((self._zone_name(volume), found[0]))
+            elif seeds and not found and not joined:
+                refused.append(SurfaceRoleRefusal(
+                    name, 'it is to be a cell zone, and walls close it off '
+                    'from the space that is meshed, so the mesh has no cells '
+                    'for it',
+                    'On the Geometry page make its surfaces inside the mesh '
+                    f'internal faces, or put the point of a region in {name}.',
+                    subject='Body'))
+        return refused
+
+    def _zone_bodies_out_of_reach(self, surfaces) -> list:
+        """The refusal of each imported zone body the mesh would not hold.
+
+        DP-8086. The cells of a zone are those snappyHexMesh reaches from its
+        inside point. In a body thinner than the cells the cell of that point
+        has its centre outside, nothing stands round it, and the zone took
+        the whole duct (measured: a plate of 1 mm, 202,648 of 202,648 cells,
+        and the check said good). The point is put in a cell of the body where
+        there is one (``core/geometry/zone_cells``); where there is none the
+        body is named here, before the mesher runs, with the size it needs.
+
+        DP-8129. A body outside the space that is meshed stopped the run with
+        "Point (...) is not inside the mesh": it is named here too.
+        """
+        from foammesh.core.geometry import zone_cells
+
+        bodies = self._seeded_zone_bodies(surfaces)
+        if not bodies:
+            return []
+        grid, coarser = self._grid_the_levels_halve()
+        if grid is None:
+            return []
+        refused = []
+        for key, name, entries, skin in bodies:
+            point = tuple(float(v) for v in entries[0]['insidePoint'])
+            try:
+                around, space = self._space_without(skin, surfaces, str(key))
+                if around and space is None:
+                    refused.append(SurfaceRoleRefusal(
+                        name, 'it is to be a cell zone and lies outside '
+                        f'{around}, which holds the space that is meshed, so '
+                        'the mesh has no cells for it',
+                        f'On the Geometry page move {name} into {around}, or '
+                        'delete it.', subject='Body'))
+                    continue
+                asked, given = self._levels_at(entries, surfaces, skin[1])
+                found = zone_cells.place(
+                    point, *skin, grid, [n + coarser for n in asked], space,
+                    [n + coarser for n in given])
+            except Exception as error:  # noqa: BLE001 - judged when made
+                logger.info('the cells of %s were not foreseen: %s',
+                            name, error)
+                continue
+            if found is None or found.point == point:
+                continue
+            if found.point is None:
+                refused.append(self._too_thin_for_its_zone(
+                    name, found, coarser))
+                continue
+            for entry in entries:
+                entry['insidePoint'] = list(found.point)
+            if point not in self.__dict__.get('_measured_points', ()):
+                self.warn(
+                    'zone.inside_point.moved',
+                    f'The cell that holds the inside point of {name} has its '
+                    f'middle outside {name}, and the zone would have taken '
+                    'the cells round it. The point is written at '
+                    f'{place_text(found.point)}, '
+                    f'in a cell of {name}.', field_id='geometry',
+                    requested=list(point), applied=list(found.point))
+        return refused
+
+    def _seeded_zone_bodies(self, surfaces) -> list:
+        """``(row key, name, entries, closed surface)`` of each imported body
+        whose cell zone is reached from its inside point."""
+        seeded = {}
+        for entry in surfaces.values():
+            if entry.get('cellZone') and entry.get('insidePoint') \
+                    and entry.get('mode') == 'insidePoint':
+                seeded.setdefault(str(entry['cellZone']), []).append(entry)
+        found = []
+        for key, volume in self._elements(
+                'geometry').items() if seeded else ():
+            if (self._item_value(volume, 'gType') != 'volume'
+                    or self._item_value(volume, 'shape') != 'triSurfaceMesh'):
+                continue
+            entries = seeded.get(self._zone_name(volume))
+            skin = self._body_triangles(str(key)) if entries else None
+            if skin is not None:
+                found.append((str(key), str(self._item_value(
+                    volume, 'name', key)), entries, skin))
+        return found
+
+    def _grid_the_levels_halve(self) -> tuple:
+        """The background grid, and how much higher every level is written;
+        ``(None, 0)`` where the grid is not known."""
+        # The unit box stands for "not known" where only a part is asked for.
+        if self.bbox is None or self._bbox_tuple(
+                self.bbox) == (0, 1, 0, 1, 0, 1):
+            return None, 0
+        try:
+            from foammesh.core.mesh.face_clearance import grid_from_topology
+            # Plan 37 #7. Every level is written this much higher.
+            return (grid_from_topology(self.background_topology()), int(
+                (self._farfield_coarsening() or {}).get('level', 0)))
+        except Exception:  # noqa: BLE001 - the mesh is judged when it is made
+            return None, 0
+
+    #: What was read of the surfaces themselves; no setting changes it.
+    _READ = ('_triangles_read', '_walls_built', '_points_read',
+             '_thickness_read')
+
+    def body_levels(self, prepared_geometry, read=None, across=1) -> dict:
+        """``{body row key: Place}`` of the bodies the levels of the case are
+        too coarse for, each with the ``level`` that puts its cells in it.
+
+        DP-8155. For the size proposal, by the reading that refuses the case
+        (:meth:`_zone_bodies_out_of_reach`). Only the level every cell at the
+        surface is sure to get counts: a flat plate does not get the highest
+        one, which is for curved places. A solid region is read the same way;
+        its point is the person's and stays where it is.
+
+        *across* is how many cells are asked for through a body (DP-8175).
+        *read* is a dict that carries what was read of the surfaces to the
+        next builder over the same prepared geometry.
+        """
+        from dataclasses import replace
+
+        from foammesh.core.geometry import zone_cells
+
+        for name in self._READ if read is not None else ():
+            self.__dict__[name] = read.setdefault(name, {})
+        self.prepared_geometry = prepared_geometry
+        self.surfaces = staged_surface_plan(prepared_geometry)
+        self.surfaces = self._apart_by_role()
+        self._take_the_box_of(prepared_geometry)
+        surfaces = self._dry_refinement_entries(self._surface_intent(), [])
+        bodies = [(*row, tuple(float(v) for v in row[2][0]['insidePoint']),
+                   True) for row in self._seeded_zone_bodies(surfaces)]
+        known = {row[0] for row in bodies}
+        bodies += [row for row in self._solid_bodies(surfaces)
+                   if row[0] not in known]
+        grid, coarser = (self._grid_the_levels_halve() if bodies
+                         else (None, 0))
+        if grid is None:
+            return {}
+        wanted = {}
+        for key, name, entries, skin, point, movable in bodies:
+            try:
+                around = None
+                if movable:
+                    outside, around = self._space_without(skin, surfaces, key)
+                    if outside and around is None:
+                        continue
+                asked, given = self._levels_at(entries, surfaces, skin[1])
+                measured = self.__dict__.setdefault('_thickness_read', {})
+                if across > 1 and id(skin) not in measured:
+                    measured[id(skin)] = zone_cells.thickness(*skin)
+                need = zone_cells.needed(
+                    point, *skin, grid, asked[0] + coarser,
+                    given[0] + coarser, around, movable, across,
+                    measured.get(id(skin)))
+                if need is not None:
+                    wanted[key] = replace(
+                        need, level=max(need.level - coarser, 0),
+                        least=max(need.least - coarser, 0))
+            except Exception as error:  # noqa: BLE001 - judged when made
+                logger.info('no level was found for %s: %s', name, error)
+        return wanted
+
+    def level_across(self, prepared_geometry, width, across=1, smallest=0.0):
+        """The level that puts *across* cells, and never less than hold it
+        (``thin_spaces.CELLS``), through a place *width* wide, with no cell
+        asked for below *smallest*; ``None`` when the grid is not one box
+        (DP-8245)."""
+        from foammesh.core.geometry import thin_spaces, zone_cells
+
+        self._take_the_box_of(prepared_geometry)
+        grid, coarser = self._grid_the_levels_halve()
+        if grid is None or zone_cells._faces(grid, 0) is None:
+            return None
+        base = zone_cells._size(grid, 0)
+        least = max(0, math.ceil(math.log2(
+            base * thin_spaces.CELLS / width) - 1e-6))
+        # The nearest level, as for a gap the size field measured.
+        level = max(least, round(math.log2(
+            base / max(width / max(across, 1), smallest))))
+        return zone_cells.Place(
+            None, width, max(level - coarser, 0), base / 2 ** level,
+            least=max(least - coarser, 0))
+
+    def faces_inside(self, prepared_geometry) -> set:
+        """The patches of the face zones inside the mesh, both sides of each,
+        read with nothing written: no layer grows on them (DP-7802)."""
+        return self.faces_without_layers(prepared_geometry)[0]
+
+    def faces_without_layers(self, prepared_geometry) -> tuple[set, set]:
+        """:meth:`faces_inside`, and the patches of the baffles, where no
+        layer grows either (DP-7571)."""
+        self.prepared_geometry = prepared_geometry
+        self.surfaces = staged_surface_plan(prepared_geometry)
+        self.surfaces = self._apart_by_role()
+        self._take_the_box_of(prepared_geometry)
+        entries = self._dry_refinement_entries(self._surface_intent(), [])
+        return (set(self.baffle_patch_names(entries, 'internal')),
+                set(self.baffle_patch_names(entries)))
+
+    def _solid_bodies(self, surfaces) -> list:
+        """``(row key, name, entries, closed surface, point, False)`` of the
+        smallest imported body round the point of each solid region."""
+        from foammesh.core.geometry import clear_point, zone_cells
+
+        seeds = [tuple(float(value) for value in region.vector('point'))
+                 for region in self._elements('region').values()
+                 if str(self._item_value(region, 'type')) == 'solid']
+        entries = {}
+        for name, row in self._bodies_of_files().items() if seeds else ():
+            if name in surfaces:
+                entries.setdefault(row, []).append(surfaces[name])
+        bodies = []
+        for (key, name), own in entries.items():
+            skin = self._body_triangles(key)
+            if skin is not None:
+                bodies.append((zone_cells.volume(*skin), key, name, own, skin,
+                               clear_point.wall_of(*skin)[0]))
+        found = {}
+        for seed in seeds:
+            for _size, key, name, own, skin, wall in sorted(
+                    bodies, key=lambda row: row[:2]):
+                if zone_cells.inside(wall, [seed])[0]:
+                    found.setdefault(key, (key, name, own, skin, seed, False))
+                    break
+        return list(found.values())
+
+    def _levels_at(self, entries, surfaces, corners) -> tuple:
+        """The levels asked for at a body's surface, the surest first (finer
+        where it is curved and beside a finer surface); and those the cells
+        there have whatever its faces cut: at its edges, in a refinement
+        volume."""
+        sure = max(int(entry['level'][0]) for entry in entries)
+        most = [int(entry['level'][1])
+                + int(entry.get('gapLevelIncrement') or 0)
+                for entry in entries]
+        box = [[pick(corner[axis] for corner in corners)
+                for axis in range(3)] for pick in (min, max)]
+        edges, given = 0, []
+        for surface in self.surfaces:
+            entry = surfaces.get(surface['name'])
+            if entry is None:
+                continue
+            if any(entry is own for own in entries):
+                edges = max(edges, self._surface_feature_level(surface))
+            elif int(entry['level'][1]) > sure:
+                path = self._surface_file(surface)
+                if path is None or self._comes_near(path, *box):
+                    most.append(int(entry['level'][1]))
+        for _key, name, refinement in self._refinement_region_rows(
+                warn=False):
+            mode = str(self._item_value(refinement, 'mode', 'inside'))
+            given += [int(band[1]) for band in self._refinement_bands(
+                refinement, name, mode)]
+        return [sure, *range(sure + 1, max(most) + 1)], [edges, *given]
+
+    @staticmethod
+    def _comes_near(path, low, high) -> bool:
+        """Does a facet of the STL at *path* reach the box, or one of its
+        size beside it?"""
+        import numpy as np
+
+        from foammesh.core.geometry.body_regions import _triangles
+
+        triangles, places = _triangles([path])
+        if not triangles:
+            return False
+        room = max(b - a for a, b in zip(low, high)) / 4
+        corners = np.asarray(places)[np.asarray(triangles)]
+        return bool(((corners.min(axis=1) <= np.add(high, room))
+                     & (corners.max(axis=1) >= np.subtract(low, room))
+                     ).all(axis=1).any())
+
+    @staticmethod
+    def _too_thin_for_its_zone(name, found, coarser):
+        """DP-8086. The refusal of a body no cell of the mesh lies in."""
+        from foammesh.core.display_unit import format_length
+
+        thick = (f'is about {format_length(found.thickness)} thick'
+                 if found.thickness else 'is thin')
+        need = (f'surface refinement level {found.level - coarser} (cells of '
+                f'{format_length(found.size)})' + (
+                    ' and the same feature edge level' if found.edges else '')
+                if found.level is not None
+                else 'a higher surface refinement level')
+        return SurfaceRoleRefusal(
+            name, f'it is to be a cell zone and {thick}, but the cells at its '
+            f'surface are {format_length(found.cell)} (level {max(found.now - coarser, 0)}), so none of '
+            'them lies in it and the zone would take the space around it',
+            f'On the Refinement page give the surfaces of {name} {need}, or '
+            'make the cells of the base grid smaller.', subject='Body',
+            on_refinement=True)
+
+    def _space_without(self, skin, surfaces, volume_key) -> tuple:
+        """The closed body that holds every region to mesh and not the whole
+        of the body of the closed surface *skin*, by name, or ``''``
+        (DP-8129); and its surface when a part of the body lies in it.
+
+        Only of a body with walls all round: what lies behind an interface
+        is meshed too. A body that touches another one is left to the mesher,
+        for the two may be one space.
+        """
+        from foammesh.core.geometry import clear_point, zone_cells
+
+        entries = {}
+        for name, row in self._bodies_of_files().items():
+            entries.setdefault(row[0], []).append(surfaces.get(name))
+        body = clear_point.wall_of(*skin)[0]
+        for key, shown, around in self._spaces(surfaces):
+            if key == volume_key or any(
+                    entry is None or 'faceZone' in str(entry)
+                    for entry in entries.get(key, ())):
+                continue
+            share = zone_cells.share_in(body, around)
+            if .05 < share < 1:
+                return shown, around
+            if share <= .05 and self._stands_alone(body, volume_key):
+                return shown, None
+        return '', None
+
+    def _stands_alone(self, body, volume_key) -> bool:
+        """Does the box of the closed surface *body* meet no other body?"""
+        import numpy as np
+
+        box = np.array(body.GetBounds()).reshape(3, 2)
+        room = 1e-3 * float((box[:, 1] - box[:, 0]).max())
+        for key in {row[0] for row in self._bodies_of_files().values()}:
+            if key == volume_key:
+                continue
+            other = self._body_triangles(key)
+            if other is None:
+                return False
+            places = np.asarray(other[1])
+            if ((places.min(axis=0) <= box[:, 1] + room)
+                    & (places.max(axis=0) >= box[:, 0] - room)).all():
+                return False
+        return True
+
+    def _spaces(self, surfaces) -> list:
+        """``(key, name, outer surface)`` of each closed body with walls that
+        holds every region to mesh: a duct around the flow."""
+        from foammesh.core.geometry import clear_point, zone_cells
+
+        seeds = [tuple(float(value) for value in region.vector('point'))
+                 for region in self._elements('region').values()]
+        if not seeds:
+            return []
+        walls = set()
+        for name, row in self._bodies_of_files().items():
+            entry = surfaces.get(name)
+            if entry is not None and 'faceZone' not in entry:
+                walls.add(row)
+        held, built = [], self.__dict__.setdefault('_walls_built', {})
+        for key, shown in sorted(walls):
+            space = self._body_triangles(key)
+            if space is None:
+                continue
+            if id(space) not in built:
+                built[id(space)] = clear_point.wall_of(*space)[0]
+            if zone_cells.inside(built[id(space)], seeds).all():
+                held.append((key, shown, zone_cells.outer_skin(
+                    built[id(space)], seeds)))
+        return held
+
+    def _zone_points_clear_of_shapes(self, surfaces) -> None:
+        """Move the point that names a body's cells out of a zone it lies in.
+
+        DP-7803. snappyHexMesh gives a cell zone the cells it reaches from
+        ``insidePoint`` without crossing a face zone. The point is mostly the
+        middle of the body, so a porous box over the middle held it: only the
+        cells of the box were reached, they belong to the box's own zone, and
+        the body's zone was left empty (measured: 0 cells of 1,184). The
+        point is written where the body and no shape inside it is, and the
+        move is said. A shape over the whole section leaves the body in
+        parts, each of which gets a point (:meth:`_name_zone_parts`).
+        """
+        self._zone_parts = []
+        seeded = [(name, entry) for name, entry in surfaces.items()
+                  if entry.get('mode') == 'insidePoint'
+                  and entry.get('cellZone') and entry.get('insidePoint')]
+        if not seeded:
+            return
+        shapes = self._zone_shapes(surfaces)
+        from foammesh.core.geometry.clear_point import (
+            clear_point, other_parts)
+
+        cut = self.__dict__.setdefault('_zone_parts_found', {})
+        moved: dict = {}
+        for _name, entry in seeded:
+            zone, point = entry['cellZone'], tuple(
+                float(value) for value in entry['insidePoint'])
+            if (zone, point) not in moved:
+                staged = self._staged_surfaces(named=True)
+                near = [(shown, shape) for shown, shape, own in shapes
+                        if own != zone]
+                solids = self._zone_solids_around(
+                    zone, point, surfaces, staged, self._bodies_of_files())
+                # DP-8086. The duct holds the point of a body that reaches
+                # through its wall, and it is where that body's cells are.
+                spaces = {shown for _key, shown, _space in (
+                    self._spaces(surfaces) if solids else ())}
+                solids = [solid for solid in solids if solid[0] not in spaces]
+                near += [(shown, shape) for shown, shape, _files in solids]
+                skipped = {name for name, _shape in near} | {
+                    file for _shown, _shape, files in solids
+                    for file in files}
+                walls = [polydata for name, polydata in staged
+                         if name not in skipped]
+                near = near if walls else []
+                around = [shape for _shown, shape in near]
+                room = self._cell_reach(point) if near else 0.0
+                moved[zone, point] = near and clear_point(
+                    point, around, walls, room)
+                if near:
+                    self._say_zone_point(zone, point, near,
+                                         moved[zone, point])
+                if moved[zone, point]:
+                    key = (zone, moved[zone, point][0], repr(near), tuple(
+                        map(id, walls)))
+                    if key not in cut:
+                        cut[key] = other_parts(
+                            moved[zone, point][0], around, walls, room)
+                    self._zone_parts += [
+                        (zone, part) for part in cut[key]]
+            if moved[zone, point]:
+                entry['insidePoint'] = list(moved[zone, point][0])
+
+    def _name_zone_parts(self, d: dict) -> None:
+        """Give every part of a body that a zone cuts apart its cell zone.
+
+        DP-7803. snappyHexMesh takes one inside point from each surface, and
+        a porous box over the whole section of a duct leaves two spaces: the
+        far one came out without a zone. For each further part a small sphere
+        is written well outside the mesh. It cuts nothing; it only carries
+        the point of that part. It has a face zone of its own, which stays
+        empty: "in multiple zones" is a fatal error where two surfaces name
+        the same one. DP-8944. The cells of a zone with walls all round are
+        named in the same way.
+        """
+        parts = getattr(self, '_zone_parts', None)
+        if not parts:
+            return
+        topology = self.background_topology()
+        scale = float(getattr(topology, 'scale', 1) or 1)
+        corners = [[float(value) * scale for value in vertex[:3]]
+                   for vertex in topology.vertices]
+        low, high = map(min, zip(*corners)), map(max, zip(*corners))
+        low, high = list(low), list(high)
+        size = math.dist(low, high)
+        surfaces = d['castellatedMeshControls']['refinementSurfaces']
+        taken = set(d['geometry']) | set(surfaces)
+        for index, (zone, point) in enumerate(parts):
+            name = stem = f'{zone}_part{index + 2}'
+            suffix = 1
+            while name in taken:
+                name = f'{stem}_{suffix}'
+                suffix += 1
+            taken.add(name)
+            d['geometry'][name] = {
+                'type': 'searchableSphere',
+                'centre': [low[0] - size * (index + 1), low[1], low[2]],
+                'radius': size / 100}
+            surfaces[name] = {
+                'level': [0, 0], 'faceZone': name,
+                'faceType': 'internal', 'cellZone': zone,
+                'mode': 'insidePoint', 'insidePoint': list(point)}
+
+    def _say_zone_point(self, zone, point, shapes, found) -> None:
+        """What became of the inside point of *zone*, when anything did."""
+        held = [name for name, shape in shapes if shape(point) <= 0]
+        if found and found[0] == point:
+            return
+        if found:
+            self.warn(
+                'zone.inside_point.moved',
+                f'The inside point of {zone} lies '
+                + (f'in {" and ".join(held)}' if held else
+                   'within a cell of a zone inside it')
+                + ', where its other cells cannot be reached. It is written '
+                f'at {place_text(found[0])}, in '
+                f'{zone} and outside every body and zone in it.',
+                field_id='geometry', requested=list(point),
+                applied=list(found[0]))
+        elif held:
+            self.warn(
+                'zone.inside_point.held',
+                f'The inside point of {zone} lies in {" and ".join(held)}, '
+                'and no place outside it was found, so the cells of '
+                f'{zone} may be left without their zone. Give {zone} an '
+                'inside point that lies outside every zone drawn in it.',
+                field_id='geometry', requested=list(point),
+                applied=list(point))
+
+    def _cell_reach(self, point) -> float:
+        """Half the diagonal of the base cell at *point*, or nothing."""
+        try:
+            from foammesh.core.mesh.face_clearance import (
+                grid_from_topology, seed_face_clearance)
+
+            grid = grid_from_topology(self.background_topology())
+            return seed_face_clearance(point, grid, 0).cell * math.sqrt(3) / 2
+        except Exception:  # noqa: BLE001 - no grid: outside it is enough
+            return 0.0
+
+    def _say_regions_in_drawn_walls(self, surfaces) -> None:
+        """DP-7805. A region point left inside a box that became a wall gives
+        the inside of the box, and nothing of the space around it."""
+        walls = [(name, shape) for name, shape, _zone in
+                 self._zone_shapes(surfaces)
+                 if not (surfaces.get(shape_word(name)) or {}).get('faceZone')]
+        for key, region in (self._elements('region') if walls else {}).items():
+            point = tuple(float(value) for value in region.vector('point'))
+            for name, shape in walls:
+                if shape(point) < 0:
+                    self.warn(
+                        'region.point.inside_drawn_wall',
+                        f'The point of region '
+                        f'{self._item_value(region, "name", key)} lies inside '
+                        f'{name}, which is a wall, so only the space inside '
+                        f'{name} is meshed. Move the point outside it to mesh '
+                        f'the space around it.', field_id='region',
+                        requested=list(point), applied=list(point))
+
+    def _say_overlapping_zones(self, surfaces) -> None:
+        """DP-8866. Name two drawn cell zones that share a space.
+
+        A cell is in one zone. MEASURED (OpenFOAM 13, boxes in both orders):
+        snappyHexMesh gives the shared cells to the shape written first in
+        ``geometry``, and the run, the check and the export said nothing.
+        """
+        from itertools import combinations
+
+        from foammesh.core.geometry.shape_overlap import overlap
+
+        zones = []
+        bounding = self._bounding_hex6_key()
+        for key, volume in self._elements('geometry').items():
+            if (self._item_value(volume, 'gType') != 'volume'
+                    or self._item_value(volume, 'shape')
+                    not in self._CLOSED_PRIMITIVE_SHAPES
+                    or bounding is not None and str(key) == str(bounding)):
+                continue
+            name = str(self._item_value(volume, 'name', f'volume_{key}'))
+            entry = surfaces.get(shape_word(name)) or {}
+            if entry.get('cellZone') and entry.get('mode') == 'inside':
+                zones.append((name, self._drawn_shape(volume)))
+        for (first, one), (second, other) in combinations(zones, 2):
+            if overlap(one, other):
+                self.warn(
+                    'zone.shapes_overlap',
+                    f'The cell zones {first} and {second} overlap. A cell can '
+                    f'be in one cell zone only, so the cells in both are in '
+                    f'{first} and are missing from {second}. If {second} '
+                    f'needs them, move or resize one of the two.',
+                    field_id='geometry', requested=[first, second],
+                    applied=first)
+
+    def _zone_shapes(self, surfaces) -> list:
+        """``(name, distance, cell zone)`` of the drawn closed shapes whose
+        surface makes faces of the mesh."""
+        from functools import partial
+
+        from foammesh.core.geometry import clear_point as measure
+
+        found = []
+        bounding = self._bounding_hex6_key()
+        for key, volume in self._elements('geometry').items():
+            shape = self._item_value(volume, 'shape')
+            if (self._item_value(volume, 'gType') != 'volume'
+                    or shape not in self._CLOSED_PRIMITIVE_SHAPES
+                    or bounding is not None and str(key) == str(bounding)):
+                continue
+            name = str(self._item_value(volume, 'name', f'volume_{key}'))
+            entry = surfaces.get(shape_word(name)) or {}
+            if not entry:
+                continue
+            p1, p2 = (list(map(float, volume.vector(field)))
+                      for field in ('point1', 'point2'))
+            radius = float(self._item_value(volume, 'radius', 1.0))
+            distance = (
+                partial(measure.box_distance, p1, p2) if shape == 'hex'
+                else partial(measure.sphere_distance, p1, radius)
+                if shape == 'sphere' else partial(
+                    measure.cylinder_distance, p1, p2, radius,
+                    bore=self._cylinder_bore(volume)))
+            found.append((name, distance, entry.get('cellZone')))
+        return found
+
+    @staticmethod
+    def _zone_solids_around(zone, point, surfaces, staged,
+                            bodies=None) -> list:
+        """``(name, distance, surface files)`` of the imported closed bodies
+        that hold *point* and lie inside the body of *zone*, not around it.
+
+        DP-8034. *bodies* gives the body each surface file is part of (its
+        key and name): one whose sides are files of their own is closed by
+        all of them together. A solid with walls holds the point of the body
+        around it as a zone does: no cell is left at that place.
+        """
+        from foammesh.core.geometry.clear_point import Solid
+        from foammesh.core.geometry.moves import encloses
+
+        def within(inner, outer):
+            return all(a <= c and d <= b for a, b, c, d in zip(
+                outer[0::2], outer[1::2], inner[0::2], inner[1::2]))
+
+        own = [polydata.GetBounds() for name, polydata in staged
+               if (surfaces.get(name) or {}).get('cellZone') == zone]
+        at = [value for value in point for _end in range(2)]
+        found, parts = [], {}
+        for name, polydata in staged:
+            if name in surfaces:
+                key, shown = (bodies or {}).get(name, (name, name))
+                parts.setdefault(key, (shown, []))[1].append((name, polydata))
+        for shown, pieces in parts.values():
+            entries = [surfaces[name] for name, _polydata in pieces]
+            boxes = [polydata.GetBounds() for _name, polydata in pieces]
+            box = [(min, max)[end % 2](item[end] for item in boxes)
+                   for end in range(6)]
+            if (any(entry.get('cellZone') == zone for entry in entries)
+                    or not within(at, box)
+                    or own and all(within(item, box) for item in own)
+                    or not encloses([(polydata, None) for _name, polydata
+                                     in pieces], [point])[0]):
+                continue
+            solid = Solid([polydata for _name, polydata in pieces])
+            if solid(point) <= 0:
+                found.append((shown, solid, [name for name, _p in pieces]))
+        return found
+
+    def _bodies_of_files(self) -> dict:
+        """``{surface file name: (body row key, body name)}``."""
+        rows = self._elements('geometry')
+        keys = self._group_geometry_binding_keys()
+        found = {}
+        for surface in self.surfaces:
+            for group in self._surface_groups(surface):
+                row = self._collection_item(
+                    'geometry', keys.get(group['solver_name']))
+                key = None if row is None else self._item_value(row, 'volume')
+                body = self._collection_item('geometry', key)
+                if body is not None:
+                    found[surface['name']] = (str(key), str(
+                        self._item_value(body, 'name', surface['name'])))
+        return found
+
+    def shared_walls(self) -> list:
+        """The solids snappyHexMesh is given, with the name each has in the
+        mesh, for `shared_wall_names` (DP-8166).
+
+        One that makes no wall of its own (an interface, a face zone) is in
+        the list without a name.
+        """
+        import numpy as np
+
+        from .shared_wall_names import Wall, solids_of
+
+        entries = self._refinement_surfaces()
+        keys = self._group_geometry_binding_keys()
+        folder = Path(self.case_dir) / 'constant' / 'triSurface'
+        drawn, walls = self._drawn_walls(), []
+        rows = [self._collection_item('geometry', keys.get(
+            group['solver_name'])) for surface in self.surfaces
+            for group in self._surface_groups(surface)]
+        if not drawn and None not in rows and len({
+                self._item_value(row, 'volume') for row in rows}
+                - {None}) == 1 and all(
+                    self._item_value(row, 'volume') for row in rows):
+            return []       # one part: nothing to read its file for
+        for surface in self.surfaces:
+            path = folder / str(surface.get('file') or '')
+            if path.suffix.lower() != '.stl' or not path.is_file():
+                continue
+            solids = solids_of(path)
+            entry = entries.get(surface['name']) or {}
+            groups = self._surface_groups(surface)
+            for group in groups:
+                row = self._collection_item(
+                    'geometry', keys.get(group['solver_name']))
+                key = (None if row is None
+                       else self._item_value(row, 'volume'))
+                part = self._collection_item('geometry', key)
+                for region in group['source_regions']:
+                    own = [triangles for name, triangles in solids.items()
+                           if region in (name, name.split(' ')[0])]
+                    if not own and len(groups) == 1:
+                        own = list(solids.values())
+                    if not own:
+                        continue
+                    said = (entry.get('regions') or {}).get(
+                        foam_word(region), {} if 'regions' in entry
+                        else entry)
+                    walls.append(Wall(
+                        group['solver_name'] if said and not entry.get(
+                            'faceZone') and not said.get('faceZone')
+                        else None,
+                        str(group['solver_name'] if row is None else
+                            self._item_value(row, 'name',
+                                             group['solver_name'])),
+                        None if part is None else str(key),
+                        np.concatenate(own), said.get('patchInfo') or {}))
+        for surface, patch in drawn:
+            entry = entries.get(patch) or {}
+            volume = self._owning_volume(surface)
+            triangles = self._drawn_triangles(volume)
+            if triangles is not None and not entry.get('faceZone'):
+                walls.append(Wall(
+                    patch, str(self._item_value(surface, 'name', patch)),
+                    str(self._item_value(surface, 'volume')), triangles,
+                    entry.get('patchInfo') or {}))
+        return walls
+
+    def _drawn_triangles(self, volume):
+        """The surface of a drawn box, sphere or cylinder, as triangles."""
+        return self.drawn_shape_triangles(self._drawn_shape(volume))
+
+    def _drawn_shape(self, volume) -> dict:
+        """What :meth:`drawn_shape_triangles` needs of a drawn shape."""
+        return {'shape': str(self._item_value(volume, 'shape')),
+                **{field: [float(value) for value in volume.vector(field)]
+                   for field in ('point1', 'point2')},
+                'radius': float(self._item_value(volume, 'radius', 1.0)),
+                'bore': self._cylinder_bore(volume)}
+
+    def drawn_surface_levels(self) -> list:
+        """``(key, volume, surface name, [minimum, maximum], is a boundary)``
+        of each drawn shape whose own surface refines the mesh (DP-8859)."""
+        said, self.warnings = self.warnings, []
+        try:
+            entries = {**self._open_primitive_refinement_surfaces(),
+                       **self._closed_primitive_refinement_surfaces()}
+        finally:
+            self.warnings = said
+        found, surfaces = [], {}
+        for _key, row in self._elements('geometry').items():
+            if self._item_value(row, 'gType') == 'surface':
+                surfaces.setdefault(str(self._item_value(row, 'volume')), row)
+        for key, row in self._elements('geometry').items() if entries else ():
+            entry = entries.get(shape_word(str(self._item_value(
+                row, 'name', f'volume_{key}'))))
+            if (entry is None or self._item_value(row, 'gType') != 'volume'
+                    or self._item_value(row, 'shape')
+                    not in self._DRAWN_SHAPES):
+                continue
+            surface = surfaces.get(str(key))
+            found.append((str(key), row, '' if surface is None else str(
+                self._item_value(surface, 'name', '')),
+                [int(level) for level in entry['level']],
+                not entry.get('faceZone')))
+        return found
+
+    @staticmethod
+    def drawn_shape_triangles(drawn: dict, reach: float = 0.0):
+        """The triangles of the shape *drawn*; ``None`` of one with none. A
+        plane has no end: a square *reach* to each side stands for it."""
+        import numpy as np
+
+        from foammesh.core.geometry.annulus import _frame, annulus_triangles
+        from foammesh.core.geometry.touching_walls import triangles_of
+
+        shape, radius, bore = (
+            drawn[key] for key in ('shape', 'radius', 'bore'))
+        one, two = (np.array(drawn[key], dtype=float)
+                    for key in ('point1', 'point2'))
+        if shape in ('hex', 'hex6'):            # DP-8859
+            from vtkmodules.vtkFiltersSources import vtkCubeSource
+
+            source = vtkCubeSource()
+            source.SetBounds(*np.stack([
+                np.minimum(one, two), np.maximum(one, two)], 1).reshape(-1))
+        elif shape == 'sphere':
+            from vtkmodules.vtkFiltersSources import vtkSphereSource
+
+            source = vtkSphereSource()
+            source.SetCenter(*one)
+            source.SetRadius(radius)
+            source.SetThetaResolution(64)
+            source.SetPhiResolution(64)
+        elif shape == 'cylinder' and (one != two).any():
+            if bore > 0:
+                return np.array(annulus_triangles(
+                    one, two, radius, bore), dtype=float).reshape(-1, 3, 3)
+            across, up = np.array(_frame(one, two), dtype=float)
+            turn = np.linspace(0.0, 2.0 * np.pi, 65)[:, None]
+            rim = radius * (np.cos(turn) * across + np.sin(turn) * up)
+            rim[-1] = rim[0]
+            a, b = one + rim[:-1], one + rim[1:]
+            c, d = two + rim[:-1], two + rim[1:]
+            first, last = (np.broadcast_to(end, a.shape)
+                           for end in (one, two))
+            return np.concatenate([np.stack(corners, 1) for corners in (
+                (a, b, d), (a, d, c), (first, b, a), (last, c, d))])
+        elif shape == 'plate':
+            sides = [np.where(np.arange(3) == axis, two, 0.0)
+                     for axis in range(3) if two[axis]]
+            if len(sides) != 2:
+                return None
+            a, b = one + sides[0], one + sides[1]
+            return np.array([(one, a, a + sides[1]), (one, a + sides[1], b)])
+        elif shape in ('disk', 'plane') and two.any():
+            wide = radius if shape == 'disk' else reach
+            if wide <= 0:
+                return None
+            across, up = np.array(_frame(one * 0, two), dtype=float)
+            turn = np.linspace(0.0, 2.0 * np.pi, 65 if shape == 'disk'
+                               else 5)[:, None]
+            rim = one + wide * (np.cos(turn) * across + np.sin(turn) * up)
+            return np.stack([np.broadcast_to(one, rim[1:].shape),
+                             rim[:-1], rim[1:]], 1)
+        else:
+            return None
+        source.Update()
+        return triangles_of(source.GetOutput())
 
     def surface_role_refusals(self, prepared_geometry=None) -> list:
         """Every :class:`SurfaceRoleRefusal` the dictionaries would meet.
@@ -3376,9 +4596,11 @@ class CaseBuilder:
         it only the relations, which need no file, are judged. Anything other
         than a surface-role refusal is left to the run that meets it.
         """
+        self._dry_pass = True
         if prepared_geometry is not None:
             self.prepared_geometry = prepared_geometry
             self.surfaces = staged_surface_plan(prepared_geometry)
+            self.surfaces = self._apart_by_role()
         refusals: list = []
         try:
             intent = self._surface_intent()
@@ -3392,27 +4614,62 @@ class CaseBuilder:
             pass
         if prepared_geometry is None:
             return refusals
-        try:
-            bindings = self._group_geometry_bindings()
-            binding_keys = self._group_geometry_binding_keys()
-            omitted = self._omitted_interface_sides(intent)
-        except Exception:  # noqa: BLE001 - the run says why, by itself
-            return refusals
-        for surface in self.surfaces:
+        if self._bindings_of_a_dry_pass(intent) is None:
+            return refusals         # the run says why, by itself
+        entries = self._dry_refinement_entries(intent, refusals)
+        for shapes in (self._open_primitive_refinement_surfaces,
+                       self._closed_primitive_refinement_surfaces):
             try:
-                self._surface_refinement_entry(
-                    surface, bindings, binding_keys, intent, omitted)
+                shapes()
+            except SurfaceRoleRefusal as refusal:
+                refusals.append(refusal)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._take_the_box_of(prepared_geometry)
+            refusals.extend(self._faces_open_to_the_block(intent))
+            refusals.extend(self._zone_bodies_out_of_reach(entries))
+            refusals.extend(self._zones_with_walls_all_round(entries))
+        except Exception as error:  # noqa: BLE001 - the run says it itself
+            logger.info('the zone bodies were not judged: %s', error)
+        return refusals
+
+    def _bindings_of_a_dry_pass(self, intent) -> tuple | None:
+        try:
+            return (self._group_geometry_bindings(),
+                    self._group_geometry_binding_keys(), intent,
+                    self._omitted_interface_sides(intent))
+        except Exception:  # noqa: BLE001 - the run says why, by itself
+            return None
+
+    def _dry_refinement_entries(self, intent, refusals) -> dict:
+        """The ``refinementSurfaces`` entries, with nothing written: what is
+        refused is added to *refusals*."""
+        given, entries = self._bindings_of_a_dry_pass(intent), {}
+        for surface in self.surfaces if given else ():
+            try:
+                entry = self._surface_refinement_entry(surface, *given)
+                if entry is not None:
+                    entries[surface['name']] = entry
             except SurfaceRoleRefusal as refusal:
                 refusals.append(refusal)
             except Exception:  # noqa: BLE001
                 continue
-        try:
-            self._closed_primitive_refinement_surfaces()
-        except SurfaceRoleRefusal as refusal:
-            refusals.append(refusal)
-        except Exception:  # noqa: BLE001
-            pass
-        return refusals
+        return entries
+
+    def _take_the_box_of(self, prepared_geometry) -> None:
+        """Measure the grid over the prepared geometry, as the run does: a
+        dry pass is made with the unit box."""
+        manifest = (prepared_geometry.get('manifest')
+                    if isinstance(prepared_geometry, dict)
+                    else getattr(prepared_geometry, 'manifest', None)) or {}
+        boxes = [source.get('bbox') for source in manifest.get('sources') or ()
+                 if isinstance(source, dict)]
+        if boxes and all(box and len(box) == 6 for box in boxes):
+            from foammesh.core.geometry import BBox
+
+            self.bbox = BBox(*((min, max)[end % 2](
+                float(box[end]) for box in boxes) for end in range(6)))
 
     def _surface_refinement_entry(self, surface, bindings, binding_keys,
                                   intent, omitted):
@@ -3421,6 +4678,9 @@ class CaseBuilder:
         :meth:`_refinement_surfaces` so a dry pass can judge each file)."""
         groups = self._surface_groups(surface)
         group_entries = {}
+        if all(binding_keys.get(group['solver_name']) in omitted
+               for group in groups):
+            return None
         for group in groups:
             if binding_keys.get(group['solver_name']) in omitted:
                 # The neighbour side of a non-conformal interface: on
@@ -3434,8 +4694,11 @@ class CaseBuilder:
                         'interface and shares its surface file with '
                         'other surfaces, so it cannot be left out of the '
                         'snappyHexMesh surfaces on its own',
-                        'Import or split it as a surface of its own, or '
-                        'make the interface conformal.')
+                        # DP-8309. By hand a conformal pair of two surfaces
+                        # is refused as well; Automatic cuts them into one.
+                        'Make the interface conformal with Automatic, which '
+                        'cuts the shared part out of both, or import this '
+                        'surface from a file of its own.')
                 continue
             geometry, refinement = self._surface_refinement(group, bindings)
             minimum = maximum = 0
@@ -3592,6 +4855,7 @@ class CaseBuilder:
                     'Use one shared surface for the contact (Split '
                     'interfaces makes it), or make the interface '
                     'non-conformal.', subject='Relation')
+        yield from self._dropped_wall_refusals(intent)
         # Plan 49 SR3/SR4 (DP-5791). The periodic pairs, read through their
         # one adapter: a pair measured not to match under its transform is
         # refused with the measurement; one that could not be measured is
@@ -3627,8 +4891,124 @@ class CaseBuilder:
                     'periodic_pair_unverified',
                     f'Periodic pair {label} was not measured '
                     f'({pair["verificationReason"] or "no verdict"}); '
-                    'createNonConformalCouples checks the match when the '
+                    'OpenFOAM checks the match when the '
                     'export couples it.', field_id=pair['relationId'])
+
+    #: DP-7561. ``share_off`` of the sides already measured, by the prepared
+    #: revision and the surfaces: the page asks again at every change.
+    _share_off_cache: dict = {}
+
+    def _dropped_wall_refusals(self, intent):
+        """Refuse an interface one of whose sides has walls of its own.
+
+        DP-7561. Of a non-conformal pair the owner side is cut and the
+        neighbour left out, since both lie on the same faces. A neighbour
+        that lies there only in part took its other walls out of the mesh
+        with it, and its region filled the background box around the model.
+        The rest of an owner that lies there only in part was no wall either:
+        cells were kept on both sides of it. A pair whose triangles cannot be
+        read is left as it was.
+        """
+        from foammesh.db import surface_intent as model
+
+        from .surface_roles import relation_label
+
+        lies_on: dict[tuple, set] = {}
+        labels = {}
+        for key, relation in sorted(intent.relations.items(),
+                                    key=lambda item: str(item[0])):
+            if not isinstance(relation, dict) \
+                    or model._text(relation.get('state')) != model.VALID:
+                continue
+            zone = self._zone_interface(intent, relation)
+            if zone is not None:
+                kept, side = zone.zone_surface, zone.parent_surface
+            elif model._text(relation.get('kind')) == model.NON_CONFORMAL:
+                kept = relation.get('ownerSurface')
+                side = relation.get('neighbourSurface')
+            else:
+                continue
+            if None in (kept, side) or str(kept) == str(side):
+                continue
+            # One side may meet several bodies, each a pair of its own.
+            pairs = [((str(side), True), str(kept))]
+            if zone is None:
+                pairs.append(((str(kept), False), str(side)))
+            for held, other in pairs:
+                lies_on.setdefault(held, set()).add(other)
+                labels.setdefault(held, relation_label(
+                    relation, f'relation {key}'))
+        if not lies_on:
+            return
+        from foammesh.core.geometry.touching_walls import (
+            OFF_SHARE, SPLIT_THE_CONTACT)
+
+        told = set()
+        for (side, left_out), kept in sorted(
+                lies_on.items(), key=lambda item: (not item[0][1], item[0])):
+            if labels[side, left_out] in told:
+                continue
+            share = self._share_off(intent, side, sorted(kept))
+            if share is None or share <= OFF_SHARE:
+                continue
+            told.add(labels[side, left_out])
+            name = self._surface_label(intent.row(side), {})
+            others = ', '.join(self._surface_label(intent.row(key), {})
+                               for key in sorted(kept))
+            if share >= 1.0 - 1e-9:
+                # DP-8253. Up to 1.1.18 such walls were paired by Automatic.
+                yield SurfaceRoleRefusal(
+                    labels[side, left_out],
+                    f'{name} and {others} are paired as an interface, but '
+                    'they do not lie on each other',
+                    f'Choose the wall that touches {others} as its partner on '
+                    'the Geometry page, or make both external boundaries.',
+                    subject='Relation')
+                continue
+            yield SurfaceRoleRefusal(
+                labels[side, left_out],
+                (f'snappyHexMesh cuts {others} and leaves {name} out, but '
+                 f'{name} lies on it only in part: {share:.0%} of it would '
+                 'be missing from the mesh') if left_out else
+                (f'snappyHexMesh makes all of {name} the interface, but it '
+                 f'touches {others} only in part: {share:.0%} of it would no '
+                 'longer be a wall'),
+                SPLIT_THE_CONTACT,
+                subject='Relation')
+
+    def _share_off(self, intent, side, kept):
+        """How much of surface *side* lies off the *kept* ones, or ``None``
+        when their triangles cannot be read (DP-7561)."""
+        import numpy as np
+
+        from foammesh.core.geometry.interface_contact import (
+            face_triangles, group_manifest_of, prepared_in_full)
+        from foammesh.core.geometry.touching_walls import share_off
+
+        prepared = prepared_in_full(self.prepared_geometry)
+        if not prepared:
+            return None
+        uuids = [str((intent.row(key) or {}).get('patchUuid') or '')
+                 for key in (side, *kept)]
+        reference = prepared.get('reference') or {}
+        revision = (str(reference.get('root') or ''), str(
+            group_manifest_of(prepared).get('prepared_revision_id')
+            or reference.get('revision_id') or ''))
+        cache = CaseBuilder._share_off_cache
+        if any(revision) and (revision, *uuids) in cache:
+            return cache[(revision, *uuids)]
+        try:
+            read = [face_triangles(prepared, uuid)[0] for uuid in uuids]
+            share = (None if any(item is None for item in read) else
+                     share_off(read[0], np.concatenate(read[1:])))
+        except (OSError, ValueError, TypeError) as error:
+            logger.info('interface side not measured: %s', error)
+            return None
+        if any(revision):
+            if len(cache) > 200:
+                cache.clear()
+            cache[(revision, *uuids)] = share
+        return share
 
     def _zone_interface(self, intent, relation):
         """The cell-zone interface *relation* is, or ``None``.
@@ -3658,11 +5038,235 @@ class CaseBuilder:
                 pass
         return found.get(str(relation.get('relationId') or ''))
 
+    #: DP-8943. The name end of the file a cut one is cut from, and of the
+    #: pieces of it.
+    WHOLE_SUFFIX = '_whole'
+
+    def _zone_face_rows(self, intent) -> dict:
+        """``{body row key: its surfaces that bound its cell zone inside the
+        mesh}`` of the imported bodies typed Cell zone."""
+        from foammesh.db import surface_intent as model
+
+        rows = intent.document.get('geometry') or {}
+        found = {}
+        for key, row in rows.items():
+            if not (model._is_surface(row) and row.get('path')):
+                continue
+            volume = model._text(row.get('volume'))
+            role = intent.role(key)
+            zones = [item.zone_volume for item in (
+                self._zone_interface(intent, item)
+                for item in intent.relations_of(key)) if item is not None
+                ] if role == model.NON_CONFORMAL else []
+            if zones and volume not in zones:
+                # DP-8960. A surface of two solids is a row of the other one.
+                volume = zones[0]
+            body = rows.get(volume)
+            if (isinstance(body, dict)
+                    and model._text(body.get('cfdType')) == 'cellZone'
+                    and (role == model.INTERNAL or zones)):
+                found.setdefault(volume, []).append(
+                    str(key))
+        return found
+
+    def _judged_zone(self, intent, what, volume, faces):
+        """What ``zone_faces`` says of a body, measured once for as long as
+        the shapes, the region points and the faces are the same."""
+        from foammesh.core.geometry import zone_faces
+
+        document = intent.document
+        rows = document.get('geometry') or {}
+        known = (what, str(volume), tuple(sorted(faces)),
+                 self._held_triangles(rows), json.dumps(
+                     [document.get('region'), document.get('baseGrid'),
+                      document.get('surfaceRelations'),
+                      (document.get('gmsh') or {}).get('farfield')],
+                     sort_keys=True, default=str))
+        cache = CaseBuilder._open_faces_cache
+        if known not in cache:
+            if len(cache) > 50:
+                cache.clear()
+            cache[known] = (
+                zone_faces.outer_walls(self.db, document, volume)
+                if what == 'walls' else zone_faces.zone_contacts(
+                    self.db, document, volume, faces))
+        return cache[known]
+
+    def _zone_contacts(self, intent) -> list:
+        """``(body row key, faces, left out, in part, past)`` of each."""
+        found = []
+        for volume, faces in self._zone_face_rows(intent).items():
+            try:
+                found.append((volume, faces, *self._judged_zone(
+                    intent, 'contacts', volume, faces)))
+            except Exception as error:  # noqa: BLE001 - as drawn
+                logger.info('what touches %s was not read: %s', volume, error)
+        return found
+
+    def _zone_faces_in_part(self, intent) -> list:
+        """The refusals of the contacts of a zone body that cannot be cut."""
+        from foammesh.core.geometry.touching_walls import SPLIT_THE_CONTACT
+
+        refused = []
+        for volume, _faces, _left, partly, past in self._zone_contacts(intent):
+            if not partly and not past:
+                continue
+            name = str(intent.row(volume).get('name'))
+            refused.append(SurfaceRoleRefusal(
+                ', '.join(self._surface_label(intent.row(key), {})
+                          for key in partly or past),
+                f'it lies on a face of {name}, which is a cell zone, only in '
+                'part' if partly else
+                f'it is an internal face of {name}, and only a part of it '
+                'lies on another body',
+                SPLIT_THE_CONTACT))
+        return refused
+
+    def _whole_files(self) -> list:
+        """The names of the files the pieces of :meth:`_apart_by_role` are
+        cut from."""
+        return list(dict.fromkeys(
+            f"surface_{surface['geometry_id']}{self.WHOLE_SUFFIX}"
+            for surface in self.surfaces if surface.get('piece')))
+
+    def _apart_by_role(self) -> tuple:
+        """``self.surfaces`` with the zone faces in files of their own.
+
+        DP-8943. snappyHexMesh makes one face zone of a surface file and
+        leaves out whole files only. The faces of a cell zone that share a
+        file with walls, and the walls of a neighbour that lie on them, were
+        refused; each becomes a file of its own here. Every other file stays
+        as it is.
+        """
+        try:
+            intent = self._surface_intent()
+            contacts = self._zone_contacts(intent)
+            if not contacts:
+                return self.surfaces
+            keys = self._group_geometry_binding_keys()
+        except Exception as error:  # noqa: BLE001 - said when it is written
+            logger.info('the zone faces were not read: %s', error)
+            return self.surfaces
+        kind = {}
+        for volume, faces, left, _partly, _past in contacts:
+            kind.update(dict.fromkeys(left, 'left_out'))
+            kind.update(dict.fromkeys(faces, f'zone{volume}'))
+        found = []
+        for surface in self.surfaces:
+            pieces = {}
+            if Path(str(surface['file'])).suffix.lower() == '.stl':
+                for group in surface.get('groups') or ():
+                    name = group.get('solver_name') if isinstance(
+                        group, dict) else group
+                    pieces.setdefault(kind.get(keys.get(name)), []).append(
+                        group)
+            if len(pieces) < 2:
+                found.append({**surface, 'left_out': True}
+                             if 'left_out' in pieces else surface)
+                continue
+            for name, groups in pieces.items():
+                stem = surface['name'] + (f'_{name}' if name else '')
+                found.append({**surface, 'name': stem, 'file': f'{stem}.stl',
+                              'groups': tuple(groups), 'piece': True,
+                              **({'left_out': True} if name == 'left_out'
+                                 else {})})
+        return tuple(found)
+
+    def spaces_of_the_zones(self) -> list[set]:
+        """The body rows that are one space of the mesh: each cell zone with
+        the bodies its faces open it to (DP-8943), and the bodies an
+        interface joins (DP-8960)."""
+        from foammesh.core.geometry import zone_faces
+        from foammesh.db import surface_intent as model
+
+        intent = self._surface_intent()
+        spaces = [{str(volume), *(str(intent.row(key).get('volume'))
+                                  for key in left)}
+                  for volume, _faces, left, _partly, _past
+                  in self._zone_contacts(intent)]
+        for key, row in (intent.document.get('geometry') or {}).items():
+            if model._text(row.get('gType')) == 'volume':
+                spaces += [{str(model.region_key(relation[side])) for side in (
+                    'ownerRegion', 'neighbourRegion')} for relation in
+                    zone_faces.interfaces_of(intent.document, key).values()]
+        found: list[set] = []
+        for space in spaces:
+            apart = [other for other in found if not other & space]
+            found = [*apart, space.union(*(
+                other for other in found if other & space))]
+        return [space for space in found if len(space) > 1]
+
+    def _write_pieces(self, tri_surface, records) -> list:
+        """Cut the staged files where :meth:`_apart_by_role` asks for it.
+        Returns the *records* of the files there are then."""
+        whole = {str(record['geometry_id']): record for record in records}
+        self.surfaces = self._apart_by_role()
+        blocks, written = {}, []
+        for surface in self.surfaces:
+            record = whole[str(surface['geometry_id'])]
+            if not surface.get('piece'):
+                written.append({**record, 'left_out': True}
+                               if surface.get('left_out') else record)
+                continue
+            if record['file'] not in blocks:
+                source = tri_surface / record['file']
+                blocks[record['file']] = _stl_solid_blocks(source)
+                shutil.copy2(source, tri_surface / (
+                    f"{record['name']}{self.WHOLE_SUFFIX}.stl"))
+            destination = tri_surface / surface['file']
+            temporary = destination.with_suffix('.stl.tmp')
+            names = {str(name) for group in self._surface_groups(surface)
+                     for name in group['source_regions']}
+            with temporary.open('wb') as stream:
+                for name, parts in blocks[record['file']].items():
+                    if name in names or name.split(' ')[0] in names:
+                        for block in parts:
+                            stream.write(block)
+            replace_retrying(temporary, destination)
+            written.append({
+                **record, 'name': surface['name'], 'file': surface['file'],
+                'path': str(destination), 'sha256': _sha256_file(destination),
+                'bytes': destination.stat().st_size,
+                'groups': surface['groups'], 'piece': True,
+                **({'left_out': True} if surface.get('left_out') else {})})
+        return written
+
+    def _refuse_pieces_of_other_roles(self) -> None:
+        """A surface that became, or no longer is, a face of a zone after the
+        files were cut (DP-8943)."""
+        staged, whole = self.surfaces, {}
+        for surface in staged:
+            if not surface.get('piece'):
+                whole[surface['name']] = surface
+                continue
+            name = f"surface_{surface['geometry_id']}"
+            held = whole.setdefault(name, {
+                **surface, 'name': name, 'file': f'{name}.stl', 'groups': ()})
+            held['groups'] += tuple(surface['groups'])
+            held['piece'] = held['left_out'] = False
+
+        def cut(surfaces):
+            return {surface['name']: sorted(
+                group['solver_name'] for group in self._surface_groups(
+                    surface)) for surface in surfaces if surface.get('piece')}
+
+        self.surfaces = tuple(whole.values())
+        asked = self._apart_by_role()
+        self.surfaces = staged
+        if cut(asked) != cut(staged):
+            raise ValueError(
+                'The surfaces inside the mesh were changed after the surfaces '
+                'of this mesh were written. Run Base grid again first.')
+
     def _omitted_interface_sides(self, intent) -> set:
-        """Row keys of the non-conformal neighbour sides snappy leaves out."""
+        """Row keys of the non-conformal neighbour sides snappy leaves out,
+        and of the walls that lie on the faces of a cell zone (DP-8943)."""
         from foammesh.db import surface_intent as model
 
         omitted = set()
+        for _volume, _faces, left, _partly, _past in self._zone_contacts(
+                intent):
+            omitted.update(left)
         for relation in intent.relations.values():
             if not isinstance(relation, dict):
                 continue
@@ -3752,7 +5356,9 @@ class CaseBuilder:
         if role in model.ZONE_FACE_ROLES:
             # DP-6678 (R19). A jump surface is meshed exactly as an internal
             # face; the export splits its face zone into a pair of patches.
-            return {'faceZone': name, 'faceType': 'internal'}
+            return {'faceZone': name, 'faceType': 'internal',
+                    **self._internal_face_cell_zone(
+                        role, group, geometry, refinement, row)}
         if role == model.BAFFLE:
             # DP-5760/DP-5784. An impermeable sheet: both sides walls, no
             # coupling of any kind (SR0 probe 3: zero flux through it).
@@ -3796,6 +5402,66 @@ class CaseBuilder:
         raise SurfaceRoleRefusal(
             label, f'its role "{role}" is not one snappyHexMesh can build',
             'Choose another role.')
+
+    def _internal_face_cell_zone(self, role, group, geometry, refinement,
+                                 row) -> dict:
+        """The cell zone of an imported body whose surfaces are internal faces.
+
+        DP-8034. Geometry > Rotating or porous zone types an imported body
+        Cell zone and makes its surfaces internal faces. They were written as
+        a face zone alone, and snappyHexMesh made no ``cellZones`` at all
+        (measured: a porous body in a duct), so a rotating or porous set-up
+        had no cells to act on. The cells are named from a point inside the
+        body, as for a sliding zone: the one recorded for it, or one measured
+        inside its closed surfaces. Without either nothing is written, and
+        :meth:`_say_bodies_without_their_zone` says so.
+        """
+        from foammesh.db import surface_intent as model
+
+        key = model._text(row.get('volume'))
+        volume = self._collection_item('geometry', key) if key else None
+        if (volume is None or self._item_value(volume, 'gType') != 'volume'
+                or str(self._enum_value(self._item_value(
+                    volume, 'cfdType')) or '') != 'cellZone'):
+            return {}
+        if role == model.JUMP and sum(
+                str(self._item_value(other, 'volume')) == key
+                for other in self._elements('geometry').values()
+                if self._item_value(other, 'gType') == 'surface') > 1:
+            # One side of the body is a fan or a porous sheet, whose face
+            # zone keeps its own name; the other sides carve the zone.
+            return {}
+        zone = self._zone_name(volume)
+        if str(self._enum_value(self._item_value(
+                refinement, 'zoneMode', 'inside')) or 'inside') != 'inside':
+            return {'cellZone': zone,
+                    **self._zone_selection(refinement, group)}
+        seed = self._interface_seed(geometry, refinement, volume=volume)
+        if seed is None:
+            points = self.__dict__.setdefault('_body_points', {})
+            held = (key, tuple(str(item['file']) for item in self.surfaces))
+            if held not in points:
+                points[held] = self._body_inside_point(key)
+            if points[held] is None:
+                self.__dict__.setdefault('_unzoned_bodies', {})[zone] = str(
+                    self._item_value(volume, 'name', zone))
+                return {}
+            seed = {'mode': 'insidePoint', 'insidePoint': points[held]}
+        return {'cellZone': zone, **seed}
+
+    def _say_bodies_without_their_zone(self, surfaces) -> None:
+        """DP-8034. Name each body typed Cell zone that no surface zones."""
+        made = {entry.get('cellZone') for entry in surfaces.values()}
+        for zone, name in self.__dict__.pop('_unzoned_bodies', {}).items():
+            if zone not in made:
+                self.warn(
+                    'zone.body_not_closed',
+                    f'{name} is a cell zone, but its surfaces do not close '
+                    f'around it, so no point inside it is known and the mesh '
+                    f'gets no cell zone {zone}. Close the body, or give the '
+                    f'surface refinement of one of its surfaces the zone '
+                    f'selection "insidePoint" and a point inside {name}.',
+                    field_id='geometry', requested='cellZone', applied=None)
 
     def _interfaces_without_free_standing_faces(self, castellated) -> None:
         """No free-standing zone faces where a region interface is cut.
@@ -3945,7 +5611,10 @@ class CaseBuilder:
             raise SurfaceRoleRefusal(
                 label, 'it is an open interface carving the cell zone of '
                 f'{zone}, and no point inside that body is recorded',
-                f'Give {zone} its inside point, then mesh again.')
+                f'On the Refinement page set Cell zone side of the group of '
+                f'{label} to Inside point and give a point in {zone}, then '
+                'mesh again.',
+                on_refinement=True)
         entry = {'cellZone': zone, 'faceZone': name, 'faceType': 'internal'}
         entry.update(self._zone_selection(refinement, group))
         return entry
@@ -4026,6 +5695,14 @@ class CaseBuilder:
                        for region, entry in group_entries.items()}
             return {'level': [0, 0], **lifted, 'regions': regions}
         named = sorted(region for region, keys in zoned.items() if keys)
+        if all(zoned.values()) and len(shapes) == 1:
+            # DP-7570. They have the same role already.
+            raise SurfaceRoleRefusal(
+                ', '.join(named), f'they have one role and share the surface '
+                f'file {surface["name"]}, and snappyHexMesh makes one face '
+                'zone or baffle of a surface file, so they would become one',
+                'Import each from a file of its own, or merge them into one '
+                'boundary.')
         raise SurfaceRoleRefusal(
             ', '.join(named), f'it shares the surface file {surface["name"]} '
             'with surfaces of another role, and snappyHexMesh reads face '
@@ -4093,6 +5770,10 @@ class CaseBuilder:
         ``boundary`` by default, so that would carve every refinement box.
         When the row says ``boundary`` the substitution is said. A row the
         user typed ``interface`` becomes a baffle, as an imported one does.
+
+        DP-7805. A boundary the person stated on the shape's surface is what
+        they asked for, so it is written as one; only the boundary a new
+        shape starts with is kept internal.
         """
         result: dict[str, dict] = {}
         bound = list(self._bound_closed_primitive_surfaces())
@@ -4120,13 +5801,22 @@ class CaseBuilder:
             # Plan 49 SR4. The shape surface's role, not its cfdType: a
             # blocking baffle is a wall pair; an unassessed hand-ticked
             # interface is refused like any other (DP-5760/DP-5784).
-            role = self._primitive_surface_role(intent, surface, surface_name)
+            zone = self._primitive_cell_zone(volume, group)
+            role = self._primitive_surface_role(
+                intent, surface, surface_name, zoned=bool(zone))
+            if role == 'regionInterfaceNonConformal':
+                self._zone_interface_lowered = True     # DP-6678, DP-7801
             if role == 'blockingBaffle':
-                entry.update({'faceZone': surface_name, 'faceType': 'baffle',
+                entry.update({'faceZone': shape_word(surface_name),
+                              'faceType': 'baffle',
                               'patchInfo': {'type': 'wall'}})
+            elif not zone and (wall := self._stated_boundary(
+                    intent, surface, surface_name)):
+                entry.update(wall)
             else:
-                entry.update({'faceZone': surface_name, 'faceType': 'internal'})
-                entry.update(self._primitive_cell_zone(volume))
+                entry.update({'faceZone': shape_word(surface_name),
+                              'faceType': 'internal'})
+                entry.update(zone)
                 if role == 'externalBoundary':
                     self.warn(
                         'refinement.primitive_surface.kept_internal',
@@ -4135,33 +5825,97 @@ class CaseBuilder:
                         f'is refined at level ({minimum} {maximum}) by group '
                         f'{group_name} and kept as internal faces (faceZone '
                         f'{surface_name}); it is not made a wall, which would '
-                        f'cut the shape out of the domain.',
+                        f'cut the shape out of the domain.' + (
+                            '' if zone else ' ' + self._HOW_TO_MAKE_A_WALL),
                         field_id='meshing.castellation.surface_refinements',
                         requested='boundary', applied='internal faceZone',
                         severity='info')
-            result[volume_name] = entry
+            result[shape_word(volume_name)] = entry
         result.update(self._unbound_zone_primitives(
             {key for key, *_rest in bound}))
         return result
 
-    def _primitive_cell_zone(self, volume) -> dict:
-        """``cellZone`` + ``mode inside`` for a shape that is a cell zone.
+    _HOW_TO_MAKE_A_WALL = (
+        'If it is a solid body in the flow, set the role of its surface to '
+        'External boundary and its purpose to Wall in the surface settings.')
+
+    def _stated_boundary(self, intent, surface, label) -> dict | None:
+        """``patchInfo`` of a drawn shape whose surface a person, or the
+        model file, said to be an external boundary; ``None`` for the
+        boundary every new shape starts as (DP-7805)."""
+        from foammesh.db import surface_intent as model
+
+        key = self._intent_key_of(intent, surface)
+        if (key is None or intent.role(key) != model.EXTERNAL
+                or intent.state(key) == model.UNRESOLVED
+                or intent.origin(key) not in model.STATED_ORIGINS
+                or str(key) in intent.assessed_here):
+            return None
+        row = intent.row(key)
+        return {'patchInfo': {'type': self._external_patch_type(
+            label, category=model._text(row.get('boundaryCategory')) or 'wall',
+            patch_type=model._text(row.get('meshPatchType')),
+            inferred=False)}}
+
+    def _drawn_walls(self):
+        """``(surface row, patch name)`` of every drawn shape written as a
+        boundary of the mesh; snappyHexMesh names the patch as the shape."""
+        intent = None
+        bounding = self._bounding_hex6_key()
+        for _key, surface in self._elements('geometry').items():
+            if (self._item_value(surface, 'gType') != 'surface'
+                    or self._item_value(surface, 'shape')
+                    not in self._CLOSED_PRIMITIVE_SHAPES):
+                continue
+            volume = self._owning_volume(surface)
+            volume_key = str(self._item_value(surface, 'volume'))
+            if (volume is None or self._primitive_cell_zone(volume)
+                    or self._item_value(volume, 'shape')
+                    not in self._CLOSED_PRIMITIVE_SHAPES
+                    or bounding is not None and volume_key == str(bounding)):
+                continue
+            intent = intent or self._surface_intent()
+            if self._stated_boundary(intent, surface, str(
+                    self._item_value(surface, 'name', ''))):
+                yield surface, shape_word(str(self._item_value(
+                    volume, 'name', f'volume_{volume_key}')))
+
+    def drawn_boundaries(self) -> tuple[tuple[str, str], ...]:
+        """``(patch, category)`` of the :meth:`_drawn_walls` (DP-8393)."""
+        return tuple(
+            (patch, str(self._item_value(surface, 'boundaryCategory', '')
+                        or 'wall'))
+            for surface, patch in self._drawn_walls())
+
+    def drawn_patches(self) -> dict[str, str]:
+        """``{key of the shape: patch}`` of the :meth:`_drawn_walls`."""
+        return {str(self._item_value(surface, 'volume')): patch
+                for surface, patch in self._drawn_walls()}
+
+    def _primitive_cell_zone(self, volume, group=None) -> dict:
+        """``cellZone`` and its ``mode`` for a shape that is a cell zone.
 
         DP-7038. Geometry > Rotating or porous zone types the new box,
         sphere or cylinder ``cfdType cellZone`` and its surface an internal
         face, but the surface was written as a ``faceZone`` alone: snappy
         made the face zone and no cell zone, so an MRF, sliding or porous
         set-up had no cells to act on. A closed searchable shape knows its
-        own inside, so ``mode inside`` selects the zone's cells.
+        own inside, so ``mode inside`` selects the zone's cells -- unless
+        the refinement *group* of its surface asks for another side
+        (DP-7573: that choice was offered and not read).
         """
         cfd_type = str(self._enum_value(
             self._item_value(volume, 'cfdType', 'none')) or 'none')
         if cfd_type != 'cellZone':
             return {}
-        return {'cellZone': self._zone_name(volume), 'mode': 'inside'}
+        zone = self._zone_name(volume)
+        if group is None:
+            return {'cellZone': zone, 'mode': 'inside'}
+        return {'cellZone': zone,
+                **self._zone_selection(group, {'solver_name': zone})}
 
     def _unbound_zone_primitives(self, bound_keys) -> dict:
-        """Cell-zone shapes no surface refinement group refines.
+        """Cell zones, and shapes given a role, that no group refines.
 
         DP-7038. A zone made on the sheet binds no surface group, and only
         a bound surface reached ``refinementSurfaces``, so such a zone wrote
@@ -4187,24 +5941,85 @@ class CaseBuilder:
                     not in self._CLOSED_PRIMITIVE_SHAPES):
                 continue
             zone = self._primitive_cell_zone(volume)
-            if not zone:
-                continue
             volume_name = str(self._item_value(
                 volume, 'name', f'volume_{volume_key}'))
             surface_name = str(self._item_value(
                 surface, 'name', f'{volume_name}_surface'))
             if intent is None:
                 intent = self._surface_intent()
-            # An MRF or porous zone's surface is an internal face; a sliding
-            # zone's is a non-conformal interface, lowered elsewhere.
-            if self._intent_role_of(intent, surface) != 'internalFace':
+            # An MRF or porous zone's surface is an internal face.
+            # DP-7801. A sliding zone's is a non-conformal interface around
+            # its cell zone: cut as the same internal faces, which the export
+            # splits into the pair, as ``_lower_role`` does for a body.
+            # DP-7563. A jump surface or a baffle stated on a shape is its
+            # surface's own too, whether the shape is a cell zone or not.
+            role = self._intent_role_of(intent, surface)
+            # DP-7569. Typed a cell zone in the shape dialog, its surface is
+            # still a boundary row, which reads as a conformal interface: the
+            # zone was skipped without a word.
+            if role == 'externalBoundary':
+                wall = self._stated_boundary(intent, surface, surface_name)
+                if wall and not zone:           # DP-7805
+                    result[shape_word(volume_name)] = {'level': [0, 0], **wall}
+                    continue
+                if not self._said_of_a_boundary_not_made(
+                        volume, volume_name, surface_name, zone):
+                    continue
+            elif (role not in self._SHAPE_FACE_ROLES
+                    and not (zone and role in self._ZONE_INTERFACE_ROLES)):
                 continue
-            result[volume_name] = {'level': [0, 0], 'faceZone': surface_name,
-                                   'faceType': 'internal', **zone}
+            if zone and role == 'regionInterfaceNonConformal':
+                self._zone_interface_lowered = True     # DP-6678
+            entry = {'level': [0, 0], 'faceZone': shape_word(surface_name),
+                     'faceType': 'internal'}
+            if role == 'blockingBaffle':
+                entry.update({'faceType': 'baffle',
+                              'patchInfo': {'type': 'wall'}})
+            result[shape_word(volume_name)] = {**entry, **zone}
         return result
+
+    def _said_of_a_boundary_not_made(self, volume, name, surface_name,
+                                     zone) -> bool:
+        """Warn that a drawn shape's surface is no wall of the mesh; whether
+        it is written all the same, for the *zone* it surrounds (DP-7805)."""
+        shape = {'hex': 'box'}.get(
+            str(self._item_value(volume, 'shape')),
+            str(self._item_value(volume, 'shape')))
+        if zone:
+            self.warn(
+                'geometry.shape.boundary_not_written',
+                f'{surface_name} surrounds the cell zone {name}, so it is '
+                f'written as faces inside the mesh, not as a boundary: cells '
+                f'go on through it.', field_id='geometry',
+                requested='boundary', applied='internal faceZone',
+                severity='warning')
+            return True
+        if self._item_value(volume, 'castellationGroup') is None:
+            self.warn(
+                'geometry.shape.boundary_not_written',
+                f'The drawn {shape} {name} has no effect on this mesh: it is '
+                f'neither a wall nor a zone nor a refinement, and the flow '
+                f'goes through it. {self._HOW_TO_MAKE_A_WALL} Otherwise give '
+                f'it a cell zone or a refinement group, or delete it.',
+                field_id='geometry', requested='boundary', applied=None,
+                severity='warning')
+        return False
+
+    #: The roles of a drawn cell zone's surface towards the cells around it.
+    _ZONE_INTERFACE_ROLES = (
+        'regionInterfaceConformal', 'regionInterfaceNonConformal')
 
     def _intent_role_of(self, intent, surface):
         """The role of a modelled shape's surface row, or ``None``; never refuses."""
+        from foammesh.db import surface_intent as model
+
+        key = self._intent_key_of(intent, surface)
+        if key is None or intent.state(key) == model.UNRESOLVED:
+            return None
+        return intent.role(key)
+
+    def _intent_key_of(self, intent, surface):
+        """The key of a modelled shape's surface row, or ``None``."""
         from foammesh.db import surface_intent as model
 
         for candidate, row in intent.geometry.items():
@@ -4212,13 +6027,17 @@ class CaseBuilder:
                     str(self._item_value(surface, 'name'))
                     and model._text(row.get('shape')) ==
                     str(self._item_value(surface, 'shape'))):
-                if intent.state(candidate) == model.UNRESOLVED:
-                    return None
-                return intent.role(candidate)
+                return candidate
         return None
 
-    def _primitive_surface_role(self, intent, surface, label) -> str:
-        """The SR1 role of a modelled shape's surface row, or a refusal."""
+    def _primitive_surface_role(self, intent, surface, label, *,
+                                zoned=False) -> str:
+        """The SR1 role of a modelled shape's surface row, or a refusal.
+
+        DP-7801. The surface of a cell zone (*zoned*) may be a sliding
+        interface: its faces are cut inside the mesh and the export splits
+        them into the pair.
+        """
         from foammesh.db import surface_intent as model
 
         key = None
@@ -4236,11 +6055,13 @@ class CaseBuilder:
             raise SurfaceRoleRefusal(
                 label, intent.issue(key) or 'it has no role',
                 'Choose its role in the surface settings, then mesh again.')
-        if role == model.NON_CONFORMAL:
+        if role == model.NON_CONFORMAL and not zoned:
             raise SurfaceRoleRefusal(
                 label, 'the surface of a modelled box, sphere or cylinder '
-                'cannot be one side of a non-conformal interface',
-                'Model the contact as an imported surface.')
+                'that is no cell zone cannot be one side of a non-conformal '
+                'interface',
+                'Give the shape the type Cell zone, or model the contact as '
+                'an imported surface.')
         return role
 
     def _warn_primitive_surface_bindings(self) -> None:
@@ -4420,17 +6241,38 @@ class CaseBuilder:
         the closed surface (``interface_split.interior_point``), and a body
         whose surfaces leave a gap gets none, so the run still asks for it.
         """
-        from foammesh.core.geometry.body_regions import (
-            _solid_triangles, _triangles)
         from foammesh.core.geometry.interface_split import interior_point
+
+        found = self._body_triangles(volume_key)
+        if found is None:
+            return None
+        triangles, coordinates = found
+        known = self.__dict__.setdefault('_points_read', {})
+        if id(found) not in known:
+            known[id(found)] = interior_point(triangles, coordinates)
+        point = known[id(found)]
+        if point is None:
+            return None
+        point = [float(value) for value in self._away_from_the_walls(
+            point, triangles, coordinates)]
+        self.__dict__.setdefault('_measured_points', set()).add(tuple(point))
+        return point
+
+    def _body_triangles(self, volume_key) -> tuple[list, list] | None:
+        """``(triangles, coordinates)`` of the closed surface of the body row
+        *volume_key*, or ``None`` when its surfaces do not close."""
+        from foammesh.core.geometry import zone_faces
 
         rows = {str(key) for key, row in self._elements('geometry').items()
                 if self._item_value(row, 'gType') == 'surface'
                 and str(self._item_value(row, 'volume')) == str(volume_key)}
+        # DP-8960. And the surfaces it shares that are a row of another body.
+        rows.update(zone_faces.interfaces_of(
+            self._surface_intent().document, volume_key))
         if not rows:
             return None
         keys = self._group_geometry_binding_keys()
-        triangles, coordinates = [], []
+        pieces = []
         for surface in self.surfaces:
             groups = self._surface_groups(surface)
             own = [group for group in groups
@@ -4442,21 +6284,53 @@ class CaseBuilder:
                 return None
             names = {str(name) for group in own for name in (
                 group.get('source_regions') or (group['source_region'],))}
-            part = None
-            if len(own) < len(groups):
-                part = _solid_triangles(path, names)
-                if part is None:
-                    return None         # its part of the file is not known
+            stat = path.stat()
+            pieces.append((
+                str(path), stat.st_mtime_ns, stat.st_size,
+                tuple(sorted(names)) if len(own) < len(groups) or (
+                    surface.get('piece') and path.name != surface['file'])
+                else None))
+        # Read once for each builder: a duct may have a million triangles.
+        read = self.__dict__.setdefault('_triangles_read', {})
+        if tuple(pieces) not in read:
+            read[tuple(pieces)] = self._closed_triangles(pieces)
+        return read[tuple(pieces)]
+
+    @staticmethod
+    def _closed_triangles(pieces) -> tuple[list, list] | None:
+        from foammesh.core.geometry.body_regions import (
+            _solid_triangles, _triangles)
+
+        triangles, coordinates = [], []
+        for path, _written, _size, names in pieces:
+            part = (_triangles([path]) if names is None
+                    else _solid_triangles(path, set(names)))
             if part is None:
-                part = _triangles([path])
+                return None             # its part of the file is not known
             base = len(coordinates)
             coordinates.extend(part[1])
             triangles.extend(tuple(base + node for node in item)
                              for item in part[0])
         if not triangles or not _closes(triangles, coordinates):
             return None
-        point = interior_point(triangles, coordinates)
-        return None if point is None else [float(value) for value in point]
+        return triangles, coordinates
+
+    def _away_from_the_walls(self, point, triangles, coordinates) -> tuple:
+        """*point*, or one deeper in its body when a wall is within a cell.
+
+        DP-8034. The middle of a ring or an angle lies outside it, so its
+        point is a step in from a face; a cell cut by that face can belong to
+        the other side of it, and the zone was then made there or not at all.
+        """
+        from foammesh.core.geometry.clear_point import clear_point, wall_of
+
+        try:
+            wall, distance = wall_of(triangles, coordinates)
+            found = clear_point(
+                point, [distance], [wall], self._cell_reach(point))
+        except Exception:  # noqa: BLE001 - it does lie inside the body
+            return tuple(point)
+        return found[0] if found else tuple(point)
 
     def _surface_file(self, surface) -> Path | None:
         """The STL of one surface: as staged in the case, else (a dry pass,
@@ -4546,14 +6420,22 @@ class CaseBuilder:
             return
         if not values.get('nSurfaceLayers'):     # freeze: mentioned as zero
             frozen.add(name)
+            relative_modes.pop(name, None)
             result[name] = values
             return
-        relative_modes.add(values.pop('relativeSizes'))
+        relative_modes[name] = values.pop('relativeSizes')
+        self._layer_group_names[name] = str(
+            self._item_value(layer, 'groupName', '') or '')
+        frozen.discard(name)                     # this key is the last word
         result[name] = values
 
     @staticmethod
-    def baffle_patch_names(refinement_surfaces) -> tuple[str, ...]:
+    def baffle_patch_names(refinement_surfaces,
+                           face_type='baffle') -> tuple[str, ...]:
         """The two patches of every surface snappy cuts as a baffle.
+
+        ``face_type='internal'`` gives those of every face zone inside the
+        mesh, which are patches only while snappyHexMesh works (DP-7802).
 
         v13 names a baffle's patches after its face zone: ``<zone>`` and
         ``<zone>_slave`` (snappyHexMesh.C, addFaceZones).
@@ -4562,7 +6444,9 @@ class CaseBuilder:
         for entry in (refinement_surfaces or {}).values():
             if not isinstance(entry, dict):
                 continue
-            if entry.get('faceType') != 'baffle' or not entry.get('faceZone'):
+            # OpenFOAM's own default is an internal face zone.
+            if ((entry.get('faceType') or 'internal') != face_type
+                    or not entry.get('faceZone')):
                 continue
             zone = str(entry['faceZone'])
             for name in (zone, f'{zone}_slave'):
@@ -4590,6 +6474,10 @@ class CaseBuilder:
         baffles = self.baffle_patch_names(refinement_surfaces)
         if not baffles:
             return layer_surfaces
+        walls = self.baffle_patch_names({
+            key: entry for key, entry in refinement_surfaces.items()
+            if isinstance(entry, dict)
+            and (entry.get('patchInfo') or {}).get('type') == 'wall'})
         patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
         result = dict(layer_surfaces)
         for name in baffles:
@@ -4598,9 +6486,112 @@ class CaseBuilder:
                 if key == name or name in patterns.get(key, ()):
                     applied = values            # v13: the last key wins
             entry = dict(applied) if applied else {'nSurfaceLayers': 0}
+            if entry.get('nSurfaceLayers') and name in walls:
+                # DP-7571. MEASURED on a free, a standing and a spanning
+                # plate: "Set displacement to zero for all 289 non-manifold
+                # points", and not one of its faces extruded.
+                self.warn(
+                    'layers.baffle.none_grown',
+                    f'{name}: snappyHexMesh adds no layers on a baffle, '
+                    f'because its two sides share their points. The '
+                    f'{entry["nSurfaceLayers"]} asked for are written, and '
+                    f'none will be added. A thin closed body in its place '
+                    f'gets layers on both sides.',
+                    field_id='addLayers/layers',
+                    requested=entry['nSurfaceLayers'], applied=0,
+                    severity='warning')
             entry['mergeFaces'] = False
             result.pop(name, None)              # placed last, so it applies
             result[name] = entry
+        return result
+
+    def _with_farfield_layer_entry(self, layer_surfaces):
+        """Keep the layer stage from cutting the outer domain's edges off.
+
+        DP-7714. MEASURED: an outer domain box 2.2 m long lost 364 of its
+        6,510 faces, its twelve edges and its corners, when layers were added
+        to the body. The box is one patch, so the two or three faces a cell
+        has on an edge or a corner are merged into one bent face, the same
+        merging as `_with_baffle_layer_entries` stops. The patch keeps the
+        layers a person asked for on it, else gets none.
+        """
+        try:
+            if self._farfield() is None:
+                return layer_surfaces
+        except ValueError:                  # the launch gate names the reason
+            return layer_surfaces
+        from foammesh.core.mesh import snappy_farfield
+
+        name = snappy_farfield.PATCH
+        applied = None
+        for key, values in layer_surfaces.items():
+            quoted = str(key).startswith('"')
+            if key == name or (
+                    quoted and matching_patches(key.strip('"'), (name,))):
+                applied = values            # v13: the last key wins
+        result = dict(layer_surfaces)
+        result.pop(name, None)              # placed last, so it applies
+        result[name] = {**(applied or {'nSurfaceLayers': 0}),
+                        'mergeFaces': False}
+        return result
+
+    @staticmethod
+    def _layer_entry_of(layer_surfaces, patterns, name) -> dict | None:
+        """What snappyHexMesh reads for the patch *name*: v13 walks the keys
+        and the last that names it wins.
+
+        DP-8305. The far side of a face zone (``<zone>_slave``) is no patch a
+        person sees, so it is not in *patterns*; a pattern written for the
+        zone (``porous.*``) names it to snappyHexMesh all the same.
+        """
+        applied = None
+        for key, values in layer_surfaces.items():
+            if (key == name or name in patterns.get(key, ())
+                    or key in patterns and matching_patches(
+                        str(key).strip('"'), (name,))):
+                applied = values
+        return applied
+
+    def _with_shared_face_layers_said(self, layer_surfaces,
+                                      refinement_surfaces):
+        """Say that no layer grows on faces inside the mesh.
+
+        DP-7802. MEASURED on a wall between two regions, 160 faces with 2
+        layers asked for: 608 of 768 faces extruded, all but those 160. With
+        both sides written the other walls got none either ("Set displacement
+        to zero for all 189 non-manifold points"), so only one is.
+
+        DP-8305. MEASURED on a hall with a porous cube and the group
+        ``hall|porous.*``, which names both sides: 0 of 2,380 faces extruded,
+        and all 1,740 of the hall with the far side written as 0. The same
+        with a porous bed from wall to wall and with a rotating body.
+        """
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+        unwritten = getattr(self, '_far_side_not_written', {})
+        names = self.baffle_patch_names(refinement_surfaces, 'internal')
+        result = dict(layer_surfaces)
+        asked = {}
+        for name in names:
+            entry = self._layer_entry_of(layer_surfaces, patterns, name)
+            asked[name] = int((entry or {}).get('nSurfaceLayers') or 0) \
+                or unwritten.get(name, 0)
+        for front, back in zip(names[::2], names[1::2]):
+            if asked[front] and asked[back]:
+                result.pop(back, None)          # placed last, so it applies
+                result[back] = {'nSurfaceLayers': 0}
+            for name in (front, back):
+                if asked[name]:
+                    self.warn(
+                        'layers.shared_face.none_grown',
+                        f'{name}: snappyHexMesh adds no layers on faces '
+                        f'between two regions or zones, or on a fan, porous '
+                        f'or other face inside the mesh, because both sides '
+                        f'share their points. None of the {asked[name]} asked '
+                        f'for will be added. Refine that surface to get small '
+                        f'cells at it. Between two regions, Gmsh can grow '
+                        f'layers on one side.',
+                        field_id='addLayers/layers',
+                        requested=asked[name], applied=0, severity='warning')
         return result
 
     #: DP-6678. A sheet is held still while layers are added when its rim
@@ -4820,17 +6811,148 @@ class CaseBuilder:
             name = str(group.get('solver_name') or '').strip()
             if name and name not in names:
                 names.append(name)
-        if not names:
-            for geometry in self._elements('geometry').values():
-                name = str(self._item_value(geometry, 'name', '') or '').strip()
-                if name and name not in names:
-                    names.append(name)
+        for patches in self.wall_patches().values():
+            names += [name for name in patches if name not in names]
         for label, _faces in BOUNDARY_FACES:
             if label not in names:
                 names.append(label)
         if BACKGROUND_PATCH_GROUP not in names:
             names.append(BACKGROUND_PATCH_GROUP)
         return tuple(names)
+
+    def _pattern_targets(self) -> tuple[str, ...]:
+        """Every name a layer pattern can select: the patches, the faces of
+        the background block as they are named, and the patch groups."""
+        document = self.db.data() if callable(
+            getattr(self.db, 'data', None)) else {}
+        block = {label for label, _faces in BOUNDARY_FACES}
+        names = [name for name in self.known_patch_names()
+                 if name not in block]
+        try:
+            typed = background_mesh.typed_names(document)
+        except Exception:  # noqa: BLE001 - a db without the base grid
+            typed = []
+        names += (background_mesh.written_names(typed).values()
+                  if typed else block)
+        for row in self._elements('castellation/refinementSurfaces').values():
+            names += str(self._item_value(row, 'patchGroups', '') or ''
+                         ).replace(',', ' ').split()
+        return tuple(dict.fromkeys(names))
+
+    def layer_pattern_note(self, layer) -> tuple[str, bool]:
+        """DP-8522. What to say of the names in the pattern of *layer* that no
+        boundary has, and whether the whole pattern selects none; ``('',
+        False)`` with nothing to say."""
+        pattern = str(self._item_value(layer, 'patchPattern', '') or '')
+        if is_no_wall(pattern):
+            return '', False
+        targets = self._pattern_targets()
+        missing = unmatched_alternatives(pattern, targets)
+        if not missing:
+            return '', False
+        nothing = not matching_patches(pattern, targets)
+        own = [name for name in targets if name in {
+            name for patches in self.wall_patches().values()
+            for name in patches} | {str(group.get('solver_name') or '')
+                                    for group in self._prepared_groups()}]
+        shown = ', '.join(own[:8]) + (
+            f' and {len(own) - 8} more' if len(own) > 8 else '')
+        name = str(self._item_value(layer, 'groupName', 'layers') or 'layers')
+        one = len(missing) == 1
+        return (
+            f'layer group {name} asks for {names_text(missing)}, and no '
+            f'boundary of the case has '
+            f'{"that name" if one else "those names"}, so no layers are grown '
+            f'{"for it" if nothing else "there"}. '
+            + (f'The boundaries of the geometry are {shown}. ' if own else '')
+            + CORRECT_THE_PATTERN), nothing
+
+    def layer_pattern_notes(self) -> tuple[str, ...]:
+        """The sentences of :meth:`layer_pattern_note` of all layer groups."""
+        said = []
+        for layer in self._elements('addLayers/layers').values():
+            if (not self._layer_selects_by_pattern(layer)
+                    or str(self._enum_value(self._item_value(
+                        layer, 'layerPolicy')) or '') == 'inherit'):
+                continue
+            try:
+                note, _nothing = self.layer_pattern_note(layer)
+            except PatternError:    # refused by name when it is written
+                continue
+            if note:
+                said.append(note[0].upper() + note[1:])
+        return tuple(said)
+
+    def take_groups(self, groups) -> None:
+        """Name the patches as *groups* do, those of the prepared geometry or
+        of the next one: for a page or a command, which stage no files."""
+        groups = tuple(groups or ())
+        if groups:
+            self.surfaces = ({**self.surfaces[0], 'groups': groups},)
+
+    def wall_patches(self) -> dict[str, tuple[str, ...]]:
+        """``{surface row key: the patches the mesh gets of it}``.
+
+        DP-8304. The one place that joins a surface with its patches, for all
+        who ask which walls a layer group is for: the surface row of a body
+        of one surface is ``ball_surface`` and its patch ``ball``, a drawn
+        shape's patch has the name of the shape, and a baffle or the cut side
+        of a non-conformal interface has a far side, ``<patch>_slave``.
+        """
+        from foammesh.core.geometry.prepared import patch_names_of_rows
+
+        rows = {str(key): row for key, row in
+                self._elements('geometry').items()
+                if self._item_value(row, 'gType') == 'surface'}
+        found: dict[str, str] = {}
+        bound = False
+        if self._prepared_groups():
+            try:
+                found = {key: name for name, key in
+                         self._group_geometry_binding_keys().items()}
+                bound = True
+            except ValueError:      # said when the dictionaries are written
+                pass
+        if not bound:
+            stated = []
+            for key, row in rows.items():
+                if self._item_value(row, 'shape', 'triSurfaceMesh') not in (
+                        None, 'triSurfaceMesh'):
+                    continue
+                volume = self._owning_volume(row)
+                stated.append((
+                    key, str(self._item_value(row, 'name', '') or ''),
+                    '' if volume is None else str(
+                        self._item_value(volume, 'name', '') or ''),
+                    str(self._item_value(row, 'patchUuid') or '')))
+            found = patch_names_of_rows(stated)
+        for surface, patch in self._drawn_walls():
+            owner = str(self._item_value(surface, 'volume'))
+            found.update({key: patch for key, row in rows.items()
+                          if str(self._item_value(row, 'volume')) == owner})
+        cut = self._far_sides(rows)
+        return {key: (name, f'{name}_slave') if key in cut else (name,)
+                for key, name in found.items()}
+
+    def _far_sides(self, rows) -> set:
+        """The keys of the surfaces whose far side is a patch of its own."""
+        from foammesh.db import surface_intent as model
+
+        roles = {key: str(self._enum_value(self._item_value(
+            row, 'surfaceRole')) or '') for key, row in rows.items()}
+        cut = {key for key, role in roles.items() if role == 'blockingBaffle'}
+        if 'regionInterfaceNonConformal' in roles.values():
+            try:
+                intent = self._read_surface_intent()
+                cut |= {str(relation.get('ownerSurface'))
+                        for relation in intent.relations.values()
+                        if isinstance(relation, dict)
+                        and model._text(relation.get('kind'))
+                        == model.NON_CONFORMAL
+                        and self._zone_interface(intent, relation) is None}
+            except Exception:  # noqa: BLE001 - said by the writer of the pair
+                logger.debug('the pairs were not read', exc_info=True)
+        return cut
 
     def _record_layer_patterns(self, result, relative_modes, frozen) -> None:
         """Write one ``"pattern"`` key per layer group that asks for one.
@@ -4863,15 +6985,23 @@ class CaseBuilder:
                     f'two layer groups both match patches with the pattern '
                     f'{pattern}; OpenFOAM 13 reads one entry per key, so the '
                     f'second would silently replace the first')
-            if not matched:
+            if not matched and is_no_wall(pattern):
+                # DP-7411. FoamMesh's own group on a case without a wall:
+                # there is nothing to ask the mesher for, and no fault.
                 self.warn(
-                    'layers.pattern.matches_nothing',
-                    f'the layer group {name} matches patches with '
-                    f'{pattern!r}, which currently matches no patch '
-                    f'({", ".join(self.known_patch_names())}); '
-                    f'snappyHexMesh will add no layers for it',
-                    field_id='addLayers/layers',
-                    requested=pattern, applied='(no patch matched)',
+                    'layers.default.no_wall',
+                    f'the layer group {name} is on the walls of the case, '
+                    f'and the case has no wall now; no layers are grown for '
+                    f'it',
+                    field_id='addLayers/layers', severity='warning')
+                continue
+            note, nothing = self.layer_pattern_note(layer)
+            if note:
+                self.warn(
+                    'layers.pattern.matches_nothing' if nothing
+                    else 'layers.pattern.name_matches_nothing',
+                    note, field_id='addLayers/layers', requested=pattern,
+                    applied=', '.join(matched) or '(no patch matched)',
                     severity='warning')
             values = self._canonical_layer_values(layer)
             if values is None:                   # inherit: not mentioned
@@ -4883,42 +7013,75 @@ class CaseBuilder:
                 frozen.update(matched)
                 result[key] = values
                 continue
-            relative_modes.add(values.pop('relativeSizes'))
+            relative_modes[key] = values.pop('relativeSizes')
+            self._layer_group_names[key] = name
             result[key] = values
 
+    def _record_far_side_layers(self, geometry, name, result,
+                                relative_modes, frozen) -> None:
+        """DP-7571. The layer group of a pair's far side, beside its front's.
+
+        Each side of a baffle or a non-conformal interface is a patch and can
+        hold a group of its own; with both set, only the front's was written.
+        """
+        if self._item_value(geometry, 'layerGroup') is None:
+            return
+        layer = self._collection_item(
+            'addLayers/layers', self._item_value(geometry, 'slaveLayerGroup'))
+        if str(self._enum_value(self._item_value(
+                geometry, 'surfaceRole')) or '') not in (
+                    'blockingBaffle', 'regionInterfaceNonConformal'):
+            if layer is not None:               # DP-7802: said, if a face zone
+                values = self._canonical_layer_values(layer) or {}
+                self._far_side_not_written[f'{name}_slave'] = int(
+                    values.get('nSurfaceLayers') or 0)
+            return
+        if layer is not None:
+            self._record_layer_patch(f'{name}_slave', layer, result,
+                                     relative_modes, frozen)
+
     def _layer_surfaces(self) -> dict:
+        self._far_side_not_written: dict[str, int] = {}
+        self._layer_group_names: dict[str, str] = {}
         result: dict[str, dict] = {}
         frozen: set[str] = set()
         if not any(surface.get('groups') for surface in self.surfaces):
-            relative_modes = set()
+            relative_modes: dict[str, bool] = {}
+            # DP-7417. v13 walks these keys in order and the last one that
+            # names a patch is used (``layerParameters.C:267-292``), so the
+            # patterns go first: a surface a person put on a group has that
+            # group's layers also where a pattern matches its name.
+            self._record_layer_patterns(result, relative_modes, frozen)
             for geometry in self._elements('geometry').values():
                 layer_id = self._item_value(geometry, 'layerGroup')
                 slave_id = self._item_value(geometry, 'slaveLayerGroup')
                 selected_id = layer_id if layer_id is not None else slave_id
+                name = str(self._item_value(geometry, 'name', 'patch'))
+                self._record_far_side_layers(
+                    geometry, name, result, relative_modes, frozen)
                 layer = self._collection_item('addLayers/layers', selected_id)
                 if layer is None:
                     continue
-                name = str(self._item_value(geometry, 'name', 'patch'))
                 if slave_id is not None and layer_id is None:
                     name = f'{name}_slave'
                 self._record_layer_patch(
                     name, layer, result, relative_modes, frozen)
-            self._record_layer_patterns(result, relative_modes, frozen)
-            if len(relative_modes) > 1:
-                raise ValueError(
-                    'Foundation 13 applies relativeSizes globally; all active '
-                    'layer groups must use the same relativeSizes value')
-            self._layer_relative_sizes = (
-                next(iter(relative_modes)) if relative_modes else True)
+            # DP-8134. Groups that differ are put into one unit, lengths,
+            # by `_layers_in_one_unit`.
+            self._layer_shares = relative_modes
+            self._layer_relative_sizes = all(relative_modes.values())
             self._frozen_layer_patches = frozen
             return result
         bindings = self._group_geometry_bindings()
-        relative_modes = set()
+        relative_modes = {}
+        self._record_layer_patterns(result, relative_modes, frozen)
         for group in self._prepared_groups():
             geometry = bindings.get(group['solver_name'])
             layer_id = self._item_value(geometry, 'layerGroup')
             slave_id = self._item_value(geometry, 'slaveLayerGroup')
             selected_id = layer_id if layer_id is not None else slave_id
+            self._record_far_side_layers(geometry, group['solver_name'],
+                                         result, relative_modes, frozen)
             layer = self._collection_item('addLayers/layers', selected_id)
             if layer is None:
                 continue
@@ -4927,13 +7090,14 @@ class CaseBuilder:
                 patch_name = f'{patch_name}_slave'
             self._record_layer_patch(
                 patch_name, layer, result, relative_modes, frozen)
-        self._record_layer_patterns(result, relative_modes, frozen)
-        if len(relative_modes) > 1:
-            raise ValueError(
-                'Foundation 13 applies relativeSizes globally; all active '
-                'layer groups must use the same relativeSizes value')
-        self._layer_relative_sizes = (
-            next(iter(relative_modes)) if relative_modes else True)
+        for surface, patch_name in self._drawn_walls():     # DP-7805
+            layer = self._collection_item(
+                'addLayers/layers', self._item_value(surface, 'layerGroup'))
+            if layer is not None:
+                self._record_layer_patch(
+                    patch_name, layer, result, relative_modes, frozen)
+        self._layer_shares = relative_modes
+        self._layer_relative_sizes = all(relative_modes.values())
         self._frozen_layer_patches = frozen
         return result
 
@@ -5006,8 +7170,15 @@ class CaseBuilder:
         total = float(self._item_value(layer, 'thickness', 0.5))
         ratio = float(self._item_value(layer, 'expansionRatio', 1.2))
         minimum = float(self._item_value(layer, 'minThickness', 0.3))
+        joined: dict = {}
         if model == 'firstAndOverall':
-            ratio = self._expansion_from_first_total(first, total, count)
+            try:
+                ratio = self._expansion_from_first_total(first, total, count)
+            except ValueError as error:             # DP-8885: which group
+                group = str(self._item_value(layer, 'groupName', '') or '')
+                raise ValueError(
+                    f'layer group {group}: {error}' if group
+                    else str(error)) from None
         elif model == 'firstAndExpansion':
             pass
         elif model == 'finalAndOverall':
@@ -5025,13 +7196,10 @@ class CaseBuilder:
                 else (ratio ** count - 1.0) / (ratio - 1.0))
             first = total / denominator
         elif model == 'firstAndRelativeFinal':
-            if count == 1:
-                ratio = 1.0
-            else:
-                if first <= 0 or final <= 0:
-                    raise ValueError(
-                        'first and final layer thickness must be positive')
-                ratio = (final / first) ** (1.0 / (count - 1))
+            if first <= 0 or final <= 0:
+                raise ValueError(
+                    'first and final layer thickness must be positive')
+            ratio, joined = 1.0, {self._RELATIVE_FINAL: final}
         else:
             raise ValueError(f'unknown layer thickness model: {model}')
         for name, value in (
@@ -5047,7 +7215,12 @@ class CaseBuilder:
             'minThickness': minimum,
             'relativeSizes': bool(
                 self._item_value(layer, 'relativeSizes', True)),
+            **joined,
         }
+
+    #: DP-7572. The last layer as a share of the wall cell, held beside a
+    #: stack until ``_layers_in_one_unit`` turns it into a ratio.
+    _RELATIVE_FINAL = 'relativeFinalLayer'
 
     #: Plan 50 IP27. The minimum stack kept, as a share of the first layer
     #: (``snappy_mapping.MIN_THICKNESS_FRACTION``, DP-2864).
@@ -5098,6 +7271,88 @@ class CaseBuilder:
         if not self._first_layer_height_mode():
             return
         layers = (d.get('addLayersControls') or {}).get('layers') or {}
+        plan = self._farfield_coarsening()
+        cells = self._patch_wall_cells(d, int(plan['level']) if plan else 0)
+        if not cells:
+            return
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+        deep = []
+        for key, values in layers.items():
+            if 'firstLayerThickness' not in values:
+                continue
+            first = float(values['firstLayerThickness'])
+            ratio = float(values['expansionRatio'])
+            stack = sum(first * ratio ** i
+                        for i in range(int(values['nSurfaceLayers'])))
+            for name in patterns.get(key, (key,)):
+                cell = cells.get(str(name))
+                if cell is not None and stack > cell:
+                    deep.append((str(name), stack, cell))
+        if not deep:
+            return
+        names = ', '.join(name for name, _stack, _cell in deep)
+        _name, stack, cell = deep[0]
+        self.warn(
+            'layers.first_layer_stack_thicker_than_cell',
+            f'the layer stack is {stack:.4g} m deep and the cell it grows '
+            f'into is {cell:.4g} m on {names}; snappyHexMesh grows layers '
+            f'inside the wall cell, so it may grow fewer layers there or '
+            f'none; lower the first layer height, the expansion ratio or the '
+            f'number of layers, or refine the surface',
+            field_id='meshing.layers.first_layer_height',
+            requested=round(stack, 12), applied=round(cell, 12))
+
+    #: DP-8186. Why some layers of the last dictionary cannot grow, or ''.
+    _layers_never_kept = ''
+
+    def _name_minimum_above_stack(self, layers, relative) -> None:
+        """Name the groups whose least thickness is above their whole stack.
+
+        DP-8186. snappyHexMesh grows no layer where the stack is thinner than
+        ``minThickness`` (``snappyLayerDriver.C``), so with that above the
+        stack asked for it grew none anywhere, and nothing said why. The run
+        that grows the layers is refused with it (:meth:`regenerate_stage`).
+        """
+        from foammesh.core.meshing.layers import total_thickness
+
+        self._layers_never_kept = ''
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+        found: dict[tuple, list] = {}
+        for key, values in layers.items():
+            if not (values or {}).get('nSurfaceLayers') or (
+                    'minThickness' not in values):
+                continue
+            least = float(values['minThickness'])
+            stack = total_thickness(
+                float(values['firstLayerThickness']),
+                float(values['expansionRatio']),
+                int(values['nSurfaceLayers']))
+            if least > stack * (1 + 1e-6):
+                found.setdefault(
+                    (self._layer_group_names.get(key) or str(key),
+                     f'{least:.4g}', f'{stack:.4g}'), []).extend(
+                         str(name) for name in patterns.get(key) or (key,))
+        if not found:
+            return
+        unit = ' of the wall cell' if relative else ' m'
+        said = '; '.join(
+            f'the layers of group {group} are {stack}{unit} thick altogether '
+            f'and its Min thickness is {least}{unit}'
+            for group, least, stack in found)
+        self._layers_never_kept = (
+            f'{said[0].upper()}{said[1:]}. snappyHexMesh grows no layers '
+            f'thinner than the Min thickness, so none would grow there. Set '
+            f'the Min thickness below the thickness of all the layers '
+            f'together, or make the layers thicker.')
+        self.warn(
+            'layers.minimum_above_stack', self._layers_never_kept,
+            field_id='addLayers/layers/minThickness',
+            requested=list(dict.fromkeys(
+                name for names in found.values() for name in names)),
+            applied='(no layers)')
+
+    def _base_cell(self) -> float | None:
+        """The base cell the surfaces are refined from, in metres."""
         try:
             b, counts = self._derived_block()
             zone = self._fine_zone()
@@ -5108,9 +7363,200 @@ class CaseBuilder:
                            (float(b.ymax) - float(b.ymin)) / counts[1],
                            (float(b.zmax) - float(b.zmin)) / counts[2])
         except Exception:                                    # noqa: BLE001
-            return
-        if not math.isfinite(base) or base <= 0:
-            return
+            return None
+        return base if math.isfinite(base) and base > 0 else None
+
+    def layer_wall_cell(self, walls=(), pattern: str = '',
+                        wait: bool = True) -> float | None:
+        """The smallest cell at the walls of a layer group, in metres.
+
+        DP-8186. *walls* are the keys of its surfaces, or *pattern* names
+        them; a group that holds none yet is given the smallest wall cell of
+        the case. ``None`` while there is no base grid to refine from.
+        Without *wait* ``NotKnownYet`` is raised for what takes long to read.
+        """
+        base = self._base_cell()
+        if base is None:
+            return None
+        plan = self._farfield_coarsening()
+        walls = {str(key) for key in walls}
+        held, every = [], [0]
+        patches, matched = {}, set()
+        if pattern:
+            patches = self.wall_patches()
+            try:
+                matched = set(matching_patches(
+                    pattern, self.known_patch_names()))
+            except PatternError:
+                pass
+            if matched & {*(face for face, _ in BOUNDARY_FACES),
+                          BACKGROUND_PATCH_GROUP}:
+                held.append(0)          # the block's faces have base cells
+        volumes = self._volume_levels_at_walls(wait)
+        for key, row in self._elements('geometry').items():
+            if self._item_value(row, 'gType') != 'surface':
+                continue
+            group = self._collection_item(
+                'castellation/refinementSurfaces',
+                self._item_value(row, 'castellationGroup'))
+            level = 0 if group is None else int(self._item_value(
+                self._item_element(group, 'surfaceRefinement'),
+                'maximumLevel', 0) or 0)
+            level = max(level, volumes.get(str(key), 0))
+            every.append(level)
+            if (not matched.isdisjoint(patches.get(str(key), ()))
+                    if pattern else str(key) in walls):
+                held.append(level)
+        return base / 2 ** (
+            max(held or every) + (int(plan['level']) if plan else 0))
+
+    def _volume_levels_at_walls(self, wait: bool = True) -> dict:
+        """``{surface row key: the level the volume refinements give there}``."""
+        asked = self.volume_levels_asked()
+        return {} if asked is None else asked.answer(wait)
+
+    def reads_wall_cells(self) -> bool:
+        """Whether the dictionaries hold a layer thickness that is worked out
+        from the cell at the wall."""
+        rows = list(self._elements('addLayers/layers').values())
+        return bool(rows) and (self._first_layer_height_mode() or any(
+            not self._item_value(row, 'relativeSizes', True)
+            or str(self._enum_value(self._item_value(row, 'thicknessModel')))
+            == 'firstAndRelativeFinal' for row in rows))
+
+    def volume_levels_asked(self, skins: dict | None = None,
+                            bodies: dict | None = None):
+        """What the levels of the volumes at the walls are made of, with no
+        triangle read yet, or ``None`` where no volume refines.
+
+        DP-8229. From the triangles the case holds, so that a page, a command
+        and the writer all read the same. DP-8223. *skins* carries what was
+        read of them to the next builder. DP-8859. With *bodies*, the
+        triangles of each prepared file by its geometry id, every volume the
+        run refines is asked for, those that follow a span as well; a region
+        on an imported body is written on that body's file.
+        """
+        from foammesh.core.geometry.touching_walls import triangles_of
+
+        from .volume_level_at_walls import Question, Skin, Volume, Wall
+
+        base = self._base_cell()
+        if base is None:
+            return None
+        rows = self._elements('geometry')
+        skins = {} if skins is None else skins
+        sides, sizes, bounding = {}, {}, str(self._bounding_hex6_key())
+        for key, row in rows.items():
+            if self._item_value(row, 'gType') == 'surface':
+                sides.setdefault(str(self._item_value(row, 'volume')),
+                                 []).append((str(key), row))
+
+        def drawn(volume):
+            found = None if volume is None else self.drawn_shape_triangles(
+                self._drawn_shape(volume), 1e4 * base)
+            if found is None:
+                return None
+            name = 'drawn', found.tobytes()
+            sizes[name] = len(found)
+            skins.setdefault(name, Skin(found))
+            return name
+
+        def skin(row):
+            path = self._item_value(row, 'path')
+            read = getattr(self.db, 'geometryPolyData', None)
+            if not path or read is None:
+                return drawn(self._owning_volume(row))
+            try:
+                held = read(path)
+            except KeyError:
+                return None
+            if held is None or not held.GetNumberOfCells():
+                return None
+            # An edit gives the row another object, with a later time.
+            name = str(path), held.GetMTime()
+            sizes[name] = held.GetNumberOfCells()
+            skins.setdefault(name, Skin(lambda: triangles_of(held)))
+            return name
+
+        def body(key):
+            import numpy as np
+
+            parts = tuple(part for part in (
+                skin(row) for _key, row in sides.get(str(key), ()))
+                if part is not None)
+            if len(parts) < 2:
+                return parts[0] if parts else None
+            skins.setdefault(parts, Skin(lambda: np.concatenate(
+                [skins[part].triangles for part in parts])))
+            return parts
+
+        def staged(row):
+            whole = str(self._item_value(row, 'geometryId', '') or '').strip()
+            if whole not in (bodies or {}):
+                return None
+            name = 'staged', whole
+            sizes[name] = len(bodies[whole])
+            skins.setdefault(name, Skin(bodies[whole]))
+            return name
+
+        volumes = []
+        for key, row in rows.items():
+            refinement = (self._collection_item(
+                'castellation/refinementVolumes',
+                self._item_value(row, 'castellationGroup'))
+                if self._item_value(row, 'gType') == 'volume'
+                and str(key) != bounding else None)
+            if refinement is None:
+                continue
+            mode = str(self._enum_value(
+                self._item_value(refinement, 'mode', 'inside')))
+            # The level of a span follows the gap, not the place.
+            span = mode in self._SPAN_MODES
+            if (span and bodies is None or mode != 'distance' and
+                    self._item_value(row, 'shape')
+                    in self._OPEN_PRIMITIVE_SHAPES):
+                continue
+            said, self.warnings = self.warnings, []
+            try:
+                bands = self._refinement_bands(refinement, '', mode)
+            except ValueError:
+                continue            # refused, by name, where it is written
+            finally:
+                self.warnings = said
+            if any(level for _distance, level in bands):
+                name = staged(row) or body(key) or drawn(row)
+                if name is not None:
+                    volumes.append((mode, tuple(map(tuple, bands)), name, int(
+                        self._item_value(refinement, 'cellsAcrossSpan', 5))
+                        if span else 0))
+        if not volumes:
+            return None
+        walls = []
+        for key, own in sides.items():
+            whole, volume = body(key), self._owning_volume(own[0][1])
+            zone = volume is not None and str(self._enum_value(
+                self._item_value(volume, 'cfdType'))) == 'cellZone'
+            walls += [(name, side, whole, zone) for name, side in (
+                (name, skin(row)) for name, row in own) if side is not None]
+        seeds = tuple(tuple(map(float, region.vector('point')))
+                      for region in self._elements('region').values())
+        base = float(f'{base:.6g}')
+        return Question(
+            (base, seeds, tuple(volumes), tuple(walls)),
+            {name: Wall(skins[side], skins[whole], zone)
+             for name, side, whole, zone in walls},
+            [Volume(mode, bands, skins[name], across)
+             for mode, bands, name, across in volumes],
+            base, seeds, sum(sizes.values()))
+
+    def _patch_wall_cells(self, d: dict, raised: int = 0) -> dict:
+        """``{patch: the cell at its wall in metres}``, where it is known.
+
+        *raised*: by how much the levels of *d* are above those set.
+        """
+        base = self._base_cell()
+        if base is None:
+            return {}
         levels: dict[str, int] = {}
 
         def top(entry):
@@ -5142,35 +7588,116 @@ class CaseBuilder:
                     level = top(surface)
                 if patch and level is not None:
                     levels[str(patch)] = level
-        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
-        deep = []
-        for key, values in layers.items():
-            if 'firstLayerThickness' not in values:
-                continue
-            first = float(values['firstLayerThickness'])
-            ratio = float(values['expansionRatio'])
-            stack = sum(first * ratio ** i
-                        for i in range(int(values['nSurfaceLayers'])))
-            for name in patterns.get(key, (key,)):
-                level = levels.get(str(name))
-                if level is None:
-                    continue
-                cell = base / 2 ** level
-                if stack > cell:
-                    deep.append((str(name), stack, cell))
-        if not deep:
+        volumes = self._volume_levels_at_walls()
+        if volumes:
+            rows = self._elements('geometry')
+            own = {str(self._item_value(row, 'volume')): volumes[str(key)]
+                   for key, row in rows.items() if str(key) in volumes}
+            there = [(patch, volumes.get(key)) for patch, key in
+                     self._group_geometry_binding_keys().items()]
+            there += [(patch, own.get(str(self._item_value(row, 'volume'))))
+                      for row, patch in self._drawn_walls()]
+            for patch, level in there:
+                if level:
+                    levels[str(patch)] = max(
+                        levels.get(str(patch), 0), level + raised)
+        return {name: base / 2 ** level for name, level in levels.items()}
+
+    def _layers_in_one_unit(self, entries, castellated) -> None:
+        """Put every layer stack into the one unit the dictionary has.
+
+        DP-7572. The first layer of 'First and relative final' is a length
+        and the last a share of the cell at the wall; their ratio was taken
+        as if both were one unit, so 0.002 m and 0.4 of a 0.05 m cell asked
+        for layers 14 times thicker each. The wall cell joins them.
+
+        DP-8134. v13 reads ``relativeSizes`` once (``layerParameters.C:106``).
+        Where some groups hold lengths and others shares, the lengths are
+        written as they were typed and the shares as lengths, each from the
+        cell at its own wall.
+        """
+        lengths = not self._layer_relative_sizes
+        shares = [key for key, share in self._layer_shares.items()
+                  if lengths and share]
+        marked = [key for key, values in entries.items()
+                  if self._RELATIVE_FINAL in values]
+        if not marked and not shares:
             return
-        names = ', '.join(name for name, _stack, _cell in deep)
-        _name, stack, cell = deep[0]
+        # The far field, where it is coarsened, raises every surface level
+        # after this (`_refine_coarse_farfield`).
+        plan = self._farfield_coarsening()
+        raised = int(plan['level']) if plan else 0
+        base = self._base_cell()
+        cells = self._patch_wall_cells({
+            'geometry': self._geometry_dictionary(),
+            'castellatedMeshControls': castellated})
+        patterns = dict(getattr(self, '_layer_pattern_patches', {}) or {})
+
+        def cell_at(name, key) -> float:
+            if base is None:
+                raise ValueError(
+                    f'the layers of {key} have a thickness that is a share '
+                    f'of the cell at the wall, beside one that is a length, '
+                    f'and the size of that cell is not known. Set the base '
+                    f'grid first, or give both in one unit')
+            # A wall with no level has base cells; the far side of a pair
+            # has the cells of its front.
+            name = str(name)
+            return cells.get(name, cells.get(
+                name.removesuffix('_slave'), base)) / 2 ** raised
+
+        for key in marked:
+            values = entries[key]
+            share = values.pop(self._RELATIVE_FINAL)
+            layers, first = values['nSurfaceLayers'], values[
+                'firstLayerThickness']
+            if layers == 1 and lengths and key not in shares:
+                continue
+            # Over walls of several sizes the smallest cell counts, so the
+            # stack fits all of them.
+            cell = min(cell_at(name, key)
+                       for name in patterns.get(key) or (key,))
+            if layers > 1:
+                values['expansionRatio'] = (
+                    share * cell / first) ** (1.0 / (int(layers) - 1))
+            if key in shares:
+                values['minThickness'] *= cell
+            elif not lengths:
+                values['firstLayerThickness'] = first / cell
+        rest = [key for key in shares if key not in marked]
+        if not rest:
+            return
+        written, sizes = dict(entries), {}
+        entries.clear()
+        for key, values in written.items():
+            entries[key] = values
+            if key not in rest:
+                continue
+            by_name = {str(name): cell_at(name, key)
+                       for name in patterns.get(key) or (key,)}
+
+            def in_metres(cell, values=values):
+                return dict(values, firstLayerThickness=values[
+                    'firstLayerThickness'] * cell,
+                    minThickness=values['minThickness'] * cell)
+            sizes.update(by_name)
+            smallest = min(by_name.values())
+            entries[key] = in_metres(smallest)
+            for name, cell in by_name.items():
+                # The last key that names a patch is the one v13 uses, so a
+                # wall of the pattern with other cells follows it; one with
+                # an entry of its own keeps that.
+                if cell != smallest and name not in written:
+                    entries[name] = in_metres(cell)
+        cells_said = ' to '.join(f'{cell:.4g} m' for cell in dict.fromkeys(
+            (min(sizes.values()), max(sizes.values()))))
         self.warn(
-            'layers.first_layer_stack_thicker_than_cell',
-            f'the layer stack is {stack:.4g} m deep and the cell it grows '
-            f'into is {cell:.4g} m on {names}; snappyHexMesh grows layers '
-            f'inside the wall cell, so it may grow fewer layers there or '
-            f'none; lower the first layer height, the expansion ratio or the '
-            f'number of layers, or refine the surface',
-            field_id='meshing.layers.first_layer_height',
-            requested=round(stack, 12), applied=round(cell, 12))
+            'layers.shares_written_as_lengths',
+            f'the layer thicknesses of {", ".join(sizes)} are shares of the '
+            f'cell at the wall and those of another layer group are lengths; '
+            f'snappyHexMesh reads one kind, so these were written as '
+            f'lengths, from a cell of {cells_said}',
+            field_id='addLayers/layers', severity='info')
 
     @staticmethod
     def _expansion_from_first_total(
@@ -5254,6 +7781,30 @@ class CaseBuilder:
         return ('closedTriSurface' if declaration == 'assumeClosed'
                 else 'triSurface')
 
+    def _refuse_surface_scale(self) -> None:
+        """DP-7566. A surface scale factor other than 1 is not written.
+
+        snappyHexMesh alone would apply it. The base grid, the feature
+        edges, the region points and the cell sizes are all measured on the
+        surface as it was imported, so a factor of 0.001 gave a mesh of the
+        empty base grid and 2 a mesh cut off by it.
+        """
+        scale = self._v('snappyGeometry/scale', None)
+        if scale is None or str(scale).strip() == '':
+            return
+        try:
+            if abs(float(scale) - 1.0) <= 1e-12:
+                return
+        except (TypeError, ValueError):
+            pass
+        raise ValueError(
+            f'the Surface scale factor is {scale}, which would resize the '
+            f'surfaces and leave the base grid, the feature edges, the region '
+            f'points and the cell sizes as they are, so the mesh would not '
+            f'fit the geometry. Clear it (Domain & regions, Advanced) and '
+            f'scale the geometry itself on the Geometry page, or import the '
+            f'file again with the unit it was drawn in')
+
     def _surface_search_options(self) -> dict:
         """The search options the user set, and only those."""
         options: dict[str, object] = {}
@@ -5310,6 +7861,9 @@ class CaseBuilder:
         surface_type = self._tri_surface_type()
         search_options = self._surface_search_options()
         gap = self._gap_width()
+        for whole in self._whole_files():
+            data[whole] = {'type': surface_type, 'file': f'"{whole}.stl"',
+                           **search_options}
         for surface in self.surfaces:
             entry: dict[str, object] = {
                 'type': surface_type,
@@ -5365,6 +7919,11 @@ class CaseBuilder:
         # ``geometry{}`` even when the volume itself asks for nothing.
         surface_bound = {key for key, *_rest
                          in self._bound_closed_primitive_surfaces()}
+        # DP-7563: and one whose surface was given a role.
+        surface_bound |= self._shapes_with_a_face_role()
+        surface_bound |= {str(self._item_value(surface, 'volume'))
+                          for surface, _patch in self._drawn_walls()}
+        drawn: dict[str, str] = {}
         for geometry_id, geometry in self._elements('geometry').items():
             if self._item_value(geometry, 'gType') != 'volume':
                 continue
@@ -5375,9 +7934,18 @@ class CaseBuilder:
                 continue
             if bounding is not None and str(geometry_id) == str(bounding):
                 continue  # DP-577: only a real hex6 is taken as the block
-            name = str(self._item_value(
+            shown = str(self._item_value(
                 geometry, 'name', f'volume_{geometry_id}'))
+            name = shape_word(shown)
+            if name in drawn:
+                # DP-7565. The second would take the first one's place.
+                raise ValueError(
+                    f'the shapes {drawn[name]} and {shown} are both written '
+                    f'as {name}, so only one of them would be meshed; rename '
+                    'one of them')
             shape = self._item_value(geometry, 'shape')
+            if shape in self._DRAWN_SHAPES:
+                drawn[name] = shown
             try:
                 p1 = list(geometry.vector('point1'))
                 p2 = list(geometry.vector('point2'))
@@ -5431,6 +7999,9 @@ class CaseBuilder:
     #: *surfaces*, and ``_open_primitive_refinement_surfaces`` is where they
     #: go.
     _OPEN_PRIMITIVE_SHAPES = ('plane', 'disk', 'plate')
+    #: DP-8865. Every shape written under its own name; a ``hex6`` is one.
+    _DRAWN_SHAPES = ('hex6', 'hex', 'sphere', 'cylinder',
+                     *_OPEN_PRIMITIVE_SHAPES)
 
     def _open_primitive_entry(self, geometry, shape: str, p1, p2) -> dict:
         """One ``geometry`` entry for a plane, disk or plate.
@@ -5519,51 +8090,138 @@ class CaseBuilder:
         The level is the group's ``volumeRefinementLevel``: it is the one
         level a volume row can express, and a surface refinement takes a
         minimum and a maximum, so it is written as both.
+
+        DP-7560. The faces are kept as an *internal* faceZone named after the
+        shape's surface row, as DP-668 keeps a box's: a row with a level and
+        no faceZone is a boundary to snappyHexMesh, and a plane across a duct
+        cut the outlet and half the cells away. Only the blocking-baffle role
+        makes a wall of the shape.
+
+        DP-7563. A shape whose surface was given a role is written for the
+        role alone, at level (0 0), when no group refines it.
         """
         result: dict[str, dict] = {}
-        bounding = self._bounding_hex6_key()
-        for geometry_id, geometry in self._elements('geometry').items():
-            if self._item_value(geometry, 'gType') != 'volume':
-                continue
+        shapes = list(self._open_shapes())
+        intent = self._surface_intent() if shapes else None
+        for _key, geometry, name, surface_key, surface_name in shapes:
             shape = self._item_value(geometry, 'shape')
-            if shape not in self._OPEN_PRIMITIVE_SHAPES:
-                continue
-            if bounding is not None and str(geometry_id) == str(bounding):
-                continue  # DP-577: only a real hex6 is taken as the block
-            group_id = self._item_value(geometry, 'castellationGroup')
+            level = None
             refinement = self._collection_item(
-                'castellation/refinementVolumes', group_id)
-            if refinement is None:
+                'castellation/refinementVolumes',
+                self._item_value(geometry, 'castellationGroup'))
+            mode = None if refinement is None else self._enum_value(
+                self._item_value(refinement, 'mode', 'inside'))
+            # A distance ramp needs no translation: it stayed in
+            # ``refinementRegions`` where the user put it.
+            if mode in self._VOLUME_TYPE_MODES:
+                try:
+                    level = int(self._item_value(
+                        refinement, 'volumeRefinementLevel', 1))
+                except (TypeError, ValueError):
+                    level = 1
+            role = self._open_shape_role(
+                intent, surface_key, surface_name, shape)
+            if role is None and level is None:
                 continue
-            mode = self._enum_value(self._item_value(
-                refinement, 'mode', 'inside'))
-            if mode not in self._VOLUME_TYPE_MODES:
-                # A distance ramp needs no translation: it stayed in
-                # ``refinementRegions`` where the user put it.
-                continue
-            name = str(self._item_value(
-                geometry, 'name', f'volume_{geometry_id}'))
-            try:
-                level = int(self._item_value(
-                    refinement, 'volumeRefinementLevel', 1))
-            except (TypeError, ValueError):
-                level = 1
-            # Silence here would be the old failure mode: the user asks for
-            # everything inside a shape, gets something else, and nothing
-            # anywhere says the request was changed.
-            self.warn(
-                'refinement.open_primitive.mode_translated',
-                f'{name} is a {shape}, which is an open surface: '
-                f'snappyHexMesh cannot tell inside from outside for it, so '
-                f'the "{mode}" refinement was written as a surface '
-                f'refinement of the cells the shape cuts, at level {level}. '
-                f'Use mode distance for a band around it, or a closed shape '
-                f'to refine a volume',
-                field_id='castellation/refinementVolumes',
-                requested=mode, applied='surface refinement',
-                severity='warning')
-            result[name] = {'level': [level, level]}
+            baffle = role == 'blockingBaffle'
+            if level is not None:
+                # Silence here would be the old failure mode: the user asks
+                # for everything inside a shape, gets something else, and
+                # nothing anywhere says the request was changed.
+                self.warn(
+                    'refinement.open_primitive.mode_translated',
+                    f'{name} is a {shape}, which is an open surface: '
+                    f'snappyHexMesh cannot tell inside from outside for it, '
+                    f'so the "{mode}" refinement was written as a refinement '
+                    f'of the cells the shape cuts, at level {level}. '
+                    + ('Its faces are a wall with two sides, as its role asks'
+                       if baffle else
+                       f'Its faces are kept inside the mesh (faceZone '
+                       f'{surface_name}); they are not a wall')
+                    + '. Use mode distance for a band around it, or a closed '
+                    'shape to refine a volume',
+                    field_id='castellation/refinementVolumes',
+                    requested=mode, applied='surface refinement',
+                    severity='warning')
+            entry: dict[str, object] = {
+                'level': [level or 0, level or 0],
+                'faceZone': shape_word(surface_name),
+                'faceType': 'baffle' if baffle else 'internal'}
+            if baffle:
+                entry['patchInfo'] = {'type': 'wall'}
+            result[shape_word(name)] = entry
         return result
+
+    def _open_shapes(self):
+        """``(key, row, name, surface key, surface name)`` of each drawn
+        plane, disk and plate; the surface key is ``None`` without a row."""
+        elements = self._elements('geometry')
+        surfaces = {}
+        for key, row in elements.items():
+            if self._item_value(row, 'gType') == 'surface':
+                surfaces.setdefault(str(self._item_value(row, 'volume')),
+                                    (key, row))
+        bounding = self._bounding_hex6_key()
+        for key, row in elements.items():
+            if self._item_value(row, 'gType') != 'volume' or self._item_value(
+                    row, 'shape') not in self._OPEN_PRIMITIVE_SHAPES:
+                continue
+            if bounding is not None and str(key) == str(bounding):
+                continue  # DP-577: only a real hex6 is taken as the block
+            name = str(self._item_value(row, 'name', f'volume_{key}'))
+            surface_key, surface = surfaces.get(str(key), (None, None))
+            label = f'{name}_surface' if surface is None else str(
+                self._item_value(surface, 'name', f'{name}_surface'))
+            yield str(key), row, name, surface_key, label
+
+    #: DP-7563. The roles a drawn shape's own faces can be given.
+    _SHAPE_FACE_ROLES = ('internalFace', 'jumpSurface', 'blockingBaffle')
+
+    def _shapes_with_a_face_role(self) -> set:
+        """The volumes whose drawn surface was given a role of its own.
+
+        DP-7563: such a shape is needed in ``geometry{}`` with no group."""
+        drawn = [(str(key), row) for key, row
+                 in self._elements('geometry').items()
+                 if self._item_value(row, 'gType') == 'surface'
+                 and self._item_value(row, 'shape')
+                 in self._OPEN_PRIMITIVE_SHAPES + self._CLOSED_PRIMITIVE_SHAPES]
+        if not drawn:
+            return set()
+        intent = self._surface_intent()
+        return {str(self._item_value(row, 'volume')) for key, row in drawn
+                if intent.role(key) in self._SHAPE_FACE_ROLES}
+
+    def _open_shape_role(self, intent, surface_key, label, shape):
+        """The role a plane, disk or plate was given, ``None`` when none was.
+
+        DP-7563. A fan, baffle or internal face stated on a drawn shape was
+        accepted and never read. The boundary every new row starts as is no
+        statement; one a person made is refused with its reason, for these
+        shapes are drawn inside the mesh and bound nothing.
+        """
+        if surface_key is None:
+            return None
+        from foammesh.db import surface_intent as model
+
+        role = intent.role(surface_key)
+        if role in self._SHAPE_FACE_ROLES and (
+                intent.state(surface_key) != model.UNRESOLVED):
+            return role
+        if role is None or (
+                role == model.EXTERNAL
+                and intent.origin(surface_key) not in model.STATED_ORIGINS):
+            return None
+        remedy = ('Give it the role Internal face, Jump surface or Blocking '
+                  'baffle, or import the surface.')
+        if role in self._SHAPE_FACE_ROLES:
+            raise SurfaceRoleRefusal(
+                label, intent.issue(surface_key) or 'its role is not complete',
+                'Complete its role in the surface settings, then mesh again.')
+        raise SurfaceRoleRefusal(
+            label, f'the surface of a drawn {shape} lies inside the mesh and '
+            + ('cannot be an external boundary' if role == model.EXTERNAL
+               else 'cannot be the interface between two regions'), remedy)
 
     def _registered_surface_names(self) -> dict:
         """Configuration surface name -> the key ``geometry{}`` registers (R139).
@@ -5624,8 +8282,8 @@ class CaseBuilder:
         that first, and keep the name walk after it for the rows that predate
         the id.
         """
-        if name in registered:
-            return name
+        if shape_word(name) in registered:
+            return shape_word(name)
         body = str(self._item_value(volume, 'geometryId', '') or '').strip()
         if body:
             by_body = {surface['name'] for surface in self.surfaces
@@ -5635,6 +8293,10 @@ class CaseBuilder:
             # code cannot choose between, and guessing is what R139 was.
             if len(by_body) == 1:
                 return next(iter(by_body))
+            # DP-8943. In pieces by role: the file it was cut from is closed.
+            whole = f'surface_{body}{self.WHOLE_SUFFIX}'
+            if by_body and whole in registered:
+                return whole
         by_surface_name = self._registered_surface_names()
         candidates = set()
         for element in self._elements('geometry').values():
@@ -5831,9 +8493,32 @@ class CaseBuilder:
                     f'Foundation 13 stops the mesher on this exact condition')
         return [[distance, level] for distance, level in rows]
 
+    def _warn_of_volumes_outside(self) -> None:
+        """Name each refinement volume that lies outside the background box.
+
+        DP-7545. Such a volume refines nothing, and nothing said so: a box
+        left behind by a move of the geometry gave 16,668 cells for 27,672.
+        """
+        from foammesh.core.geometry import tied
+        from foammesh.core.mesh.domain_box import domain_box
+
+        read = getattr(self.db, 'data', None)
+        if self.bbox is None or not callable(read):
+            return
+        box = domain_box(self.db, geometry_bounds=self._bbox_tuple(self.bbox))
+        for name in () if box is None else tied.outside(
+                read(), box.bounds[0::2], box.bounds[1::2], route='snappy'):
+            self.warn(
+                'refinement.region.outside',
+                f'{name} refines nothing: it lies outside the background '
+                'mesh. Move it, or set its size and position again',
+                field_id='castellation/refinementVolumes', requested=name)
+
     def _refinement_regions(self) -> dict:
         result: dict[str, dict] = {}
+        self._warn_of_volumes_outside()
         surface_names = {surface['name'] for surface in self.surfaces}
+        surface_names.update(self._whole_files())
         for key, name, refinement in self._refinement_region_rows():
             mode = str(self._item_value(refinement, 'mode', 'inside'))
             entry: dict[str, object] = {'mode': mode}
@@ -5896,6 +8581,7 @@ class CaseBuilder:
         """
         wanted: dict[str, str] = {}
         surface_names = {surface['name'] for surface in self.surfaces}
+        surface_names.update(self._whole_files())
         for key, _name, refinement in self._refinement_region_rows(warn=False):
             mode = str(self._item_value(refinement, 'mode', 'inside'))
             if mode in self._SPAN_MODES and key in surface_names:
@@ -5995,6 +8681,8 @@ class CaseBuilder:
                 continue
             self._raise_surface_level(entry, k)
         for entry in castellated['features']:
+            if entry['file'] == f'"{snappy_farfield.EDGES_FILE}"':
+                continue                    # DP-8949: at the domain's level
             if 'levels' in entry:
                 entry['levels'] = [[distance, int(level) + k]
                                    for distance, level in entry['levels']]
@@ -6053,6 +8741,8 @@ class CaseBuilder:
                             for axis in range(3)])
 
     def snappy_hex_mesh_dict(self, *, castellation=True, snap=True, layers=True) -> str:
+        if self.surfaces:
+            self._refuse_surface_scale()
         local_cells, global_cells = self._cell_limits()
         castellated = {
             'maxLocalCells': local_cells,
@@ -6061,13 +8751,17 @@ class CaseBuilder:
             'maxLoadUnbalance': self._v('castellation/maxLoadUnbalance', 0.5),
             'nCellsBetweenLevels':
                 self._int('castellation/nCellsBetweenLevels', 3),
-            'features': self._feature_files(),
+            'features': (self._feature_files()
+                         + self._farfield_feature_files()),
             'refinementSurfaces': self._refinement_surfaces(),
             'resolveFeatureAngle': self._v('castellation/resolveFeatureAngle', '30'),
             'refinementRegions': self._refinement_regions(),
             'allowFreeStandingZoneFaces': self._v(
                 'castellation/allowFreeStandingZoneFaces', True),
         }
+        for refusal in sorted(self._zone_refusals,          # DP-8086
+                              key=lambda item: item.on_refinement):
+            raise refusal
         self._warn_local_cells_above_global(castellated)  # DP-585
         self._interfaces_without_free_standing_faces(castellated)  # DP-6682
         # F-06. One seed is written singular, several are written as the
@@ -6085,12 +8779,14 @@ class CaseBuilder:
         elif seeds:
             castellated['insidePoint'] = list(seeds[0])
         # Plan 37 UF16. Every space holding one is removed. Written only when
-        # there is one, so a project without them writes today's bytes.
+        # there is one and no region point (DP-7983), so a project without
+        # them writes today's bytes.
         excludes = self._exclude_points()
         if excludes:
             self._refuse_void_exclusions(excludes, seeds)
-            castellated['outsidePoints'] = [list(point) for _name, point
-                                            in excludes]
+            if not self._seeds_leave_them_out(castellated, excludes, seeds):
+                castellated['outsidePoints'] = [
+                    list(point) for _name, point in excludes]
         # Plan 37 UF14. A seed outside the farfield would keep the ring the
         # block adds around it, and an authored block that does not hold the
         # farfield cannot be cut by it: both are refused before writing.
@@ -6140,6 +8836,7 @@ class CaseBuilder:
         # it always did.
         self._add_toggles(snap_controls, 'snap', ('detectNearSurfacesSnap',))
         layer_surfaces = self._layer_surfaces()
+        self._layers_in_one_unit(layer_surfaces, castellated)
         if layers and not layer_surfaces:
             # DP-112. MEASURED on all nine meshed snappy legs of the 1f2787eb
             # sweep: castellation, snap and layers reported the same cell
@@ -6181,13 +8878,22 @@ class CaseBuilder:
                     if values.get(key) != first_layer[key])
                 if not disagreeing:
                     continue
+                # DP-8886. By group: both sides of a baffle are one, and the
+                # key of a pattern brings quotes of its own.
+                named = {name: self._layer_group_names.get(name)
+                         or str(name).strip('"') for name in growing}
+                kept, what = named[first_name], 'layer groups'
+                others = sorted({named[name] for name in disagreeing} - {kept})
+                if not others:
+                    kept, what = str(first_name).strip('"'), 'patches'
+                    others = [str(name).strip('"') for name in disagreeing]
                 self.warn(
                     f'layer_global_{key}_substituted',
-                    f'{len(disagreeing) + 1} layer groups request different '
+                    f'{len(others) + 1} {what} request different '
                     f'{label} values; snappyHexMeshDict carries one global '
-                    f'default, so the value from "{first_name}" was written '
-                    f'for the dictionary and {", ".join(disagreeing)} '
-                    f'{"differ" if len(disagreeing) > 1 else "differs"}',
+                    f'default, so the value from "{kept}" was written '
+                    f'for the dictionary and {", ".join(others)} '
+                    f'{"differ" if len(others) > 1 else "differs"}',
                     field_id=f'addLayers/layers/{key}',
                     requested=sorted({
                         str(values.get(key)) for values in growing.values()}),
@@ -6197,11 +8903,14 @@ class CaseBuilder:
             default_ratio = 1.2
             default_minimum = 0.1
         add_layers = {
-            'layers': self._with_free_sheet_layer_entries(
-                self._with_baffle_layer_entries(
-                    layer_surfaces,
-                    castellated.get('refinementSurfaces') or {}),
-                castellated.get('refinementSurfaces') or {}),
+            'layers': self._with_farfield_layer_entry(
+                self._with_free_sheet_layer_entries(
+                    self._with_baffle_layer_entries(
+                        self._with_shared_face_layers_said(
+                            layer_surfaces,
+                            castellated.get('refinementSurfaces') or {}),
+                        castellated.get('refinementSurfaces') or {}),
+                    castellated.get('refinementSurfaces') or {})),
             'relativeSizes': getattr(
                 self, '_layer_relative_sizes', True),
             # v13 determines the layer specification from the two global
@@ -6231,8 +8940,10 @@ class CaseBuilder:
             'nRelaxedIter': self._required('addLayers/nRelaxedIter'),
             'meshShrinker': self._required('addLayers/meshShrinker'),
         }
-        # Plan 37 UF15: concaveAngle and mergeFaces join the optional keys,
-        # so a case that never set them writes the block it always wrote.
+        self._name_minimum_above_stack(
+            add_layers['layers'], add_layers['relativeSizes'])
+        # Plan 37 UF15: concaveAngle and mergeFaces join the optional keys.
+        # DP-8160: mergeFaces is off by default, so false is written.
         self._add_optional(add_layers, 'addLayers', (
             'nMedialAxisIter', 'nSmoothDisplacement', 'concaveAngle'))
         self._add_toggles(add_layers, 'addLayers', (
@@ -6252,13 +8963,24 @@ class CaseBuilder:
             'mergeTolerance': self._v('meshQuality/mergeTolerance', '1e-6'),
         }
         self._refine_coarse_farfield(d)
+        self._name_zone_parts(d)
         if layers:
             self._warn_first_layer_stack(d)
+        d.update(self._advanced_options())
+        # DP-8068. OpenFOAM leaves a symmetry face out of the snapping.
+        from foammesh.openfoam.snapped_patch_types import (
+            dictionary_as_patch, said_by_hand)
+        dictionary_as_patch(castellated['refinementSurfaces'])
+        return said_by_hand(format_dictionary_file('snappyHexMeshDict', d))
+
+    def _advanced_options(self) -> dict:
+        """The top-level snappyHexMeshDict switches the user turned on."""
+        found: dict = {}
         # C31-11. ``snappyHexMesh.C:715`` reads ``keepPatches`` off the top
         # level; with it on, a patch that ended the run with no faces survives
         # into ``constant/polyMesh/boundary`` instead of being deleted at
         # ``:1168``, ``:1214`` and ``:1271``.
-        self._add_toggles(d, 'snappyAdvanced', ('keepPatches',))
+        self._add_toggles(found, 'snappyAdvanced', ('keepPatches',))
         # Diagnostics are lists of words and there is no "none" spelling, so a
         # case with no flag on must not carry the keyword at all.
         for key, flags in (('writeFlags', WRITE_FLAGS),
@@ -6266,8 +8988,8 @@ class CaseBuilder:
             chosen = [flag for flag in flags
                       if self._bool(f'snappyAdvanced/{key}/{flag}')]
             if chosen:
-                d[key] = chosen
-        return format_dictionary_file('snappyHexMeshDict', d)
+                found[key] = chosen
+        return found
 
     def _bool(self, path) -> bool:
         value = self._v(path, False)
@@ -6440,9 +9162,19 @@ class CaseBuilder:
             'blockMeshDict': self.block_mesh_dict(),
             'controlDict': self.control_dict(),
             'surfaceFeaturesDict': self.surface_features_dict(),
-            'snappyHexMeshDict': self.snappy_hex_mesh_dict(),
-            'decomposeParDict': self.decompose_par_dict(),
         }
+        try:
+            dictionaries['snappyHexMeshDict'] = self.snappy_hex_mesh_dict()
+        except SurfaceRoleRefusal as refusal:
+            # DP-8157. What it asks for is set on the Refinement page, which
+            # opens after the base grid: that is written, and said to be all.
+            if not refusal.on_refinement:
+                raise
+            self.warn('snappy.after_base_grid',
+                      f'The mesh can be made up to the base grid. {refusal}',
+                      field_id='castellation/refinementSurfaces',
+                      requested='snappyHexMeshDict', applied='not written')
+        dictionaries['decomposeParDict'] = self.decompose_par_dict()
         # Plan 31. Only when the project asked for user-defined checks. A file
         # nobody requested would change the manifest of every existing case,
         # and an unrequested file in system/ is a file someone has to explain.
@@ -6471,6 +9203,7 @@ class CaseBuilder:
             generated = self.write_case(staging)
             self.stage_added_features(case_dir)
             self.stage_feature_pieces(case_dir)
+            self.stage_farfield_edges(case_dir)
             staged_system = staging / 'system'
             entries = []
             for name in sorted(generated):
@@ -6498,7 +9231,7 @@ class CaseBuilder:
                     _dictionary_stage(entry['name']): str(entry['sha256'])
                     for entry in entries
                 },
-                tuple(self.warnings))
+                tuple(self.warnings), self.cell_limit_source)
             temporary = system / '.foammesh-dictionaries-manifest.tmp'
             temporary.write_text(
                 json.dumps(manifest.to_dict(), indent=2, sort_keys=True) + '\n',
@@ -6550,7 +9283,7 @@ class CaseBuilder:
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
         return path
 
     def stage_tri_surfaces(self, case_dir, prepared_geometry=None) -> list[dict]:
@@ -6590,6 +9323,8 @@ class CaseBuilder:
                 temporary.unlink(missing_ok=True)
                 raise ValueError(f'prepared surface checksum mismatch: {source_name}')
             replace_retrying(temporary, destination)
+            groups_by_geometry[source['geometry_id']] = self._drawn_groups(
+                destination, groups_by_geometry.get(source['geometry_id'], ()))
             entry = {
                 'geometry_id': source['geometry_id'],
                 'name': f"surface_{source['geometry_id']}",
@@ -6606,13 +9341,17 @@ class CaseBuilder:
                 'name': entry['name'], 'file': stable_name,
                 'groups': entry['groups'],
                 'geometry_id': source['geometry_id']})
+        self.surfaces = tuple(configured)
+        records = self._write_pieces(tri_surface, records)
         owned_now = {item['file'] for item in records}
+        owned_now.update(f'{name}.stl' for name in self._whole_files())
         for old in prior.get('surfaces', ()):
             old_name = old.get('file')
             if old_name and old_name not in owned_now:
                 old_path = (tri_surface / old_name).resolve()
                 if old_path.parent == tri_surface.resolve():
                     old_path.unlink(missing_ok=True)
+                    self._drop_edges_of(old_path)
         document = {
             'schema_version': 1,
             'prepared_revision_id': prepared_geometry.reference.revision_id,
@@ -6623,8 +9362,41 @@ class CaseBuilder:
         temporary_manifest.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         replace_retrying(temporary_manifest, prior_path)
-        self.surfaces = tuple(configured)
         return records
+
+    def _drawn_groups(self, staged: Path, groups) -> list[dict]:
+        """*groups* without the solids the staged file draws no triangle of.
+
+        DP-8123. snappyHexMesh stops at the first region of its dictionary
+        that is not in the file: ``Unknown region name face4``. Where the file
+        has none of the names they are no names of solids, and all stay.
+        """
+        groups = list(groups)
+        drawn = _drawn_solids(staged) if len(groups) > 1 else set()
+        if not any(drawn.intersection(self._source_regions(group))
+                   for group in groups):
+            return groups
+        kept = []
+        for group in groups:
+            names = self._source_regions(group)
+            if drawn.issuperset(names):
+                kept.append(group)
+                continue
+            shown = str(group.get('display_name') or names[0])
+            if drawn.isdisjoint(names):
+                self.warn(
+                    'surface_without_triangles',
+                    f'{shown} has no triangles, because it is too small for '
+                    'the tessellation of the part. The mesh is made without '
+                    'this boundary, and what is set on it is not used.',
+                    severity='warning')
+                continue
+            kept.append({**group, 'source_refs': [
+                ref for ref in group.get('source_refs') or ()
+                if not isinstance(ref, dict)
+                or str(ref.get('original_name') or '') in drawn
+                or not ref.get('original_name')]})
+        return kept
 
     def load_case_context(self, case_dir) -> dict:
         """Restore bounds and stable surface/group mappings for regeneration."""
@@ -6633,8 +9405,8 @@ class CaseBuilder:
             case_dir / 'system' / 'foammesh-dictionaries-manifest.json')
         if not manifest_path.is_file():
             raise FileNotFoundError(
-                'dictionary generation manifest is required; generate '
-                'dictionaries before running a stage')
+                'The settings of this mesh are not written to the case yet. '
+                'Run Base grid first.')
         document = json.loads(manifest_path.read_text(encoding='utf-8'))
         bbox = document.get('bbox')
         if not isinstance(bbox, list) or len(bbox) != 6:
@@ -6660,6 +9432,8 @@ class CaseBuilder:
                 'file': item['file'],
                 'groups': tuple(item.get('groups', ())),
                 'geometry_id': item.get('geometry_id'),
+                **{name: True for name in ('piece', 'left_out')
+                   if item.get(name)},
             } for item in surfaces_document.get('surfaces', ()))
         return document
 
@@ -6689,9 +9463,8 @@ class CaseBuilder:
         if (staged_revision and current_revision
                 and staged_revision != current_revision):
             raise ValueError(
-                'staged surfaces come from prepared geometry revision '
-                f'{staged_revision} but the case now uses {current_revision}; '
-                'generate dictionaries again before running a stage')
+                'The geometry was prepared again after the surfaces of this '
+                'mesh were written. Run Base grid again first.')
 
     def regenerate_stage(self, case_dir, stage: str, *,
                          castellation: bool | None = None,
@@ -6701,6 +9474,7 @@ class CaseBuilder:
         case_dir = Path(case_dir)
         previous = self.load_case_context(case_dir)
         self._require_current_staged_surfaces(case_dir)
+        self._refuse_pieces_of_other_roles()
         system = case_dir / 'system'
         # Plan 37 UF19. A surfaceFeatures setting the writer refuses (an
         # inverted subset box, a missing added feature file) must stop feature
@@ -6708,6 +9482,8 @@ class CaseBuilder:
         # renderer still runs, as it always did, so the manifest carries the
         # warnings of the whole setup; only that one refusal is tolerated
         # outside its own stage (the stale-dependency check guards the rest).
+        # DP-8157. The base grid and the feature edges do not wait for what
+        # is set on the Refinement page either.
         renderers = {
             'blockMesh': lambda: {'blockMeshDict': self.block_mesh_dict()},
             'surfaceFeatures': lambda: {
@@ -6734,11 +9510,16 @@ class CaseBuilder:
         for other, render in renderers.items():
             if other == stage:
                 rendered = render()
+                if self._layers_never_kept and (stage == 'layers' or (
+                        stage == 'snappyHexMesh' and layers)):
+                    raise ValueError(self._layers_never_kept)   # DP-8186
                 continue
             try:
                 render()
-            except ValueError:
-                if other != 'surfaceFeatures':
+            except ValueError as error:
+                if other != 'surfaceFeatures' and not (
+                        stage in ('blockMesh', 'surfaceFeatures')
+                        and getattr(error, 'on_refinement', False)):
                     raise
         if stage == 'surfaceFeatures':
             self.stage_added_features(case_dir)
@@ -6772,7 +9553,7 @@ class CaseBuilder:
                 _dictionary_stage(item['name']): str(item['sha256'])
                 for item in entries
             },
-            tuple(self.warnings))
+            tuple(self.warnings), self.cell_limit_source)
         temporary_manifest = (
             system / '.foammesh-dictionaries-manifest.tmp')
         temporary_manifest.write_text(
@@ -6803,6 +9584,7 @@ class CaseBuilder:
             'schema_version': 1,
             'configuration_sha256': manifest.get('configuration_sha256'),
             'stage_sha256': manifest.get('stage_sha256', {}),
+            'cell_limit_source': manifest.get('cell_limit_source'),
             'files': files,
         }
         destination = (
@@ -6812,7 +9594,7 @@ class CaseBuilder:
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         return destination
 
     def stage_staleness(self, case_dir) -> dict[str, bool]:
@@ -6824,14 +9606,15 @@ class CaseBuilder:
         if state_path.is_file():
             state = json.loads(state_path.read_text(encoding='utf-8')).get(
                 'stages', {})
-        return {
-            stage: (
-                stage in state and
-                not self._stage_is_current(stage, state[stage]))
-            for stage in (
-                'blockMesh', 'surfaceFeatures', 'castellation',
-                'snap', 'layers', 'checkMesh')
-        }
+        if not state:
+            return dict.fromkeys(self.STAGE_ORDER, False)
+        with self._one_reading():
+            return {
+                stage: (
+                    stage in state and
+                    not self._stage_is_current(stage, state[stage]))
+                for stage in self.STAGE_ORDER
+            }
 
     def require_current_stage_dependencies(self, case_dir, stage: str) -> None:
         dependencies = {
@@ -6852,16 +9635,30 @@ class CaseBuilder:
             return
         state = json.loads(state_path.read_text(encoding='utf-8')).get(
             'stages', {})
-        stale = [
-            dependency for dependency in dependencies.get(stage, ())
-            if dependency in state and
-            not self._stage_is_current(dependency, state[dependency])]
+        with self._one_reading():
+            stale = [
+                dependency for dependency in dependencies.get(stage, ())
+                if dependency in state and
+                not self._stage_is_current(dependency, state[dependency])]
         if stale:
+            # DP-8733. In the words of the window, and what to do.
+            from foammesh.core.mesh.mesh_stage import step_name
+            names = ' and '.join(filter(None, (
+                ', '.join(map(step_name, stale[:-1])), step_name(stale[-1]))))
+            one = len(stale) == 1
             raise ValueError(
-                'upstream mesh stages are stale and must be rerun first: ' +
-                ', '.join(stale))
+                f'{names} {"is" if one else "are"} out of date: something '
+                f'{"it was" if one else "they were"} made from has changed '
+                f'since. Run {"it" if one else "them"} again'
+                f'{"" if one else ", in that order"}, then run '
+                f'{step_name(stage)}.')
 
     def mark_stage_run(self, case_dir, stage: str) -> Path:
+        return self._mark_stages_run(case_dir, (stage,))
+
+    def _mark_stages_run(self, case_dir, stages) -> Path:
+        """Record *stages* as run on the configuration as it stands, with one
+        reading of it and one write of the record (DP-7663)."""
         case_dir = Path(case_dir)
         self.case_dir = case_dir
         destination = (
@@ -6869,16 +9666,22 @@ class CaseBuilder:
         document = {'schema_version': 1, 'stages': {}}
         if destination.is_file():
             document = json.loads(destination.read_text(encoding='utf-8'))
-        document.setdefault('stages', {})[stage] = {
-            'input_sha256': self.stage_input_sha256(stage),
-            'configuration_sha256': self._configuration_sha256(),
-        }
+        with self._one_reading():
+            for stage in stages:
+                document.setdefault('stages', {})[stage] = {
+                    'input_sha256': self.stage_input_sha256(stage),
+                    'configuration_sha256': self._configuration_sha256(),
+                }
+                extent = (self._block_extent() if stage == 'blockMesh'
+                          else None)
+                if extent is not None:
+                    document['stages'][stage]['block_extent'] = extent
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_suffix('.tmp')
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         return destination
 
     #: The mesh stages in the order OpenFOAM applies them. Re-running one
@@ -6923,16 +9726,42 @@ class CaseBuilder:
         temporary.write_text(
             json.dumps(document, indent=2, sort_keys=True) + '\n',
             encoding='utf-8')
-        os.replace(temporary, destination)
+        replace_retrying(temporary, destination)
         return removed
 
     def mark_pipeline_run(self, case_dir) -> Path:
-        result = None
-        for stage in (
-                'blockMesh', 'surfaceFeatures', 'castellation',
-                'snap', 'layers', 'checkMesh'):
-            result = self.mark_stage_run(case_dir, stage)
-        return result
+        return self._mark_stages_run(case_dir, self.STAGE_ORDER)
+
+    def _written_as_the_last_run(self, snapshot: dict) -> dict:
+        """The mesher's and the decomposition dictionary as the last run would
+        write them now (DP-8443).
+
+        A run says for itself which steps the mesher does, how many cores it
+        uses and, with an automatic cell limit, how much memory is free. None
+        of these is a setting, so they are taken from the last run: what is
+        left between its dictionaries and these is what a person changed.
+        """
+        files = snapshot.get('files') or {}
+        snappy = str(files.get('snappyHexMeshDict') or '')
+        steps = {}
+        for key, name in (('castellation', 'castellatedMesh'),
+                          ('snap', 'snap'), ('layers', 'addLayers')):
+            found = re.search(rf'^{name}\s+(\w+)\s*;', snappy, re.MULTILINE)
+            if found:
+                steps[key] = found[1] in ('true', 'on', 'yes')
+        limit = re.search(r'\bmaxGlobalCells\s+(\d+)\s*;', snappy)
+        if limit and snapshot.get('cell_limit_source') != 'user':
+            self._memory_cell_capacity = int(limit[1])
+        cores = re.search(r'^numberOfSubdomains\s+(\d+)\s*;',
+                          str(files.get('decomposeParDict') or ''),
+                          re.MULTILINE)
+        written = {'snappyHexMeshDict': self.snappy_hex_mesh_dict(**steps)}
+        try:
+            written['decomposeParDict'] = self.decompose_par_dict(
+                int(cores[1]) if cores else None)
+        except ValueError:      # the split typed since fits other cores
+            written['decomposeParDict'] = self.decompose_par_dict()
+        return written
 
     @staticmethod
     def effective_dictionaries(case_dir, db=None) -> dict:
@@ -6952,6 +9781,11 @@ class CaseBuilder:
             if path.is_file():
                 current[item['name']] = path.read_text(encoding='utf-8')
         configuration_sha = manifest.get('configuration_sha256')
+        snapshot_path = (
+            case_dir / 'foammesh' / 'dictionaries' / 'last-run.json')
+        snapshot = {}
+        if snapshot_path.is_file():
+            snapshot = json.loads(snapshot_path.read_text(encoding='utf-8'))
         if db is not None:
             from foammesh.core.geometry import BBox
             preview = CaseBuilder(db, BBox(0, 1, 0, 1, 0, 1))
@@ -6960,8 +9794,7 @@ class CaseBuilder:
                 'blockMeshDict': preview.block_mesh_dict(),
                 'controlDict': preview.control_dict(),
                 'surfaceFeaturesDict': preview.surface_features_dict(),
-                'snappyHexMeshDict': preview.snappy_hex_mesh_dict(),
-                'decomposeParDict': preview.decompose_par_dict(),
+                **preview._written_as_the_last_run(snapshot),
             })
             configuration_sha = preview._configuration_sha256()
             stale_stages = preview.stage_staleness(case_dir)
@@ -6974,14 +9807,8 @@ class CaseBuilder:
         else:
             stale_stages = {}
             warnings = list(manifest.get('warnings', []))
-        snapshot_path = (
-            case_dir / 'foammesh' / 'dictionaries' / 'last-run.json')
-        previous = {}
-        previous_sha = None
-        if snapshot_path.is_file():
-            snapshot = json.loads(snapshot_path.read_text(encoding='utf-8'))
-            previous = dict(snapshot.get('files', {}))
-            previous_sha = snapshot.get('configuration_sha256')
+        previous = dict(snapshot.get('files', {}))
+        previous_sha = snapshot.get('configuration_sha256')
         diffs = {}
         for name in sorted(set(current) | set(previous)):
             diff = ''.join(difflib.unified_diff(

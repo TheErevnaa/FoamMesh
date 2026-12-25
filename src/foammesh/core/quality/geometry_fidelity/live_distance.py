@@ -26,7 +26,8 @@ so.
 
 **Coloured by size, on the colour standard.** Plan 43 LY11/LY12. The colour is
 ``|d|`` from zero to the scale (by default the 98th percentile of ``|d|``, so
-one bad face does not wash out the body), on the app's colour standard (Jet
+one bad face does not wash out the body; the largest where that is only
+rounding), on the app's colour standard (Jet
 unless the user chose another). The sign is read from the numbers
 (``signed_fields``). The tolerance is a line on the legend bar; it recolours
 only when the standard's range is *Around the tolerance*.
@@ -217,6 +218,21 @@ def histogram(fields, bins: int = 24, value_range=None) -> dict:
 #: The share of |d| the scale spans by default.
 SCALE_PERCENTILE = 98.0
 
+#: The shortest distance (mm) that is ever told from zero.
+LEAST_DISTANCE = 1e-6
+
+
+def distance_floor(points, unit=DEFAULT_UNIT) -> float:
+    """The mm below which a distance is rounding (DP-7634).
+
+    *points* are the coordinates measured, in single precision as the scene
+    and an STL hold them: a face and the geometry it lies on may each be half
+    a step off along every axis.
+    """
+    from foammesh.core.mesh.exact_points import resolution
+
+    return max(LEAST_DISTANCE, 2.0 * resolution(points) * unit_to_mm(unit))
+
 class PreparedReference:
     """A reference ready to measure against: triangles, and whether it is closed.
 
@@ -296,13 +312,25 @@ def measure_surfaces_mm(reference, surfaces: dict, unit=DEFAULT_UNIT):
     return fields, prepared
 
 
-def absolute_scale(fields, percentile: float = SCALE_PERCENTILE) -> float:
-    """The distance the ramp reaches: the ``percentile`` of ``|d|`` (> 0)."""
-    values = _joined(fields)
-    if values.size == 0:
-        return 1e-6
-    reach = float(np.percentile(np.abs(values), percentile))
-    return reach if reach > 0.0 else 1e-6
+def absolute_scale(fields, percentile: float = SCALE_PERCENTILE,
+                   floor: float = LEAST_DISTANCE) -> float:
+    """The distance the ramp reaches: the ``percentile`` of ``|d|``.
+
+    DP-7634. On flat walls nearly every distance is rounding, below *floor*:
+    then the scale reaches the largest one, and it is never under the floor.
+    """
+    sizes = np.abs(_joined(fields))
+    if sizes.size == 0:
+        return floor
+    reach = float(np.percentile(sizes, percentile))
+    return max(floor, reach if reach > floor else float(sizes.max()))
+
+
+def coloured_sizes(values, floor: float = LEAST_DISTANCE) -> np.ndarray:
+    """``|d|`` as it is coloured and counted: rounding is zero (nan kept)."""
+    sizes = np.abs(np.asarray(values, dtype=np.float64))
+    sizes[sizes < floor] = 0.0
+    return sizes
 
 
 def scale_range(scale: float, signed: bool = True) -> tuple:
@@ -375,13 +403,16 @@ def patch_reference(name: str, patch_type=None, identity=None) -> tuple:
         return False, kind
     if identity is not None:
         origin = str(getattr(identity, 'origin', '') or '')
-        if origin and origin != 'prepared':
+        if origin and origin not in ('prepared', 'model'):
             return False, origin
         category = str(getattr(identity, 'category', '') or '').lower()
         if category in _NO_REFERENCE_CATEGORIES:
             return False, category
         if getattr(identity, 'patch_uuid', None):
             return True, ''
+        if origin == 'model':
+            # The published type of a face with no role is a default.
+            kind = 'wall' if kind == 'wall' else ''
     if kind == 'wall':
         return True, ''
     if kind:                                  # a plain `patch`: no geometry
@@ -415,6 +446,13 @@ class DeviationReadout:
     surfaces: tuple = ()
     #: ``name -> signed mm`` for what is painted (``fields`` is ``|d|``).
     signed_fields: dict = None
+    #: DP-7634. The mm below which a distance is rounding, and coloured as 0.
+    floor: float = LEAST_DISTANCE
 
     def values(self) -> list:
         return list(self.fields.values())
+
+    def left_out(self) -> int:
+        """DP-8559. The patches with no reference, which are not measured."""
+        return sum(1 for _name, ticked, has, _why in self.surfaces
+                   if not has and not ticked)

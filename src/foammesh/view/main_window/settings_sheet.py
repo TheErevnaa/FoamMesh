@@ -46,8 +46,10 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from foammesh.settings.app_settings import SHEET_MAXIMUM, SHEET_MINIMUM
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming import motion, smooth_corners
 from .dock_layout import OUTLINE_DOCK, SETTINGS_DOCK, VIEWPORT_DOCK
+from .native_siblings import lift
 from .sheet_header import SheetHeader
 from widgets.async_dialog import popupMenu
 
@@ -253,12 +255,12 @@ class SheetGrip(QWidget):
         return QColor(composite(accent, _token('background.surface', '#22252b')))
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        # No resting line on the sheet's edge (user decision 2026-12-02,
-        # DP-6587; measured live it was a 1 px grey column down the sheet's
-        # inner edge). The grip shows as the accent wash under the pointer.
-        if self._hover or self._down:
-            painter.fillRect(self.rect(), self.wash_colour())
+        with QPainter(self) as painter:
+            # No resting line on the sheet's edge (user decision 2026-12-02,
+            # DP-6587; measured live it was a 1 px grey column down the sheet's
+            # inner edge). The grip shows as the accent wash under the pointer.
+            if self._hover or self._down:
+                painter.fillRect(self.rect(), self.wash_colour())
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -389,46 +391,46 @@ class SheetTab(QWidget):
         return path
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        fill = QColor(_token('tab.pill.bg', '#1e3152'))
-        # DP-6588. The fill covers the whole rectangle and ``smooth_corners``
-        # cuts and blends the two free corners. The 1 px border is kept: the
-        # pill's fill alone is close to the dark viewport's ground and the
-        # line names its outline there. It follows the smooth outline: on the
-        # straight edges it is the outermost pixel row and column (crisp, no
-        # anti-aliasing needed), round the corners an anti-aliased arc whose
-        # outer edge is the mask's circle, and the corner fringe is blended
-        # from the border colour (the fill handed to ``smooth``), so the
-        # outermost ring is border colour all the way round, with no step
-        # and no dark dot. No line on the side against the viewport's edge.
-        painter.fillRect(self.rect(), fill)
-        w, h = self.width(), self.height()
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(self.border_colour(), 1.0)
-        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(self.outline_path())
-        painter.restore()
-        painter.setPen(QColor(_token('accent.text', '#ffffff')))
-        painter.setFont(self._font())
-        painter.save()
-        metrics = QFontMetrics(painter.font())
-        # Plan 45 (user screenshot 2026-10-17: "not readable"). Turned a
-        # quarter clockwise, the glyphs stand on the baseline towards +x, so
-        # a baseline at w/2 + 4 put the letters from 17 to 29 px in a 26 px
-        # tab and cut them off. The baseline sits so the drawn letters (not
-        # the font's taller ascent) are centred across the tab.
-        ink = metrics.tightBoundingRect(self.label())
-        baseline = w / 2 + (ink.top() + ink.bottom()) / 2
-        painter.translate(baseline, 14)
-        painter.rotate(90)
-        text = metrics.elidedText(self.label(), Qt.TextElideMode.ElideRight,
-                                  max(h - TAB_PADDING, 20))
-        painter.drawText(0, 0, text)
-        painter.restore()
+        with QPainter(self) as painter:
+            fill = QColor(_token('tab.pill.bg', '#1e3152'))
+            # DP-6588. The fill covers the whole rectangle and ``smooth_corners``
+            # cuts and blends the two free corners. The 1 px border is kept: the
+            # pill's fill alone is close to the dark viewport's ground and the
+            # line names its outline there. It follows the smooth outline: on the
+            # straight edges it is the outermost pixel row and column (crisp, no
+            # anti-aliasing needed), round the corners an anti-aliased arc whose
+            # outer edge is the mask's circle, and the corner fringe is blended
+            # from the border colour (the fill handed to ``smooth``), so the
+            # outermost ring is border colour all the way round, with no step
+            # and no dark dot. No line on the side against the viewport's edge.
+            painter.fillRect(self.rect(), fill)
+            w, h = self.width(), self.height()
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pen = QPen(self.border_colour(), 1.0)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self.outline_path())
+            painter.restore()
+            painter.setPen(QColor(_token('accent.text', '#ffffff')))
+            painter.setFont(self._font())
+            painter.save()
+            metrics = QFontMetrics(painter.font())
+            # Plan 45 (user screenshot 2026-10-17: "not readable"). Turned a
+            # quarter clockwise, the glyphs stand on the baseline towards +x, so
+            # a baseline at w/2 + 4 put the letters from 17 to 29 px in a 26 px
+            # tab and cut them off. The baseline sits so the drawn letters (not
+            # the font's taller ascent) are centred across the tab.
+            ink = metrics.tightBoundingRect(self.label())
+            baseline = w / 2 + (ink.top() + ink.bottom()) / 2
+            painter.translate(baseline, 14)
+            painter.rotate(90)
+            text = metrics.elidedText(self.label(), Qt.TextElideMode.ElideRight,
+                                      max(h - TAB_PADDING, 20))
+            painter.drawText(0, 0, text)
+            painter.restore()
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -485,6 +487,7 @@ class SettingsSheet(QObject):
 
         # The sheet's page column may be as narrow as the grip allows.
         self._b.setMinimumWidth(SHEET_MINIMUM)
+        self._b.installEventFilter(self)                        # DP-9011
         self._layout.pin_area_minimums()
 
         # Plan 44 MF5. A native window: the viewport is one, and a plain child
@@ -555,6 +558,7 @@ class SettingsSheet(QObject):
         # The one time the column leaves the dock the layout built for it.
         import PySide6QtAds as QtAds
         dock = self._layout.dock(SETTINGS_DOCK)
+        layout.arrangementChanged.connect(weak_slot(self._docks_rebuilt))
         if dock.widget() is self._b:
             dock.takeWidget()
         dock.setWidget(self._slot, QtAds.CDockWidget.ForceNoScrollArea)
@@ -974,7 +978,7 @@ class SettingsSheet(QObject):
             else:
                 self._frame.setGeometry(self._slot_rect())
                 self._frame.show()
-                self._frame.raise_()
+                lift(self._frame)
         elif shown:
             width = self.frame_width()
             x = INSET if self.state.side == 'left' else host.width() - width - INSET
@@ -987,14 +991,14 @@ class SettingsSheet(QObject):
                 # OutCubic; instant with motion off or Reduce motion on).
                 self._frame.setGeometry(self._off_rect(rect))
                 self._frame.show()
-                self._frame.raise_()
+                lift(self._frame)
                 animation = motion.slide(self._frame, rect)
                 if animation is not None:
                     animation.finished.connect(self._request_render)
             else:
                 self._frame.setGeometry(rect)
                 self._frame.show()
-                self._frame.raise_()
+                lift(self._frame)
         elif self._frame.isVisible():
             if was:
                 self._slide_out()
@@ -1008,10 +1012,28 @@ class SettingsSheet(QObject):
             self._tab.set_side(self.state.side)
             self._tab.setGeometry(x, TAB_TOP, TAB_WIDTH, self._tab.wanted_height())
             self._tab.show()
-            self._tab.raise_()
+            lift(self._tab)
         else:
             self._tab.hide()
         self._request_render()
+
+    def _docks_rebuilt(self) -> None:
+        """DP-8790. The docks may be on the screen in windows made anew, and
+        those lie over the panel; once they are all there it is on top again."""
+        if not self._lift_pending:
+            self._lift_pending = True
+            QTimer.singleShot(0, self, weak_slot(self._lift))
+
+    _lift_pending = False
+
+    def _lift(self) -> None:
+        self._lift_pending = False
+        try:
+            for part in (self._frame, self._tab):
+                if part.isVisible():
+                    lift(part)
+        except RuntimeError:                     # the window is being closed
+            pass
 
     def _request_render(self) -> None:
         """Ask the viewport to render once the sheet's placement has settled.
@@ -1027,7 +1049,7 @@ class SettingsSheet(QObject):
         # The sheet as the timer's context: a window closed with a render
         # still queued drops it, rather than the render reading a host that
         # is gone.
-        QTimer.singleShot(0, self, self._render_viewport)
+        QTimer.singleShot(0, self, weak_slot(self._render_viewport))
 
     def _render_viewport(self) -> None:
         self._render_pending = False
@@ -1092,6 +1114,10 @@ class SettingsSheet(QObject):
                 self._follow_due = True
             else:
                 self._position()
+        elif watched is self._b:
+            if kind == QEvent.Type.LayoutRequest and not self._narrow_pending:
+                self._narrow_pending = True
+                QTimer.singleShot(0, self, weak_slot(self._give_width_back))
         elif (watched is getattr(self, '_barWatched', None)
               and event.type() == QEvent.Type.Show and self._in_dock()):
             # Plan 45 final pass (LIVEZ). Qt sends Show *before* it shows the
@@ -1099,8 +1125,23 @@ class SettingsSheet(QObject):
             # from in here left Qt saying "hidden" over a shown native bar
             # that took the header's presses (pin, minimise -> detach). Hide
             # it once the show has finished.
-            QTimer.singleShot(0, self._hide_dock_title_bar)
+            QTimer.singleShot(0, self, weak_slot(self._hide_dock_title_bar))
         return False
+
+    _narrow_pending = False
+
+    def _give_width_back(self) -> None:
+        """DP-9011. A page that was wide for a moment left the floating sheet
+        that wide, over the edge of the console, which stands beside the width
+        the page asks for now."""
+        self._narrow_pending = False
+        try:
+            if (self.shows_floating_sheet() and not self._over_slot()
+                    and not self._busy
+                    and self._frame.width() > self.frame_width()):
+                self._position()
+        except RuntimeError:                     # the window is being closed
+            pass
 
     def _page_changed(self, *_args) -> None:
         self._set_tab_text()

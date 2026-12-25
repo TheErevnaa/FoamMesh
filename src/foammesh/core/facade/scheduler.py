@@ -34,18 +34,58 @@ class CommandScheduler:
         #: while busy does not leave its caller waiting on a result nobody is
         #: computing any more.
         self._active: asyncio.Future | None = None
+        #: DP-8681. What runs beside the command in flight; the next command
+        #: does not begin before it has ended.
+        self._beside: asyncio.Future | None = None
         self.monitor = monitor
 
     @property
     def pending(self) -> int:
         return self._queue.qsize()
 
-    async def submit(self, callback: Callable, *, human_priority: bool = False):
+    @property
+    def busy(self) -> bool:
+        """Whether a command runs or waits for its turn (DP-7756)."""
+        return (self._busy or not self._queue.empty()
+                or self._beside is not None)
+
+    @property
+    def one_alone(self) -> bool:
+        """DP-8681. Whether one command runs, and no other waits or runs."""
+        return (self._busy and self._queue.empty() and self._beside is None)
+
+    async def beside(self, callback: Callable):
+        """DP-8681. Await ``callback()`` beside the command in flight. The
+        caller has asked :attr:`one_alone`, and knows that the two do not
+        touch each other. Every command sent from now on waits for both."""
+        ended = self._beside = asyncio.get_running_loop().create_future()
+        try:
+            return await callback()
+        finally:
+            self._beside = None
+            ended.set_result(None)
+
+    def drop_waiting(self, error: Callable[[], Exception]) -> int:
+        """DP-7756. Answer every command that has not begun with *error*."""
+        dropped = 0
+        while not self._queue.empty():
+            future = self._queue.get_nowait()[3]
+            self._queue.task_done()
+            if not future.done():
+                future.set_exception(error())
+                dropped += 1
+        return dropped
+
+    async def submit(self, callback: Callable, *, human_priority: bool = False,
+                     joined: Callable[[], None] | None = None):
+        """*joined* is called once the command has its place in the queue."""
         if self._closed:
             raise RuntimeError('command scheduler is closed')
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         await self._queue.put((0 if human_priority else 1, next(self._counter), callback, future))
+        if joined is not None:
+            joined()
         if self._worker is None or self._worker.done() or await self._worker_is_lost():
             # DP-34. A worker that is lost is left where it is rather than
             # cancelled: cancelling schedules another step into the same task,
@@ -138,6 +178,8 @@ class CommandScheduler:
                 self._busy = True
                 self._active = future
                 try:
+                    if self._beside is not None:
+                        await asyncio.wait([self._beside])
                     if future.cancelled():
                         continue
                     started = time.perf_counter()
@@ -175,5 +217,7 @@ class CommandScheduler:
 
     async def close(self):
         self._closed = True
+        if self._beside is not None:
+            await asyncio.wait([self._beside])
         if self._worker is not None:
             await self._worker

@@ -68,6 +68,17 @@ def boundary_category(name, category='') -> str:
     return layer_targets_module().boundary_category(name, category)
 
 
+def is_flow_category(category) -> bool:
+    """Whether a flow goes in or out through this category (DP-8310)."""
+    return category in layer_targets_module().FLOW_CATEGORIES
+
+
+def side_of_a_shared_wall(pair, solid=(), named=(), flow=()):
+    """The volume the layer of a shared wall is for (DP-8310)."""
+    return layer_targets_module().side_of_a_shared_wall(
+        pair, solid, named, flow)
+
+
 def eligible_wall_names(boundaries) -> tuple[str, ...]:
     """The boundaries ``All eligible walls`` means on this geometry."""
     return tuple(layer_targets_module().eligible_wall_names(boundaries))
@@ -81,6 +92,11 @@ def mesh_constrained_categories() -> tuple[str, ...]:
 def publishable_category(category):
     """The category a boundary publishes with, as the writer will read it."""
     return layer_targets_module().publishable_category(category)
+
+
+def requested_walls(job) -> list:
+    """The walls a job asks layers on, by name (DP-8143)."""
+    return list(layer_targets_module().requested_walls(job))
 
 
 def patch_names(value) -> tuple[str, ...]:

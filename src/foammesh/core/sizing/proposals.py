@@ -13,8 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 import json
 import math
-import os
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 #: Plan 47 SZ1. Schema 2 records which engine each proposal is for; one field
 #: run proposes for both engines, and a schema 1 store is read by target.
@@ -30,6 +31,9 @@ SKIP_UNCHANGED = 'unchanged'
 #: The control belongs to a stage that already ran upstream of the page
 #: applying: it is offered on its own page (the badge), not written here.
 SKIP_STAGE_RAN = 'stage_ran'
+#: DP-7972. The group the value goes into would be bound to a surface, and
+#: the step that holds the surfaces is locked.
+SKIP_STEP_LOCKED = 'step_locked'
 #: DP-6676. How the rule of a value filled from a FoamCAD model starts. Such a
 #: value is not made by a field run, so a run with no value for its control
 #: leaves it (``propose``).
@@ -106,9 +110,13 @@ class Proposal:
     #: for, and how a snappy level is counted from it (``COUNT_*``). The level
     #: is counted again from this size when the base grid changes. ``None``
     #: for FoamMesh's own proposals and for a fill made before sizes were
-    #: kept, which is not counted again.
+    #: kept, which is not counted again. DP-7530: the base grid's own
+    #: proposals keep the bulk size, and are counted again from it too.
     size: float | None = None
     count: str = ''
+    #: DP-7951. Why the value is less than what was asked for. Kept here and
+    #: answered to whoever asks; the window shows the number alone.
+    reason: str = ''
 
     def __post_init__(self):
         if not self.engine:
@@ -129,7 +137,12 @@ class ProposalStore:
         self.field_digest = ''
         #: What the last Compute could not propose, said on the card (GN25f).
         self.notes: list[str] = []
+        #: DP-7530. The base cell the snappy levels were counted from.
+        self.base_cell: float | None = None
         self.entries: dict[str, Proposal] = {}
+        #: DP-7545. How large the model was scaled when these sizes were
+        #: written (``tied.scale_of``); ``None`` until the first save.
+        self.scale: float | None = None
 
     # -- persistence ------------------------------------------------------- #
 
@@ -142,6 +155,8 @@ class ProposalStore:
             return store
         store.field_digest = str(document.get('field_digest') or '')
         store.notes = [str(n) for n in document.get('notes') or ()]
+        store.base_cell = _number(document.get('base_cell'))
+        store.scale = _number(document.get('scale'))
         for row in document.get('entries', ()):
             names = Proposal.__dataclass_fields__
             entry = Proposal(**{k: v for k, v in row.items() if k in names})
@@ -151,23 +166,32 @@ class ProposalStore:
     def to_dict(self) -> dict:
         return {'schema_version': SCHEMA_VERSION,
                 'field_digest': self.field_digest, 'notes': self.notes,
+                'base_cell': self.base_cell,
+                'scale': self.scale,
                 'entries': [item.to_dict() for item in self.entries.values()]}
 
     def save(self) -> None:
         if self.path is None:
             return
+        if self.scale is None:
+            from foammesh.core.geometry import GeometryArtifactStore, tied
+            self.scale = tied.scale_of(
+                GeometryArtifactStore(self.path.parents[2]).entries())
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.tmp')
         temporary.write_text(json.dumps(self.to_dict(), indent=1), 'utf-8')
-        os.replace(temporary, self.path)
+        replace_retrying(temporary, self.path)
 
     # -- proposing --------------------------------------------------------- #
 
     def propose(self, proposals, field_digest='') -> list[str]:
         """Record *proposals* (``Proposal`` or ``(target, value, rule, badge)``).
 
-        Re-derive after a field change: only field-sourced, unlocked entries
-        take the new value. Returns the targets whose proposal changed.
+        Re-derive after a field change: every unlocked entry takes the new
+        value. DP-7546: one the user typed over too, or a reset of the typed
+        value took the proposal of an earlier run; whether the control is the
+        user's is asked where it is written (``apply``). Returns the targets
+        whose proposal changed.
         """
         changed = []
         self.field_digest = field_digest or self.field_digest
@@ -179,7 +203,7 @@ class ProposalStore:
                 self.entries[item.target] = item
                 changed.append(item.target)
                 continue
-            if old.locked or old.source == SOURCE_USER:
+            if old.locked:
                 old.badge = item.badge or old.badge
                 continue
             if not _same(old.value, item.value):
@@ -189,6 +213,7 @@ class ProposalStore:
             # DP-6676. The run has a value for a control a model filled: the
             # control is the run's now and is not counted from the model.
             old.size, old.count = item.size, item.count
+            old.reason = item.reason
         # Plan 47 SZ12 (live, elbow). A field-owned proposal the new run no
         # longer makes is gone: a surface first sized on its own and then
         # bound to `walls` left its own rows behind, each naming no row.
@@ -204,6 +229,11 @@ class ProposalStore:
             changed.append(target)
         return changed
 
+    def reasons(self) -> dict[str, str]:
+        """DP-7951. ``{target: reason}`` of the proposals that have one."""
+        return {target: entry.reason for target, entry in self.entries.items()
+                if entry.reason}
+
     def lock(self, target: str, locked: bool = True) -> bool:
         entry = self.entries.get(target)
         if entry is None:
@@ -216,6 +246,61 @@ class ProposalStore:
         entry = self.entries.get(target)
         if entry is not None:
             entry.source = SOURCE_USER
+
+    # -- a step of the history --------------------------------------------- #
+
+    def give_back(self, rows: dict) -> bool:
+        """DP-8093. Whose the controls were when they held what they hold now.
+
+        *rows* are the entries of the store as it stood beside the settings
+        that have just come back. What a later field run proposes stays; a
+        proposal it no longer makes is there again when its value came back
+        with the settings. Returns whether anything changed.
+        """
+        before = self.to_dict()
+        for target, entry in self.entries.items():
+            row = rows.get(target, {})
+            entry.source = row.get('source', SOURCE_FIELD)
+            entry.applied = row.get('applied')
+        names = Proposal.__dataclass_fields__
+        for target, row in rows.items():
+            if target not in self.entries and row.get('applied') is not None:
+                self.entries[target] = Proposal(
+                    **{k: v for k, v in row.items() if k in names})
+        return self.to_dict() != before
+
+    def take_over(self, rows: dict, held: dict) -> bool:
+        """DP-8139. The work of a stopped session is back, and *rows* are the
+        entries it left; the controls hold *held*.
+
+        A row that says what its control holds now is taken. The record is
+        written at once and the settings within a second, so a row may tell
+        of an Apply that is lost, and a control changed since the case was
+        opened keeps what this record says of it. Returns whether anything
+        changed.
+        """
+        before = self.to_dict()
+        names = Proposal.__dataclass_fields__
+        for target, row in rows.items():
+            entry = self.entries.get(target)
+            holds = held.get(target)            # None too when its row is gone
+            now = entry.applied if entry is not None else None
+            told, source = row.get('applied'), row.get('source', SOURCE_FIELD)
+            if told is not None and source == SOURCE_FIELD:
+                if not _same(told, holds):
+                    continue
+            elif now is not None and _same(now, holds):
+                continue
+            if entry is None:
+                self.entries[target] = Proposal(
+                    **{k: v for k, v in row.items() if k in names})
+            else:
+                entry.source, entry.applied = source, told
+        for target, entry in self.entries.items():
+            if (entry.applied is not None and target in held
+                    and not _same(entry.applied, held[target])):
+                entry.source = SOURCE_USER
+        return self.to_dict() != before
 
     # -- applying ---------------------------------------------------------- #
 
@@ -263,6 +348,20 @@ class ProposalStore:
             writes[target] = entry.value
         return writes, skipped
 
-    def badges(self) -> dict:
+    def badges(self, current: dict | None = None) -> dict:
+        """The mark of each proposal the user did not type over.
+
+        DP-7550. Given what the controls hold (*current*), only where that is
+        the proposal: the mark says who proposed the value beside it.
+        """
         return {target: entry.badge for target, entry in self.entries.items()
-                if entry.badge and entry.source == SOURCE_FIELD}
+                if entry.badge and entry.source == SOURCE_FIELD
+                and (current is None
+                     or _same(current.get(target), entry.value))}
+
+    def waiting(self, current: dict) -> int:
+        """How many proposals a control could take and does not hold."""
+        return sum(1 for target, entry in self.entries.items()
+                   if target in current and not entry.locked
+                   and entry.source == SOURCE_FIELD
+                   and not _same(current[target], entry.value))

@@ -11,6 +11,8 @@ needs a view with ``addActor``, ``removeActor`` and ``refresh``.
 """
 from __future__ import annotations
 
+import weakref
+
 import numpy as np
 
 #: The twelve edges of a box, as pairs of corner indices (corner bit order is
@@ -161,6 +163,8 @@ class BoundingBoxLayer:
         self._actor = None
         self._shown = False
         self._boxes: dict = {}
+        #: The mesh the boxes were last read from (DP-8776).
+        self._readFrom = None
 
     def shown(self) -> bool:
         return self._shown
@@ -228,11 +232,25 @@ class BoundingBoxLayer:
         boxes = entity_boxes(self._polydata())
         if boxes:
             return boxes
-        try:
-            arrays = self._mesh()
-        except Exception:                             # noqa: BLE001
-            arrays = None
+        arrays = self._arrays()
+        self._readFrom = None if arrays is None else weakref.ref(arrays)
         return mesh_entity_boxes(arrays)
+
+    def _arrays(self):
+        try:
+            return self._mesh()
+        except Exception:                             # noqa: BLE001
+            return None
+
+    def meshChanged(self) -> None:
+        """DP-8776. The boxes are of the mesh drawn now: those of a mesh that
+        went, or was made again, stood round the next one."""
+        if not self._shown:
+            return
+        arrays, last = self._arrays(), self._readFrom
+        if (arrays is None) != (last is None) \
+                or last is not None and last() is not arrays:
+            self.refresh()
 
     def visibleBounds(self) -> tuple | None:
         """Alt+Shift+1: the box around what is visible now."""

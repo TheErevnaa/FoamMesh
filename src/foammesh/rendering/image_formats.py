@@ -31,6 +31,9 @@ import html
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -382,15 +385,18 @@ def _parse_svg(svg_text: str) -> _Drawing:
                       for pair in node.get('points', '').split()]
             items.append(('polygon', points, _colour(node.get('fill')),
                           _colour(node.get('stroke')),
-                          float(node.get('stroke-width', 1.0))))
+                          float(node.get('stroke-width', 1.0)),
+                          float(node.get('opacity', 1.0))))
         elif kind == 'line':
             items.append(('line', [(float(node.get('x1')), float(node.get('y1'))),
                                    (float(node.get('x2')), float(node.get('y2')))],
                           _colour(node.get('stroke')),
-                          float(node.get('stroke-width', 1.0))))
+                          float(node.get('stroke-width', 1.0)),
+                          float(node.get('opacity', 1.0))))
         elif kind == 'circle':
             items.append(('circle', (float(node.get('cx')), float(node.get('cy'))),
-                          float(node.get('r')), _colour(node.get('fill'))))
+                          float(node.get('r')), _colour(node.get('fill')),
+                          float(node.get('opacity', 1.0))))
         elif kind == 'text':
             items.append(('text', (float(node.get('x')), float(node.get('y'))),
                           html.unescape(node.text or ''),
@@ -455,7 +461,7 @@ def svg_to_tikz(svg_text: str, standalone: bool = False) -> str:
     for item in drawing.items:
         kind = item[0]
         if kind == 'polygon':
-            _k, points, fill, edge, width = item
+            _k, points, fill, edge, width, alpha = item
             path = ' -- '.join('(%.2f,%.2f)' % _flip(drawing, p)
                                for p in points) + ' -- cycle'
             options = ['line join=round', 'line width=%.2fpt' % width]
@@ -467,16 +473,21 @@ def svg_to_tikz(svg_text: str, standalone: bool = False) -> str:
                 else '\\fill' if fill is not None else '\\draw'
             if command == '\\fill':
                 options = [o for o in options if not o.startswith('line')]
+            if alpha < 1.0:
+                options.append('opacity=%g' % alpha)
             out.append('%s[%s] %s;' % (command, ','.join(options), path))
         elif kind == 'line':
-            _k, points, colour, width = item
-            out.append('\\draw[%s,line width=%.2fpt] (%.2f,%.2f) -- (%.2f,%.2f);'
-                       % (names[colour], width, *_flip(drawing, points[0]),
+            _k, points, colour, width, alpha = item
+            out.append('\\draw[%s,line width=%.2fpt%s] '
+                       '(%.2f,%.2f) -- (%.2f,%.2f);'
+                       % (names[colour], width, ',opacity=%g' % alpha
+                          if alpha < 1.0 else '', *_flip(drawing, points[0]),
                           *_flip(drawing, points[1])))
         elif kind == 'circle':
-            _k, centre, radius, colour = item
-            out.append('\\fill[%s] (%.2f,%.2f) circle (%.2fpt);'
-                       % (names[colour], *_flip(drawing, centre), radius))
+            _k, centre, radius, colour, alpha = item
+            out.append('\\fill[%s%s] (%.2f,%.2f) circle (%.2fpt);'
+                       % (names[colour], ',opacity=%g' % alpha
+                          if alpha < 1.0 else '', *_flip(drawing, centre), radius))
         else:
             _k, at, text, colour, anchor, size = item
             out.append(
@@ -512,11 +523,15 @@ def svg_to_pgf(svg_text: str, standalone: bool = False) -> str:
         x, y = _flip(drawing, p)
         return '\\pgfpoint{%.2fpt}{%.2fpt}' % (x, y)
 
+    def faint(alpha):
+        return ('\\pgfsetfillopacity{%g}\\pgfsetstrokeopacity{%g}'
+                % (alpha, alpha) if alpha < 1.0 else '')
+
     for item in drawing.items:
         kind = item[0]
         if kind == 'polygon':
-            _k, points, fill, edge, width = item
-            body = ['\\begin{pgfscope}', '\\pgfsetroundjoin',
+            _k, points, fill, edge, width, alpha = item
+            body = ['\\begin{pgfscope}' + faint(alpha), '\\pgfsetroundjoin',
                     '\\pgfsetlinewidth{%.2fpt}' % width]
             if fill is not None:
                 body.append('\\pgfsetfillcolor{%s}' % names[fill])
@@ -530,19 +545,19 @@ def svg_to_pgf(svg_text: str, standalone: bool = False) -> str:
             body += ['\\pgfusepath{%s}' % use, '\\end{pgfscope}']
             out.append(''.join(body))
         elif kind == 'line':
-            _k, points, colour, width = item
-            out.append('\\begin{pgfscope}\\pgfsetlinewidth{%.2fpt}'
+            _k, points, colour, width, alpha = item
+            out.append('\\begin{pgfscope}%s\\pgfsetlinewidth{%.2fpt}'
                        '\\pgfsetstrokecolor{%s}\\pgfpathmoveto{%s}'
                        '\\pgfpathlineto{%s}\\pgfusepath{stroke}'
                        '\\end{pgfscope}'
-                       % (width, names[colour], point(points[0]),
+                       % (faint(alpha), width, names[colour], point(points[0]),
                           point(points[1])))
         elif kind == 'circle':
-            _k, centre, radius, colour = item
-            out.append('\\begin{pgfscope}\\pgfsetfillcolor{%s}'
+            _k, centre, radius, colour, alpha = item
+            out.append('\\begin{pgfscope}%s\\pgfsetfillcolor{%s}'
                        '\\pgfpathcircle{%s}{%.2fpt}\\pgfusepath{fill}'
                        '\\end{pgfscope}'
-                       % (names[colour], point(centre), radius))
+                       % (faint(alpha), names[colour], point(centre), radius))
         else:
             _k, at, text, colour, anchor, size = item
             x, y = _flip(drawing, at)
@@ -578,7 +593,6 @@ def write_vector_text(svg_path, path, fmt) -> Path:
 def write_scene(scene, path, fmt) -> Path:
     """PGF or TikZ straight from a vector-export ``Scene`` (the SVG it would
     write is the source, so the three agree)."""
-    import tempfile
 
     from foammesh.core.gmsh import vector_export
 
@@ -591,13 +605,14 @@ def write_scene(scene, path, fmt) -> Path:
 # LaTeX .tex: the text layer, from GL2PS
 # --------------------------------------------------------------------------- #
 
-def write_tex(render_window, path, companion='EPS') -> tuple:
+def write_tex(render_window, path, companion='EPS', notes=None) -> tuple:
     """Write ``<stem>.tex`` (the labels of the view, by ``vtkGL2PSExporter``
     in TeX mode) and the picture it goes with, ``<stem>.eps`` or ``.pdf``.
 
     GL2PS names the picture by the absolute path of the file it was asked to
     write; the path is cut to the bare stem so the pair works wherever it is
-    copied. Returns ``(tex path, picture path)``.
+    copied. What the picture cannot hold is said in *notes*. Returns
+    ``(tex path, picture path)``.
     """
     import vtk
 
@@ -622,7 +637,8 @@ def write_tex(render_window, path, companion='EPS') -> tuple:
     from foammesh.core.gmsh import session_display
 
     picture = session_display.export_view(
-        render_window, target.with_suffix('.' + companion.lower()), companion)
+        render_window, target.with_suffix('.' + companion.lower()), companion,
+        notes=notes)
     return target, Path(picture)
 
 
@@ -706,3 +722,51 @@ def encode_mp4(frame_pattern, output, fps: float = 25.0, quality: int = 18,
         tail = (done.stderr or b'')[-400:].decode('utf-8', 'replace')
         raise ImageFormatError(f'ffmpeg failed ({done.returncode}): {tail}')
     return Path(output)
+
+
+class MovieEncoder:
+    """The ``runner`` of :func:`encode_mp4` that Cancel ends (DP-8015)."""
+
+    def __init__(self):
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def check(self) -> None:
+        if self._stopped.is_set():
+            raise ImageFormatError('The recording was cancelled. No movie was '
+                                   'written.')
+
+    def run(self, command, *, timeout, **_kwargs):
+        """``subprocess.run`` of *command*, until :meth:`stop`."""
+        from foammesh.core.jobs.process_control import kill_process_tree
+
+        self.check()
+        give_up = time.monotonic() + timeout
+        with tempfile.TemporaryFile() as out, \
+                tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            try:
+                while process.poll() is None:
+                    if self._stopped.wait(0.05):
+                        # ffmpeg ends by itself on a "q". The one in WSL
+                        # goes on when only its wsl.exe is ended.
+                        process.stdin.write(b'q')
+                        process.stdin.close()
+                        process.wait(3)
+                    elif time.monotonic() > give_up:
+                        raise subprocess.TimeoutExpired(command, timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                if not self._stopped.is_set():
+                    raise
+            finally:
+                if process.poll() is None:
+                    kill_process_tree(process.pid)
+            self.check()
+            out.seek(0)
+            err.seek(0)
+            return subprocess.CompletedProcess(
+                command, process.returncode, out.read(), err.read())

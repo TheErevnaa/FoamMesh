@@ -236,6 +236,8 @@ class RunProgress:
         self.revision = 0
         self.started: float | None = None
         self.ended: float | None = None
+        #: When the mesher job that runs now, or ran last, began.
+        self._job_began: float | None = None
         self.stages: list[Stage] = []
         self.refinement: list[RefineStep] = []
         self.snap: list[SnapStep] = []
@@ -275,6 +277,10 @@ class RunProgress:
             # charts of the stages before it stay, and this stage adds to
             # them. A stage that runs again replaces its own entries
             # (``_enter``).
+            # DP-8005. The time between the two is not the mesher's: a stage
+            # made ten minutes after the last read "elapsed 14 min 42 s".
+            if self.started is not None and self.ended is not None:
+                self.started += max(0.0, now - self.ended)
             self.ended = None
             self._transient()
         elif self.state != 'running':
@@ -282,6 +288,7 @@ class RunProgress:
         self.state = 'running'
         if self.started is None:
             self.started = now
+        self._job_began = now
         self._bump()
 
     def _transient(self) -> None:
@@ -439,6 +446,11 @@ class RunProgress:
         first = order.index(key)
         self.stages = [item for item in self.stages
                        if order.index(item.key) < first]
+        if self._job_began is not None:
+            # DP-8005. Nor is the time of the stages this run makes again.
+            self.started = self._job_began - sum(
+                item.seconds(self._job_began) or 0.0 for item in self.stages
+                if item.ended is not None and item.ended <= self._job_began)
         if first <= 0:
             self.refinement = []
         if first <= 1:
@@ -709,7 +721,7 @@ class RunProgress:
                          f'{len(self.refinement)} refinement steps')
         if self.snap:
             parts.append(f'snap iteration {self.snap[-1].iteration}, largest '
-                         f'displacement {self.snap[-1].maximum:g}')
+                         f'displacement {self.snap[-1].maximum:g} m')
         for patch in self.layer_patches:
             parts.append(f'{patch.patch} layers reached {patch.percent:g} '
                          f'percent of the wanted thickness')

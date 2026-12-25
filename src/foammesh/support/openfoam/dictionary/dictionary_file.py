@@ -9,6 +9,7 @@ from typing import Any
 from PyFoam.Basics.FoamFileGenerator import FoamFileGenerator
 
 from foammesh.support.openfoam.constants import Directory
+from foammesh.support.utils import replace_retrying
 from resources import resource
 
 
@@ -70,7 +71,7 @@ class DictionaryFile:
             with tempfile.NamedTemporaryFile(mode='w', delete=False, dir=self.fullPath().parent) as f:
                 f.write(str(FoamFileGenerator(self._data, header=self._header)))
                 p = Path(f.name)
-            p.replace(self.fullPath())
+            replace_retrying(p, self.fullPath())
 
     def copyFromResource(self, src):
         resource.copy(src, self.fullPath())

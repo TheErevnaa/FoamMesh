@@ -363,6 +363,24 @@ def hold(case_path, mode: str, operation: str, *, run_id: str | None = None):
         _release(case_path, grant)
 
 
+async def _whole(function, *args):
+    """``(result, cancel)`` of *function* in a thread, waited for to its end.
+
+    DP-8984. A cancel does not stop a thread. One that came while the lease
+    was being taken left it held with nobody to give it back, and nothing
+    could change the case until the program was started again. The caller
+    raises *cancel* once it has seen to the result.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    cancel = None
+    while not work.done():
+        try:
+            await asyncio.wait([work])
+        except asyncio.CancelledError as error:
+            cancel = error
+    return work.result(), cancel
+
+
 @contextlib.asynccontextmanager
 async def acquire(case_path, mode: str, operation: str, *, run_id: str | None = None,
                   timeout: float | None = DEFAULT_WAIT_SECONDS):
@@ -372,8 +390,12 @@ async def acquire(case_path, mode: str, operation: str, *, run_id: str | None = 
     """
     deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
     while True:
-        grant, conflicts = await asyncio.to_thread(
+        (grant, conflicts), cancel = await _whole(
             _try_acquire, case_path, mode, operation, run_id)
+        if cancel is not None:
+            if grant is not None:
+                await _whole(_release, case_path, grant)
+            raise cancel
         if grant is not None:
             break
         if deadline is not None and time.monotonic() >= deadline:
@@ -386,7 +408,9 @@ async def acquire(case_path, mode: str, operation: str, *, run_id: str | None = 
     finally:
         if token is not None:
             _HELD.reset(token)
-        await asyncio.to_thread(_release, case_path, grant)
+        _done, cancel = await _whole(_release, case_path, grant)
+        if cancel is not None:
+            raise cancel
 
 
 def holders(case_path, *, include_own_flow: bool = True) -> list[dict]:

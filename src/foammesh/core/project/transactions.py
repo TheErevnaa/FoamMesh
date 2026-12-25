@@ -11,7 +11,7 @@ history is explainable and reproducible.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -56,7 +56,7 @@ class Transaction:
     proposal_id: str | None = None     # set when the tx came from a proposal
 
     def to_dict(self) -> dict:
-        d = asdict(self)
+        d = dict(vars(self))    # flat, and written at every save (DP-7237)
         d['source'] = self.source.value
         d['status'] = self.status.value
         return d

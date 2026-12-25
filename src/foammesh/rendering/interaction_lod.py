@@ -489,6 +489,7 @@ class InteractionDetail:
                 if not actor.GetVisibility():
                     continue
                 _followMapper(record.lod.GetMapper(), actor.GetMapper())
+                record.lod.SetForceOpaque(actor.GetForceOpaque())
                 record.lod.SetUserMatrix(actor.GetUserMatrix())
                 record.lod.SetPosition(actor.GetPosition())
                 record.lod.SetOrientation(actor.GetOrientation())

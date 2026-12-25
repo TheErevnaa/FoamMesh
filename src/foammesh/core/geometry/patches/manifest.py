@@ -66,7 +66,9 @@ def records(entry: dict) -> list[dict]:
         return [dict(item) for item in existing]
     return [{
         'patch_uuid': entry.get('patch_uuid'),
-        'name': entry.get('name') or entry.get('geometry_id'),
+        # DP-7416. The one solid's own name, where the file gives it one.
+        'name': (entry.get('patch_name') or entry.get('name')
+                 or entry.get('geometry_id')),
         'source_ref': dict(entry.get('source_ref') or {}),
     }]
 
@@ -141,8 +143,10 @@ class PatchGroupEditor:
         entries = self._store.entries()
         entry, current = self._locate(entries, patch_uuid)
         patch_set = self._patch_set(current)
-        before = self._record_of(current, patch_uuid)['name']
-        action = patch_set.rename(before, name)
+        record = self._record_of(current, patch_uuid)
+        action = patch_set.rename(
+            record['name'], name,
+            [str(member.get('patch_uuid')) for member in members_of(record)])
         self._write(entries, entry, self._apply(current, patch_set))
         return action
 

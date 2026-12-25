@@ -22,6 +22,10 @@ never set the variable. Pinning here covers all of them, because importing any
 """
 import os
 
+# DP-7387. Keeps the environment as it was found, for the programs FoamMesh
+# starts that are not part of it. Before the first change below.
+from foammesh.support import start_environment as _start_environment  # noqa: E402,F401
+
 os.environ.setdefault('QT_API', 'pyside6')
 os.environ.setdefault('PYQTGRAPH_QT_LIB', 'PySide6')
 

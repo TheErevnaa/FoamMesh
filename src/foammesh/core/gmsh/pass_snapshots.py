@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+from foammesh.support.utils import replace_retrying
 
 __all__ = ['PASSES', 'PREFIX', 'pass_key', 'stage_name', 'root', 'capture',
            'read_manifest', 'verify', 'mesh_path', 'kept']
@@ -82,7 +83,7 @@ def capture(case_path, key: str, write_handover, *, action: str = '',
         target = base / key
         if target.exists():
             shutil.rmtree(target)
-        os.replace(staging, target)
+        replace_retrying(staging, target)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

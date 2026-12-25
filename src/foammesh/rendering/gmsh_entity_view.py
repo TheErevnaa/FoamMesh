@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+from foammesh.rendering import click_turn
+from foammesh.rendering.label_sight import Sight
+from foammesh.rendering.pick_ray import PickRay
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +122,28 @@ def _polydata_of(points, blocks, starts, chosen):
     return poly, ids
 
 
+def _cells_of(snapshot) -> tuple:
+    """Where each block of cells starts, and per cell the dimension and tag of
+    its entity and whether that is visible."""
+    count = snapshot['count']
+    starts, start = [], 0
+    for block in snapshot['blocks']:
+        starts.append(start)
+        start += 0 if block is None else len(block[0]) - 1
+    dims = np.full(count, -1, dtype=np.int64)
+    tags = np.full(count, -1, dtype=np.int64)
+    known = min(count, len(snapshot['cell_dim']), len(snapshot['cell_tag']))
+    dims[:known] = snapshot['cell_dim'][:known]
+    tags[:known] = snapshot['cell_tag'][:known]
+    visible = np.ones(count, dtype=bool)
+    if snapshot['hidden']:
+        shift = np.int64(1) << np.int64(40)
+        hidden = np.array([d * shift + t for d, t in snapshot['hidden']],
+                          dtype=np.int64)
+        visible = ~np.isin(dims * shift + tags, hidden)
+    return starts, dims, tags, visible
+
+
 def build_pick_structures(snapshot) -> dict:
     """The pick ray's locators, built from :func:`pick_snapshot`.
 
@@ -136,21 +163,7 @@ def build_pick_structures(snapshot) -> dict:
         points.SetData(numpy_to_vtk(
             np.ascontiguousarray(snapshot['points']), deep=1))
     blocks = snapshot['blocks']
-    starts, start = [], 0
-    for block in blocks:
-        starts.append(start)
-        start += 0 if block is None else len(block[0]) - 1
-    dims = np.full(count, -1, dtype=np.int64)
-    tags = np.full(count, -1, dtype=np.int64)
-    known = min(count, len(snapshot['cell_dim']), len(snapshot['cell_tag']))
-    dims[:known] = snapshot['cell_dim'][:known]
-    tags[:known] = snapshot['cell_tag'][:known]
-    visible = np.ones(count, dtype=bool)
-    if snapshot['hidden']:
-        shift = np.int64(1) << np.int64(40)
-        hidden = np.array([d * shift + t for d, t in snapshot['hidden']],
-                          dtype=np.int64)
-        visible = ~np.isin(dims * shift + tags, hidden)
+    starts, dims, tags, visible = _cells_of(snapshot)
     locators = {}
     for dim in (1, 2):
         chosen = visible & (dims == dim)
@@ -209,6 +222,26 @@ PIXEL_FRACTION = 1.0 / 800.0
 NORMALS_PER_SURFACE = 9
 #: The size of a surface cross and a volume marker, in pixels.
 MARKER_PIXELS = 12.0
+#: DP-7996. How far the filled surfaces stand behind the case's own geometry
+#: in the depth test (factor of the slope, units of 1/65000 of the depth
+#: range). MEASURED: 1 keeps the two skins apart; from 60 on this one is
+#: pushed behind the far side of the model and is not seen any more, and the
+#: far edges show through an opaque model.
+SURFACE_DEPTH_BIAS = (0.0, 1.0)
+#: DP-8228. The body shown to be clicked on lay in that depth as well. At 1 a
+#: face seen at a low angle still had patches.
+BODY_DEPTH_BIAS = (0.0, 8.0)
+#: DP-8082. A lit face stands this much before that geometry: it lay in the
+#: same depth, and each pixel showed the one or the other. The curves of the
+#: model still stand before it.
+LIT_DEPTH_BIAS = (-1.0, -2.0)
+#: DP-8228. How far a lit curved face is drawn off its triangles, to both
+#: sides, as a part of the angle between two of them (the height of the one
+#: over the plane of the other), and the most of it as a part of the model's
+#: diagonal. MEASURED: an eighth of that height lies between the triangles
+#: and the curve; at three tenths no other skin of the same face stands
+#: before it, and an edge of the face moves by a pixel or two.
+LIFT = (0.3, 0.004)
 _LABEL_KIND = {0: 'Points', 1: 'Curves', 2: 'Surfaces', 3: 'Volumes'}
 _LABEL_OPTION = {0: 'Geometry.PointLabels', 1: 'Geometry.CurveLabels',
                  2: 'Geometry.SurfaceLabels', 3: 'Geometry.VolumeLabels'}
@@ -217,6 +250,82 @@ _LABEL_OPTION = {0: 'Geometry.PointLabels', 1: 'Geometry.CurveLabels',
 def _unit(rgba) -> tuple:
     """A Gmsh colour (0-255) as the 0-1 triple VTK takes."""
     return tuple(float(c) / 255.0 for c in rgba[:3])
+
+
+def lift(points, triangles, diagonal) -> float:
+    """How far the lit *triangles* are drawn off themselves; 0 when flat."""
+    corners = points[triangles]
+    normals = np.cross(corners[:, 1] - corners[:, 0],
+                       corners[:, 2] - corners[:, 0])
+    size = np.linalg.norm(normals, axis=1)
+    normals /= np.where(size > 0, size, 1.0)[:, None]
+    edges = np.sort(np.vstack([triangles[:, [1, 2]], triangles[:, [2, 0]],
+                               triangles[:, [0, 1]]]), axis=1)
+    order = np.lexsort(edges.T)
+    same = np.nonzero((np.diff(edges[order], axis=0) == 0).all(axis=1))[0]
+    one, other = order[same], order[same + 1]
+    if not len(one):
+        return 0.0
+    count = len(triangles)
+    apart = (points[triangles.T.ravel()[other]] - points[edges[one][:, 0]])
+    high = np.abs((apart * normals[one % count]).sum(axis=1)).max()
+    # Flat but for the rounding of a drawing.
+    return (0.0 if high < 1e-5 * diagonal
+            else float(min(LIFT[0] * high, LIFT[1] * diagonal)))
+
+
+def lifted(grid, model, cells):
+    """*grid*, or for a curved face two of it, a little to each side;
+    *cells* are the cells of the *model* it is made of.
+
+    DP-8228. The case draws the same face from triangles of its own, and each
+    set lies outside the other somewhere: the lit face had stripes of the
+    other's colour.
+    """
+    from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import (
+        VTK_TRIANGLE, vtkCellArray, vtkUnstructuredGrid)
+
+    held = grid.GetCells()
+    if not grid.GetNumberOfCells() or grid.GetCellType(0) != VTK_TRIANGLE:
+        return grid
+    ids = vtk_to_numpy(held.GetConnectivityArray())
+    if len(ids) != 3 * grid.GetNumberOfCells():
+        return grid
+    diagonal = model.GetLength()
+    # A volume is lit whole: each of its faces is lifted by itself.
+    tags = model.GetCellData().GetArray('gmshEntityTag')
+    faces = (vtk_to_numpy(tags)[np.asarray(cells, dtype=int)]
+             if tags is not None else np.zeros(len(cells), dtype=int))
+    count = grid.GetNumberOfPoints()
+    used, triangles = np.unique(
+        ids + np.repeat(faces.astype(np.int64), 3) * count,
+        return_inverse=True)
+    triangles = triangles.reshape(-1, 3)
+    points = vtk_to_numpy(grid.GetPoints().GetData())[used % count].astype(float)
+    off = lift(points, triangles, diagonal)
+    if not off:
+        return grid
+    corners = points[triangles]
+    across = np.cross(corners[:, 1] - corners[:, 0],
+                      corners[:, 2] - corners[:, 0])
+    normals = np.zeros_like(points)
+    for corner in range(3):
+        np.add.at(normals, triangles[:, corner], across)
+    size = np.linalg.norm(normals, axis=1)
+    normals *= (off / np.where(size > 0, size, 1.0))[:, None]
+    both = vtkPoints()
+    both.SetData(numpy_to_vtk(
+        np.vstack([points + normals, points - normals]), deep=True))
+    twice = vtkCellArray()
+    twice.SetData(3, numpy_to_vtk(
+        np.vstack([triangles, triangles + len(points)]).ravel().astype(
+            np.int64), deep=True))
+    double = vtkUnstructuredGrid()
+    double.SetPoints(both)
+    double.SetCells(VTK_TRIANGLE, twice)
+    return double
 
 
 class GmshEntityView:
@@ -232,6 +341,11 @@ class GmshEntityView:
         self._chosen_actors: list = []
         self._label_actors: list = []
         self._order_actors: list = []
+        #: DP-8765. Which labels are drawn (`label_sight`): the labels of each
+        #: actor, what finds them out, and who is told after a frame.
+        self._labels: dict = {}
+        self._sight = None
+        self.labels_told = None
         self._tip_actor = None
         self._cursor = (0, 0)
         self._locator = None
@@ -247,6 +361,17 @@ class GmshEntityView:
         self._settings = None
         self._planes: list = []
         self._geo: dict = {}
+        #: DP-8511. All this view draws, in its order; whether the window put
+        #: it aside for the mesh; and whether it is out of the scene now.
+        self._props: dict = {}
+        #: DP-8594. The Section tool's cut (`model_cut.ModelCut`), and the
+        #: whole data of each prop it was put through.
+        self._cut = None
+        self._whole: dict = {}
+        self._aside = getattr(view, 'gmshModelAside', False) is True
+        self._out = self._aside
+        #: The model's cell that each drawn cell is; None: all of them.
+        self._drawn = None
         self.report: dict = {}
         #: Plan 48 OP. A Surface opacity set on this view; ``None`` follows
         #: the route-wide value of the viewport rail's Surface opacity tool.
@@ -269,6 +394,163 @@ class GmshEntityView:
 
     # -- scene -------------------------------------------------------------- #
 
+    def _add(self, actor) -> None:
+        self._props[actor] = None
+        self._cutProp(actor)
+        if not self._out:
+            self._view.addActor(actor)
+
+    def _remove(self, actor) -> None:
+        self._restore(actor)
+        gone = self._labels.pop(actor, None)
+        if gone is not None:
+            self._sight.sets.remove(gone)
+            self._labels_drawn()
+        if self._props.pop(actor, actor) is None and not self._out:
+            self._view.removeActor(actor)
+
+    def setAside(self, aside: bool, refresh: bool = True) -> None:
+        """DP-8511. The mesh is shown in place of the bodies: the model, its
+        labels and what was picked on it step out of the picture with them."""
+        self._aside = bool(aside)
+        if self._comeOrGo() and refresh:
+            self._view.refresh()
+
+    def isInPicture(self) -> bool:
+        """DP-8594. Whether the model is on screen, not aside for a mesh."""
+        return (self._polydata is not None and not self._out
+                and self._polydata.GetNumberOfCells() > 0)
+
+    def bounds(self) -> tuple:
+        """Where the whole model is drawn, `Geometry.Offset` and all."""
+        moved = np.repeat(self._offset(), 2)
+        return tuple(float(v) for v in self._polydata.GetBounds() + moved)
+
+    # -- the Section tool's cut (DP-8594) ----------------------------------- #
+
+    def cutBy(self, cut) -> None:
+        """Put all this view draws, now and from now on, through *cut*
+        (`model_cut.ModelCut`); ``None`` shows it whole again."""
+        if (cut.key() if cut else None) == (
+                self._cut.key() if self._cut else None):
+            return
+        self._cut = cut
+        for actor in list(self._props):
+            self._cutProp(actor)
+
+    def cutProps(self) -> list:
+        """The props of the model a dragged plane previews its cut on."""
+        return [actor for actor in self._props if actor.IsA('vtkActor')]
+
+    def _restore(self, actor) -> None:
+        whole = self._whole.pop(actor, None)
+        if whole is not None:
+            actor.GetMapper().SetInputDataObject(0, whole)
+
+    def _cutProp(self, actor) -> None:
+        """Draw of *actor* what the cut leaves of it."""
+        if actor in self._labels:
+            labels = self._labels[actor]
+            labels.allow(None if self._cut is None
+                         else np.asarray(self._cut.kept(labels.where)))
+            return
+        if self._cut is None:
+            self._restore(actor)
+            if actor in self._worded():
+                actor.SetVisibility(True)
+            return
+        if actor in self._worded():
+            # The number or the name of an entity: with its anchor.
+            actor.SetVisibility(bool(self._cut.kept(
+                actor.GetPositionCoordinate().GetValue())[0]))
+            return
+        if actor.IsA('vtkActor2D'):
+            return                                      # the pointer's own
+        mapper = actor.GetMapper()
+        whole = self._whole.get(actor)
+        if whole is None:
+            whole = self._whole[actor] = mapper.GetInputDataObject(0, 0)
+        if actor in (self._body, self._points_actor):
+            actor.__dict__['uncut'] = whole.GetBounds()         # DP-8193
+        mapper.SetInputDataObject(0, self._cut.apply(
+            whole, np.array(actor.GetPosition())))
+
+    def _worded(self) -> list:
+        return self._order_actors
+
+    def _feed(self, actor, data) -> None:
+        """Give *actor* other data to draw."""
+        self._whole.pop(actor, None)
+        actor.GetMapper().SetInputData(data)
+        if actor in self._props:
+            self._cutProp(actor)
+
+    def faces(self) -> int:
+        return int(self._polydata.GetNumberOfPolys())
+
+    def volumes(self) -> list:
+        """The faces of each volume in the picture, each a closed surface
+        the Section tool can fill the cut of."""
+        if self._volumes is None:
+            hidden = self._picker.hidden
+            taken = pick_snapshot(self._polydata, self._picker.map, hidden)
+            starts, dims, tags, visible = _cells_of(taken)
+            self._volumes = []
+            for volume in self._shown(3):
+                faces = [key[1] for key, record
+                         in self._picker.map.records.items()
+                         if key[0] == 2 and volume[1] in record.up]
+                chosen = (dims == 2) & np.isin(tags, faces)
+                # DP-8735. A face out of sight leaves the body full.
+                if (chosen & visible).any():
+                    self._volumes.append(_polydata_of(
+                        self._polydata.GetPoints(), taken['blocks'], starts,
+                        chosen)[0])
+        if not any(self._offset()):
+            return list(self._volumes)
+        from vtkmodules.vtkCommonTransforms import vtkTransform
+        from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
+
+        moved = []
+        for faces in self._volumes:
+            move = vtkTransformPolyDataFilter()
+            transform = vtkTransform()
+            transform.Translate(*self._offset())
+            move.SetTransform(transform)
+            move.SetInputData(faces)
+            move.Update()
+            moved.append(move.GetOutput())
+        return moved
+
+    #: The volumes' faces as last asked for; ``None`` when they changed.
+    _volumes = None
+
+    def _keeps(self, where) -> bool:
+        """Whether the point *where* of the model is still drawn."""
+        return (all(plane.distance(where) >= 0.0
+                    for plane in self._active_planes())
+                and (self._cut is None
+                     or bool(self._cut.kept(where, self._offset())[0])))
+
+    #: DP-8595. The build alone: an import beside it is not on this model.
+    alone = False
+
+    def _comeOrGo(self) -> bool:
+        """Whether the model came into the picture or left it. An open pick
+        needs it to click on, over the mesh too; one of Cells does not."""
+        from foammesh.core.gmsh.session_entities import CELLS
+
+        out = self._aside and not (self._picker.active
+                                   and self._picker.filter != CELLS)
+        if out == self._out:
+            return False
+        self._out = out
+        for actor in self._props:
+            (self._view.removeActor if out else self._view.addActor)(actor)
+        self._sync_translucency()
+        self._labels_drawn()
+        return True
+
     def show(self, vtp_path) -> int:
         """Load ``geometry.vtp`` and draw it; returns the number of cells."""
         from vtkmodules.vtkIOXML import vtkXMLPolyDataReader
@@ -281,9 +563,13 @@ class GmshEntityView:
         reader.Update()
         data = reader.GetOutput()
         self._polydata = data
+        self._volumes = None
         mapper = vtkPolyDataMapper()
         mapper.SetInputData(data)
         mapper.ScalarVisibilityOff()
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
+            *BODY_DEPTH_BIAS)
         actor = vtkActor()
         actor.SetMapper(mapper)
         actor.SetObjectName('gmshEntityBody')
@@ -293,7 +579,7 @@ class GmshEntityView:
         prop.SetOpacity(0.9)
         prop.EdgeVisibilityOff()
         self._body = actor
-        self._view.addActor(actor)
+        self._add(actor)
         self._drawPoints()
         # The model's own cells are intersected with the pick ray, so the id
         # that comes back is a cell of ``geometry.vtp`` and nothing else
@@ -307,7 +593,25 @@ class GmshEntityView:
         if self._settings is not None:
             self._draw_geometry()
         self._view.refresh()
+        self._tellDrawn(data.GetNumberOfCells() > 0)
         return data.GetNumberOfCells()
+
+    #: What the viewport was last told of this model.
+    _toldDrawn = False
+
+    def _tellDrawn(self, drawn: bool) -> None:
+        """DP-8105. Fit and the other viewport tools were off, and the card
+        said "Nothing loaded", with this model alone on screen."""
+        if drawn == self._toldDrawn:
+            return
+        self._toldDrawn = drawn
+        # DP-8344. What is drawn, to compare the imported surfaces with.
+        self._view.gmshModelSurface = self._polydata if drawn else None
+        self._view.gmshModelView = weakref.ref(self) if drawn else None
+        tell = getattr(getattr(self._view, 'gmshModelDrawn', None),
+                       'emit', None)
+        if callable(tell):
+            tell(drawn)
 
     def _rebuild_pick(self) -> None:
         """The locators the pick ray is cast against: the visible curve cells
@@ -379,23 +683,30 @@ class GmshEntityView:
         self._locators = built['locators']
         self._locator = built['whole']
         if self._body is not None:
-            self._body.GetMapper().SetInputData(
-                built['body'] if built['body'] is not None
-                else self._polydata)
+            self._feed(self._body, built['body'] if built['body'] is not None
+                       else self._polydata)
         return True
 
     def setHidden(self) -> None:
         """Draw and pick again without the entities the picker hides."""
         if self._polydata is None:
             return
+        self._volumes = None
         self._rebuild_pick()
         if self._points_actor is not None:
-            self._view.removeActor(self._points_actor)
+            self._remove(self._points_actor)
             self._points_actor = None
         self._drawPoints()
         if self._settings is not None:
             self._draw_geometry()
+        changed = self.hiddenChanged and self.hiddenChanged()
+        if changed:
+            changed()
         self._view.refresh()
+
+    #: DP-8736. A weak reference to what the Section tool does when entities
+    #: are hidden or shown.
+    hiddenChanged = None
 
     def _show_tip(self, entity) -> None:
         """DP-6160. The entity under the cursor, as ``Curve 12 (inlet)``,
@@ -405,7 +716,7 @@ class GmshEntityView:
 
         if entity is None:
             if self._tip_actor is not None:
-                self._view.removeActor(self._tip_actor)
+                self._remove(self._tip_actor)
                 self._tip_actor = None
             return
         actor = self._tip_spare
@@ -424,7 +735,7 @@ class GmshEntityView:
         actor.SetPosition(x + 14, y + 14)
         if self._tip_actor is None:
             self._tip_actor = actor
-            self._view.addActor(actor)
+            self._add(actor)
 
     def _number_picks(self) -> None:
         """DP-6158. Number the picked entities 1, 2, 3 ... in the order they
@@ -433,7 +744,7 @@ class GmshEntityView:
         from vtkmodules.vtkRenderingCore import vtkTextActor
 
         for actor in self._order_actors:
-            self._view.removeActor(actor)
+            self._remove(actor)
         self._order_actors = []
         if self._polydata is None:
             return
@@ -457,7 +768,7 @@ class GmshEntityView:
             prop.SetJustificationToCentered()
             actor.PickableOff()
             self._order_actors.append(actor)
-            self._view.addActor(actor)
+            self._add(actor)
 
     def _drawPoints(self) -> None:
         from vtkmodules.vtkCommonCore import vtkPoints
@@ -484,7 +795,7 @@ class GmshEntityView:
         actor.GetProperty().SetColor(*_BODY)
         actor.GetProperty().SetRenderPointsAsSpheres(True)
         self._points_actor = actor
-        self._view.addActor(actor)
+        self._add(actor)
 
     def clear(self) -> None:
         self._detach()
@@ -493,7 +804,10 @@ class GmshEntityView:
                       *self._chosen_actors, *self._label_actors,
                       *self._order_actors, self._tip_actor):
             if actor is not None:
-                self._view.removeActor(actor)
+                self._remove(actor)
+        if self._sight is not None:
+            self._remove(self._sight.prop)
+            self._sight.stop()
         self._body = self._points_actor = self._hover_actor = None
         self._chosen_actors, self._label_actors = [], []
         self._order_actors, self._tip_actor = [], None
@@ -549,10 +863,14 @@ class GmshEntityView:
         for cell in ids:
             self._polydata.GetCellPoints(int(cell), id_list)
             grid.InsertNextCell(self._polydata.GetCellType(int(cell)), id_list)
+        if entity[0] > 1:
+            grid = lifted(grid, self._polydata, ids)
         mapper = vtkDataSetMapper()
         mapper.SetInputData(grid)
         mapper.ScalarVisibilityOff()
         mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
+            *LIT_DEPTH_BIAS)
         actor = vtkActor()
         actor.SetMapper(mapper)
         actor.SetObjectName(name)
@@ -618,6 +936,8 @@ class GmshEntityView:
                 self._polydata.GetCellPoints(int(cell), id_list)
                 grid.InsertNextCell(self._polydata.GetCellType(int(cell)),
                                     id_list)
+            if entity[0] > 1:
+                grid = lifted(grid, self._polydata, ids)
         if len(self._hover_data) >= _HOVER_CACHE:
             self._hover_data.pop(next(iter(self._hover_data)))
         self._hover_data[entity] = grid
@@ -639,6 +959,8 @@ class GmshEntityView:
             mapper = vtkDataSetMapper()
             mapper.ScalarVisibilityOff()
             mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
+                *LIT_DEPTH_BIAS)
             actor = vtkActor()
             actor.SetMapper(mapper)
             actor.SetObjectName('gmshEntityHover')
@@ -646,19 +968,20 @@ class GmshEntityView:
             actor.GetProperty().SetColor(*_HOVER)
             actor.GetProperty().SetRenderPointsAsSpheres(True)
             self._hover_spare = actor
-        actor.GetMapper().SetInputData(grid)
         prop = actor.GetProperty()
         prop.SetLineWidth(self._select_width())
         prop.SetPointSize(self._select_size())
         self._place(actor)
+        self._feed(actor, grid)
         if self._hover_actor is None:
             self._hover_actor = actor
-            self._view.addActor(actor)
+            self._add(actor)
         return True
 
     def _onPickerChange(self, what: str) -> None:
         if self._body is None:
             return
+        self._comeOrGo()
         if what == 'hidden':
             self.setHidden()
             return
@@ -673,12 +996,12 @@ class GmshEntityView:
                      and hovered not in self._picker.selection
                      and self._show_hover(hovered))
             if not shown and self._hover_actor is not None:
-                self._view.removeActor(self._hover_actor)
+                self._remove(self._hover_actor)
                 self._hover_actor = None
         if what in ('selection', 'begin', 'accept', 'abort', 'filter'):
             self._number_picks()
             for actor in self._chosen_actors:
-                self._view.removeActor(actor)
+                self._remove(actor)
             self._chosen_actors = []
             lit = self._picker.selection or self._picker.last_accepted
             for entity in lit:
@@ -686,7 +1009,7 @@ class GmshEntityView:
                                         'gmshEntityChosen')
                 if actor is not None:
                     self._chosen_actors.append(actor)
-                    self._view.addActor(actor)
+                    self._add(actor)
         self._view.refresh()
 
     # -- Geometry.* display options (Plan 48 GM11a) --------------------------- #
@@ -712,8 +1035,6 @@ class GmshEntityView:
     # -- Surface opacity (Plan 48 OP) ------------------------------------------ #
 
     def _follow_route(self) -> None:
-        import weakref
-
         from foammesh.rendering import actor_info
 
         if self._route_subscribed:
@@ -799,7 +1120,8 @@ class GmshEntityView:
         from foammesh.rendering import actor_info
 
         actor = self._geo.get('gmshGeoSurfaces')
-        translucent = (actor is not None and actor.GetVisibility()
+        translucent = (actor is not None and not self._out
+                       and actor.GetVisibility()
                        and actor.GetProperty().GetOpacity() < 1.0)
         actor_info.setSourceTranslucent(self, bool(translucent))
         actor_info.refreshTranslucency(self._view)
@@ -837,8 +1159,12 @@ class GmshEntityView:
 
     def _place(self, actor) -> None:
         """``Geometry.OffsetX/Y/Z``: the model's display offset."""
-        if not actor.IsA('vtkActor2D'):       # a label moves with its points
-            actor.SetPosition(*self._offset())
+        if actor.IsA('vtkActor2D'):           # a label moves with its points
+            return
+        before = actor.GetPosition()
+        actor.SetPosition(*self._offset())
+        if actor in self._props and actor.GetPosition() != before:
+            self._cutProp(actor)
 
     def _diagonal(self) -> float:
         if self._polydata is None:
@@ -850,7 +1176,7 @@ class GmshEntityView:
 
     def _drop_geometry(self) -> None:
         for actor in self._geo.values():
-            self._view.removeActor(actor)
+            self._remove(actor)
         self._geo = {}
 
     def _put(self, name: str, actor, report: dict | None = None):
@@ -858,7 +1184,7 @@ class GmshEntityView:
         actor.PickableOff()
         self._place(actor)
         self._geo[name] = actor
-        self._view.addActor(actor)
+        self._add(actor)
         return actor
 
     def _pick_aid(self) -> None:
@@ -943,8 +1269,7 @@ class GmshEntityView:
         ``Geometry.HighlightOrphans`` is off."""
         if not self._get('Geometry.HighlightOrphans'):
             return None
-        entity_map = self._picker.map
-        tags = entity_map.cell_tag[rows]
+        tags = self._drawn_cells()[1][rows]
         colours = np.tile(np.array(base, dtype=np.uint8), (len(tags), 1))
         classes = self._classes()
         palette = self._highlight_colours()
@@ -953,6 +1278,31 @@ class GmshEntityView:
             if cls is not None:
                 colours[tags == tag] = palette[cls]
         return colours
+
+    def _visible_model(self):
+        """DP-7632. The model without the entities the picker hides: what is
+        not on screen cannot be picked, and the other way round."""
+        self._drawn = None
+        if not any(dim > 0 for dim, _tag in self._picker.hidden):
+            return self._polydata
+        taken = pick_snapshot(self._polydata, self._picker.map,
+                              self._picker.hidden)
+        starts, _dims, _tags, visible = _cells_of(taken)
+        data, self._drawn = _polydata_of(
+            self._polydata.GetPoints(), taken['blocks'], starts, visible)
+        return data
+
+    def _drawn_cells(self) -> tuple:
+        """The dimension and the tag of every cell drawn."""
+        of = self._picker.map
+        return ((of.cell_dim, of.cell_tag) if self._drawn is None
+                else (of.cell_dim[self._drawn], of.cell_tag[self._drawn]))
+
+    def _shown(self, dim: int) -> list:
+        """The entities of *dim* that are not hidden."""
+        hidden = self._picker.hidden
+        return [entity for entity in self._picker.map.entities(dim)
+                if entity not in hidden]
 
     def _draw_geometry(self) -> dict:
         """Rebuild every actor of the Geometry options from the settings."""
@@ -967,7 +1317,7 @@ class GmshEntityView:
             if self._points_actor is not None:
                 self._points_actor.SetVisibility(True)
                 self._place(self._points_actor)
-            self._body.SetPosition(0.0, 0.0, 0.0)
+            self._place(self._body)
             self._view.refresh()
             return report
         # The plain body stands down; it returns as the pick aid.
@@ -977,7 +1327,7 @@ class GmshEntityView:
         for actor in (self._hover_actor, *self._chosen_actors):
             if actor is not None:
                 self._place(actor)
-        data = self._polydata
+        data = self._visible_model()
         self._draw_points(report)
         self._draw_curves(data, report)
         self._draw_surfaces(data, report)
@@ -1096,6 +1446,7 @@ class GmshEntityView:
         rgb = self._cell_colours(1, rows, base)
         if rgb is not None:
             self._coloured(sub, rgb)
+        whole = sub.GetBounds()
         sub = self._clip(sub)
         tube = int(self._get('Geometry.CurveType')) == 1
         width = float(self._get('Geometry.CurveWidth'))
@@ -1124,6 +1475,7 @@ class GmshEntityView:
         prop.SetColor(*_unit(base))
         prop.SetLineWidth(width)
         prop.SetLighting(bool(tube and self._get('Geometry.Light')))
+        actor.__dict__['uncut'] = whole                         # DP-8193
         self._put('gmshGeoCurves', actor)
         report['curves'] = int(sub.GetNumberOfCells())
         report['curve_tube'] = tube
@@ -1177,7 +1529,7 @@ class GmshEntityView:
         if kind == 0:
             from vtkmodules.vtkFiltersSources import vtkGlyphSource2D
 
-            records = [k for k in self._picker.map.entities(2)]
+            records = self._shown(2)
             where = np.array([self._picker.map.anchor(k) for k in records
                               if self._picker.map.anchor(k) is not None],
                              dtype=float).reshape(-1, 3)
@@ -1198,6 +1550,7 @@ class GmshEntityView:
         rgb = self._cell_colours(2, rows, base[:3])
         if rgb is not None:
             self._coloured(sub, rgb)
+        whole = sub.GetBounds()
         sub = self._clip(sub)
         mapper = vtkPolyDataMapper()
         mapper.SetInputData(sub)
@@ -1207,6 +1560,12 @@ class GmshEntityView:
             mapper.ScalarVisibilityOn()
         else:
             mapper.ScalarVisibilityOff()
+        # DP-7996. The geometry of the case has a skin in the same place, cut
+        # into other triangles, and both are see-through: with no offset each
+        # pixel showed one or the other. This one stands behind it.
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
+            *SURFACE_DEPTH_BIAS)
         actor = vtkActor()
         actor.SetMapper(mapper)
         prop = actor.GetProperty()
@@ -1220,6 +1579,7 @@ class GmshEntityView:
             prop.SetLineWidth(float(self._get('Geometry.CurveWidth')))
         else:
             prop.SetRepresentationToSurface()
+        actor.__dict__['uncut'] = whole                         # DP-8193
         self._put('gmshGeoSurfaces', actor)
         report['surfaces'] = int(sub.GetNumberOfCells())
         report['surface_type'] = kind
@@ -1230,8 +1590,7 @@ class GmshEntityView:
         report['volumes'] = 0
         if not self._get('Geometry.Volumes'):
             return
-        records = [r for r in self._picker.map.records.values()
-                   if r.dim == 3]
+        records = [self._picker.map.records[k] for k in self._shown(3)]
         where = np.array([r.centre for r in records],
                          dtype=float).reshape(-1, 3)
         if len(where):
@@ -1308,8 +1667,8 @@ class GmshEntityView:
         conn = vtk_to_numpy(polys.GetConnectivityArray()).astype(np.int64)
         points = vtk_to_numpy(data.GetPoints().GetData()).astype(float)
         first = data.GetNumberOfVerts() + data.GetNumberOfLines()
-        tags = self._picker.map.cell_tag[first:first + len(offsets) - 1]
-        dims = self._picker.map.cell_dim[first:first + len(offsets) - 1]
+        dims, tags = (rows[first:first + len(offsets) - 1]
+                      for rows in self._drawn_cells())
         order = np.argsort(tags, kind='stable')
         picked = []
         for tag in np.unique(tags[dims == 2]):
@@ -1349,7 +1708,7 @@ class GmshEntityView:
         points = vtk_to_numpy(data.GetPoints().GetData()).astype(float)
         first = data.GetNumberOfVerts()
         count = len(offsets) - 1
-        tags = self._picker.map.cell_tag[first:first + count]
+        tags = self._drawn_cells()[1][first:first + count]
         middle = []
         for tag in np.unique(tags):
             cells = np.flatnonzero(tags == tag)
@@ -1405,10 +1764,6 @@ class GmshEntityView:
         return '%.4g, %.4g, %.4g' % tuple(where) if where else '-'
 
     def _draw_entity_labels(self, report: dict) -> None:
-        from vtkmodules.vtkCommonCore import vtkStringArray
-        from vtkmodules.vtkRenderingCore import vtkActor2D
-        from vtkmodules.vtkRenderingLabel import vtkLabeledDataMapper
-
         label_type = int(self._get('Geometry.LabelType'))
         entity_map = self._picker.map
         report['labels'] = 0
@@ -1416,7 +1771,7 @@ class GmshEntityView:
             if not self._get(option):
                 continue
             entities, where = [], []
-            for entity in entity_map.entities(dim):
+            for entity in self._shown(dim):
                 at = entity_map.anchor(entity)
                 if at is not None:
                     entities.append(entity)
@@ -1425,45 +1780,60 @@ class GmshEntityView:
                 continue
             where = np.asarray(where, dtype=float)
             keep = self._inside(where)
-            from vtkmodules.util.numpy_support import numpy_to_vtk
-            from vtkmodules.vtkCommonCore import vtkPoints
-            from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
-
-            texts = vtkStringArray()
-            texts.SetName('gmshLabel')
-            used = []
-            for entity, ok in zip(entities, keep):
-                if ok:
-                    texts.InsertNextValue(self._label_text(entity, label_type))
-                    used.append(entity)
+            used = [entity for entity, ok in zip(entities, keep) if ok]
             if not used:
                 continue
-            points = vtkPoints()
-            points.SetData(numpy_to_vtk(np.ascontiguousarray(
-                where[keep] + np.asarray(self._offset())), deep=True))
-            cells = vtkCellArray()
-            for index in range(len(used)):
-                cells.InsertNextCell(1)
-                cells.InsertCellPoint(index)
-            data = vtkPolyData()
-            data.SetPoints(points)
-            data.SetVerts(cells)
-            data.GetPointData().AddArray(texts)
-            mapper = vtkLabeledDataMapper()
-            mapper.SetInputData(data)
-            mapper.SetLabelModeToLabelFieldData()
-            mapper.SetFieldDataName('gmshLabel')
-            prop = mapper.GetLabelTextProperty()
-            prop.SetFontSize(_LABEL_FONT)
-            prop.SetColor(1.0, 1.0, 1.0)
-            prop.SetBackgroundColor(0.1, 0.12, 0.15)
-            prop.SetBackgroundOpacity(0.7)
-            prop.SetJustificationToCentered()
-            actor = vtkActor2D()
-            actor.SetMapper(mapper)
-            self._put('gmshGeoLabels' + _LABEL_KIND[dim], actor)
+            self._put_labels(
+                'gmshGeoLabels' + _LABEL_KIND[dim], used,
+                where[keep] + np.asarray(self._offset()),
+                lambda entity: self._label_text(entity, label_type))
             report['labels'] += len(used)
             report['labels_' + _LABEL_KIND[dim].lower()] = len(used)
+
+    def _put_labels(self, name, entities, where, text):
+        """The labels of *entities* at *where*: as many as can be seen and
+        read are drawn (DP-8765)."""
+        from foammesh.rendering.label_sight import Labels, LabelSight
+
+        if self._sight is None:
+            self._sight = LabelSight(self._view, self._labels_drawn)
+        if self._sight.prop not in self._props:
+            self._add(self._sight.prop)
+            self._sight.start()
+        labels = Labels(
+            where, lambda rows: [text(entities[row]) for row in rows],
+            extent=self._half_sizes(entities),
+            font_size=_LABEL_FONT)
+        self._labels[labels.actor] = labels
+        self._sight.sets.append(labels)
+        return (self._put(name, labels.actor) if name.startswith('gmshGeo')
+                else labels.actor)
+
+    def _half_sizes(self, entities) -> np.ndarray:
+        """Half the box of each volume, whose label is in the middle of it;
+        the others have theirs on them."""
+        entity_map, half = self._picker.map, np.zeros((len(entities), 3))
+        centres, of = entity_map.cell_centres, {}
+        if centres is None or not any(dim == 3 for dim, _tag in entities):
+            return half
+        for key, record in entity_map.records.items():
+            for up in record.up if key[0] == 2 else ():
+                of.setdefault((3, int(up)), []).extend(entity_map.cells_of(key))
+        for row, entity in enumerate(entities):
+            if entity[0] == 3 and of.get(entity):
+                found = np.asarray(centres)[of[entity]]
+                half[row] = 0.5 * (found.max(axis=0) - found.min(axis=0))
+        return half
+
+    def _labels_drawn(self) -> None:
+        if self.labels_told is not None:
+            self.labels_told()
+
+    def labels_left_out(self) -> tuple | None:
+        """``(drawn, in sight)`` when there is no room for every label that
+        can be seen, else ``None``."""
+        return (None if self._sight is None or self._out
+                else self._sight.left_out())
 
     # -- light ---------------------------------------------------------------- #
 
@@ -1491,35 +1861,28 @@ class GmshEntityView:
 
     def setLabels(self, on: bool, kinds=None) -> int:
         """Show or hide the entity labels; returns how many are drawn."""
-        from vtkmodules.vtkRenderingCore import vtkTextActor
         from foammesh.core.gmsh.session_entities import entity_labels
 
         for actor in self._label_actors:
-            self._view.removeActor(actor)
+            self._remove(actor)
         self._label_actors = []
         self._labels_on = bool(on)
         if not on:
             self._view.refresh()
             return 0
         args = (kinds,) if kinds else ()
-        for label in entity_labels(self._picker.map, *args):
-            actor = vtkTextActor()
-            actor.SetInput(label.text)
-            anchor = actor.GetPositionCoordinate()
-            anchor.SetCoordinateSystemToWorld()
-            anchor.SetValue(*label.xyz)
+        found = entity_labels(self._picker.map, *args)
+        if found:
+            text = {label.entity: label.text for label in found}
+            actor = self._put_labels(
+                'gmshEntityLabel', [label.entity for label in found],
+                [label.xyz for label in found], text.get)
             actor.SetObjectName('gmshEntityLabel')
-            prop = actor.GetTextProperty()
-            prop.SetFontSize(_LABEL_FONT)
-            prop.SetColor(1.0, 1.0, 1.0)
-            prop.SetBackgroundColor(0.1, 0.12, 0.15)
-            prop.SetBackgroundOpacity(0.7)
-            prop.SetJustificationToCentered()
             actor.PickableOff()
             self._label_actors.append(actor)
-            self._view.addActor(actor)
+            self._add(actor)
         self._view.refresh()
-        return len(self._label_actors)
+        return len(found)
 
     @property
     def labelsOn(self) -> bool:
@@ -1536,11 +1899,12 @@ class GmshEntityView:
         if interactor is None or not hasattr(interactor, 'AddObserver'):
             return
         for event, callback in (('MouseMoveEvent', self._moved),
-                                ('LeftButtonPressEvent', self._pressed),
                                 ('LeftButtonReleaseEvent', self._released),
                                 ('KeyPressEvent', self._key)):
             self._observers.append((interactor, interactor.AddObserver(
                 event, callback, _PRIORITY)))
+        self._observers += [(interactor, tag) for tag in click_turn.hear_press(
+            interactor, self._pressed, _PRIORITY)]
         # Once the camera style takes a press it grabs the interactor's focus
         # and the release never reaches the observer above; the style's own
         # end-of-interaction event is how a click (no drag) is seen.
@@ -1549,9 +1913,20 @@ class GmshEntityView:
         if style is not None and hasattr(style, 'AddObserver'):
             self._observers.append((style, style.AddObserver(
                 'EndInteractionEvent', self._released, _PRIORITY)))
+        # DP-8082. The view would also select the whole part under the click.
+        owner = getattr(self._view, 'setClickOwner', None)
+        if callable(owner):
+            owner(self._owns_click)
+
+    def _owns_click(self) -> bool:
+        """A click in the view is this pick's, and no part's."""
+        return bool(self._picker.active)
 
     def _detach(self) -> None:
         self._press = None
+        release = getattr(self._view, 'dropClickOwner', None)
+        if callable(release):
+            release(self._owns_click)
         self._clear_band()
         for subject, tag in self._observers:
             try:
@@ -1571,15 +1946,6 @@ class GmshEntityView:
         renderer = getattr(self._view, 'renderer', None)
         return renderer() if callable(renderer) else None
 
-    def _world_ends(self, renderer, x, y) -> list:
-        ends = []
-        for depth in (0.0, 1.0):
-            renderer.SetDisplayPoint(float(x), float(y), depth)
-            renderer.DisplayToWorld()
-            w = renderer.GetWorldPoint()
-            ends.append([w[i] / (w[3] or 1.0) for i in range(3)])
-        return ends
-
     def pickAt(self, x: float, y: float, dim: int | None = None,
                wait: bool = True):
         """``(cell, world)`` under a display point, ``(None, None)`` if none.
@@ -1592,30 +1958,65 @@ class GmshEntityView:
         Plan 50 IP12 (DP-6347). While the worker builds the structures, a
         pick with *wait* waits for them (a click must name what is there);
         without it (a hover) the last structures answer, or nothing."""
-        from vtkmodules.vtkCommonCore import mutable
-
         self._collect_pick(wait=wait)
         renderer = self._renderer()
         if renderer is None or self._locator is None:
             return None, None
-        near, far = self._world_ends(renderer, x, y)
-        side = self._world_ends(renderer, x + 1.0, y)[0]
-        pixel = sum((side[i] - near[i]) ** 2 for i in range(3)) ** 0.5
-        t, point, pcoords = mutable(0.0), [0.0] * 3, [0.0] * 3
-        sub, cell = mutable(0), mutable(0)
-        if dim is None:
-            hit = self._locator.IntersectWithLine(
-                near, far, pixel * 4.0, t, point, pcoords, sub, cell)
-            return (int(cell), tuple(point)) if hit else (None, None)
-        if dim not in self._locators:
+        ray = PickRay(renderer, x, y, self._offset())
+        # DP-7635. What a clip took off the screen is not picked.
+        if not ray.kept(self._active_planes()):
             return None, None
-        locator, _part, cells = self._locators[dim]
-        hit = locator.IntersectWithLine(
-            near, far, pixel * (5.0 if dim == 1 else 1.0), t, point, pcoords,
-            sub, cell)
-        if not hit:
-            return None, None
-        return int(cells[int(cell)]), tuple(point)
+        if self._cut is None:
+            found = self._met(ray, dim)
+        elif self._cut.clip:
+            found = min(filter(None, (self._met(part, dim) for part
+                                      in self._cut.rays(ray))),
+                        key=lambda hit: hit[0], default=None)
+        else:
+            found = self._onSlice(ray, dim)
+        return (found[2], found[1]) if found is not None else (None, None)
+
+    def _onSlice(self, ray, dim):
+        """``(t, world, cell)`` of the line or point of a slice under *ray*,
+        within a few pixels."""
+        from vtkmodules.vtkCommonCore import mutable
+
+        for t, point in self._cut.crossings(ray):
+            for of in ((1, 2) if dim is None else (dim,)):
+                if of not in self._locators:
+                    continue
+                locator, _part, ids = self._locators[of]
+                where, cell = [0.0] * 3, mutable(0)
+                sub, away = mutable(0), mutable(0.0)
+                if locator.FindClosestPointWithinRadius(
+                        point, 5.0 * ray.pixel(t), where, cell, sub, away):
+                    return t, tuple(where), int(ids[int(cell)])
+        for part, plane in self._cut.along(ray, 5.0):
+            hit = self._met(part, dim)
+            if hit is not None:
+                where = np.array(hit[1])
+                return (hit[0], tuple(where - plane.normal()
+                                      * plane.distance(where)), hit[2])
+        return None
+
+    def _met(self, ray, dim):
+        """``(t, world, cell)`` of the first of the model *ray* meets."""
+        line = face = None
+        if dim != 1 and 2 in self._locators:
+            locator, _part, ids = self._locators[2]
+            face = ray.meet(locator)
+            if face is not None:
+                face = (face[0], face[1], int(ids[face[2]]))
+        if dim != 2 and 1 in self._locators:
+            # DP-7636. The reach is in pixels where the curve is.
+            locator, part, ids = self._locators[1]
+            line = ray.meet_line(locator, part, 5.0 if dim == 1 else 4.0)
+            if line is not None:
+                line = (line[0], line[1], int(ids[line[2]]))
+        # A curve on a surface is drawn over it.
+        return line if line is not None and (
+            face is None or line[0] <= face[0] + ray.pixels_deep(face[0], 4.0)
+        ) else face
 
     def _pick_target(self, x, y, wait: bool = True):
         """``(cell, world)`` for the picker's current filter."""
@@ -1638,9 +2039,12 @@ class GmshEntityView:
         if renderer is None:
             return None
         best, best_distance = None, pixels
+        moved, sight = self._offset(), Sight(renderer)
         for record in self._point_records():
-            renderer.SetWorldPoint(record.xyz[0], record.xyz[1], record.xyz[2],
-                                   1.0)
+            at = np.add(record.xyz, moved)
+            if not self._keeps(record.xyz) or not sight.ahead(sight.away(at)):
+                continue
+            renderer.SetWorldPoint(*at, 1.0)
             renderer.WorldToDisplay()
             dx, dy, _ = renderer.GetDisplayPoint()
             distance = ((dx - x) ** 2 + (dy - y) ** 2) ** 0.5
@@ -1737,11 +2141,17 @@ class GmshEntityView:
         lo_y, hi_y = sorted((y0, y1))
         found = []
         entity_map = self._picker.map
+        moved, sight = self._offset(), Sight(renderer)
         for entity in entity_map.entities():
-            anchor = entity_map.anchor(entity)
-            if anchor is None:
+            anchor = (None if entity in self._picker.hidden
+                      else entity_map.anchor(entity))
+            if anchor is None or not self._keeps(anchor):
                 continue
-            renderer.SetWorldPoint(anchor[0], anchor[1], anchor[2], 1.0)
+            # DP-8772: what is behind the camera is drawn nowhere.
+            at = np.add(anchor, moved)
+            if not sight.ahead(sight.away(at)):
+                continue
+            renderer.SetWorldPoint(*at, 1.0)
             renderer.WorldToDisplay()
             dx, dy, _ = renderer.GetDisplayPoint()
             if lo_x <= dx <= hi_x and lo_y <= dy <= hi_y:
@@ -1797,6 +2207,7 @@ class GmshEntityView:
 
     def dispose(self) -> None:
         self.clear()
+        self._tellDrawn(False)
         self._unfollow_route()
         timer, self._hover_timer = self._hover_timer, None
         if timer is not None:

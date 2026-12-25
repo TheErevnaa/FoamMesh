@@ -190,6 +190,8 @@ def _cells_actor(data, cells, colour):
     from vtkmodules.vtkFiltersGeometry import vtkGeometryFilter
     from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
+    from foammesh.rendering.render_style import paintInFront
+
     ids = vtkIdList()
     for cell in cells:
         ids.InsertNextId(int(cell))
@@ -202,7 +204,7 @@ def _cells_actor(data, cells, colour):
     surface.Update()
     mapper = vtkPolyDataMapper()
     mapper.SetInputData(surface.GetOutput())
-    mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    paintInFront(mapper)
     mapper.ScalarVisibilityOff()
     actor = vtkActor()
     actor.SetMapper(mapper)

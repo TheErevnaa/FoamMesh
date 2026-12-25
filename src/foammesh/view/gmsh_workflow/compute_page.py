@@ -1,13 +1,21 @@
 """Gmsh workflow page: gmsh.compute."""
 from __future__ import annotations
 
+import threading
 import weakref
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel, QPushButton
 
+from foammesh.core import display_unit
 from foammesh.core.facade.plan48 import pa3_routes
+from foammesh.core.engine.gmsh import ADDED_SHAPES, added_shape_names
+from foammesh.core.gmsh.execution import elastic_order_refusal
+from foammesh.support.late_answer import give
+from foammesh.support.weak_slot import weak_slot
 
 from .base import GmshTaskPage
 from .session_tiers import SessionTiers
@@ -21,20 +29,89 @@ def _same_case(controller, case_path) -> bool:
         return False
 
 
+def _caseSession(client):
+    """The case that is open, a new object each time one is opened."""
+    try:
+        return client.session()
+    except Exception:                        # noqa: BLE001 - no case session
+        return None
+
+
+def _ofOpenCase(client, case_session, case_path):
+    """The controller the open case holds, for the window and the local API.
+
+    DP-7899. Change mesher opens the case again by itself: the model built in
+    its Gmsh session (``sameGenerateController``) is still the case's, and
+    from here it reads the settings of the case that is open now.
+    """
+    from foammesh.core.gmsh.session_generate import (
+        page_intent_reader, register_controller, registered_controller)
+
+    found = registered_controller(case_session)
+    if found is not None:
+        return found if _same_case(found, case_path) else None
+    carried = getattr(client, '_gmshCarried', None)
+    if carried is None or carried[0] is case_session:
+        return None                          # the case is not closed yet
+    client._gmshCarried = None
+    controller = carried[1]
+    if not _same_case(controller, case_path):
+        return None
+    controller.read_intent_from(page_intent_reader(case_session))
+    register_controller(case_session, controller)
+    return controller
+
+
+@contextmanager
+def sameGenerateController(client):
+    """DP-7899. While the window closes the open case and opens it again: its
+    Gmsh session goes on in it."""
+    held = residentGenerateController(client)
+    client._gmshCarried = None if held is None else (_caseSession(client),
+                                                     held)
+    if held is not None:
+        held.goes_on = True             # DP-8996: what it runs is not stopped
+    try:
+        yield
+    finally:
+        if held is not None:
+            held.goes_on = False
+        residentGenerateController(client)       # takes it over if none has
+        client._gmshCarried = None
+
+
 def residentGenerateController(client):
     """The session controller of the case that is open, if one was made.
 
     Never makes one and never starts a session; ``None`` when no case is open
-    or the controller held belongs to a case opened before (WALK-2).
+    or the controller held belongs to a case opened before (WALK-2), also
+    when that one was the same folder (DP-7899).
     """
-    controller = getattr(client, '_gmshGenerateController', None)
-    if controller is None:
-        return None
     try:
         case_path = client.case_path
     except Exception:                        # noqa: BLE001
         return None
-    return controller if _same_case(controller, case_path) else None
+    case_session = _caseSession(client)
+    if case_session is not None:
+        return _ofOpenCase(client, case_session, case_path)
+    controller = getattr(client, '_gmshGenerateController', None)
+    return (controller if controller is not None
+            and _same_case(controller, case_path) else None)
+
+
+def _endSession(controller) -> None:
+    """Close *controller*'s Gmsh session; the window waits a moment at most
+    (ending the process can take seconds, and a call may still hold it)."""
+    def close():
+        try:
+            controller.close()
+        except Exception:                    # noqa: BLE001
+            pass
+
+    ending = threading.Thread(target=close, name='gmsh-session-end',
+                              daemon=True)
+    ending.start()
+    ending.join(0.5)
 
 
 def sharedGenerateController(client):
@@ -47,7 +124,7 @@ def sharedGenerateController(client):
     from foammesh.core.gmsh.option_catalogue import OVERRIDES_FIELD
     from foammesh.core.gmsh.session_generate import (
         GenerateController, geometry_paths_from_prepared, page_intent_reader,
-        register_controller, registered_controller)
+        register_controller, require_picked_bodies)
 
     try:
         case_path = client.case_path
@@ -56,27 +133,24 @@ def sharedGenerateController(client):
     # Plan 48 DP-4007. The window and the local API share one controller (one
     # Gmsh session) per project: the case session holds it. One the local API
     # made first is adopted here, never replaced by a second.
-    try:
-        case_session = client.session()
-    except Exception:                        # noqa: BLE001 - no case session
-        case_session = None
+    case_session = _caseSession(client)
+    held = getattr(client, '_gmshGenerateController', None)
     if case_session is not None:
-        registered = registered_controller(case_session)
-        if registered is not None and _same_case(registered, case_path):
-            client._gmshGenerateController = registered
-            return registered
-    controller = getattr(client, '_gmshGenerateController', None)
-    if controller is not None:
-        if _same_case(controller, case_path):
-            return controller
+        found = _ofOpenCase(client, case_session, case_path)
+    else:
+        found = (held if held is not None and _same_case(held, case_path)
+                 else None)
+    if held is not None and held is not found:
         # WALK-2. The desktop keeps one client for its life: a controller
         # made on the case opened before this one would import, hand over
-        # and write into that case. Its session ends with it.
-        try:
-            controller.close()
-        except Exception:                    # noqa: BLE001
-            pass
+        # and write into that case. Its session ends with it. DP-7899: so
+        # does one of this folder from before the case was closed; it is not
+        # the one the open case holds, which every facade operation asks.
         client._gmshGenerateController = None
+        _endSession(held)
+    if found is not None:
+        client._gmshGenerateController = found
+        return found
 
     def overrides():
         try:
@@ -85,9 +159,14 @@ def sharedGenerateController(client):
         except Exception:                    # noqa: BLE001
             return ''
 
-    def fields():
+    def project():
+        return getattr(getattr(_caseSession(client), 'state', None), 'db',
+                       None)
+
+    def fields(rows=None):
         # Plan 41 GN6: the rows of the Size fields page, checked against
-        # the algorithms chosen on Global sizing.
+        # the algorithms chosen on Global sizing; *rows*: those it holds
+        # unsaved (DP-8341).
         from foammesh.core.gmsh import field_catalogue as catalogue
         ids = (catalogue.FIELD_ID, 'gmsh.global_sizing.surface',
                'gmsh.global_sizing.volume')
@@ -97,8 +176,11 @@ def sharedGenerateController(client):
             return []
         raw = {key: getattr(value, 'value', value)
                for key, value in values.items()}
-        rows = catalogue.rebase_size_data(
-            catalogue.rows_from_text(raw.get(catalogue.FIELD_ID)), case_path)
+        if rows is None:
+            rows = catalogue.rows_from_text(raw.get(catalogue.FIELD_ID))
+        rows = catalogue.rebase_size_data(rows, case_path)
+        require_picked_bodies(rows, case_path, catalogue.FIELD_ID,
+                              catalogue.FieldRefusal, project())
         return catalogue.validate(
             rows, surface_algorithm=str(
                 raw.get('gmsh.global_sizing.surface') or ''),
@@ -124,7 +206,10 @@ def sharedGenerateController(client):
         except Exception:                    # noqa: BLE001
             return []
         raw = getattr(raw, 'value', raw)
-        return entity.validate(entity.rows_from_text(raw)).to_list()
+        rows = entity.rows_from_text(raw)
+        require_picked_bodies(rows, case_path, entity.FIELD_ID,
+                              entity.EntityRefusal, project())
+        return entity.validate(rows).to_list()
 
     def automatic():
         # Plan 41 GN25f: the saved automatic size field as the background
@@ -140,11 +225,13 @@ def sharedGenerateController(client):
             return {}
         try:
             status = query(client, 'sizing.field.status', {})
-            state = str((getattr(status, 'payload', None) or {}).get(
-                'state') or 'none')
+            found = getattr(status, 'payload', None) or {}
         except Exception:                    # noqa: BLE001
-            state = 'none'
-        return background.block(case_path, True, state)
+            found = {}
+        return background.block(
+            case_path, True, str(found.get('state') or 'none'),
+            geometry=str(found.get('geometry') or ''),
+            flat=bool(found.get('reason')))
 
     controller = GenerateController(
         case_path,
@@ -191,14 +278,14 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         'gmsh.boundary_layers.enabled',
         # DP-7086. A section grows no layer, and a solid is refused.
         'gmsh.dimensionality.mode',
-        # DP-7187. An order above 2 is meshed and then shown nowhere.
+        # DP-7187. An order above 2 is shown by its corner nodes.
         'gmsh.compute.element_order',
+        # DP-7730. Its elastic settings never end above order 2.
+        'gmsh.compute.high_order_optimize',
     )
 
-    #: DP-7187. The highest element order FoamMesh reads back: the viewport
-    #: draws order 2 from its corner nodes (DP-7100) and the census counts it;
-    #: order 3 and above stay in the native .msh, unread.
-    HIGHEST_SHOWN_ORDER = 2
+    #: DP-7187. Up to this order the page says nothing of its own.
+    HIGHEST_PLAIN_ORDER = 2
 
     #: Plan 40 UXD9 (#54). The gate judges the mesh after it is made, so its
     #: limits are edited on Quality, which is where the verdict is read. The
@@ -256,19 +343,39 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
                                            self)
         self._generateHeader.setObjectName('gmshGenerateHeader')
         self._generateHeader.setCheckable(True)
+        self._generateHeader.setProperty('foammeshLiveWhenLocked', True)
         self._generateHeader.setFlat(True)
         self._generateHeader.setAccessibleDescription(self.tr(
             "Run the actions of Gmsh's Mesh module one at a time on the open "
             'model, each from its own button and with its own options.'))
         self._generatePanel = GmshGeneratePanel(self.generateController, self)
+        self._generatePanel.storeTyped = self._storeTyped
         self._generatePanel.setVisible(False)
         self._generateHeader.toggled.connect(self._generatePanel.setVisible)
         self._generatePanel.stageFinished.connect(self.showSessionMesh)
+        self._generatePanel.runEnded.connect(self._followFailedStep)
         layout.addWidget(self._generateHeader)
         layout.addWidget(self._generatePanel)
         # Plan 41 GN18 (I-05). Gmsh's own 1, 2 and 3 while this page is up.
         from .command_entries import install_shortcuts
         self._shortcuts = install_shortcuts(self, self.runGenerateAction)
+
+    def _storeTyped(self):
+        """DP-8018. The save of what the pages hold, to be awaited, or None
+        where there is no window or loop to save with. An order chosen on
+        this page and not stored yet was left out of the next pass."""
+        import asyncio
+        from foammesh.core.facade.typed_values import RUN
+
+        store = getattr(_caseSession(self._client), 'store_typed_values',
+                        None)
+        if store is None:
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        return store('gmsh.mesh.run', RUN)
 
     def chooseGenerateAction(self, action_id: str) -> bool:
         """Open the Generate tier on *action_id*, focus on Run (Ctrl+K)."""
@@ -283,10 +390,13 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
 
         A result-locked page is read-only (Plan 44 MF18): a page-level
         QShortcut is not stopped by the read-only guard, so the keys are
-        refused here (DP-2553).
+        refused here (DP-2553), with the reason (DP-8007).
         """
         is_read_only = getattr(self, 'isReadOnly', None)
         if callable(is_read_only) and is_read_only():
+            guard = getattr(self, '_readOnly', None)
+            if guard is not None:
+                guard.sayReason(self._generateHeader)
             return False
         if self._generatePanel.busy():
             return False
@@ -312,6 +422,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         self._pluginsHeader = QPushButton(self.tr('Plugins'), self)
         self._pluginsHeader.setObjectName('gmshPluginsHeader')
         self._pluginsHeader.setCheckable(True)
+        self._pluginsHeader.setProperty('foammeshLiveWhenLocked', True)
         self._pluginsHeader.setFlat(True)
         self._pluginsHeader.setAccessibleDescription(self.tr(
             "Run Gmsh's plugins (Skin, mesh volume, distance, cut plane and "
@@ -357,7 +468,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         # FIX-K (SG9): a rebuilt page (engine switch) lists the live
         # session's entities in the Parts list without the tier being opened.
         panel = self._displayPanel
-        QTimer.singleShot(0, lambda: self._restoreRows(panel))
+        QTimer.singleShot(0, panel, weak_slot(self._restoreDisplayRows))
         panel.opened.connect(lambda: self._loadDisplayModel(True))
         self._connectDrawing(panel)
         # Plan 48 DK: the panel is a section of the Gmsh tool dock (it was in
@@ -370,6 +481,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             self.tr('Visibility and display'), self)
         self._displayHeader.setObjectName('gmshDisplayHeader')
         self._displayHeader.setCheckable(True)
+        self._displayHeader.setProperty('foammeshLiveWhenLocked', True)
         self._displayHeader.setFlat(True)
         self._displayHeader.setAccessibleDescription(self.tr(
             'Show or hide entities (and mesh only what is visible), choose '
@@ -380,6 +492,9 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         self._displayHeader.toggled.connect(self._displayPanel.setVisible)
         layout.addWidget(self._displayHeader)
         layout.addWidget(self._displayPanel)
+
+    def _restoreDisplayRows(self) -> None:
+        self._restoreRows(self._displayPanel)
 
     def _restoreRows(self, panel) -> None:
         try:
@@ -412,8 +527,11 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         drawn by the Elements group and the geometry drawn by the entity view.
 
         Called once when the panel is made, and again by every change; the
-        entity panel keeps the last values for a view it makes later.
+        entity panel, which the geometry page makes (DP-7632), keeps the last
+        values for a view it makes later.
         """
+        from foammesh.view.gmsh_tools import hosting
+
         def apply(*_args) -> None:
             settings = panel.drawingSettings()
             elements = self.sharedElements()
@@ -422,13 +540,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
                     elements.setDrawingSettings(settings)
                 except Exception:                          # noqa: BLE001
                     pass
-            planes = []
-            section = getattr(elements, '_section', None)
-            if section:
-                planes = list(section[1] or [])
-            entity = getattr(self, '_entityPanel', None)
-            if entity is not None:
-                entity.setDrawing(settings, planes)
+            hosting.shareDrawing(settings)
 
         panel.drawingChanged.connect(apply)
         apply()
@@ -455,12 +567,12 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         # The group outlives this page (DP-6407): hold the page weakly so a
         # closed project's page is not kept alive by the hand-over.
         page = weakref.ref(self)
+        from foammesh.view.gmsh_tools.window_actions import on_gui_thread
 
         def handover():
-            owner = page()
-            if owner is None:
-                return ''
-            controller = owner.generateController()
+            # DP-8983. It ties the controller to the page: the window's work.
+            controller = on_gui_thread(
+                lambda: page() and page().generateController())
             if controller is None:
                 return ''
             directory = (Path(controller.case_path) / 'foammesh' / 'gmsh'
@@ -497,7 +609,8 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         if not (stage.after or {}).get('nodes'):
             # The session holds no mesh now: the picture of it comes down.
             if manager.artifactId() == 'gmsh-session':
-                manager.clear()
+                gone = getattr(app.window, 'sessionMeshGone', None)
+                (gone if gone is not None else manager.clear)()   # DP-8031
             self.refreshStatistics()
             plugins = getattr(self, '_plugins', None)
             if plugins is not None:
@@ -505,10 +618,53 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             return
         try:
             self._sessionShow = asyncio.ensure_future(
-                manager.loadSessionMesh(controller))
-            self._sessionShow.add_done_callback(self.refreshStatistics)
+                self._drawStepMesh(app.window, manager, controller))
+            self._sessionShow.add_done_callback(
+                partial(give, self.refreshStatistics))       # DP-8081
         except RuntimeError:                      # no running event loop
             return
+
+    def _followFailedStep(self, ended: dict) -> None:
+        """DP-8591. A step that was refused, failed or was cancelled can have
+        taken the session's mesh away or half made it again, and the view
+        went on showing the mesh from before it."""
+        import asyncio
+
+        from foammesh.app import app
+
+        window = getattr(app, 'window', None)
+        manager = getattr(window, 'meshManager', None)
+        if (ended.get('outcome') == 'done' or manager is None
+                or manager.artifactId() != 'gmsh-session'):
+            return
+        try:
+            self._sessionShow = asyncio.ensure_future(
+                self._drawWhatIsLeft(window, manager, ended.get('stage')))
+            self._sessionShow.add_done_callback(
+                partial(give, self.refreshStatistics))
+        except RuntimeError:                      # no running event loop
+            return
+
+    async def _drawWhatIsLeft(self, window, manager, stage) -> None:
+        controller = getattr(self, '_generateController', None)
+        if controller is None:
+            return
+        if not await window.stepMeshHeld():
+            window.sessionMeshGone()
+        elif getattr(stage, 'action', '') in controller.PASSES:
+            await self._drawStepMesh(window, manager, controller)
+
+    @staticmethod
+    async def _drawStepMesh(window, manager, controller) -> str:
+        """Draw the mesh a step left in the session. DP-8526: the window
+        named the mesh of the case, and its verdict, over the new one."""
+        problem = await manager.loadSessionMesh(controller)
+        shown = getattr(window, 'stepMeshShown', None)
+        if (not problem and callable(shown)
+                and window.meshManager is manager
+                and manager.artifactId() == 'gmsh-session'):
+            shown()
+        return problem
 
     def refresh(self) -> None:
         super().refresh()
@@ -525,14 +681,23 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
             case_path = self._client.case_path
         except Exception:                        # noqa: BLE001 - no case
             case_path = None
-        if held is not None and case_path is not None and not _same_case(
-                held, case_path):
-            panel.followCase(residentGenerateController(self._client))
+        resident = residentGenerateController(self._client)
+        if held is not None and case_path is not None and (
+                not _same_case(held, case_path)
+                or (_caseSession(self._client) is not None
+                    and held is not resident)):              # DP-7899
+            panel.followCase(resident)
         for field_id in self.GATE_FIELDS:
             editor = self._editors.get(field_id)
             if editor is not None:
                 editor.connectOnce(self._onGateFieldChanged)  # DP-6343
         self.updateGateNote()
+
+    def _set_warnings(self, warnings) -> None:
+        before = self.warningTexts()
+        super()._set_warnings(warnings)
+        if hasattr(self, '_gateNote') and self.warningTexts() != before:
+            self.updateGateNote()
 
     def _onGateFieldChanged(self, *_args) -> None:
         self.updateGateNote()
@@ -549,7 +714,13 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         return str(getattr(value, 'value', value) or '')
 
     def gateValues(self) -> dict:
-        """The gate as it stands on screen, editors first, then storage."""
+        """The gate as a run would take it: what is typed here and not stored
+        yet, then storage.
+
+        DP-8001. The boxes of a page that is not shown are those of the last
+        time it was: after a 2D case they still said 2D in the next one, and
+        "Run to end" was refused there for a section it does not have.
+        """
         try:
             stored = self._client.field_values(self.GATE_FIELDS)
         except Exception:                        # noqa: BLE001 - advisory note
@@ -557,9 +728,19 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         values = {}
         for field_id in self.GATE_FIELDS:
             editor = self._editors.get(field_id)
-            value = editor.value() if editor is not None else None
-            values[field_id] = stored.get(field_id) if value is None else value
+            value = stored.get(field_id)
+            if editor is not None and (
+                    field_id not in stored or self._typedHere(field_id)):
+                shown = editor.value()
+                value = value if shown is None else shown
+            values[field_id] = value
         return values
+
+    def _typedHere(self, field_id: str) -> bool:
+        """Whether the box holds an edit of the open case, not stored yet."""
+        case = self._open_case_id()
+        return field_id in self._pending and (
+            case is None or case == self._shownCaseId)
 
     def gateCondemnsLayers(self) -> bool:
         """True when layers are on and the gate allows no layer elements."""
@@ -599,12 +780,21 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         refusal = self.assemblyRefusal()
         if refusal:
             lines.append(refusal)
+        # DP-8550. A shape that is not meshed was said in the tip of a label
+        # that is not on screen, and no run says it. DP-8796: it is said
+        # first, only a refused run (no mesh at all) comes before it.
+        lines += self.missingShapeNotes()
         if self.gateCondemnsLayers():
             lines.append(self.gateNoteText())
         order_note = self.orderNoteText()
         if order_note:
             lines.append(order_note)
         return lines
+
+    def missingShapeNotes(self) -> list:
+        """The notes on shapes that will not be in the mesh."""
+        return [text for text in self.warningTexts()
+                if text.startswith(ADDED_SHAPES)]
 
     def elementOrder(self) -> int:
         """The element order as it stands on screen, else as stored."""
@@ -617,17 +807,17 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
     def orderNoteText(self) -> str:
         """DP-7187. What a run above order 2 will and will not give.
 
-        MEASURED in the manual round (lane G4, sphere.step at 0.15 m): order
-        3 meshed in the same 22 s as order 2, and the window said only
-        "Meshed with Gmsh ... no mesh for this run" with no count, because
-        the census and the viewport read first- and second-order elements
-        and no export takes either order above 1. The field offers Gmsh's
-        own range (1 to 10, DP-3006), so the page says so before the run.
+        DP-8290. Every order is drawn from its corner nodes and counted, and
+        OpenFOAM and SU2 take order 1 only. The field offers Gmsh's own range
+        (1 to 10, DP-3006), so the page says so before the run.
         """
         order = self.elementOrder()
-        if order <= self.HIGHEST_SHOWN_ORDER:
+        if order <= self.HIGHEST_PLAIN_ORDER:
             return ''
-        if self.highOrderRefusalOnScreen():
+        refusal = self.highOrderRefusalOnScreen()
+        if refusal and refusal == self.elasticRefusalOnScreen():
+            return refusal[0].upper() + refusal[1:]
+        if refusal:
             # DP-7217. With layers on, Gmsh makes no mesh at this order: the
             # run is refused, and this line says why beside the field.
             return self.tr(
@@ -637,10 +827,9 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
                 'order 1 or 2.') % order
         return self.tr(
             'Element order %d: Gmsh makes this mesh and keeps it in its native '
-            '.msh, but FoamMesh draws and counts first- and second-order '
-            'meshes only and exports order 1 only, so this run will show no '
-            'mesh and no cell count. Choose order 1 for OpenFOAM or SU2, or '
-            'order 2 to see a curved mesh.') % order
+            '.msh. FoamMesh counts it and draws every element from its corner '
+            'nodes, without the curved sides. Choose order 1 for OpenFOAM or '
+            'SU2.') % order
 
     @staticmethod
     def _planar(values) -> bool:
@@ -655,7 +844,15 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         return self.highOrderRefusal(
             order=self.elementOrder(),
             enabled=bool(values.get('gmsh.boundary_layers.enabled')),
-            mode=values.get('gmsh.dimensionality.mode') or '')
+            mode=values.get('gmsh.dimensionality.mode') or '',
+            smoothing=values.get(self.HIGH_ORDER_FIELD) or 0)
+
+    def elasticRefusalOnScreen(self) -> str:
+        """DP-7730. The elastic smoothing Gmsh never ends at this order."""
+        values = self.gateValues()
+        return elastic_order_refusal(
+            self.elementOrder(), values.get(self.HIGH_ORDER_FIELD) or 0,
+            values.get('gmsh.dimensionality.mode') or '')
 
     def assemblyRefusal(self) -> str:
         """The run-start pre-flight, read with this page's layer switch.
@@ -697,6 +894,10 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         """The one line the folded note shows."""
         if refusal:
             return refusal.split('. ')[0].rstrip('.') + '.'
+        missing = self.missingShapeNotes()
+        if missing:
+            return self.tr('Not meshed by Gmsh: %s') % added_shape_names(
+                missing[0])
         if self.gateCondemnsLayers():
             return self.tr('Layers are on and the sicn gate allows no cell '
                            'below it: the run will likely be refused.')
@@ -715,12 +916,16 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         return [line for line in self.noteLines() if line != order_note]
 
     def orderNoteSummary(self) -> str:
-        if self.highOrderRefusalOnScreen():
-            # DP-7217. Refused, not merely unshown.
+        refusal = self.highOrderRefusalOnScreen()
+        if refusal and refusal == self.elasticRefusalOnScreen():
+            return self.tr('Order %d with elastic smoothing: Gmsh never ends; '
+                           'the run is refused.') % self.elementOrder()
+        if refusal:
+            # DP-7217. Refused, not merely drawn by its corners.
             return self.tr('Order %d with layers on: Gmsh crashes; the run '
                            'is refused.') % self.elementOrder()
-        return self.tr('Order %d: shown, counted and exported nowhere; the '
-                       'native .msh only.') % self.elementOrder()
+        return self.tr('Order %d: drawn from the corner nodes; not for '
+                       'OpenFOAM or SU2.') % self.elementOrder()
 
     def orderNote(self):
         """DP-7193. The note under the Element order row, made on demand.
@@ -766,6 +971,7 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         if note is None:
             return
         try:
+            text = display_unit.in_text(text)
             note.setText(text)
             note.setSummary(self.orderNoteSummary() if text else '')
             note.setToolTip(text)
@@ -781,7 +987,8 @@ class GmshComputePage(SessionTiers, GmshTaskPage):
         lines = self.gateLines()
         self.updateOrderNote()
         self._gateNote.setText('\n'.join(lines))
-        self._gateNote.setSummary(self.gateNoteSummary(refusal, lines))
+        self._gateNote.setSummary(self.gateNoteSummary(refusal, lines),
+                                  others=len(lines) - 1)
         self._gateNote.setVisible(bool(lines))
         status = 'error' if refusal else 'warning'
         if self._gateNote.property('foammeshStatus') != status:

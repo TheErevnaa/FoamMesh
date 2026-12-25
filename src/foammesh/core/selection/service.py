@@ -590,18 +590,25 @@ class SelectionService:
             self.synchronize((), owner='prepared-regions')
             return ()
         names: dict[str, list[str]] = {}
+        # DP-7990. A row that says which patch it is stands for that patch
+        # and no other, whatever the two are called.
+        patches: dict[str, list[str]] = {}
         try:
             for geometry_id, geometry in db.getElements('geometry').items():
+                patch = str(geometry.value('patchUuid') or '')
+                patches.setdefault(patch, []).append(str(geometry_id))
                 names.setdefault(
                     str(geometry.value('name')).casefold(), []).append(
                         str(geometry_id))
         except Exception:
-            names = {}
+            names, patches = {}, {}
         entities = []
         patch_actor_ids = {}
         for group in prepared.group_manifest.get('groups', ()):
             display_name = str(group.get('display_name') or '')
-            geometry_ids = tuple(names.get(display_name.casefold(), ()))
+            geometry_ids = tuple(
+                patches.get(str(group['patch_uuid']))
+                or names.get(display_name.casefold(), ()))
             group_status = status
             if status is SelectionStatus.VALID and names and not geometry_ids:
                 group_status = SelectionStatus.ORPHAN

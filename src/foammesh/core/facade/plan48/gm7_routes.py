@@ -191,7 +191,8 @@ async def _run_in_window(session, api, command, action, values):
 
 async def _run_headless(session, command, action, values):
     """The same run with no window: a session action, a recovery on cancel."""
-    from foammesh.core.facade.plan48.pa2_routes import begin_session_action
+    from foammesh.core.facade.plan48.pa2_routes import (
+        begin_session_action, ending)
 
     controller = _controller(session)
     title = _ga.action(action).title
@@ -203,17 +204,19 @@ async def _run_headless(session, command, action, values):
         message = str(error)
         outcome = (handle.finish(False, message)
                    if handle is not None else 'failed')
+        problem = await _recover(controller)
         if outcome == 'cancelled':
-            message = ('Cancelled; the session was rebuilt from its log.')
-        message = _recover(controller, message)
+            message = ending('Cancelled', problem)
+        elif problem:
+            message = (f'{message.rstrip(".")}. {problem[:1].upper()}'
+                       f'{problem[1:]}')
         raise PreconditionFailedError(message, details={
             'outcome': outcome, 'job_id': job_id}) from error
     outcome = (handle.finish(bool(stage.ok), stage.error or '')
                if handle is not None else ('done' if stage.ok else 'failed'))
     if outcome == 'cancelled':
-        message = _recover(controller, (
-            f'{stage.title}: cancelled; the session was rebuilt from its '
-            'log.'))
+        message = ending(f'{stage.title}: cancelled',
+                         await _recover(controller))
     elif stage.ok:
         message = f'{stage.title}: done in {stage.seconds:.2f} s'
     else:
@@ -225,13 +228,20 @@ async def _run_headless(session, command, action, values):
     return _result(session, command, payload)
 
 
-def _recover(controller, message: str) -> str:
-    """After a cancel: a fresh process plus the logged operations."""
+async def _recover(controller) -> str:
+    """After a stop: a fresh process plus the logged operations. Why the
+    model is not back, or ``''``."""
+    from foammesh.core.facade.plan48.pa2_routes import begin_putting_back
+
+    problem, handle = '', begin_putting_back(controller)
     try:
-        controller.recover()
+        await asyncio.to_thread(controller.recover)
     except Exception as error:                           # noqa: BLE001
-        return f'{message} ({error})'
-    return message
+        problem = str(error) or type(error).__name__
+    finally:
+        if handle is not None:
+            handle.finish(not problem, problem)
+    return problem
 
 
 async def run_action(session, command, action, values) -> OperationResult:

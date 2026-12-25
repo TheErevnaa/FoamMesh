@@ -22,9 +22,9 @@ that neither walks a thread that is running Python (DP-988):
 
 * a small monitor thread wakes every :data:`MONITOR_SECONDS`. When the GUI
   thread has not ticked for :data:`STALL_SECONDS` it writes every thread's
-  stack from ``sys._current_frames()`` -- holding the GIL, so the frames it
-  reads cannot change under it. A GUI thread stuck in Python, or in a native
-  call that released the GIL, is covered this way;
+  stack in one call that holds the GIL, so the frames it reads cannot change
+  under it, and keeps none of them (DP-8546). A GUI thread stuck in Python,
+  or in a native call that released the GIL, is covered this way;
 * on every wake the monitor also re-arms
   ``faulthandler.dump_traceback_later(STALL_SECONDS)`` into ``watchdog.log``.
   That timer runs in a C thread that needs no GIL, and it can only fire when
@@ -60,9 +60,12 @@ import datetime
 import faulthandler
 import logging
 import os
+import re
 import sys
+import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
@@ -77,7 +80,9 @@ TICK_MS = 250
 STALL_SECONDS = 2.0
 HELPER_CHECK_TICKS = 40
 MONITOR_SECONDS = 0.1
-MAX_FRAMES = 100
+#: The frames kept of each end of a deep stack; faulthandler stops after 100,
+#: without a word.
+END_FRAMES = 50
 #: DP-6405. ``watchdog.log`` rolls over past this size ...
 LOG_MAX_BYTES = 2 * 1024 * 1024
 #: ... and this many old files are kept (``watchdog.log.1`` is the newest).
@@ -104,18 +109,56 @@ def _timeout_header(seconds: float) -> str:
     return text + ')!'
 
 
+_THREAD_LINE = re.compile(
+    r'(?:Current thread|Thread) 0x([0-9a-fA-F]+)(?: \[.*\])? \(most recent call first\):')
+
+
+def _outer_end(ident: int) -> list[str]:
+    """The outermost frames of a very deep stack: what the user was doing.
+
+    Only for a stack faulthandler cut short (100 frames). It does make frame
+    objects, but lets go of the inner ones, where a widget may be in the
+    middle of being made, as it walks out."""
+    frame = sys._current_frames().get(ident)
+    outer: collections.deque = collections.deque(maxlen=END_FRAMES)
+    depth = 0
+    while frame is not None:
+        outer.append((frame.f_code, frame.f_lineno))
+        frame = frame.f_back
+        depth += 1
+    omitted = max(0, depth - 2 * END_FRAMES)
+    return [f'  ... ({omitted} frames omitted)'] + [
+        f'  File "{code.co_filename}", line {line} in {code.co_name}'
+        for code, line in outer]
+
+
 def format_stacks(seconds: float, gui_ident: int | None,
                   skip_ident: int | None = None) -> str:
     """Every thread's stack, GUI thread first, in faulthandler's layout.
 
-    Runs holding the GIL (all Python code does): that is what makes it safe
-    where faulthandler's GIL-less walk is not.
+    DP-8546. Read by one C call that holds the GIL throughout and makes no
+    frame objects. A frame object from ``sys._current_frames()`` keeps what
+    its function holds until it is let go, and the GUI thread runs on
+    meanwhile: with the GUI thread in an event filter called from inside a
+    widget's constructor, that was PySide's stand-in for the half-made
+    widget. It outlived the constructor, the finished widget lost its Python
+    side, and deleting it later was an access violation in shiboken6.
     """
-    frames = sys._current_frames()
     names = {thread.ident: thread.name for thread in threading.enumerate()}
-    order = sorted(frames, key=lambda ident: ident != gui_ident)
+    with tempfile.TemporaryFile() as handle:
+        faulthandler.dump_traceback(handle, all_threads=True)
+        handle.seek(0)
+        text = handle.read().decode('utf-8', 'replace')
+    stacks: list = []
+    for line in text.splitlines():
+        head = _THREAD_LINE.match(line)
+        if head:
+            stacks.append((int(head.group(1), 16), []))
+        elif stacks and line.strip():
+            stacks[-1][1].append(line)
+    stacks.sort(key=lambda stack: stack[0] != gui_ident)
     lines = [_timeout_header(seconds)]
-    for ident in order:
+    for ident, frames in stacks:
         if ident == skip_ident:
             continue
         if ident == gui_ident:
@@ -125,25 +168,9 @@ def format_stacks(seconds: float, gui_ident: int | None,
         # faulthandler's own header; '0x' is a hex prefix, not a times sign.
         lines.append('Thread 0x' + format(ident, '016x')
                      + f'{label} (most recent call first):')
-        stack = []
-        frame = frames[ident]
-        while frame is not None:
-            stack.append(frame)
-            frame = frame.f_back
-        if len(stack) > MAX_FRAMES:
-            # Both ends: the innermost frames say where it is stuck, the
-            # outermost what the user was doing.
-            half = MAX_FRAMES // 2
-            omitted = len(stack) - 2 * half
-            stack = stack[:half] + [f'  ... ({omitted} frames omitted)'] + stack[-half:]
-        for frame in stack:
-            if isinstance(frame, str):
-                lines.append(frame)
-                continue
-            code = frame.f_code
-            lines.append(f'  File "{code.co_filename}", line {frame.f_lineno} '
-                         f'in {code.co_name}')
-        del stack, frame
+        if len(frames) >= 2 * END_FRAMES:
+            frames = frames[:END_FRAMES] + _outer_end(ident)
+        lines.extend(frames)
         lines.append('')
     return '\n'.join(lines)
 
@@ -176,7 +203,7 @@ class Watchdog(QObject):
         self._stall_op: tuple[float, str] | None = None
         self._monitor_stop = threading.Event()
         self._monitor: threading.Thread | None = None
-        #: stall dumps the monitor wrote from ``sys._current_frames``
+        #: stall dumps the monitor wrote itself, holding the GIL
         self.python_dumps = 0
         self.stalls: list[tuple[float, str]] = []
         self._timer = QTimer(self)
@@ -415,11 +442,12 @@ class StallIndicator(QLabel):
             operation or self.tr('none'), self._log_path))
         self.show()
         self._shown += 1
-        shown = self._shown
+        shown, one = self._shown, weakref.ref(self)
         # Only the latest stall's note clears it: an earlier one's timer
         # finds a newer note up and leaves it.
         QTimer.singleShot(self._note_ms, self,
-                          lambda: shown == self._shown and self.hide())
+                          lambda: one() and shown == one()._shown
+                          and one().hide())
 
     def _open(self, _link: str = '') -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._log_path)))

@@ -103,7 +103,7 @@ def run_record(session, run_id: str) -> dict | None:
     if not isinstance(run_id, str) or not _RUN_ID.match(run_id) or '..' in run_id:
         return None
     from foammesh.core.jobs.run_listing import run_row
-    return run_row(session.case_path, run_id)
+    return run_row(session.case_path, run_id, session.jobs)
 
 
 def job_record(session, job_id: str) -> dict | None:

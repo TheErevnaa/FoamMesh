@@ -204,19 +204,19 @@ def base_cell_size(db, box, geometry_bounds=None) -> float | None:
 
     Plan 58: with a fine zone it is the target the zone holds, which an Auto
     size takes from the zone, so *geometry_bounds* says what the zone is
-    fitted to.
+    fitted to. With them it is the cell every page names (DP-8303).
     """
     if db is None or box is None:
         return None
+    if geometry_bounds is not None:
+        from foammesh.core.mesh.background_estimate import base_cell
+        cell = base_cell(db, geometry_bounds)
+        if cell is not None:
+            return min(cell)
     try:
         from foammesh.core.geometry import BBox
         from foammesh.openfoam.case_builder import CaseBuilder
 
-        if geometry_bounds is not None:
-            builder = CaseBuilder(
-                db, BBox(*(float(value) for value in geometry_bounds)))
-            if builder._fine_zone() is not None:
-                return builder._fine_target(geometry_bounds)
         extent = [BBox(*(float(value) for value in box))]
         counts = CaseBuilder(db, extent[0])._background_cell_counts(extent[0])
     except Exception:  # noqa: BLE001 - no configuration to size a grid from

@@ -154,11 +154,33 @@ def _from_model(gmsh, tag: int):
              np.concatenate(types)), 'cell')
 
 
+def drawn_as(gmsh, tag: int) -> dict:
+    """What the view's own options say of its colours and its scale.
+
+    ``ShowScale``, ``IntervalsType`` with ``NbIso``, ``RangeType`` with
+    ``CustomMin`` and ``CustomMax``, and ``ScaleType``: a script and a file of
+    views can set them (DP-8742)."""
+    def number(name, default):
+        try:
+            return float(gmsh.view.option.getNumber(tag, name))
+        except Exception:                                # noqa: BLE001
+            return default
+
+    custom = number('RangeType', 1) == 2
+    return {'show': number('ShowScale', 1) != 0,
+            'intervals': int(number('IntervalsType', 2)),
+            'count': int(number('NbIso', 10)),
+            'low': number('CustomMin', None) if custom else None,
+            'high': number('CustomMax', None) if custom else None,
+            'log': number('ScaleType', 1) == 2}
+
+
 def describe(gmsh, tag: int, directory, write_vtk) -> dict:
     """Name, extremes and the ``.vtu`` of view *tag*; ``path`` is None if empty."""
     name = gmsh.view.option.getString(tag, 'Name')
     row = {'tag': int(tag), 'name': name, 'path': None, 'cells': 0,
-           'min': None, 'avg': None, 'max': None}
+           'min': None, 'avg': None, 'max': None,
+           'scale': drawn_as(gmsh, tag)}
     listed, payload = _is_list_based(gmsh, tag)
     built = None
     if listed is True:
@@ -190,7 +212,8 @@ def describe_entity(gmsh, dim: int, tag: int, directory, write_vtk,
     """
     row = {'tag': None, 'entity': [int(dim), int(tag)], 'path': None,
            'name': '%s entity %d:%d' % (plugin or 'plugin', dim, tag),
-           'cells': 0, 'min': None, 'avg': None, 'max': None}
+           'cells': 0, 'min': None, 'avg': None, 'max': None,
+           'scale': {'show': False}}       # its values are its own number
     node_tags, coordinates, _ = gmsh.model.mesh.getNodes()
     node_tags = np.asarray(node_tags, dtype=np.int64)
     coordinates = np.asarray(coordinates, dtype=np.float64).reshape(-1, 3)
@@ -225,12 +248,18 @@ def describe_entity(gmsh, dim: int, tag: int, directory, write_vtk,
     return row
 
 
+#: The view ``stages/layers.py`` gives an extrusion; nobody made it as a result.
+LAYER_VIEW = 'foammesh-layer-scale'
+
+
 def listing(gmsh) -> list:
     """Every view in the session: a plugin result, a loaded data view, a
     quality view.  Any of them can be the input view of a plugin (Plan 48
     GM9); ``kind`` says whether it is list-based or model-based."""
     rows = []
     for i, t in enumerate(gmsh.view.getTags()):
+        if gmsh.view.option.getString(t, 'Name') == LAYER_VIEW:
+            continue
         listed, _payload = _is_list_based(gmsh, t)
         rows.append({'tag': int(t),
                      'name': gmsh.view.option.getString(t, 'Name'),
@@ -239,7 +268,8 @@ def listing(gmsh) -> list:
 
 
 def remove(gmsh, tag=None) -> dict:
-    tags = [int(tag)] if tag is not None else list(gmsh.view.getTags())
+    tags = ([int(tag)] if tag is not None
+            else [row['tag'] for row in listing(gmsh)])
     for item in tags:
         if item in gmsh.view.getTags():
             gmsh.view.remove(item)

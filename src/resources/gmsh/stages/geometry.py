@@ -17,6 +17,7 @@ from quantities import count_text
 
 from .common import (MeshFailure)
 from . import face_history
+from .roles import BAFFLE, INTERNAL
 
 
 class GeometryStage:
@@ -161,6 +162,10 @@ class GeometryStage:
                 listings.append([int(next(remaining))])
         return listings
 
+    #: DP-8324. Import surface number -> its surfaces now; ``None`` until
+    #: something numbers the imported surfaces afresh.
+    numbered_surfaces = None
+
     def retarget_entities(self, stage, successors, *, dimensions=(2,)):
         """Follow every entity identity through one topology change.
 
@@ -186,7 +191,24 @@ class GeometryStage:
                 moved[identity] = {'from': before, 'to': after}
         if moved:
             self.topology_changes.append({'stage': stage, 'entities': moved})
+        if 2 in dimensions and any(record['dim'] == 2 for record
+                                   in self.entity_tags.values()):
+            # DP-8324. A size on a surface names it by its import number.
+            table = self.numbered_surfaces
+            self.numbered_surfaces = {
+                number: sorted({new for tag in tags
+                                for new in successors.get(tag, ())})
+                for number, tags in (
+                    {tag: [tag] for tag in successors} if table is None
+                    else table).items()}
         return moved
+
+    def surfaces_of_number(self, number) -> list:
+        """The surfaces that import surface *number* is now; none when it
+        is gone. A model without imported identities keeps its numbers."""
+        if self.numbered_surfaces is None:
+            return [int(number)]
+        return self.numbered_surfaces.get(int(number), [])
 
     def revalidate_scopes(self, stage, *, dimensions=(2, 3)):
         """Re-check every identity against the model, after it has changed.
@@ -287,28 +309,87 @@ class GeometryStage:
         return signatures
 
     @staticmethod
-    def _same_signature(first, second) -> bool:
+    def _same_signature(first, second, close=1e-6) -> bool:
         """Whether two signatures are one entity's, before and after.
 
         DP-7021. The rounded signatures are compared as they are first; this
         is for the entity the kernel rebuilt, whose centre or size sits on a
         rounding edge and so reads one digit apart. A different entity is
-        apart by a part of its own size, never by a millionth of it.
+        apart by a part of its own size, never by a millionth of it (*close*).
         """
         if first == second:
             return True
         if first[0] != second[0]:
             return False
         size = max(abs(first[2]), abs(second[2]))
-        if abs(first[2] - second[2]) > 1e-6 * size:
+        if abs(first[2] - second[2]) > close * size:
             return False
-        reach = 1e-6 * size ** (1.0 / max(int(first[0]), 1))
+        reach = close * size ** (1.0 / max(int(first[0]), 1))
         return all(abs(one - other) <= reach
                    for one, other in zip(first[1], second[1]))
 
+    def _follow_fragment(self, before, owners, out_map, inputs) -> tuple:
+        """``({volume before: [now]}, {face before: [now]})`` of one fragment.
+
+        *before* are the signatures and *owners* the volumes of each face
+        from before it, *inputs* what it was given, in order.
+
+        DP-7359. The kernel's map is right about an entity it changed and not
+        about one it left whole: MEASURED (Gmsh 4.15.2, a box holding two
+        sheets), it said face 13 became face 13, and face 13 was another wall
+        by then; for other whole faces it said nothing. So a face or volume
+        is what the map says only if that adds up to it, in size and centre;
+        a whole one is found by its own signature; and one found by neither
+        is left out, for the caller to refuse. Two faces in one place are
+        told apart by the volume they bound (DP-5880).
+        """
+        after = self._entity_signatures((2, 3))
+        by_signature: dict[tuple, list[tuple]] = {}
+        for key, signature in after.items():
+            by_signature.setdefault(signature, []).append(key)
+        found = {3: {}, 2: {}}
+        for dimension in (3, 2):
+            mapped = face_history.children_by_input(out_map, inputs, dimension)
+            for (dim, tag), signature in before.items():
+                if dim != dimension:
+                    continue
+                wanted = {now for volume in owners.get(tag) or ()
+                          for now in found[3].get(volume, ())} \
+                    if dim == 2 else set()
+
+                def bounds(face):
+                    return not wanted or bool(
+                        wanted & set(self._face_volumes(face)))
+
+                pieces = mapped.get(tag) or []
+                parts = [after[(dim, piece)] for piece in pieces
+                         if (dim, piece) in after]
+                if len(parts) > 1 and self._same_signature(
+                        signature, self._sum_of(parts)) and all(
+                            dim == 3 or bounds(piece) for piece in pieces):
+                    found[dim][tag] = pieces
+                    continue
+                whole = [key[1] for key in by_signature.get(signature) or [
+                    key for key, other in sorted(after.items())
+                    if self._same_signature(signature, other)]
+                    if dim == 3 or bounds(key[1])]
+                if len(whole) == 1:
+                    found[dim][tag] = whole
+        return found[3], found[2]
+
+    @staticmethod
+    def _sum_of(signatures) -> tuple:
+        """The signature of the entity that *signatures* are the pieces of."""
+        if len(signatures) == 1:
+            return signatures[0]
+        size = sum(mass for _dim, _centre, mass in signatures) or 1.0
+        return (signatures[0][0],
+                tuple(sum(centre[axis] * mass for _dim, centre, mass
+                          in signatures) / size for axis in range(3)), size)
+
     def _follow_duplicate_fusion(self, before: dict, owners=None,
-                                 mapped=None, operation='duplicate-fusion'
-                                 ) -> dict:
+                                 mapped=None, mapped_volumes=None,
+                                 operation='duplicate-fusion') -> dict:
         """Point each identity the fusion consumed at the face that replaced it.
 
         DP-410. ``removeAllDuplicates`` fuses two coincident faces into one,
@@ -335,6 +416,7 @@ class GeometryStage:
         which the signature (neither half has the whole face's centre or
         area) could not give. Only a face it does not cover is matched by
         signature, and ``statistics['faceIdentity']`` counts both.
+        *mapped_volumes* is the same for the volumes (DP-7358).
         """
         dimensions = tuple(sorted({dimension for dimension, _tag in before}))
         after = self._entity_signatures(dimensions)
@@ -358,6 +440,13 @@ class GeometryStage:
             if (2, int(tag)) not in before or not children \
                     or 2 not in successors:
                 continue
+            # DP-8190. The map is right about a face the kernel changed and
+            # may be wrong about one it left whole (see _follow_fragment):
+            # the pieces have to add up to the face.
+            if not self._same_signature(
+                    before[(2, int(tag))],
+                    self._sum_of([after[(2, c)] for c in children]), 1e-3):
+                continue
             followed.add(int(tag))
             if children == [int(tag)]:
                 continue
@@ -366,6 +455,17 @@ class GeometryStage:
             by_map += 1
             if (2, int(tag)) not in after and len(children) == 1:
                 self.duplicate_face_successors[int(tag)] = children[0]
+        alive = {tag for dim, tag in after if dim == 3}
+        cut = set()
+        for tag, children in sorted((mapped_volumes or {}).items()):
+            children = sorted({int(c) for c in children if int(c) in alive})
+            if (3, int(tag)) not in before or not children or (
+                    len(children) == 1 and self._same_signature(
+                        before[(3, int(tag))], after[(3, children[0])])):
+                continue                # whole: its signature still finds it
+            cut.add((3, int(tag)))
+            successors[3][int(tag)] = children
+            moved_by_map = True
         # DP-7021. A tag that is still there is the same face only if it is
         # still in the same place. MEASURED in Gmsh 4.15.2 on one BREP of two
         # boxes that share a face (surfaces 1-6 and 7-12, tag 8 a copy of
@@ -378,24 +478,20 @@ class GeometryStage:
         # is not asked again.
         displaced = {key for key in before if key in after
                      and not (key[0] == 2 and int(key[1]) in followed)
+                     and key not in cut
                      and not self._same_signature(before[key], after[key])}
         for dimension, tag in displaced:
             successors[dimension].pop(tag, None)
         for dimension, tag in sorted((set(before) - set(after)) | displaced):
-            if dimension == 2 and int(tag) in followed:
+            if (dimension == 2 and int(tag) in followed) \
+                    or (dimension, tag) in cut:
                 continue
             candidates = by_signature.get(before[(dimension, tag)]) or [
                 key for key, signature in sorted(after.items())
                 if self._same_signature(before[(dimension, tag)], signature)]
-            if not candidates and (dimension, tag) in displaced and not any(
-                    self._same_signature(signature, after[(dimension, tag)])
-                    for key, signature in before.items()
-                    if key != (dimension, tag)):
-                # Changed where it stands (a face cut by a fragment keeps
-                # its tag on one piece): nothing else took its number, so
-                # it is still this entity, as it was before DP-7021.
-                successors[dimension][tag] = [tag]
-                continue
+            # DP-8190. No candidate: its number is no proof. A piece of
+            # another face may hold it (MEASURED on two solids that overlap:
+            # the round end of the one was named as the end of the other).
             if len(candidates) > 1 and dimension == 2 and owners:
                 # DP-5880 (Plan 49 SR5). A face kept apart from its twin has
                 # the twin's signature: two coincident faces, one centre, one
@@ -431,7 +527,7 @@ class GeometryStage:
                 by_fallback=by_fallback, unmatched=unmatched,
                 map_used=mapped is not None)
         if self.duplicate_face_successors or self.duplicate_volume_successors \
-                or moved_by_map:
+                or moved_by_map or displaced:
             for dimension in dimensions:
                 self.retarget_entities('duplicate-fusion',
                                        successors[dimension],
@@ -594,16 +690,17 @@ class GeometryStage:
         if not nonconformal and fuse_rest:
             signatures = self._entity_signatures((2, 3))
             before = len(gmsh.model.getEntities(2))
-            gmsh.model.occ.removeAllDuplicates()
-            gmsh.model.occ.synchronize()
-            after = len(gmsh.model.getEntities(2))
-            self._follow_duplicate_fusion(signatures)
-            if after != before:
-                self.duplicate_faces_fused = before - after
+            fused = self._fuse_whole_model(signatures)
+            if fused is None:
+                gmsh.model.occ.removeAllDuplicates()
+                gmsh.model.occ.synchronize()
+                fused = before - len(gmsh.model.getEntities(2))
+                self._follow_duplicate_fusion(signatures)
+            if fused:
+                self.duplicate_faces_fused = fused
                 self.ledger.record(
                     'gmsh/healing/removeDuplicateFaces', True, True,
-                    note=f'{count_text(before - after, "duplicate face")}'
-                         ' fused')
+                    note=f'{count_text(fused, "duplicate face")} fused')
             return
         if not nonconformal and not conformal:
             return
@@ -701,6 +798,77 @@ class GeometryStage:
             self.duplicate_faces_fused = before - after
         self._record_selective_fusion(nonconformal, before - after)
 
+    def _fuse_whole_model(self, signatures):
+        """Fuse every coincident face, and follow each face to its pieces.
+
+        DP-8190. ``removeAllDuplicates`` is the fragment of all the volumes
+        and says nothing about what became of a face. Where solids overlap,
+        or touch on a part of a face, it cuts faces, and a cut face was lost
+        or its name went to the face that got its number. The same fragment
+        with the faces of the volumes as further inputs gives the same model
+        with the same numbers (MEASURED, Gmsh 4.15.2, on eight pairs of
+        solids) and its map. Returns how many faces went into another one, or
+        ``None`` when the fragment was not made.
+        """
+        model = self.gmsh.model
+        bodies = model.getEntities(3) or model.getEntities(2)
+        if len(bodies) < 2 or not face_history.FACE_HISTORY_BOOLEANS:
+            return None
+        owners = {int(tag): set(self._face_volumes(tag))
+                  for _dim, tag in model.getEntities(2)}
+        try:
+            volumes, surfaces = self._fragment_followed(
+                bodies[:1], bodies[1:],
+                {tag: [tag] for dim, tag in signatures if dim == 3},
+                {tag: [tag] for dim, tag in signatures if dim == 2})
+        except Exception:  # noqa: BLE001 - the plain call says what is wrong
+            return None
+        claims = [piece for pieces in surfaces.values() for piece in pieces]
+        self._follow_duplicate_fusion(
+            signatures,
+            owners={face: {piece for volume in found
+                           for piece in volumes.get(volume, ())}
+                    for face, found in owners.items()},
+            mapped=surfaces, mapped_volumes=self._one_body_each(volumes))
+        return len(claims) - len(set(claims))
+
+    def _one_body_each(self, volumes) -> dict:
+        """*volumes* (``{volume before: [pieces]}``), each piece in one body.
+
+        DP-8190. A space two solids fill is one volume of the mesh, so its
+        cells, sizes and name are of one of them: the body inside the other
+        when one is, else the one imported first, and
+        ``shared_volumes`` says which bodies those were.
+        """
+        held: dict = {}
+        for body, pieces in sorted(volumes.items()):
+            for piece in pieces:
+                held.setdefault(piece, []).append(body)
+        owner = {}
+        for piece, bodies in sorted(held.items()):
+            # Not a body that another one of them lies in as a whole.
+            inner = [body for body in bodies if not any(
+                set(volumes[other]) < set(volumes[body]) for other in bodies)]
+            owner[piece] = inner[0]
+            for other in inner[1:]:
+                pair = (self._volume_identity(inner[0]),
+                        self._volume_identity(other))
+                measure = self.gmsh.model.occ.getMass
+                whole = sum(float(measure(3, part)) for part
+                            in set(volumes[other])) or 1.0
+                self.shared_volumes[pair] = (
+                    self.shared_volumes.get(pair, 0.0)
+                    + 100.0 * float(measure(3, piece)) / whole)
+        return {body: [piece for piece in pieces if owner[piece] == body]
+                or pieces for body, pieces in volumes.items()}
+
+    def _volume_identity(self, tag) -> str:
+        """The prepared body that volume *tag* was imported as."""
+        return next((identity for identity, record
+                     in self.entity_tags.items()
+                     if record['kind'] == 'volume'
+                     and int(tag) in record['tags']), f'volume {tag}')
+
     def _record_selective_fusion(self, nonconformal, fused):
         names = ', '.join(repr(self._pair_label(pair))
                           for pair in nonconformal)
@@ -739,6 +907,61 @@ class GeometryStage:
                     'faces after fragmenting. Check that the two bodies '
                     'touch over the whole face.')
 
+    def import_role_sheets(self, sources):
+        """Bring in the internal faces and baffles lying beside the solids.
+
+        DP-7582. ``importShapes`` keeps the entities of the highest dimension
+        only, so a sheet in one file with a solid was dropped: an internal
+        face was published without its face zone, and a baffle stopped the run
+        after the volume mesh. The file is read again with everything in it,
+        after every file's solids so that no tag of theirs moves, and all but
+        the wanted sheets is taken out again. MEASURED (4.15.2): the loose
+        faces come last, in the order the prepared revision numbers them.
+        """
+        gmsh, occ = self.gmsh, self.gmsh.model.occ
+        scoped = (self.job.get('scopeEntities') or {}).get('surfaces') or {}
+        wanted = {str(identity)
+                  for surface in self.role_surfaces(INTERNAL, BAFFLE)
+                  for identity in
+                  scoped.get(str(surface.get('scope') or '')) or ()}
+        for index, item in enumerate(sources if wanted else ()):
+            record = self._source_record(index, item)
+            source_id = str(record.get('source_id') or '')
+            loose = [f'{source_id}:surface:{int(number)}'
+                     for number in record.get('loose_surfaces') or ()]
+            if not wanted.intersection(loose):
+                continue
+            held = set(gmsh.model.getEntities())
+            occ.importShapes(str(item), highestDimOnly=False)
+            occ.synchronize()
+            sheets = sorted(
+                int(tag) for dim, tag in gmsh.model.getEntities(2)
+                if (dim, tag) not in held
+                and not len(gmsh.model.getAdjacencies(2, int(tag))[0]))
+            # A count that does not agree names no sheet, and the run is
+            # then refused for the surface it does not reach.
+            placed = {identity: tag for identity, tag in zip(loose, sheets)
+                      if identity in wanted} if len(sheets) == len(loose) \
+                else {}
+            for dim in (3, 2, 1, 0):
+                rest = [(dim, tag) for _dim, tag in gmsh.model.getEntities(dim)
+                        if (dim, tag) not in held
+                        and not (dim == 2 and tag in placed.values())
+                        and (dim == 3 or not len(
+                            gmsh.model.getAdjacencies(dim, int(tag))[0]))]
+                if rest:
+                    occ.remove(rest, recursive=True)
+                    occ.synchronize()
+            receipt = self.import_receipts[index]
+            for identity, tag in placed.items():
+                self.entity_tags[identity] = {
+                    'kind': 'surface', 'dim': 2, 'tags': [tag]}
+                receipt['entities'].append({
+                    'entity_id': identity, 'kind': 'surface', 'dim': 2,
+                    'tags': [tag]})
+            receipt['surfaces'] += len(placed)
+            receipt['declared_surfaces'] += len(placed)
+
     def import_cad_sources(self, sources, healing):
         """Import each CAD source, heal, and fuse duplicate faces.
 
@@ -773,6 +996,7 @@ class GeometryStage:
                 shells=after[3] - before[3],
                 added={'surface': added_surfaces,
                        'volume': added_volumes}))
+        self.import_role_sheets(sources)
         gmsh.model.occ.synchronize()
         # Repair the imported bodies before the assembly is made
         # conformal: a sliver face that healing would have removed is a
@@ -796,6 +1020,28 @@ class GeometryStage:
         # first point at which both are done, so it is where they are
         # followed. It costs nothing when nothing moved.
         self.revalidate_scopes('healing')
+
+    #: DP-8906. Whether a model that is only faces may still be built on; the
+    #: resident session's may (``stages.session.StageRun``).
+    may_be_built_on = False
+    #: What is said of such a model if nothing gives it a volume.
+    without_volumes = ''
+
+    def require_volumes(self) -> None:
+        """Refuse to mesh the faces an import gave and no build step
+        (extrude, 2D case, wedge) made a volume of (DP-8906), and a solid
+        that was built where a section is to be meshed (DP-8932)."""
+        built = self.gmsh.model.getEntities(3) if self.planar else ()
+        if built:
+            raise MeshFailure(
+                f'Build solid made {count_text(len(built), "volume")}, and '
+                'Mesh dimension asks for '
+                'a mesh of a flat face, which gets its one cell of thickness '
+                'when it is written. Set Mesh dimension to 3D to '
+                'mesh the solid: a 2D case or a wedge is already one cell thick. '
+                'Or undo the step that made the solid.')
+        if self.without_volumes and not self.gmsh.model.getEntities(3):
+            raise MeshFailure(self.without_volumes)
 
     def settle_import(self, healing):
         """What follows an import: the checks, the farfield, the scopes.
@@ -838,12 +1084,20 @@ class GeometryStage:
                           'recover a solid from the sewn shell.')
             elif not healing.get('makeSolids'):
                 detail = (' If this CAD is a surface model rather than a '
-                          'solid, turn on "rebuild solids".')
-            raise MeshFailure(
-                f'the import produced {len(surfaces)} surfaces and no volumes, '
-                f'so there is nothing to mesh.{detail}')
+                          'solid, turn on "rebuild solids". A flat face is '
+                          'meshed in 2D, or extruded into a solid with Build '
+                          'solid.')
+            self.without_volumes = (
+                f'the import produced {count_text(len(surfaces), "surface")} '
+                f'and no volumes, so there is nothing to mesh.{detail}')
+            if not surfaces or not (self.job.get('geometry_build')
+                                    or self.may_be_built_on):
+                raise MeshFailure(self.without_volumes)
 
-        if self.build_farfield():
+        # DP-8364: not round what a geometry build is still to change; then
+        # `domain_round_build` cuts it round the model as built.
+        if (volumes and not self.job.get('domain_after_build')
+                and self.build_farfield()):
             # The cut replaced every entity: the fluid domain is one new
             # volume and the body faces carry new tags. Re-read before
             # anything is measured or named off them.

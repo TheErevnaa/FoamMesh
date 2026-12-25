@@ -88,6 +88,29 @@ def lookupTable(mapped) -> vtkLookupTable:
     return table
 
 
+def drawAnew(mapper) -> None:
+    """DP-8768. Call before turning a mapper's colours on: a surface it drew
+    coloured once is drawn in the colours asked for now.
+
+    VTK 9.6.2 makes the colours of the cells again only when the cells or
+    their colours differ from those of its last *coloured* picture, and a
+    plain picture of another surface in between ends that comparison: the
+    first surface came back in the values it had before, under the new scale
+    (``Sa P- Sb`` drew ``a``). Its cells marked as new make the picture new.
+    A mapper that is coloured already needs nothing.
+    """
+    if mapper.GetScalarVisibility() \
+            or not mapper.GetNumberOfInputConnections(0):
+        return
+    data = mapper.GetInputDataObject(0, 0)
+    if data is None or not data.IsA('vtkPolyData'):
+        return
+    for cells in (data.GetPolys(), data.GetStrips(), data.GetLines(),
+                  data.GetVerts()):
+        if cells is not None and cells.GetNumberOfCells():
+            cells.Modified()
+
+
 class MapperColouring:
     """Colours mappers by a mapping and gives back what they had."""
 
@@ -103,6 +126,7 @@ class MapperColouring:
         if key not in self._saved:
             self._saved[key] = (mapper, mapper.GetScalarVisibility(),
                                 mapper.GetLookupTable())
+        drawAnew(mapper)
         mapper.SetLookupTable(lookupTable(mapped))
         mapper.SetScalarModeToUseCellFieldData()
         mapper.SelectColorArray(mapped['array'])

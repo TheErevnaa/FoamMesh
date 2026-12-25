@@ -26,7 +26,9 @@ MAX_RETRIES = 1
 #: The command parameter that counts the retries behind a run.
 ATTEMPT_PARAMETER = 'retry_attempt'
 
-_SIGKILL = 9
+#: DP-7730. The signals a program that went wrong dies of: ILL, TRAP, ABRT,
+#: BUS, FPE, SEGV and SYS. Every other one was sent by somebody.
+CRASH_SIGNALS = frozenset({4, 5, 6, 7, 8, 11, 31})
 _RETRIED_KINDS = frozenset({'transport', 'oom'})
 
 
@@ -98,14 +100,17 @@ def automatic_thread_retry(*, status: str, returncode, threads: int,
                            attempt: int = 0) -> bool:
     """DP-56: may a crashed Gmsh run be retried, once, at one thread?
 
-    Yes for a signal death other than SIGKILL (that is memory, whose remedy is
-    a smaller mesh), at more than one thread, on a run that is not already a
-    retry. Never for a cancellation.
+    Yes for a death Gmsh brought on itself, at more than one thread, on a run
+    that is not already a retry. Never for SIGKILL (that is memory, whose
+    remedy is a smaller mesh), a cancellation or a run past its time.
+
+    DP-7730. Nor for a run somebody ended (SIGTERM, SIGINT, SIGHUP): it was
+    taken for a crash and started again by itself.
     """
-    if str(status or '') == 'cancelled' or attempt >= MAX_RETRIES:
+    if str(status or '') in ('cancelled', 'timed_out') \
+            or attempt >= MAX_RETRIES:
         return False
-    number = signal_of(returncode)
-    if number == 0 or number == _SIGKILL:
+    if signal_of(returncode) not in CRASH_SIGNALS:
         return False
     try:
         return int(threads or 1) > 1

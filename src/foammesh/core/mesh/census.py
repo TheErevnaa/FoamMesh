@@ -31,6 +31,7 @@ what a 2:1 refinement transition leaves behind.
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -53,7 +54,10 @@ SU2_CELL_FAMILIES = ('tetrahedron', 'hexahedron', 'prism', 'pyramid')
 #: reads the same sentence before choosing a format that they would have read
 #: after being refused by it.
 SU2_READER = 'SU2 reads tetrahedra, hexahedra, prisms and pyramids only'
-SU2_ADVICE = 'Mesh with Gmsh to export this case for SU2.'
+#: DP-7355. A Gmsh mesh made for OpenFOAM can hold merged cells, so meshing
+#: with Gmsh alone is not the way out: SU2 has to be the target.
+SU2_ADVICE = ('Choose SU2 as the target solver and mesh with Gmsh to export '
+              'this case for SU2.')
 MSH_READER = ('a Gmsh mesh holds tetrahedra, hexahedra, prisms and pyramids '
               'only')
 MSH_ADVICE = 'Export this case as OpenFOAM or VTU, which keep polyhedra.'
@@ -177,6 +181,9 @@ def classify_cells(mesh: PolyMesh) -> dict:
 
 #: Plan 45 boot. ``(path, layout, per-file name/size/mtime) -> MeshCensus``.
 _CENSUS_CACHE: dict = {}
+#: DP-7381. One census at a time: a caller that asks for a mesh another
+#: thread is counting waits for that answer instead of reading it again.
+_CENSUS_LOCK = threading.Lock()
 
 
 def _census_key(case_path: Path, layout_expectation: str):
@@ -212,16 +219,50 @@ def cell_census(case_path, *, layout_expectation: str = 'reconstructed'
     """
     case_path = Path(case_path)
     key = _census_key(case_path, layout_expectation)
-    if key is not None and key in _CENSUS_CACHE:
-        cached = _CENSUS_CACHE[key]
-        return replace(cached, cells_by_family=dict(cached.cells_by_family))
-    census = _cell_census_uncached(case_path, layout_expectation)
-    if key is not None:
-        if len(_CENSUS_CACHE) >= 8:
-            _CENSUS_CACHE.pop(next(iter(_CENSUS_CACHE)))
-        _CENSUS_CACHE[key] = census
-        census = replace(census, cells_by_family=dict(census.cells_by_family))
-    return census
+    if key is None:
+        return _cell_census_uncached(case_path, layout_expectation)
+    census = _CENSUS_CACHE.get(key)
+    if census is None:
+        with _CENSUS_LOCK:
+            census = _CENSUS_CACHE.get(key)
+            if census is None:
+                census = _cell_census_uncached(case_path, layout_expectation)
+                if len(_CENSUS_CACHE) >= 8:
+                    _CENSUS_CACHE.pop(next(iter(_CENSUS_CACHE)))
+                _CENSUS_CACHE[key] = census
+    return replace(census, cells_by_family=dict(census.cells_by_family))
+
+
+#: A mesh whose files are smaller together is counted in a moment.
+COUNTED_AT_ONCE_BYTES = 16 * 1024 * 1024
+
+
+def answers_at_once(case_path) -> bool:
+    """DP-8214. Whether :func:`cell_census` holds its caller for a moment
+    only: the mesh is small, or it was counted and is the same."""
+    key = _census_key(Path(case_path), 'reconstructed')
+    return (key is None or key in _CENSUS_CACHE
+            or sum(row[1] for row in key[2:]) < COUNTED_AT_ONCE_BYTES)
+
+
+def count_ahead(case_path) -> None:
+    """:func:`cell_census` on a thread, ahead of the first caller.
+
+    DP-7381. The answer is kept until the mesh changes. The read ends early
+    when the mesh is about to be replaced or its case closed; the count is
+    then made when it is asked for, as before.
+    """
+    from foammesh.core.case.mesh_guard import reading_mesh
+
+    from . import poly_mesh_ascii
+    with reading_mesh(case_path) as asked:
+        if asked is None:
+            return
+        try:
+            with poly_mesh_ascii.stop_when(asked):
+                cell_census(case_path)
+        except poly_mesh_ascii.ReadStopped:
+            pass
 
 
 def _cell_census_uncached(case_path: Path, layout_expectation: str
@@ -318,9 +359,9 @@ MSH_SURFACE_TYPES = {
 #: WP-07 removed for order 2, still live one order up. Naming the codes lets
 #: the refusal say which order it found.
 #:
-#: Prisms above order 2 are absent because this Gmsh build does not report
-#: them: codes 90 and 91 raise from ``getElementProperties``. An absent code
-#: stays "an element type this census does not know", which is the truth.
+#: DP-4115. Prisms above order 2 raise from ``getElementProperties``; their
+#: codes were read from meshes ``setOrder`` made (90, 91, 106 to 117). An
+#: absent code stays "an element type this census does not know".
 MSH_HIGHER_ORDER_VOLUME_TYPES = {
     11: 2, 12: 2, 13: 2, 14: 2, 17: 2, 18: 2, 19: 2,
     29: 3, 30: 4, 31: 5, 32: 4, 33: 5,
@@ -331,6 +372,29 @@ MSH_HIGHER_ORDER_VOLUME_TYPES = {
     118: 3, 119: 4, 120: 5, 121: 6, 122: 7, 123: 8, 124: 9,
     125: 3, 126: 4, 127: 5, 128: 6, 129: 7, 130: 8, 131: 9,
     137: 3,
+    90: 3, 91: 4, 106: 5, 107: 6, 108: 7, 109: 8, 110: 9,
+    111: 3, 112: 4, 113: 5, 114: 6, 115: 7, 116: 8, 117: 9,
+}
+
+#: DP-8290. The surface elements above order 2 -> element order, and the shape
+#: of every element above order 2, walked over in the same way (4.15.2). The
+#: corners of one stand first in its nodes, in the order of the plain one.
+MSH_HIGHER_ORDER_SURFACE_TYPES = {
+    20: 3, 21: 3, 22: 4, 23: 4, 24: 5, 25: 5, 42: 6, 43: 7, 44: 8, 45: 9,
+    46: 10, 52: 6, 53: 7, 54: 8, 55: 9, 56: 10,
+    36: 3, 37: 4, 38: 5, 39: 3, 40: 4, 41: 5, 47: 6, 48: 7, 49: 8, 50: 9,
+    51: 10, 57: 6, 58: 7, 59: 8, 60: 9, 61: 10,
+}
+MSH_HIGHER_ORDER_FAMILIES = {
+    **dict.fromkeys((*range(29, 34), *range(71, 76), *range(79, 84), 137),
+                    'tetrahedron'),
+    **dict.fromkeys(range(92, 106), 'hexahedron'),
+    **dict.fromkeys((90, 91, *range(106, 118)), 'prism'),
+    **dict.fromkeys(range(118, 132), 'pyramid'),
+    **dict.fromkeys((*range(20, 26), *range(42, 47), *range(52, 57)),
+                    'triangle'),
+    **dict.fromkeys((*range(36, 42), *range(47, 52), *range(57, 62)),
+                    'quadrilateral'),
 }
 
 #: MSH element types that are neither surfaces nor volumes: the point and the
@@ -339,7 +403,8 @@ MSH_HIGHER_ORDER_VOLUME_TYPES = {
 #: here rather than left to fall through, so that "an element type this census
 #: does not know" can be a warning about something genuinely unrecognised
 #: instead of a note on every file the mesher produces (Plan 31 DP-17).
-MSH_POINT_AND_LINE_TYPES = frozenset({1, 8, 15, 26, 27, 28})
+MSH_LINE_TYPES = frozenset({1, 8, 26, 27, 28, *range(62, 67)})
+MSH_POINT_AND_LINE_TYPES = MSH_LINE_TYPES | {15}
 
 #: SU2 identifies elements by VTK type code. These are the linear codes, which
 #: are the ones FoamMesh's own SU2 reader (``core/export/su2_reader.py``) and
@@ -415,14 +480,6 @@ class ElementCensus:
     #: DP-674. ``2`` for a planar or axisymmetric section, whose cells are
     #: triangles and quadrilaterals; ``3`` for a volume mesh.
     dimension: int = 3
-    #: DP-7220. ``((order, count), ...)`` for the volume elements above order
-    #: 2: their codes are known volume codes, so the mesh is a volume mesh
-    #: this application does not read, not a surface mesh.
-    unread_volumes: tuple = ()
-
-    @property
-    def unread_volume_count(self) -> int:
-        return int(sum(count for _order, count in self.unread_volumes))
 
     @property
     def volume_count(self) -> int:
@@ -469,14 +526,6 @@ class ElementCensus:
                 f'{number} {name}{"" if number == 1 else "s"}'
                 for name, number in sorted(cells.items()) if number)
             return f'{count} two-dimensional cells ({shapes})'
-        if not self.has_volume_elements and self.unread_volume_count:
-            # DP-7220. A cubic mesh is a volume mesh; say what it holds.
-            orders = ' and '.join(str(order) for order, _count
-                                  in self.unread_volumes)
-            return (f'{self.unread_volume_count} volume elements of order '
-                    f'{orders} in {self.path.name}, kept as Gmsh wrote them; '
-                    'FoamMesh draws and counts first- and second-order '
-                    'elements only')
         if not self.has_volume_elements:
             if self.unreadable_codes:
                 # Plan 31 FC-D. "No volume elements" is a statement about the
@@ -492,7 +541,8 @@ class ElementCensus:
             f'{count} {name}{"" if count == 1 else "s"}'
             for name, count in sorted(self.volume_by_family.items())
             if count)
-        order = 'second-order' if self.element_order >= 2 else 'first-order'
+        order = {0: 'first-order', 1: 'first-order', 2: 'second-order'}.get(
+            self.element_order, f'order-{self.element_order}')
         markers = (f', {len(self.markers)} marker'
                    f'{"" if len(self.markers) == 1 else "s"}'
                    if self.markers else '')
@@ -515,8 +565,6 @@ class ElementCensus:
             'unreadable_codes': list(self.unreadable_codes),
             'unreadable_count': self.unreadable_count,
             'dimension': self.dimension,
-            'unread_volumes': [list(item) for item in self.unread_volumes],
-            'unread_volume_count': self.unread_volume_count,
         }
 
 
@@ -594,9 +642,6 @@ class _MshTally:
         self.order = 0
         self.unknown: set = set()
         self.unknown_rows = 0
-        #: DP-7220. Volume elements above order 2, by order: not read, but
-        #: known to be volume elements.
-        self.higher: dict = {}
 
     def add(self, element_type: int, count: int = 1) -> None:
         if element_type in MSH_VOLUME_TYPES:
@@ -605,14 +650,17 @@ class _MshTally:
         elif element_type in MSH_SURFACE_TYPES:
             family, _size, order = MSH_SURFACE_TYPES[element_type]
             self.surface[family] += count
+        elif element_type in MSH_HIGHER_ORDER_FAMILIES:
+            # DP-8290. Drawn from its corner nodes, as one of order 2 is.
+            family = MSH_HIGHER_ORDER_FAMILIES[element_type]
+            order = MSH_HIGHER_ORDER_SURFACE_TYPES.get(element_type)
+            (self.volume if order is None else self.surface)[family] += count
+            order = order or MSH_HIGHER_ORDER_VOLUME_TYPES[element_type]
         elif element_type in MSH_POINT_AND_LINE_TYPES:
             return
         else:
             self.unknown.add(element_type)
             self.unknown_rows += count
-            if element_type in MSH_HIGHER_ORDER_VOLUME_TYPES:
-                order = MSH_HIGHER_ORDER_VOLUME_TYPES[element_type]
-                self.higher[order] = self.higher.get(order, 0) + count
             return
         self.order = max(self.order, order)
 
@@ -791,6 +839,47 @@ def _census_msh_41(lines, tally: _MshTally) -> tuple:
     return points, names
 
 
+#: How much of a file says which MSH format it is in.
+_MSH_HEAD_BYTES = 4096
+
+
+def _msh_format_not_counted(head: bytes) -> bool:
+    """Whether *head* begins an MSH file in a format the census cannot count.
+
+    Binary, MSH 3.0, 4.0 and 1 are formats a person may choose on the Export
+    page. A file whose header is damaged is not one of them: it answers
+    False here and is refused with its own reason.
+    """
+    lines = head.decode('latin-1').splitlines()
+    if lines and lines[0].strip() == '$NOD':
+        return True
+    try:
+        version, file_type = _msh_declared_format(lines)
+        float(version)
+    except (MshCensusRefusal, ValueError):
+        return False
+    return file_type != 0 or not (
+        version.startswith('2.') or version == '4.1')
+
+
+def _file_to_count(path: Path) -> Path:
+    """The file whose elements are counted for the mesh in *path*.
+
+    DP-7274. The Export page lets a person write ``mesh.msh`` in any format,
+    and an SU2 or native run is judged by a census of that file: a binary
+    one failed the run although its mesh was good. Such a run also writes
+    the same mesh as a hidden ASCII copy, and that copy is counted.
+    """
+    from foammesh.core.gmsh.publish import publisher_source
+
+    try:
+        with open(path, 'rb') as handle:
+            head = handle.read(_MSH_HEAD_BYTES)
+    except OSError:
+        return path
+    return publisher_source(path) if _msh_format_not_counted(head) else path
+
+
 def msh_element_census(path) -> ElementCensus:
     """Count the elements in a Gmsh MSH file, by family and order.
 
@@ -813,11 +902,15 @@ def msh_element_census(path) -> ElementCensus:
     Both block grammars are parsed now, and everything else is refused rather
     than approximated: an unknown version, a binary file, a section whose
     declared counts its rows do not support. A refusal comes back as
-    :attr:`ElementCensus.read_error` with every count at zero.
+    :attr:`ElementCensus.read_error` with every count at zero. The one
+    exception is a format chosen for the user's file (DP-7274): the run's own
+    ASCII copy of the same mesh is counted when it is there
+    (:func:`_file_to_count`), and the answer is still about *path*.
     """
     path = Path(path)
     try:
-        text = path.read_text(encoding='utf-8', errors='replace')
+        text = _file_to_count(path).read_text(encoding='utf-8',
+                                              errors='replace')
     except OSError as error:
         return _msh_refused(path, f'could not read {path.name}: {error}')
 
@@ -847,26 +940,12 @@ def msh_element_census(path) -> ElementCensus:
             'the MSH file holds element type codes this census does not know: '
             + ', '.join(str(code) for code in sorted(tally.unknown))
             + '; they are not counted in either family')
-        # Plan 31 FC-D. If any of those codes is a volume element of an order
-        # above the two this application reads, say the order out loud: it is
-        # the actionable half of the sentence, and without it the caller is
-        # left to conclude that the CAD imported without solids.
-        orders = sorted({MSH_HIGHER_ORDER_VOLUME_TYPES[code]
-                         for code in tally.unknown
-                         if code in MSH_HIGHER_ORDER_VOLUME_TYPES})
-        if orders:
-            warnings.append(
-                'the MSH file is meshed at element order '
-                + ', '.join(str(order) for order in orders)
-                + '; FoamMesh reads first- and second-order elements, so this '
-                  'mesh is intact but nothing in this application opens it')
     return ElementCensus(
         path=path, file_format='msh', volume_by_family=tally.volume,
         surface_by_family=tally.surface, element_order=tally.order,
         markers=tuple(names), point_count=points, warnings=tuple(warnings),
         unreadable_codes=tuple(sorted(tally.unknown)),
-        unreadable_count=tally.unknown_rows,
-        unread_volumes=tuple(sorted(tally.higher.items())))
+        unreadable_count=tally.unknown_rows)
 
 
 def su2_element_census(path) -> ElementCensus:

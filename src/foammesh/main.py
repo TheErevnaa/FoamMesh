@@ -98,6 +98,10 @@ import foammesh  # noqa: E402,F401
 import qasync
 from PySide6.QtWidgets import QApplication
 
+# DP-7911. Before any window is built: from here on a layout put into another
+# one leaves none of its cells known to PySide.
+import widgets.layout_widgets  # noqa: F401
+
 # To render SVG files.
 # noinspection PyUnresolvedReferences
 import PySide6.QtSvg
@@ -301,6 +305,16 @@ def _early_settings(properties):
     return appSettings
 
 
+def _say_preferences_problem(window, settings) -> None:
+    """DP-7236. Say once that the stored preferences could not be used. The
+    sentence is also kept among the notifications."""
+    take = getattr(settings, 'takeFileProblem', None)
+    problem = take() if callable(take) else ''
+    if problem:
+        logger.warning(problem)
+        window.statusBar().showMessage(problem, 15000)
+
+
 def _serve_events(application):
     """Serve the event queue between two start-up imports (the splash)."""
     process = getattr(application, 'processEvents', None)
@@ -395,18 +409,33 @@ def main():
     if self_test_path is not None:
         report = run_package_self_test(self_test_path)
         return 0 if report['summary']['all_passed'] else 2
+    # Plan 46: the --api-* options are taken out before any file is looked for,
+    # so their place on the command line changes nothing (DP-7442).
+    from foammesh.support import local_api
+    api_problem = ''
+    try:
+        api_request, arguments = local_api.parse_arguments(sys.argv[1:])
+    except ValueError as error:
+        api_problem = str(error)
+        api_request = local_api.Request()
+        arguments = [item for item in sys.argv[1:] if not item.startswith('--api-')]
+    # DP-7442. A program that attaches (or names its project folder) starts
+    # this window for itself: a running window, perhaps a person's, would take
+    # the file and leave the program with no window and no API.
+    own_window = local_api.started_by_a_program(sys.argv[1:])
     # FoamCAD hand-off: ``--import <file>`` names a FoamCAD model to load. A
     # FoamMesh window that is already running takes it, and this process ends
     # here, before anything of a second window is made. Without the option a
     # start is what it always was: another window.
-    import_path, import_problem = _startup_import(sys.argv[1:])
-    if import_path is not None and _hand_to_running_window(import_path):
+    import_path, import_problem = _startup_import(arguments)
+    if (import_path is not None and not own_window
+            and _hand_to_running_window(import_path)):
         return 0
     # DP-6970. A double-click on a ``.foammesh`` starts ``FoamMesh.exe
     # "<file>"``. A window that is already running opens it (a project) or
     # loads its mesh (a hand-off), and this process ends here too.
-    if import_path is None:
-        opened_file = _startup_foammesh_file(sys.argv[1:])
+    if import_path is None and not own_window:
+        opened_file = _startup_foammesh_file(arguments)
         if opened_file is not None and _hand_to_running_window(
                 opened_file, kind='open'):
             return 0
@@ -415,6 +444,9 @@ def main():
     # 2026: 407 automatic collections, ~0.06 s, while the window was built).
     from foammesh.support import gc_policy
     gc_policy.raise_threshold()
+    # DP-7908: before any thread loads a compiled module.
+    from foammesh.support import compiled_modules
+    compiled_modules.install()
     _describe_platform_aside()
 
     # Plan 45 splash: the settings are read here without the application's
@@ -468,6 +500,10 @@ def main():
     # before the QApplication exists.
     from foammesh.view.theming import appearance
     appearance.prepare_application(appearance.Appearance.from_settings(settings))
+    # DP-8533. No collection starts by itself once there are widgets: one that
+    # starts in an event filter destroys dropped widgets Qt is still walking.
+    # ``startup_complete`` below collects what the start leaves.
+    gc_policy.disable_automatic()
     application = QApplication(sys.argv)
     disable_combo_animation()
     # DP-6120: the wheel scrolls a settings column, not the box under it.
@@ -505,14 +541,8 @@ def main():
         startup_splash.close(splash[0])
         splash[0] = None
 
-    # Plan 46: the --api-* options are taken out before the case path is read.
-    from foammesh.support import local_api
-    try:
-        api_request, arguments = local_api.parse_arguments(sys.argv[1:])
-    except ValueError as error:
-        logger.warning('Local API not started: %s', error)
-        api_request = local_api.Request()
-        arguments = [item for item in sys.argv[1:] if not item.startswith('--api-')]
+    if api_problem:
+        logger.warning('Local API not started: %s', api_problem)
 
     try:
         import_application(lambda: _serve_events(application))
@@ -599,9 +629,13 @@ def main():
             app.window.close()
             return
         await asyncio.sleep(0)
+        _say_preferences_problem(app.window, settings)
         # FoamCAD hand-off: this window loads the model it was started with,
         # and the ones later ``--import`` starts send it.
         import_server.append(_take_later_imports(app.window))
+        # DP-7396: in a tab of Erevnaa.AI, the files it sends to this tab.
+        from foammesh.view import host_open
+        import_server.append(host_open.start(app.window))
         _receive_startup_import(app.window, import_path, import_problem)
         # Plan 57: the Get started box, at a start that named nothing to open.
         # A program that attached and gave no project folder drives the window
@@ -620,6 +654,9 @@ def main():
             import_warmup.start()
         except Exception:                                   # noqa: BLE001
             logger.debug('the import warm-up did not start', exc_info=True)
+        # DP-7664: what a killed FoamMesh left in the temporary folder.
+        from foammesh.support import temp_folders
+        temp_folders.sweep_once()
         # Plan 46: off unless --api-attach or Preferences > Connections.
         # A failure here is logged; it never stops the window.
         try:

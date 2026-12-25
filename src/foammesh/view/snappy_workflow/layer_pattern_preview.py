@@ -38,7 +38,9 @@ from __future__ import annotations
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QLabel
 
+from foammesh.core import display_unit
 from foammesh.app import app
+from foammesh.core.quantities import count_text, names_text, names_tip
 from foammesh.core.selection import SelectionKind
 from foammesh.core.layer_patterns import (
     BACKGROUND_PATCH_GROUP, BLOCK_FACE_NAMES, PatternError, matching_patches)
@@ -167,23 +169,26 @@ class LayerPatternPreview(QLabel):
                 self.tr("The geometry's patches are not known yet: prepare "
                         "the geometry to check against them. Of the "
                         "background block's faces it matches none: %s")
-                % ', '.join(self._names), True)
+                % names_text(self._names), True, self._names)
             return
         if not self._matched:
             self._say(
-                self.tr('Matches none of the %s patches in this case: %s')
-                % (len(self._names), ', '.join(self._names) or '-'), True)
+                self.tr('Matches none of the %s in this case: %s')
+                % (count_text(len(self._names), 'patch', 'patches'),
+                   names_text(self._names) or '-'), True, self._names)
             return
         self._say(
-            self.tr('Matches %s of %s patches: %s')
-            % (len(self._matched), len(self._names), self._listed()), False)
+            self.tr('Matches %s of %s: %s')
+            % (f'{len(self._matched):,}',
+               count_text(len(self._names), 'patch', 'patches'),
+               self._listed()), False, self._matched)
 
     def _listed(self) -> str:
         if len(self._matched) <= self.MAX_LISTED:
             return ', '.join(self._matched)
         shown = ', '.join(self._matched[:self.MAX_LISTED])
         return self.tr('%s and %s more') % (
-            shown, len(self._matched) - self.MAX_LISTED)
+            shown, f'{len(self._matched) - self.MAX_LISTED:,}')
 
     def _reserveRoom(self) -> None:
         """Ask the row for as much height as the wrapped answer needs.
@@ -216,9 +221,11 @@ class LayerPatternPreview(QLabel):
         super().resizeEvent(event)
         self._reserveRoom()
 
-    def _say(self, text: str, problem: bool) -> None:
+    def _say(self, text: str, problem: bool, names=()) -> None:
+        text = display_unit.in_text(text)
         self.setText(text)
-        self.setToolTip(text)
+        # DP-8543. Every name, where the line has only the first.
+        self.setToolTip('\n\n'.join(filter(None, (text, names_tip(names)))))
         self._reserveRoom()
         # Colour is the fast read; the sentence is the real one, so the
         # problem is stated in words as well as in the warning colour. The

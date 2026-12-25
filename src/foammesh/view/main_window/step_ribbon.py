@@ -31,6 +31,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QToolButton)
 
+from foammesh.support.weak_slot import weak_slot
 from foammesh.view.theming import ribbon_style as rs
 from foammesh.view.theming.metrics import FORM_MARGIN, RADIUS_CONTROL
 
@@ -76,6 +77,8 @@ MARK_MEANING = {
 
 _STATE_MARK = {
     WorkflowRowState.COMPLETED: RibbonMark.DONE,
+    # DP-8050. Checked by the SU2 check alone: that check has ended.
+    WorkflowRowState.EVIDENCED: RibbonMark.DONE,
     WorkflowRowState.RUNNING: RibbonMark.CURRENT,
     WorkflowRowState.WARNING: RibbonMark.ATTENTION,
     WorkflowRowState.FAILED: RibbonMark.ATTENTION,
@@ -224,22 +227,21 @@ class StepTab(QToolButton):
         tokens = rs.resolve_tokens()
         colours = rs.tab_colours(model.state, tokens)
         width, body = float(self.width()), float(self.bodyHeight())
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        hovered = self.isEnabled() and self.underMouse()
-        painter.fillPath(rs.top_rounded(0, 0, width, body, RADIUS_CONTROL),
-                         QColor(colours.hover if hovered else colours.fill))
-        painter.setPen(QPen(QColor(rs.border_colour(model, tokens)), 1))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(rs.outline_path(width, body))
-        self._paintBar(painter, tokens, width, body)
-        self._paintContent(painter, colours, width, body)
-        if self.hasFocus():
-            painter.setPen(QPen(QColor(tokens.value('focus.ring')), 1,
-                                Qt.PenStyle.DotLine))
-            painter.drawRoundedRect(QRectF(2.5, 2.5, width - 5, body - 6),
-                                    RADIUS_CONTROL, RADIUS_CONTROL)
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            hovered = self.isEnabled() and self.underMouse()
+            painter.fillPath(rs.top_rounded(0, 0, width, body, RADIUS_CONTROL),
+                             QColor(colours.hover if hovered else colours.fill))
+            painter.setPen(QPen(QColor(rs.border_colour(model, tokens)), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(rs.outline_path(width, body))
+            self._paintBar(painter, tokens, width, body)
+            self._paintContent(painter, colours, width, body)
+            if self.hasFocus():
+                painter.setPen(QPen(QColor(tokens.value('focus.ring')), 1,
+                                    Qt.PenStyle.DotLine))
+                painter.drawRoundedRect(QRectF(2.5, 2.5, width - 5, body - 6),
+                                        RADIUS_CONTROL, RADIUS_CONTROL)
 
     def _paintBar(self, painter, tokens, width, body) -> None:
         model = self._model
@@ -778,10 +780,9 @@ class StepRibbon(QFrame):
     def _menu(self, position: int, chip, point) -> None:
         if position >= len(self._entries):
             return
-        token = self._entries[position].token
-        if token:
-            self._navigation.rowMenuRequested.emit(
-                token, chip.mapToGlobal(point))
+        # DP-8260. A numbered step has no token, and a menu all the same.
+        self._navigation.rowMenuRequested.emit(
+            self._entries[position].token or '', chip.mapToGlobal(point))
 
     def step(self, delta: int) -> bool:
         """Ctrl+PageDown (+1) and Ctrl+PageUp (-1): the next usable step.
@@ -823,16 +824,15 @@ class StepRibbon(QFrame):
         self._placeMarks()
         if self._header is not None:
             # The header's place is known once the row is laid out.
-            QTimer.singleShot(0, self._placeMarks)
+            QTimer.singleShot(0, self, weak_slot(self._placeMarks))
 
     def paintEvent(self, event):
         """The band: the chrome ground and one 1 px line along its foot."""
         tokens = rs.resolve_tokens()
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(tokens.value('background.chrome')))
-        painter.fillRect(0, self.height() - 1, self.width(), 1,
-                         QColor(tokens.value('border.default')))
-        painter.end()
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor(tokens.value('background.chrome')))
+            painter.fillRect(0, self.height() - 1, self.width(), 1,
+                             QColor(tokens.value('border.default')))
 
     def keyPressEvent(self, event):
         key = event.key()

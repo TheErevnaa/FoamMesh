@@ -31,21 +31,42 @@ from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy,
     QToolButton, QVBoxLayout, QWidget)
 
+from foammesh.core import display_unit
 from foammesh.core.quality.geometry_fidelity import live_distance
 from foammesh.view.theming.metrics import (
-    FORM_MARGIN, GAP, GAP_TIGHT, CompactDoubleSpinBox, unit_cell,
+    FORM_MARGIN, GAP, GAP_TIGHT,
 )
+from foammesh.view.workflow_controls.length_box import DistanceBox, length_cell
 
-#: The legend's title: the quantity, then its unit.
-DEVIATION_TITLE = 'Deviation |d| from reference (mm)'
+#: The legend's title: the quantity; its unit follows it (`deviationTitle`).
+DEVIATION_TITLE = 'Deviation |d| from reference'
 #: The same for a scale that has no sign (open reference, stored run).
-UNSIGNED_TITLE = 'Distance from reference, unsigned (mm)'
+UNSIGNED_TITLE = 'Distance from reference, unsigned'
 #: Bars in the histogram.
 HISTOGRAM_BINS = 24
 #: The Surfaces list's height before it scrolls.
 SURFACES_HEIGHT = 110
 #: Space kept between the panel and the viewport's edges.
 PANEL_MARGIN = 8
+
+
+def deviationTitle(signed=True) -> str:
+    """The title with the project's unit (DP-8121: it was always mm)."""
+    return (f'{DEVIATION_TITLE if signed else UNSIGNED_TITLE} '
+            f'({display_unit.current()})')
+
+
+def _barTable(readout, bar):
+    """The table the bar is drawn with: the model's own, or a copy of it that
+    counts the project's unit when that is not the mm the table counts."""
+    shared = getattr(readout, 'lookup_table', None) or bar.GetLookupTable()
+    per = display_unit.per_mm()
+    if shared is None or per == 1.0:
+        return shared
+    table = shared.NewInstance()
+    table.DeepCopy(shared)
+    table.SetTableRange(*(value * per for value in shared.GetTableRange()))
+    return table
 
 
 def deviationScalarBar(lookupTable, tokens=None, signed=True):
@@ -58,7 +79,7 @@ def deviationScalarBar(lookupTable, tokens=None, signed=True):
     bar = vtkScalarBarActor()
     bar.SetObjectName('deviationLegend')
     bar.SetLookupTable(lookupTable)
-    bar.SetTitle(DEVIATION_TITLE if signed else UNSIGNED_TITLE)
+    bar.SetTitle(deviationTitle(signed))
     bar.SetNumberOfLabels(5)
     bar.SetLabelFormat('%.3g')
     bar.UnconstrainedFontSizeOn()
@@ -103,14 +124,19 @@ def markDeviationBar(bar, readout, tolerance=None) -> dict:
     above-range colour do not change how a value maps to a colour) and are
     rewritten on every refresh. Returns what was marked.
     """
-    lut = bar.GetLookupTable()
-    if lut is None or readout is None:
+    if readout is None:
         return {}
+    lut = _barTable(readout, bar)
+    if lut is None:
+        return {}
+    bar.SetLookupTable(lut)
+    bar.SetTitle(deviationTitle(bool(getattr(readout, 'signed', True))))
+    per = display_unit.per_mm()
     high = float(lut.GetTableRange()[1])
     tolerance = abs(float(
         tolerance if tolerance is not None
-        else getattr(readout, 'tolerance', 0.0) or 0.0))
-    magnitude = _magnitudes(readout)
+        else getattr(readout, 'tolerance', 0.0) or 0.0)) * per
+    magnitude = _magnitudes(readout) * per
     above = int(np.count_nonzero(magnitude > high * (1 + 1e-9)))
     maximum = float(magnitude.max()) if magnitude.size else 0.0
     off_scale = tolerance > high * (1 + 1e-9)
@@ -223,47 +249,47 @@ class DeviationHistogram(QWidget):
         return QColor.fromRgbF(*rgb)
 
     def paintEvent(self, event):                  # noqa: N802 - Qt naming
-        painter = QPainter(self)
-        text = self.palette().windowText().color()
-        painter.setPen(QPen(text))
-        if not self._counts or len(self._edges) < 2:
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                             self.tr('Nothing measured'))
-            return
-        area = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
-        low, high = self._edges[0], self._edges[-1]
-        span = (high - low) or 1.0
+        with QPainter(self) as painter:
+            text = self.palette().windowText().color()
+            painter.setPen(QPen(text))
+            if not self._counts or len(self._edges) < 2:
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                                 self.tr('Nothing measured'))
+                return
+            area = QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0)
+            low, high = self._edges[0], self._edges[-1]
+            span = (high - low) or 1.0
 
-        def x(value):
-            return area.left() + (value - low) / span * area.width()
+            def x(value):
+                return area.left() + (value - low) / span * area.width()
 
-        # The tolerance band first, so the bars stand in front of it.
-        band_range = self.toleranceBand()
-        if band_range:
-            left, right = x(band_range[0]), x(band_range[1])
-            band = QColor(text)
-            band.setAlpha(28)
-            painter.fillRect(QRectF(left, area.top(), right - left,
-                                    area.height()), band)
-            if self._tolerance <= high:
-                painter.setPen(QPen(text, 1, Qt.PenStyle.DashLine))
-                edge = x(self._tolerance)
-                painter.drawLine(int(edge), int(area.top()),
-                                 int(edge), int(area.bottom()))
-        tallest = max(self._counts) or 1
-        for index, count in enumerate(self._counts):
-            if count <= 0:
-                continue
-            start, end = self._edges[index], self._edges[index + 1]
-            height = max(1.0, count / tallest * area.height())
-            bar = QRectF(x(start), area.bottom() - height,
-                         max(1.0, x(end) - x(start) - 1.0), height)
-            painter.fillRect(bar, self._barColour(0.5 * (start + end)))
-            painter.setPen(QPen(text, 0.5))
-            painter.drawRect(bar)
-        painter.setPen(QPen(text))
-        painter.drawLine(int(area.left()), int(area.bottom()),
-                         int(area.right()), int(area.bottom()))
+            # The tolerance band first, so the bars stand in front of it.
+            band_range = self.toleranceBand()
+            if band_range:
+                left, right = x(band_range[0]), x(band_range[1])
+                band = QColor(text)
+                band.setAlpha(28)
+                painter.fillRect(QRectF(left, area.top(), right - left,
+                                        area.height()), band)
+                if self._tolerance <= high:
+                    painter.setPen(QPen(text, 1, Qt.PenStyle.DashLine))
+                    edge = x(self._tolerance)
+                    painter.drawLine(int(edge), int(area.top()),
+                                     int(edge), int(area.bottom()))
+            tallest = max(self._counts) or 1
+            for index, count in enumerate(self._counts):
+                if count <= 0:
+                    continue
+                start, end = self._edges[index], self._edges[index + 1]
+                height = max(1.0, count / tallest * area.height())
+                bar = QRectF(x(start), area.bottom() - height,
+                             max(1.0, x(end) - x(start) - 1.0), height)
+                painter.fillRect(bar, self._barColour(0.5 * (start + end)))
+                painter.setPen(QPen(text, 0.5))
+                painter.drawRect(bar)
+            painter.setPen(QPen(text))
+            painter.drawLine(int(area.left()), int(area.bottom()),
+                             int(area.right()), int(area.bottom()))
 
 
 class DeviationPanel(QFrame):
@@ -295,7 +321,7 @@ class DeviationPanel(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(FORM_MARGIN, GAP, FORM_MARGIN, GAP)
         layout.setSpacing(GAP_TIGHT)
-        self._title = QLabel(self.tr(DEVIATION_TITLE))
+        self._title = QLabel(deviationTitle())
         self._title.setObjectName('deviationCaption')
         font = self._title.font()
         font.setBold(True)
@@ -308,30 +334,25 @@ class DeviationPanel(QFrame):
         toleranceRow = QHBoxLayout()
         toleranceRow.setContentsMargins(0, 0, 0, 0)
         toleranceLabel = QLabel(self.tr('Tolerance ±'))
-        self._tolerance = CompactDoubleSpinBox()
+        self._tolerance = DistanceBox(0.0, 1.0e6, 0.01)
         self._tolerance.setObjectName('deviationTolerance')
-        self._tolerance.setDecimals(4)
-        self._tolerance.setRange(0.0, 1.0e6)
-        self._tolerance.setSingleStep(0.01)
         self._tolerance.setToolTip(self.tr(
             'Faces within this distance of the reference count as on it'))
         self._tolerance.setAccessibleName(self._tolerance.toolTip())
         toleranceLabel.setBuddy(self._tolerance)
         toleranceRow.addWidget(toleranceLabel)
-        toleranceRow.addWidget(unit_cell(self._tolerance, 'mm'), 1)
+        toleranceRow.addWidget(length_cell(self._tolerance), 1)
 
         scaleRow = QHBoxLayout()
         scaleRow.setContentsMargins(0, 0, 0, 0)
         scaleLabel = QLabel(self.tr('Scale to'))
-        self._scale = CompactDoubleSpinBox()
+        self._scale = DistanceBox(1.0e-6, 1.0e6, 0.1)
         self._scale.setObjectName('deviationScale')
-        self._scale.setDecimals(4)
-        self._scale.setRange(1.0e-6, 1.0e6)
-        self._scale.setSingleStep(0.1)
         self._scale.setToolTip(self.tr(
             'The distance where the colours reach full strength. Automatic '
             'is the 98th percentile of the distances, so one bad face does '
-            'not wash out the rest.'))
+            'not wash out the rest. Where nearly every face lies on the '
+            'geometry it is the largest distance.'))
         self._scale.setAccessibleName(self._scale.toolTip())
         scaleLabel.setBuddy(self._scale)
         self._scaleAuto = QToolButton()
@@ -342,7 +363,7 @@ class DeviationPanel(QFrame):
         self._scaleAuto.setAccessibleName(self._scaleAuto.toolTip())
         self._scaleAuto.setEnabled(False)
         scaleRow.addWidget(scaleLabel)
-        scaleRow.addWidget(unit_cell(self._scale, 'mm'), 1)
+        scaleRow.addWidget(length_cell(self._scale), 1)
         scaleRow.addWidget(self._scaleAuto)
 
         self._surfacesCaption = QLabel(self.tr('Surfaces'))
@@ -394,9 +415,8 @@ class DeviationPanel(QFrame):
         """Show ``readout`` (a `live_distance.DeviationReadout`)."""
         self._readout = readout
         if tolerance is not None:
-            self._tolerance.blockSignals(True)
-            self._tolerance.setValue(abs(float(tolerance)))
-            self._tolerance.blockSignals(False)
+            self._tolerance.showMm(abs(float(tolerance)))
+        self._title.setText(deviationTitle())
         signed = bool(getattr(readout, 'signed', True))
         if getattr(readout, 'source', '') == 'run':
             text = self.tr(
@@ -413,12 +433,11 @@ class DeviationPanel(QFrame):
                 'Distance from the reference, unsigned.'
             ).format(self._referenceName)
         notice = str(getattr(readout, 'notice', '') or '')
-        self._source.setText(text + (' ' + self.tr(notice) if notice else ''))
+        self._source.setText(text + (
+            ' ' + display_unit.in_text(self.tr(notice)) if notice else ''))
         scale = float(getattr(readout, 'scale', 0.0) or 0.0)
         if scale > 0.0:
-            self._scale.blockSignals(True)
-            self._scale.setValue(scale)
-            self._scale.blockSignals(False)
+            self._scale.showMm(scale)
         self._setSurfaces(getattr(readout, 'surfaces', ()), readout)
         self._refresh()
         self.show()
@@ -481,7 +500,7 @@ class DeviationPanel(QFrame):
             reason = (getattr(readout, 'unavailable', None) or {}).get(name)
             if reason:
                 box.setText(self.tr('{0}  (unavailable)').format(name))
-                box.setToolTip(str(reason))
+                box.setToolTip(display_unit.in_text(reason))
                 box.setEnabled(False)
         self._surfacesCaption.setVisible(bool(rows))
         self._surfaceScroll.setVisible(bool(rows))
@@ -497,7 +516,7 @@ class DeviationPanel(QFrame):
 
     def _scaleEdited(self):
         self._scaleAuto.setEnabled(True)
-        self.scaleChanged.emit(float(self._scale.value()))
+        self.scaleChanged.emit(self._scale.mm())
 
     def _scaleReset(self):
         self._scaleAuto.setEnabled(False)
@@ -505,16 +524,14 @@ class DeviationPanel(QFrame):
 
     def adoptTolerance(self, value: float):
         """Take a tolerance edited elsewhere (the legend), without a signal."""
-        self._tolerance.blockSignals(True)
-        self._tolerance.setValue(abs(float(value)))
-        self._tolerance.blockSignals(False)
+        self._tolerance.showMm(abs(float(value)))
 
     def tolerance(self) -> float:
-        return float(self._tolerance.value())
+        return self._tolerance.mm()
 
     def setTolerance(self, value: float):
         """Set the tolerance as if typed (it repaints the model)."""
-        self._tolerance.setValue(abs(float(value)))
+        self._tolerance.typeMm(abs(float(value)))
 
     def summary(self):
         return self._summary
@@ -535,7 +552,7 @@ class DeviationPanel(QFrame):
         histogram = self._histogram
         return {
             'shown': True, 'source': self.sourceText(),
-            'scale_mm': float(self._scale.value()),
+            'scale_mm': self._scale.mm(),
             'scale_auto': self.isScaleAuto(),
             'summary': None if summary is None else {
                 'count': summary.count, 'unmeasured': summary.unmeasured,
@@ -552,9 +569,9 @@ class DeviationPanel(QFrame):
     def histogram(self) -> DeviationHistogram:
         return self._histogram
 
-    def _toleranceEdited(self, value):
+    def _toleranceEdited(self, _value):
         self._refresh()
-        self.toleranceChanged.emit(float(value))
+        self.toleranceChanged.emit(self.tolerance())
 
     def _refresh(self):
         if self._readout is None:
@@ -564,7 +581,8 @@ class DeviationPanel(QFrame):
         self._summary = summary
         # Plan 45 P2: |d| over the model's own 0..scale; past the scale is
         # counted in the last bar (live_distance.histogram clips).
-        magnitudes = [np.abs(np.asarray(v, dtype=np.float64)) for v in values]
+        floor = getattr(self._readout, 'floor', 0.0)
+        magnitudes = [live_distance.coloured_sizes(v, floor) for v in values]
         self._histogram.setDistribution(
             live_distance.histogram(magnitudes, HISTOGRAM_BINS,
                                     self.colourRange()),

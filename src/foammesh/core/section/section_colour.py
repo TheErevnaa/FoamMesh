@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from foammesh.core.quality.inspector import shown_as
 from foammesh.core.section.pieces import SCALE_LABELS, ScalePolicy
 
 #: The id of the original cell on every piece of a section.
@@ -329,6 +330,20 @@ class ColourRange:
         return fitted
 
 
+def _readableRange(low, high, sized):
+    """DP-7639. The values of cells that are all alike differ by rounding;
+    spread over the whole table that drew one value in two colours. Such a
+    range is opened by a hundredth. *sized*: the values have a size of their
+    own (a volume), the others are judged round 1."""
+    size = max(abs(low), abs(high), 0.0 if sized else 1.0)
+    if high - low > 2.0e-6 * size or size == 0.0:
+        return low, high
+    middle = 0.5 * (low + high)
+    if not sized and abs(middle) <= 1.0e-6:
+        return 0.0, 1.0
+    return middle - 0.01 * size, middle + 0.01 * size
+
+
 def mapping(key, values=None, *, colourRange=None, names=None, whole=None):
     """What the legend shows for *key* over *values*.
 
@@ -363,6 +378,8 @@ def mapping(key, values=None, *, colourRange=None, names=None, whole=None):
     colourRange = colourRange or ColourRange()
     fitted = colourRange.rangeFor(values if values is not None else [],
                                   whole)
+    if item.key.startswith(QUALITY_PREFIX):
+        fitted = _readableRange(*fitted, sized='volume' in item.array.lower())
     mapped = {'kind': 'scalar', 'array': item.array, 'label': item.label,
               'range': fitted}
     # VI10b. The legend names the policy once it is not the plain default.
@@ -371,7 +388,21 @@ def mapping(key, values=None, *, colourRange=None, names=None, whole=None):
     return mapped
 
 
+def shown(mapped) -> dict:
+    """*mapped* as the legend says it: a volume in the project's unit, which
+    stands behind its label (DP-7718). The cells keep the stored numbers."""
+    if mapped.get('kind') != 'scalar':
+        return dict(mapped)
+    factor, unit = shown_as(mapped['array'])
+    if not unit:
+        return dict(mapped)
+    low, high = mapped['range']
+    return dict(mapped, label=f'{mapped["label"]} ({unit})',
+                range=(low * factor, high * factor))
+
+
 def legendText(mapped) -> str:
+    mapped = shown(mapped)
     kind = mapped.get('kind')
     if kind == 'categorical':
         return '{}: {}'.format(mapped['label'], ', '.join(

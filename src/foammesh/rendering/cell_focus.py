@@ -78,6 +78,11 @@ class CellFocus:
                          'cell': cell} if moved else None
         return bool(moved)
 
+    def markCell(self, dataSet, cell: int) -> None:
+        """DP-8029. Outline the cell that was clicked; the camera stays."""
+        self._outline((0.0, 0.0, 0.0), 0.0, dataSet, cell)
+        self._view.refresh()
+
     def flyToBounds(self, bounds) -> bool:
         """Frame a set of cells by its bounds, Back-able."""
         moved = self._view.flyToBounds(bounds)

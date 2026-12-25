@@ -4,7 +4,7 @@
 """View-models: turn core results into display-ready rows for the GUI panels.
 
 These are plain Python (no Qt) so they are unit-testable. The actual Qt widgets
-(diagnostics panel, QA dashboard, agent-changes panel, bbox label) bind to these,
+(diagnostics panel, QA dashboard, bbox label) bind to these,
 which keeps all panel *logic* tested even though the visual widget needs a display.
 """
 from __future__ import annotations
@@ -96,22 +96,3 @@ def tessellation_params_display(params) -> dict:
         'relative': params.relative,
         'parallel': params.parallel,
     }
-
-
-# --- agent changes panel --------------------------------------------------
-
-def agent_changes_rows(proposals) -> list[dict]:
-    rows = []
-    for p in proposals:
-        rows.append({
-            'proposal_id': p.proposal_id,
-            'title': p.title,
-            'strategy': p.strategy,
-            'status': p.status.value,
-            'items': [
-                {'action': i.action, 'target': i.target,
-                 'reason': i.reason, 'effect': i.effect}
-                for i in p.items
-            ],
-        })
-    return rows

@@ -14,11 +14,20 @@ its final size, in the same font engine the screen uses, and needs no Qt.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
+from pathlib import Path
 
 import numpy as np
 
+from foammesh.rendering import label_style
+from foammesh.support import whole_files
+
 logger = logging.getLogger(__name__)
+
+# DP-8611. Every view and every picture loads this module before it draws.
+label_style.text_writer()
 
 _LABEL_CLASSES = ('vtkScalarBarActor', 'vtkTextActor', 'vtkBillboardTextActor3D',
                   'vtkCaptionActor2D', 'vtkCubeAxesActor')
@@ -123,12 +132,24 @@ def _scaled_copy(data, factor: float):
     return copy
 
 
+def _rules(box) -> list:
+    """The looks of the lines of an axes box."""
+    return [getattr(box, f'Get{axis}Axes{what}Property')() for axis in 'XYZ'
+            for what in ('Lines', 'Gridlines', 'InnerGridlines')]
+
+
 class _Scaled:
     """Multiply the screen-size quantities of some label props, then put them back."""
 
     def __init__(self, props, factor: float):
         self._saved = []
         self._shapes = []
+        # DP-8138: how far an axes box holds its numbers from the axis. Left
+        # as it was, they lay on the axis and over another axis's numbers.
+        self._offsets = [(prop, prop.GetLabelOffset(), prop.GetTitleOffset())
+                         for prop in props if prop.IsA('vtkCubeAxesActor')]
+        self._rules = [(rule, rule.GetLineWidth()) for prop, *_o in
+                       self._offsets for rule in _rules(prop)]    # DP-8366
         self._factor = float(factor)
         for prop in props:
             if is_overlay_shape(prop):
@@ -139,7 +160,8 @@ class _Scaled:
                      prop.GetProperty().GetLineWidth(),
                      prop.GetProperty().GetPointSize()))
                 continue
-            fonts = [(item, item.GetFontSize()) for item in text_properties(prop)]
+            fonts = [(item, item.GetFontSize(), item.GetFrameWidth())
+                     for item in text_properties(prop)]
             anchor = None
             if prop.IsA('vtkTextActor') and \
                     prop.GetPositionCoordinate().GetCoordinateSystem() in (0, 2):
@@ -147,9 +169,15 @@ class _Scaled:
             self._saved.append((prop, fonts, anchor))
 
     def __enter__(self):
+        for prop, numbers, title in self._offsets:
+            prop.SetLabelOffset(numbers * self._factor)
+            prop.SetTitleOffset([value * self._factor for value in title])
+        for rule, width in self._rules:
+            rule.SetLineWidth(width * self._factor)
         for prop, fonts, anchor in self._saved:
-            for item, size in fonts:
+            for item, size, frame in fonts:
                 item.SetFontSize(max(1, int(round(size * self._factor))))
+                item.SetFrameWidth(int(round(frame * self._factor)))
             if anchor is not None:
                 prop.GetPositionCoordinate().SetValue(
                     anchor[0] * self._factor, anchor[1] * self._factor)
@@ -163,9 +191,15 @@ class _Scaled:
         return self
 
     def __exit__(self, *_exc):
+        for prop, numbers, title in self._offsets:
+            prop.SetLabelOffset(numbers)
+            prop.SetTitleOffset(title)
+        for rule, width in self._rules:
+            rule.SetLineWidth(width)
         for prop, fonts, anchor in self._saved:
-            for item, size in fonts:
+            for item, size, frame in fonts:
                 item.SetFontSize(size)
+                item.SetFrameWidth(frame)
             if anchor is not None:
                 prop.GetPositionCoordinate().SetValue(*anchor)
         for prop, mapper, data, anchor, width, point in self._shapes:
@@ -174,6 +208,90 @@ class _Scaled:
             prop.GetPositionCoordinate().SetValue(*anchor)
             prop.GetProperty().SetLineWidth(width)
             prop.GetProperty().SetPointSize(point)
+
+
+class _Thickened:
+    """DP-8366. Lines, points and handles as wide in a magnified picture.
+
+    The tiles magnify the scene but draw a line, a point and the handle of a
+    widget at so many dots of the picture, so with two dots for one of the
+    screen they came out at half their size. They are put back afterwards.
+    """
+
+    def __init__(self, window, factor: float):
+        looks, self._handles = {}, []
+        renderers = window.GetRenderers()
+        for index in range(renderers.GetNumberOfItems()):
+            for prop in _parts(renderers.GetItemAsObject(index).GetViewProps(),
+                               self._handles):
+                look = prop.GetProperty()
+                looks[look.GetAddressAsString('')] = look
+        self._looks = [(look, look.GetLineWidth(), look.GetPointSize())
+                       for look in looks.values()]
+        self._sizes = [prop.GetHandleSize() for prop in self._handles]
+        self._factor = float(factor)
+
+    def __enter__(self):
+        for look, width, point in self._looks:
+            look.SetLineWidth(width * self._factor)
+            look.SetPointSize(point * self._factor)
+        for prop, size in zip(self._handles, self._sizes):
+            # Twice: by the narrower camera and by the dots of the picture.
+            prop.SetHandleSize(size * self._factor ** 2)
+        return self
+
+    def __exit__(self, *_exc):
+        for look, width, point in self._looks:
+            look.SetLineWidth(width)
+            look.SetPointSize(point)
+        for prop, size in zip(self._handles, self._sizes):
+            prop.SetHandleSize(size)
+
+
+def _parts(props, handles: list):
+    """The visible 3-D actors of *props*, those inside others too; a widget's
+    representation goes into *handles*."""
+    from vtkmodules.vtkRenderingCore import vtkPropCollection
+
+    for index in range(props.GetNumberOfItems()):
+        prop = props.GetItemAsObject(index)
+        if not prop.GetVisibility():
+            continue
+        if prop.IsA('vtkActor'):
+            yield prop
+            continue
+        if prop.IsA('vtkWidgetRepresentation'):
+            handles.append(prop)
+        inside = vtkPropCollection()
+        if prop.IsA('vtkAssembly') or prop.IsA('vtkPropAssembly'):
+            inside = prop.GetParts()
+        else:
+            prop.GetActors(inside)
+        yield from _parts(inside, handles)
+
+
+def _in_one(window, scale: int) -> np.ndarray:
+    """DP-8662. The window at *scale* x, drawn at that size and not in tiles.
+
+    Cavity shading looks at what is round a point, and at the border of a tile
+    half of that is missing: dark bands ran through the picture. Drawn off
+    the screen, so the window keeps its size.
+    """
+    from vtkmodules.vtkRenderingOpenGL2 import vtkTextureObject
+
+    size, off = tuple(window.GetSize()), window.GetUseOffScreenBuffers()
+    if max(size) * scale > vtkTextureObject.GetMaximumTextureSize(window):
+        return _read(window, scale)     # more than the graphics card draws
+    dpi = window.GetDPI()
+    try:
+        window.SetUseOffScreenBuffers(True)
+        window.SetSize(*(one * scale for one in size))
+        window.SetDPI(dpi * scale)
+        return _read(window)
+    finally:
+        window.SetDPI(dpi)
+        window.SetSize(*size)
+        window.SetUseOffScreenBuffers(off)
 
 
 def _read(window, scale: int = 1, *, rgba: bool = False) -> np.ndarray:
@@ -247,7 +365,9 @@ def _label_layer(renderer, props, width: int, height: int, scale: int):
 
 def _overlay_props(renderer, hidden) -> list:
     """Visible labels and label shapes, in the renderer's drawing order."""
-    found = []
+    from foammesh.rendering.label_sight import behind_camera
+
+    found, hidden = [], [*hidden, *behind_camera(renderer)]
     props = renderer.GetViewProps()
     for index in range(props.GetNumberOfItems()):
         prop = props.GetItemAsObject(index)
@@ -275,10 +395,10 @@ def capture(window, renderer, scale: int = 1, *, hide=()) -> np.ndarray:
             # from here until the capture ends they hold still (the tiles
             # move the camera).
             window.Render()
-        labels = _overlay_props(renderer, hidden) if scale > 1 else []
-        if scale <= 1 or not labels:
+        if scale <= 1:
             window.Render()
             return _read(window, scale)
+        labels = _overlay_props(renderer, hidden)
         # The labels leave the renderer for the length of the capture; the
         # tiled geometry is drawn without them and they are laid over it.
         _capturing += 1
@@ -286,11 +406,15 @@ def capture(window, renderer, scale: int = 1, *, hide=()) -> np.ndarray:
             prop.SetVisibility(False)
         try:
             # The tiling draws every tile itself: no render first.
-            base = _read(window, scale)
+            with _Thickened(window, scale):
+                base = (_in_one if renderer.GetUseSSAO()
+                        else _read)(window, scale)
         finally:
             for prop in labels:
                 prop.SetVisibility(True)
             _capturing -= 1
+        if not labels:
+            return base
         width, height = (int(v) for v in window.GetSize())
         rgb, coverage, where = _label_layer(renderer, labels, width, height,
                                             scale)
@@ -316,21 +440,56 @@ def capture(window, renderer, scale: int = 1, *, hide=()) -> np.ndarray:
             logger.debug('re-render after a capture failed', exc_info=True)
 
 
-#: The PNG writes held back by :func:`deferred_writes`, or None.
+#: The writes held back by :func:`deferred_writes`, or None.
 _deferred: list | None = None
+#: The threads that still write a picture, the oldest first: a dict, for its
+#: order, of each with the files it writes.
+_writers: dict = {}
+
+
+async def all_written() -> None:
+    """DP-8740. Wait until no picture is being written any more.
+
+    A large drawing takes seconds. The case it is written in is neither
+    closed nor copied before it is there.
+    """
+    while _writers:
+        for thread in list(_writers):
+            await asyncio.to_thread(thread.join)
+
+
+def write_later(path, write) -> bool:
+    """Queue ``write(path)`` and return True inside :class:`deferred_writes`;
+    else False, and the caller writes. *write* gets no VTK and no Qt widget."""
+    if _deferred is None:
+        return False
+    path = Path(path)
+    part = whole_files.part_of(path) or whole_files.Part(path)
+    inside = part.folder / path.name
+    inside.write_bytes(b'')                         # the name is taken
+    part.written_later()
+    _deferred.append((write, inside, part))
+    return True
 
 
 class deferred_writes:
-    """Hold back the PNG writes made inside the block (DP-2741).
+    """Hold back the writes of PNG files and, DP-8740, of drawings made
+    inside the block (DP-2741).
 
     Encoding a 2x snapshot (3840 x 1744) took 0.22 s of the 0.71 s the GUI
     stood still on Save.  Inside the block :func:`write_array` copies the
-    pixels, reserves the file name with an empty file (so the next numbered
-    name moves on) and queues the write; :meth:`start` then encodes and
-    writes them on a worker thread -- numpy and zlib, no VTK and no Qt -- and
-    swaps each file in whole.  The Save button and the API's snapshot use
-    it; the API answers once the file is down (``presentation_bridge``'s
-    ``settle``, awaited by the facade).
+    pixels and queues the write; :meth:`start` then encodes and writes them
+    on a worker thread -- numpy and zlib, no VTK and no Qt.  A drawing of
+    200,000 faces took 10 s and more to put in order and to write; it is read
+    here and the rest is queued in the same way.  The Save button
+    and the API's snapshot use it; the API answers once the file is down
+    (``presentation_bridge``'s ``settle``, awaited by the facade).
+
+    DP-8124.  Each file is written in a ``whole_files.Part``, that of the
+    ``whole`` block it is in or one of its own, and the worker puts it in
+    place: until then no file has the name.  An empty file in the part keeps
+    the name from the next snapshot (``snapshot.numbered_name``).  What was
+    not written, and why, is in ``failed`` of the thread.
     """
 
     def __init__(self):
@@ -345,38 +504,51 @@ class deferred_writes:
     def __exit__(self, *exc):
         global _deferred
         _deferred = self._outer
+        if exc and exc[0] is not None:
+            self.drop()
         return False
+
+    def drop(self) -> None:
+        """Write none of the queued files."""
+        jobs, self.jobs = self.jobs, []
+        for _write, _path, part in jobs:
+            part.discard()
 
     def start(self):
         """Write the queued files on a worker thread; returns the thread, or
         None when nothing was queued."""
         if not self.jobs:
             return None
-        import threading
-
         jobs, self.jobs = list(self.jobs), []
-        thread = threading.Thread(target=_write_jobs, args=(jobs,),
-                                  name='snapshot-png', daemon=False)
+        failed: list = []
+        files = {part.target.parent / path.name for _w, path, part in jobs}
+        # Two pictures of one name: the one asked for last is there at the end.
+        before = [thread for thread, its in list(_writers.items())
+                  if its & files]
+        thread = threading.Thread(
+            target=_write_jobs, args=(jobs, failed, before),
+            name='picture-writer', daemon=False)
+        thread.failed = failed
+        _writers[thread] = files
         thread.start()
         return thread
 
 
-def _write_jobs(jobs) -> None:
-    import os
-    from pathlib import Path
-
-    for rgb, path in jobs:
-        path = Path(path)
-        part = path.with_name(path.name + '.part')
-        try:
-            part.write_bytes(encode_png(rgb))
-            os.replace(part, path)
-        except Exception:                                     # noqa: BLE001
-            logger.exception('writing %s failed', path)
+def _write_jobs(jobs, failed: list, before=()) -> None:
+    try:
+        for thread in before:
+            thread.join()
+        for write, path, part in jobs:
+            target = part.target.parent / path.name
             try:
-                part.unlink(missing_ok=True)
-            except OSError:
-                pass
+                write(path)
+                part.finish()
+            except Exception as error:                        # noqa: BLE001
+                logger.exception('writing %s failed', target)
+                failed.append((target, error))
+                part.discard()
+    finally:
+        _writers.pop(threading.current_thread(), None)
 
 
 def encode_png(rgb: np.ndarray, level: int = 6) -> bytes:
@@ -413,11 +585,10 @@ def write_array(rgb: np.ndarray, path, fmt: str) -> None:
     """Write an ``(h, w, 3)`` array as PNG or JPEG (a PNG is queued instead
     inside :class:`deferred_writes`)."""
     if _deferred is not None and fmt.upper() == 'PNG':
-        from pathlib import Path
-
-        Path(path).write_bytes(b'')                 # the name is taken
-        _deferred.append((np.array(rgb[..., :3], dtype=np.uint8), path))
+        kept = np.array(rgb[..., :3], dtype=np.uint8)
+        write_later(path, lambda inside: inside.write_bytes(encode_png(kept)))
         return
+    from vtkmodules.vtkCommonMisc import vtkErrorCode
     from vtkmodules.util.numpy_support import numpy_to_vtk
     from vtkmodules.vtkCommonDataModel import vtkImageData
     from vtkmodules.vtkIOImage import vtkJPEGWriter, vtkPNGWriter
@@ -433,3 +604,7 @@ def write_array(rgb: np.ndarray, path, fmt: str) -> None:
     writer.SetFileName(str(path))
     writer.SetInputData(image)
     writer.Write()
+    code = writer.GetErrorCode()                    # it only logs a full disk
+    if code:
+        raise OSError(f'{path} could not be written: '
+                      f'{vtkErrorCode.GetStringFromErrorCode(code)}')

@@ -220,7 +220,7 @@ def _cad_check(parameters: dict) -> dict:
 
     shape, _model = read_cad(parameters['cad_artifact'])
     findings = check_cad(shape, unit_factor=float(
-        parameters.get('unit_factor') or 1.0))
+        parameters.get('unit_factor') or 1.0), bounds=parameters.get('bounds'))
     return {'findings': [finding_to_json(item) for item in findings]}
 
 
@@ -255,7 +255,7 @@ def _cad_repair_preview(parameters: dict) -> dict:
     output = _output(parameters)
     store = GeometryArtifactStore(parameters['case_path'])
     preview = store._preview_cad_repair_plan_here(
-        dict(parameters['plan']))
+        dict(parameters['plan']), wanted=parameters.get('wanted') or ())
     surface = output / 'healed.vtp'
     public = {key: value for key, value in preview.items()
               if not key.startswith('_')}
@@ -282,10 +282,16 @@ def _export_dataset(parameters: dict) -> dict:
 
         use_runtime(runtime.get('distribution'), runtime.get('user'),
                     runtime.get('python'), runtime.get('kind'))
-    fmt = str(parameters['format'])
-    method = getattr(ImportExportService(), f'export_{fmt}')
+    fmt, options = str(parameters['format']), {}
+    if parameters.get('project') is not None:                # DP-7843
+        from foammesh.core.import_export.handoff import ProjectSnapshot
+        options['db'] = ProjectSnapshot(**parameters['project'])
+    if parameters.get('record') is False:
+        options['record'] = False
+    method = getattr(ImportExportService(
+        staging_id=str(parameters.get('staging_id') or '')), f'export_{fmt}')
     result = method(Path(parameters['case_path']),
-                    Path(parameters['destination']))
+                    Path(parameters['destination']), **options)
     from foammesh.core.facade.domain_operations import _to_payload
 
     return {'result': dict(_to_payload(result))}
@@ -315,9 +321,26 @@ def _cad_move_solid(parameters: dict) -> dict:
     return answer
 
 
+def _cad_leave_out(parameters: dict) -> dict:
+    """DP-7690. The stored solid without the bodies that were deleted
+    (:mod:`foammesh.core.geometry.removal`)."""
+    from foammesh.core.geometry import removal
+    from foammesh.core.geometry.cad.worker_client import file_digest
+
+    path = _output(parameters) / 'left.brep'
+    try:
+        answer = removal.write_solid_without(
+            parameters['cad_artifact'], parameters['faces'], path,
+            unit_factor=float(parameters.get('unit_factor') or 1.0))
+    except removal.PartNotApart as error:
+        return {'refused': str(error)}
+    return {**answer, 'brep': {'path': str(path), 'sha256': file_digest(path)}}
+
+
 _OPERATIONS = {
     'cad.import': _cad_import,
     'cad.check': _cad_check,
+    'cad.leave_out': _cad_leave_out,
     'cad.move_solid': _cad_move_solid,
     'cad.sheets_apart': _cad_sheets_apart,
     'cad.solids': _cad_solids,

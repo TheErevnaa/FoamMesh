@@ -55,6 +55,9 @@ QCheckBox:disabled, QRadioButton:disabled, QLabel:disabled {
 
 QLabel[foammeshStatus="success"] { color: {{status.success}}; }
 QLabel[foammeshStatus="warning"] { color: {{status.warning}}; }
+/* DP-7375. The two middle levels of a mesh: Fair and Poor. */
+QLabel[foammeshStatus="fair"] { color: {{status.fair}}; }
+QLabel[foammeshStatus="poor"] { color: {{status.poor}}; }
 QLabel[foammeshStatus="error"] { color: {{status.error}}; }
 QLabel[foammeshStatus="info"] { color: {{status.info}}; }
 /* Plan 40 UXD6: an entry the product will not take sits in a red outline, with its one-line note under it. */
@@ -67,9 +70,10 @@ QToolButton#gmshCvtSurfaceChip[unknownTag="true"] { color: {{status.error}}; bor
    both themes; a Gmsh tool fold has no card round it; the fit-to-screen
    scroll host is see-through. */
 QLabel#qualityVerdictBadge { color: {{background.surface}}; background: {{foreground.secondary}}; border-radius: 6px; padding: 6px 18px; }
-QLabel#qualityVerdictBadge[verdict="pass"] { background: {{status.success}}; }
-QLabel#qualityVerdictBadge[verdict="warn"] { background: {{status.warning}}; }
-QLabel#qualityVerdictBadge[verdict="fail"] { background: {{status.error}}; }
+QLabel#qualityVerdictBadge[level="good"] { background: {{status.success}}; }
+QLabel#qualityVerdictBadge[level="fair"] { background: {{status.fair}}; }
+QLabel#qualityVerdictBadge[level="poor"] { background: {{status.poor}}; }
+QLabel#qualityVerdictBadge[level="unusable"] { background: {{status.error}}; }
 QGroupBox[gmshToolsFold="true"] { border: none; margin: 0px; padding: 0px; }
 QScrollArea#fitScreenScroll { background: transparent; border: none; }
 QLabel#inlineNote, QLabel#inlineBanner { padding: 1px 4px; }
@@ -114,6 +118,10 @@ QPushButton[foammeshRole="primary"]:hover {
     background: {{accent.fill.hover}};
     border-color: {{accent.hover}};
 }
+QPushButton[foammeshRole="primary"]:focus {               /* DP-8483 */
+    border: 2px solid {{foreground.strong}};
+    padding: 2px 11px;
+}
 QPushButton[foammeshRole="primary"]:disabled {
     background: {{background.elevated}};
     color: {{foreground.muted}};
@@ -128,6 +136,10 @@ QPushButton[foammeshFlat="true"], QToolButton[foammeshFlat="true"] {
     border: none;
 }
 QPushButton[foammeshFlat="true"]:hover, QToolButton[foammeshFlat="true"]:hover {
+    background: {{background.elevated}};
+    border-radius: 6px;
+}
+QPushButton[foammeshFlat="true"]:focus {                  /* DP-8483 */
     background: {{background.elevated}};
     border-radius: 6px;
 }

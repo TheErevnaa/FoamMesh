@@ -1,6 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import logging
+import threading
+
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor
 
@@ -9,14 +12,20 @@ from foammesh.support.weak_slot import weak_slot
 
 from foammesh.app import app
 from foammesh.db.configurations_schema import CFDType, GeometryType, Shape
-from foammesh.core.mesh.sizing import base_cell_size, stand_off_bounds
-from foammesh.core.mesh.domain_box import authored_base_cell
+from foammesh.core.mesh.background_estimate import base_cell
+from foammesh.core.facade import imported_surfaces
+from foammesh.core.facade.errors import FacadeError
+from foammesh.core.geometry import tied
 from foammesh.core.selection import (
     SelectionEntity, SelectionKind, SelectionStatus)
 from foammesh.rendering.actor_info import GeometryActor, RegionMarkerActor
 from foammesh.rendering.vtk_loader import (hexPolyData, cylinderPolyData, spherePolyData, polygonPolyData,
                                            planePolyData, diskPolyData, openPlatePolyData)
+from foammesh.view.geometry.replaced_surfaces import off_the_model
 from foammesh.view.main_window.actor_manager import ActorManager, _union
+from foammesh.view.theming.patch_palette import slot_order
+
+logger = logging.getLogger(__name__)
 
 
 #: The three open searchable surfaces, by the value stored in the database.
@@ -114,6 +123,22 @@ def seedColour(verdict) -> str:
     return _SEED_FALLBACK_COLOURS.get(verdict, '#d9a21b')
 
 
+def _bodyOf(geometry) -> str:
+    """The volume a surface is listed under (DP-8735); '' for none."""
+    volume = geometry.value('volume')
+    return '' if volume is None else str(volume)
+
+
+def _shapeOf(shape, volume):
+    """What the picture of a drawn shape is made from (DP-8505)."""
+    try:
+        return (shape, str(volume.vector('point1')),
+                str(volume.vector('point2')), str(volume.value('radius')),
+                _innerRadius(volume))
+    except Exception:  # noqa: BLE001 - a row it cannot say it of
+        return object()
+
+
 def _readConfiguration():
     """A read-only look at the case configuration, copying nothing.
 
@@ -148,6 +173,12 @@ class GeometryManager(ActorManager):
     #: Plan 36 RP6. The space of the seed being placed is known now (the
     #: labelling job came back), so what the form says about it can change.
     seedSpaceChanged = Signal()
+    #: DP-8152. A thread -> the window's: (the work's number, its future).
+    _seedClassified = Signal(int, object)
+
+    #: DP-8344. The Gmsh model that is drawn, and the surfaces not on it.
+    _buildModel = None
+    _replaced = frozenset()
 
     def __init__(self):
         super().__init__()
@@ -156,6 +187,13 @@ class GeometryManager(ActorManager):
         #: DP-818. The inside/outside test, built once per geometry state.
         self._seedClassifier = None
         self._seedClassifierKey = None
+        #: DP-8152. The test of a large geometry, being made beside the
+        #: window: its number, and what ends it.
+        self._seedWork = 0
+        self._seedStop = None
+        #: Where each region's glyph stands, to colour it once it is known.
+        self._markerPoints = {}
+        self._seedClassified.connect(self._onSeedClassified)
         #: DP-818. The live seed being placed, and the opacities the geometry
         #: had before it was faded for placing it.
         self._seedPreview = None
@@ -219,6 +257,7 @@ class GeometryManager(ActorManager):
         if self._regionVolumes is not None:
             self._regionVolumes.end()
             self._regionVolumes.reset()
+        self._stopSeedWork()
         app.selectionService.remove_owner('geometry-db')
         super().clear()
 
@@ -253,6 +292,13 @@ class GeometryManager(ActorManager):
 
     def polyData(self, gId):
         return self._actorInfos[gId].dataSet()
+
+    def hasReferenceSurface(self) -> bool:
+        """Whether :meth:`referenceSurface` has a surface to give."""
+        return any(
+            isinstance(info, GeometryActor) and info.dataSet() is not None
+            and info.dataSet().GetNumberOfCells() > 0
+            for info in self._actorInfos.values())
 
     def referenceSurface(self, transform=None):
         """DP-713. The loaded geometry as one surface to measure a mesh by.
@@ -398,14 +444,27 @@ class GeometryManager(ActorManager):
             parts.announce()
         self._loadedKey = key
 
-    def _load(self):
-        self._clearGeometry()
-        self._visibility = True
+    def _model(self) -> tuple:
+        """Which surfaces the scene holds, and the box round them."""
+        return ({key for key in self._actorInfos
+                 if not str(key).startswith('region:')},
+                self.getSurfaceBounds())
 
+    def _load(self):
         # Plan 50 IP11 (DP-6342). One uncopied read serves the list, every
         # surface's stored polydata and the region seeds.
         db = _readConfiguration()
         geometries = db.getElements('geometry')
+        # DP-8505. A step forth or back stores something and so asks for the
+        # scene again; what is drawn already stays (0.7 s for 906 surfaces).
+        same = self._isDrawn(geometries, db)
+        before, hidden = None if same else self._model(), not self._visibility
+        if same:
+            self._clearTransient()
+        else:
+            self._clearGeometry()
+        self._visibility = True
+
         # DP-6497. Each body's surfaces, gathered in one pass (a scan of
         # every row per body was quadratic in a 500-body import).
         children = {}
@@ -414,8 +473,11 @@ class GeometryManager(ActorManager):
                 str(child_id))
         entities = []
         for gId, geometry in geometries.items():
-            self._add(gId, geometry, geometries.get(geometry.value('volume')),
-                      db=db)
+            if not same:
+                self._add(gId, geometry,
+                          geometries.get(geometry.value('volume')), db=db)
+            elif str(gId) in self._actorInfos:
+                self._actorInfos[str(gId)].body = _bodyOf(geometry)
             geometry_type = geometry.value('gType')
             if geometry_type == GeometryType.VOLUME.value:
                 actor_ids = tuple(children.get(str(gId), ()))
@@ -429,11 +491,92 @@ class GeometryManager(ActorManager):
                 metadata=(('cfd_type', geometry.value('cfdType')),)))
         app.selectionService.synchronize(entities, owner='geometry-db')
 
-        self._assignPalettes()
+        if not same or not self._hasPalette():
+            self._assignPalettes()
+        gone, self._replaced = self._replaced, self._replacedNow()
+        if same and not hidden:
+            for key in gone - self._replaced:
+                if key in self._actorInfos:
+                    self._displayControl.reveal(self._actorInfos[key])
+        self._takeReplacedOut()
         # The seed markers come last so the glyph is sized from the model that
         # is actually loaded, not from an empty scene.
         self.reloadRegions(db=db)
-        self.fitDisplay()
+        # DP-7642. A changed setting builds the same surfaces again. The ones
+        # a mesh had taken off the screen came back on top of it, and the
+        # view was turned back to its first direction.
+        if not same and (not before[0] or self._model() != before):
+            self.fitDisplay()
+            return
+        self._framed = True
+        if hidden:
+            self.hide()
+        else:
+            self.applyToDisplay()
+
+    def _isDrawn(self, geometries, db) -> bool:
+        """DP-8505. Whether the scene shows these rows already.
+
+        It is asked of the actors, not of a note about the last load: a
+        surface added, taken away, renamed or moved by any other way is seen.
+        """
+        drawn = {str(key): info for key, info in self._actorInfos.items()
+                 if isinstance(info, GeometryActor)}
+        if not drawn:
+            return False
+        wanted, renamed = 0, {}
+        for gId, geometry in geometries.items():
+            if geometry.value('gType') != GeometryType.SURFACE.value:
+                continue
+            volume = geometries.get(geometry.value('volume'))
+            shape = geometry.value('shape')
+            info = drawn.get(str(gId))
+            if shape != Shape.TRI_SURFACE_MESH.value and volume is None:
+                if info is not None:
+                    return False
+                continue
+            if info is None:
+                return False
+            if info.name() != geometry.value('name'):
+                renamed[str(gId)] = str(geometry.value('name'))
+            if shape == Shape.TRI_SURFACE_MESH.value:
+                try:
+                    if (getattr(info, 'drawnShape', False)
+                            or info.dataSet() is not db.geometryPolyData(
+                                geometry.value('path'))):
+                        return False
+                except KeyError:
+                    return False
+            else:
+                source, data = getattr(info, 'drawnFrom', (None, None))
+                if (data is None or info.dataSet() is not data
+                        or source != _shapeOf(shape, volume)):
+                    return False
+            wanted += 1
+        if wanted != len(drawn):
+            return False
+        for gId, name in renamed.items():       # a name needs no new surface
+            self._updateActorName(gId, name)
+        return True
+
+    def _hasPalette(self) -> bool:
+        """Whether each surface has the slot of its place already."""
+        shown = {key: info for key, info in self._actorInfos.items()
+                 if isinstance(info, GeometryActor)}
+        return all(getattr(shown[key], '_paletteIndex', None) == index
+                   for index, key in enumerate(slot_order(shown)))
+
+    def _clearTransient(self):
+        """What :meth:`_clearGeometry` takes away beside the surfaces."""
+        self.clearFindingHighlight()
+        self._clearSeedPreview()
+        self._clearExcludePreview()
+        self.fadeGeometryForSeed(False)
+        if self._regionVolumes is not None:
+            self._regionVolumes.end()
+            self._regionVolumes.reset()
+        self._stopSeedWork()
+        app.selectionService.remove_owner('geometry-db')
 
     def suppressRegionMarker(self, region_id):
         """Stand one seed glyph down while its form owns the point.
@@ -460,9 +603,29 @@ class GeometryManager(ActorManager):
         external-flow seed, or a mistyped one -- grew the box the Base Grid
         page derived by the seed's distance plus the glyph's radius. The
         block that is written is derived from the surfaces alone.
+
+        DP-7863. A drawn shape that only refines is not the model either: the
+        base grid grew to reach a box left behind by a move, and nothing said
+        that the box refines nothing. Its extent counts when there is no
+        other (a case of drawn shapes alone).
         """
-        return _union(info.bounds() for info in self._actorInfos.values()
-                      if not isinstance(info, RegionMarkerActor))
+        shown = {str(key): info for key, info in self._actorInfos.items()
+                 if not isinstance(info, RegionMarkerActor)}
+        # The case is read only when a drawn shape is on show: this is asked
+        # for every seed and at every load.
+        extra = (shown.keys() & self._onlyRefining()
+                 if any(getattr(info, 'drawnShape', False)
+                        for info in shown.values()) else ())
+        return _union(info.bounds() for key, info in shown.items()
+                      if key not in extra or len(extra) == len(shown))
+
+    @staticmethod
+    def _onlyRefining() -> set[str]:
+        try:
+            return tied.only_refining(_readConfiguration().data())
+        except (AttributeError, FacadeError, LookupError, RuntimeError,
+                TypeError):
+            return set()                    # no case, or a test stand-in
 
     def reloadRegions(self, db=None):
         """Rebuild the region seed markers from what the database now holds.
@@ -498,8 +661,9 @@ class GeometryManager(ActorManager):
                 # The glyph is sized from the model, and reading the model
                 # bounds walks every actor in the scene. A case with no seeds
                 # in it - which is every case until someone adds one - should
-                # not pay for that on each reload.
-                bounds, measured = self.getBounds(), True
+                # not pay for that on each reload. DP-7243: the model, not
+                # the markers themselves.
+                bounds, measured = self.getSurfaceBounds(), True
             marker = (None if str(region_id) == self._suppressedRegion
                       else self._addRegionMarker(region_id, region, bounds))
             regions.append(SelectionEntity(
@@ -535,7 +699,7 @@ class GeometryManager(ActorManager):
             return
         if bounds is None:
             try:
-                bounds = self.getBounds()
+                bounds = self.getSurfaceBounds()                # DP-7243
             except (AttributeError, TypeError, ValueError):
                 return          # a scene that cannot be measured draws none
         colour = QColor(excludeColour())
@@ -572,13 +736,14 @@ class GeometryManager(ActorManager):
         self.add(marker)
         # DP-818. Green in the fluid, red in a hole or beyond the wall, so a
         # seed in the wrong space is visible without opening its form.
+        self._markerPoints[marker.id()] = tuple(point)
         marker.setColor(QColor(seedColour(self.classifySeed(point))))
         marker.setVisible(self._regionMarkersShown)
         return marker.id()
 
     # -- DP-818: where a seed is, and whether it is in the fluid -------------
 
-    def _seedComponents(self):
+    def _seedComponents(self, known=None):
         """The closed parts a seed is judged against, with a cache key.
 
         Plan 36 RP3. The choice itself is core's ``seed_components``, the one
@@ -605,18 +770,31 @@ class GeometryManager(ActorManager):
         except Exception:                                     # noqa: BLE001
             relations = None
         return seed_components(surfaces, geometries, bounding_hex6=boundingHex6,
-                               relations=relations)
+                               relations=relations, known=known)
 
     def seedClassifier(self):
         """The inside/outside test for the loaded geometry, built once.
 
         Built again only when a surface is added, removed or changed, so a
         form can ask it on every keystroke without re-reading the model.
+
+        DP-8152. ``None`` while that of a large geometry is being made
+        beside the window; `seedSpaceChanged` says when it is there.
         """
+        from foammesh.core.mesh import seed_work
         from foammesh.core.mesh.seed_classifier import SeedClassifier
 
-        components, key = self._seedComponents()
-        if self._seedClassifier is None or key != self._seedClassifierKey:
+        components, key = self._seedComponents(self._seedClassifierKey)
+        if key != self._seedClassifierKey or (
+                self._seedClassifier is None and self._seedStop is None):
+            if components is None:
+                components, key = self._seedComponents()
+            self._stopSeedWork()
+            if seed_work.is_large(components):
+                self._seedClassifier = None
+                self._startSeedWork(components)
+                self._seedClassifierKey = key
+                return None
             try:
                 self._seedClassifier = SeedClassifier(components)
             except Exception:                                 # noqa: BLE001
@@ -624,9 +802,60 @@ class GeometryManager(ActorManager):
             self._seedClassifierKey = key
         return self._seedClassifier
 
+    def _startSeedWork(self, components) -> None:
+        from foammesh.core.mesh import seed_work
+
+        try:
+            case_path = app.facadeClient.case_root
+        except Exception:                                     # noqa: BLE001
+            case_path = None
+        self._seedStop = stop = threading.Event()
+        work, classified = self._seedWork, self._seedClassified
+
+        def done(future):
+            try:
+                classified.emit(work, future)
+            except RuntimeError:                  # the manager has gone
+                pass
+
+        seed_work.start(
+            seed_work.classifier,
+            [seed_work.arrays_of(surface) for surface in components
+             if surface is not None and surface.GetNumberOfCells()],
+            case_path, stop.is_set).add_done_callback(done)
+
+    def _stopSeedWork(self) -> None:
+        self._seedWork += 1
+        if self._seedStop is not None:
+            self._seedStop.set()
+            self._seedStop = None
+            self._seedClassifierKey = None
+
+    def _onSeedClassified(self, work, future) -> None:
+        from foammesh.core.mesh.seed_classifier import SeedClassifier
+
+        if work != self._seedWork:
+            return
+        self._seedStop = None
+        try:
+            self._seedClassifier = future.result()
+        except Exception:                                     # noqa: BLE001
+            self._seedClassifier = SeedClassifier([])
+        for marker, point in tuple(self._markerPoints.items()):
+            info = self._actorInfos.get(marker)
+            if info is None:
+                del self._markerPoints[marker]
+            else:
+                info.setColor(QColor(seedColour(self.classifySeed(point))))
+        self._displayControl.refreshView()
+        self.seedSpaceChanged.emit()
+
     def classifySeed(self, point) -> str:
-        """'inside', 'outside', 'on_surface' or 'unknown' for *point*."""
-        return self.seedClassifier().classify(point)
+        """'inside', 'outside', 'on_surface' or 'unknown' for *point*;
+        'working' while a large geometry is being measured (DP-8152)."""
+        classifier = self.seedClassifier()
+        return ('working' if classifier is None
+                else classifier.classify(point))
 
     def setRegionMarkersShown(self, shown: bool):
         """Show the seed glyphs while Domain & Regions is up, hide them after."""
@@ -1005,11 +1234,43 @@ class GeometryManager(ActorManager):
         A surface the user has coloured by hand keeps that choice -- palette
         slots only ever set the *default*.
         """
-        self.assignPatchPalette(GeometryActor, 'patch')
+        self._colouringAll = True
+        try:
+            self.assignPatchPalette(GeometryActor, 'patch')
+        finally:
+            self._colouringAll = False
+        self._tellTheMeshTheColours()
         # The palette is assigned only once every actor is in, so the colours
         # the viewport overlay picked up while they were being added one at a
         # time are a step behind. Say so once, at the end.
         self._displayControl.partsChanged.emit()
+
+    def surfaceColours(self) -> dict:
+        """DP-7641. ``{patch name: colour}`` of the surfaces, by the name a
+        mesh gives the patch of each."""
+        from foammesh.core.mesh.presentation import patch_name_of
+        return {patch_name_of(info.name()): info.color().name()
+                for info in self._actorInfos.values()
+                if isinstance(info, GeometryActor)}
+
+    def applyTheme(self, tokens):
+        self._colouringAll = True
+        try:
+            super().applyTheme(tokens)
+        finally:
+            self._colouringAll = False
+        self._tellTheMeshTheColours()
+
+    #: Every surface is being coloured: the mesh is told once, at the end.
+    _colouringAll = False
+
+    def _tellTheMeshTheColours(self, *_ignored):
+        if self._colouringAll:
+            return
+        mesh = getattr(app.window, 'meshManager', None)
+        follow = getattr(mesh, 'followSurfaceColours', None)
+        if callable(follow):
+            follow()
 
     def nextPaletteSlot(self) -> int:
         """The palette slot the next surface written to the case will take.
@@ -1067,11 +1328,72 @@ class GeometryManager(ActorManager):
                                 metadata=entity.metadata))
 
     def updateIndependentSurface(self, gId, surface: Element):
+        if gId not in self._actorInfos:
+            return          # DP-7758: a row with no surface is not drawn
         self._updateActorName(gId, surface.value('name'))
         if surface.enum('shape') == Shape.TRI_SURFACE_MESH:
             self.update(gId, self._surfaceToPolyData(surface))
 
         self.applyToDisplay()
+
+    def buildDrawn(self, model) -> None:
+        """DP-8344. The Gmsh model on screen is *model* (``None``: there is
+        none any more). The imported surfaces a build step took off it, or
+        changed, are out of the picture while it is drawn."""
+        self._buildModel = model
+        before = self._replaced
+        self._replaced = self._replacedNow()
+        if not self._visibility or not (before or self._replaced):
+            return
+        with self._partsToldOnce():
+            for key in before - self._replaced:
+                if key in self._actorInfos:
+                    self._displayControl.reveal(self._actorInfos[key])
+            self._takeReplacedOut()
+        self.applyToDisplay()
+
+    def _replacedNow(self) -> set:
+        from foammesh.core.gmsh.execution import has_built_model
+        from foammesh.core.gmsh.geometry_build import load_replaced
+
+        path = getattr(getattr(app, 'project', None), 'path', None)
+        try:
+            if self._buildModel is None or not path \
+                    or not has_built_model(path):
+                return set()
+        except OSError:
+            return set()
+        gone = set(load_replaced(path))
+        drawn = {key: info for key, info in self._actorInfos.items()
+                 if isinstance(info, GeometryActor)}
+        return ({key for key, info in drawn.items() if info.name() in gone}
+                | off_the_model(self._buildModel, {
+                    key: info.dataSet() for key, info in drawn.items()}))
+
+    def leaveReplacedOut(self) -> None:
+        """DP-8511. A view mode showed the bodies again, and with them the
+        surfaces a build step took off the model on screen."""
+        if self._replaced:
+            self._takeReplacedOut()
+            self.applyToDisplay()
+
+    def _takeReplacedOut(self) -> None:
+        for key in self._replaced:
+            if key in self._actorInfos:
+                self._displayControl.hide(self._actorInfos[key])
+
+    def _show(self):
+        super()._show()
+        if self._replaced:
+            self._takeReplacedOut()
+            self.applyToDisplay()
+
+    def reveal(self) -> bool:
+        changed = super().reveal()
+        if self._replaced:
+            self._takeReplacedOut()
+            self.applyToDisplay()
+        return changed
 
     def removeGeometry(self, gIds):
         for gId in gIds:
@@ -1123,6 +1445,7 @@ class GeometryManager(ActorManager):
             actor_id for actor_id, role in roles.items()
             if role in {'selected', 'preview'}]
         self._displayControl.setSelectedActors(selected_actor_ids)
+        shown = [info.isVisible() for info in self._actorInfos.values()]
         for actor_id in self._selectionHiddenActors - hidden:
             if actor_id in self._actorInfos:
                 self._actorInfos[actor_id].setVisible(True)
@@ -1138,6 +1461,10 @@ class GeometryManager(ActorManager):
             # the next click anywhere in the viewport.
             actor_info.setHighlightRole(roles.get(actor_id))
         self._selectionHiddenActors = hidden
+        follow = getattr(self._displayControl, 'followShownParts', None)
+        if follow is not None and shown != [
+                info.isVisible() for info in self._actorInfos.values()]:
+            follow()                                        # DP-8736
         self._displayControl.refreshView()
 
     def getBoundingHex6(self):
@@ -1182,57 +1509,42 @@ class GeometryManager(ActorManager):
         numbers, so a user sizing a boundary layer or a feature refinement
         was sizing it against the wrong cell. A Hex6 the user modelled is
         left alone, the same as on the Base grid page.
+
+        DP-7243. The block is measured on the surfaces, as the writer does: a
+        seed or an exclude point beside the model is not part of it.
+
+        DP-8303. Taken from the writer, not worked out here a second time:
+        an Auto size left the Mesh size choice out and was twice the cell of
+        the mesh on Medium. ``None`` while there is no block to measure.
         """
-        gId, geometry = self.getBoundingHex6()
-
-        db = app.facadeClient.checkout()
-        baseGrid = db.getElement('baseGrid')
-
-        # Plan 37 #9. Hand-written blocks are what blockMesh builds, at the
-        # Scale the writer gives them: their vertices times Scale over their
-        # own counts, not the geometry's box over the page's counts.
-        authored = authored_base_cell(db)
-        if authored is not None:
-            return authored
-
-        if geometry is None:
-            x1, x2, y1, y2, z1, z2 = stand_off_bounds(
-                self.getBounds().toTuple(), baseGrid.float('standoff'))
-        else:
-            x1, y1, z1 = geometry.vector('point1')
-            x2, y2, z2 = geometry.vector('point2')
-
-        # Plan 37 #9. In target-size mode the counts stored beside the target
-        # belong to the other mode, so dividing by them named a cell the
-        # writer never builds; the base cell there is the target itself.
-        def stored(name):
-            try:
-                return baseGrid.value(name)
-            except Exception:  # noqa: BLE001 - an element without the field
-                return None
-
-        block = (x1, x2, y1, y2, z1, z2)
-        mode = stored('sizingMode')
-        if str(getattr(mode, 'value', mode)) == 'target_size' and str(getattr(
-                stored('fineZone/method'), 'value',
-                stored('fineZone/method')) or 'none') not in ('none', 'None'):
-            from foammesh.core.mesh import fine_zone
-            # The surfaces' extent, as the writer takes it (DP-821).
-            extent = self.getSurfaceBounds()
-            zone = None if extent is None else fine_zone.of_grid(
-                lambda path: stored(path.split('/', 1)[1]), extent.toTuple())
-            if zone is not None:
-                block = zone.bounds     # Plan 58: Auto comes from the zone
-        return base_cell_size(
-            block, mode=mode,
-            target=stored('targetCellSize'),
-            counts=tuple(baseGrid.float(f'numCells{axis}') for axis in 'XYZ'))
+        extent = self.getSurfaceBounds()
+        return base_cell(app.facadeClient.checkout(),
+                         None if extent is None else extent.toTuple())
 
 
     def _add(self, gId, geometry, volume, db=None):
         if geometry.value('gType') == GeometryType.SURFACE.value:
-            self.add(GeometryActor(self._surfaceToPolyData(geometry, volume, db=db),
-                                   gId, geometry.value('name')))
+            if (volume is None and geometry.value('shape')
+                    != Shape.TRI_SURFACE_MESH.value):
+                # DP-7278. The side of a shape that is gone: it is drawn from
+                # the shape's own points, so there is nothing to draw.
+                return
+            polyData = self._surfaceToPolyData(geometry, volume, db=db)
+            if polyData is None:
+                # DP-7758. Its surface is neither in the case nor in an
+                # imported file. The row stays in the list; it has no picture.
+                logger.warning('The surface "%s" has no geometry in the case, '
+                               'so it is not shown.', geometry.value('name'))
+                return
+            actor = GeometryActor(polyData, gId, geometry.value('name'))
+            actor.body = _bodyOf(geometry)
+            actor.drawnShape = (                               # DP-7863
+                geometry.value('shape') != Shape.TRI_SURFACE_MESH.value)
+            if actor.drawnShape:                               # DP-8505
+                actor.drawnFrom = (
+                    _shapeOf(geometry.value('shape'), volume), polyData)
+            self.add(actor)
+            actor.colorChanged.connect(weak_slot(self._tellTheMeshTheColours))
 
     def _surfaceToPolyData(self, surface, volume=None, db=None):
         shape = surface.value('shape')
@@ -1241,7 +1553,16 @@ class GeometryManager(ActorManager):
             # Plan 50 IP11 (DP-6342). Was a whole checkout per surface.
             if db is None:
                 db = _readConfiguration()
-            polyData = db.geometryPolyData(surface.value('path'))
+            try:
+                polyData = db.geometryPolyData(surface.value('path'))
+            except KeyError:
+                polyData = None
+            if polyData is None:
+                # DP-7758. A row that was saved without its triangles.
+                polyData = imported_surfaces.surface_of(
+                    getattr(getattr(app, 'project', None), 'path', None),
+                    {name: surface.value(name)
+                     for name in ('geometryId', 'patchUuid')})
         else:
             if shape == Shape.HEX.value:
                 polyData = hexPolyData(volume.vector('point1'), volume.vector('point2'))

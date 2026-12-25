@@ -91,9 +91,11 @@ class ListTable(QFrame):
 
         columnCount = len(widths)
 
+        # DP-7911. Asked by place: a cell read here would outlive its widget.
+        taken = {layout.getItemPosition(index)[:2]
+                 for index in range(layout.count())}
         for i in range(columnCount):
-            widget = layout.itemAtPosition(0, i)
-            if widget is None:
+            if (0, i) not in taken:
                 widget = QWidget()
                 widget.setMaximumWidth(widths[i])
                 layout.addWidget(widget, 0, i)
