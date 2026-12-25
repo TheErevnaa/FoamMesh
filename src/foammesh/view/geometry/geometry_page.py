@@ -581,8 +581,13 @@ class GeometryPage(StepPage):
             restore.cancel()
         meshes = app.window.meshManager
         drawn = bool(getattr(meshes, 'isEmpty', lambda: True)() is False)
-        putAside = drawn or onItsWay
-        if drawn:
+        # DP-9030. A mesh still being read was dropped by the unload below,
+        # and nothing asked for it again: it was never drawn.
+        reading = (not onItsWay
+                   and bool(getattr(meshes, 'isLoading', lambda: False)())
+                   and not getattr(meshes, 'showsNoMesh', lambda: True)())
+        putAside = drawn or onItsWay or reading
+        if drawn or reading:
             named = getattr(meshes, 'artifactId', None)
             self._sessionPutAside = (
                 callable(named) and named() == 'gmsh-session')
