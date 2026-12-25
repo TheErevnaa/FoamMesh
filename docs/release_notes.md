@@ -1,5 +1,293 @@
 # FoamMesh Release Notes
 
+## 1.1.19 — 2026-12-26
+
+This release is mostly about results you can rely on. Several faults of
+1.1.18 could give a wrong mesh or lose work without a word; they are named
+first, the ones to check a mesh of 1.1.18 for at the top. If one of them fits
+a mesh you made with an earlier version, make that mesh again.
+
+**Check meshes made with 1.1.18**
+
+- **Flat faces beside layers, on Gmsh.** Where boundary layers end at a flat
+  face that has none (an inlet, an outlet, a symmetry face), that face could
+  bend out of its plane, by several millimetres on a small half pipe. Smaller
+  cells did not cure it, and the mesh check could pass. The face stays flat
+  now, and a mesh in which one does not is refused. Check: look along such
+  faces from the side; without layers they are right.
+- **A failed check shown as Good, on Gmsh.** When the OpenFOAM mesh check
+  stopped with an error, for instance on a symmetry plane that is not flat,
+  the mesh was still called Good and exported. It is now called not checked
+  or unusable, with the reason, also on Export. Check: run checkMesh on the
+  exported case and read its last lines.
+- **Refine or Delete before writing, on Gmsh.** After *Refine by splitting*,
+  *Delete* or another change in the Gmsh session, writing with *Accepted run*
+  as the source could write the changed mesh under the name of the run. The
+  page now asks, and the file says which mesh it is. Check: compare the
+  number of cells in the file with that of the run.
+- **A zone on the only solid, on snappyHexMesh.** Making the only solid of a
+  case porous, rotating or a cell zone could mesh the background block
+  instead of the solid, without its walls. The outer walls of a solid made a
+  zone stay walls now. Check: the mesh has the size of your part, and its
+  walls are in the list of boundaries.
+- **Named solids of an STL file that meet smoothly, on Gmsh.** Two solids that
+  join without an edge, such as two halves of a curved wall, became one
+  boundary: the second name was missing, and the mesh was called Good. Every
+  named solid keeps its boundary now, and a mesh that lacks one is not Good.
+  Check: every name of your STL file is in the list of boundaries.
+- **Slim parts at the automatic size, on snappyHexMesh.** The automatic cell
+  followed the size of the whole part, not its width. A long pipe could get
+  cells as wide as its bore: a mesh far too coarse, partly outside the pipe.
+  A newly imported slim part now gets about four cells across its width; where
+  the cells are still too large, the run says so and names the size to set.
+  Check: there are at least four cells across the narrowest part of the flow.
+- **A comma in a number box.** 0,4 was read as 4, and 1,5 as 15. A comma is a
+  decimal point now. Check: sizes and layer heights you typed with a comma.
+- **Repair of edges shared by several faces.** The repair for "non-manifold"
+  edges could remove parts of real walls, such as a baffle in a duct or the
+  wall between two bodies, and leave the surface open. It removes small loose
+  fins only. Check: look at the geometry after such a repair; if a wall is
+  missing, import the file again.
+- **Typed target size on Gmsh.** With the size field in use, a target size
+  typed afterwards was ignored. What you typed last now counts.
+- **Regenerate affected with layers, on Gmsh.** It could fail the first time,
+  or leave surfaces out of the mesh. It makes the mesh of a full run now.
+  Check: if you used it, run Generate again.
+- **Small bodies in a 2D section, on Gmsh.** With the automatic size, an
+  aerofoil in a large section got only a few edges a side. The size now comes
+  from the body and grows outwards, so such a mesh has more cells. A round
+  body keeps the size it had. Check: count the edges along the body, or type
+  a target size.
+- **A step that could not be kept.** With the disk nearly full, Snap or Layers
+  on snappyHexMesh could start from the step of an earlier run, and a joined
+  or refined mesh could be cut short. An older step is no longer used, and a
+  mesh that is cut short is refused.
+- **2D and solids in SU2 files.** A section not parallel to the XY plane was
+  written with no area, one turned about another axis than x was written
+  wrongly, and a solid beside a fluid became one region with it. All are
+  refused now, with the reason.
+- **Import of several files at once.** When one file failed, the good ones
+  stayed in the case unseen and were meshed.
+- **Wrapped geometry.** A wrap kept only the largest body, so a second body or
+  an obstacle in the flow could be missing. Every body is kept.
+- **A wrap that went inside.** With an opening wider than the maximum gap, the
+  wrap went in through it and covered the inside too, and the mesh lost the
+  flow or gained a second wall. The step is now held, with what to set. In an
+  outer domain it is only a warning, as there both sides can be meant.
+- **Outer walls of a porous or rotating solid.** Making one of several solids
+  a zone turned its outer walls into inner faces too, and the run stopped or
+  the walls were missing. With region interfaces between the solids, the mesh
+  could also run out and fill the space around the part. Only the faces a
+  solid shares with another body are inner faces, and a mesh that leaves the
+  part is refused. Check: the mesh has the size of your part.
+- **Touching solids as separate regions.** In a tube in a shell, end faces of
+  the tube could appear among those of the shell.
+
+**Other meshes that could be wrong**
+
+- **Parts of a STEP file.** In a file with several parts side by side, faces
+  of different parts could share one name, so an inlet set on one part also
+  reached another, or was missing from the mesh. Every part and face now has
+  a name of its own, the one the file gives it where it has one.
+- **Porous and rotating bodies on snappyHexMesh.** An imported body made
+  porous, rotating or a cell zone got no cell zone in the mesh. It has one
+  now, and the mesh check names a zone that is missing. A body thinner than
+  a cell gets cells that fit it, and the zone no longer spreads into the flow.
+- **Edges and thin fins on snappyHexMesh.** Growing layers could cut off
+  edges and corners by up to a cell, and narrow fins could be left out
+  without a word. Edges stay, narrow parts get finer cells, and a part that
+  is missing is named.
+- **Layers on snappyHexMesh.** A wall in a layer group that also named a
+  porous or rotating body got no layers.
+- **Thin bent pipes.** A thin pipe with a bend could be held back at
+  Preparation, as if no space to mesh had been found. It goes on now.
+- **Drawn planes, disks and plates.** Drawn to refine the mesh, one could
+  become a solid wall across the flow. It is a wall now only when you say so.
+- **Sizes and layers on Gmsh.** With layers on, a size given to one volume
+  could land on another, and layers of a flow with its openings inside a
+  solid could grow into the solid.
+- **Regions.** A body added around the fluid point could leave only the
+  inside of that body meshed. The point now stays in the space it was put
+  in, also after the project is closed and opened.
+- **Moved, turned or scaled meshes.** An export could swap the cells of two
+  regions, or keep the old distance and axis of a periodic pair. After
+  *Mesh → Scale* the old check still counted; the mesh is now checked again.
+- **Names.** Names with brackets, colons or letters such as é could lose
+  boundaries in an export or stop it, and two names that OpenFOAM reads as one
+  gave a broken mesh. Names are kept whole or written in plain letters, and
+  two that would be one are refused. A sheet that is left out of a Gmsh mesh
+  is named.
+- **Stopped runs on several cores.** The pieces a stopped run left could be
+  shown and exported as the mesh.
+
+**Work that could be lost**
+
+- **Close, Discard and recovery.** Closing without saving gives back the
+  whole project as you saved it: settings, geometry and mesh. An unlock no
+  longer changes the saved file. Work recovered after a crash is shown whole
+  and stays unsaved until you save it, and values typed but not yet stored
+  come back too.
+- **Undo.** Undo after an unlock could bring back a mesh of an earlier
+  geometry. Undo, Redo and Restore now bring back the mesh, layers, quality
+  and steps that belong together, and the next step is made from the mesh and
+  edges shown.
+- **Redo.** Going back past an unlocked step could empty the Redo list, so the
+  newer version of the case could no longer be reached. Only an edit of yours
+  empties it now. No run, check or export starts while an Undo is under way.
+- **Changing the mesher.** Each mesher keeps its own mesh, runs and quality;
+  the mesh of one is no longer shown or exported as that of the other.
+- **Export of an older mesh.** After an Undo past the mesh, or a change that put
+  it out of date, a script or a connected program could still export the old
+  mesh without a word. It is refused now, as in the window.
+- **Exports.** Overwriting an OpenFOAM case replaces the mesh and keeps your
+  own fields, results and dictionaries; before, the whole folder was deleted.
+  An export after a 2D save writes its own mesh into the FoamMesh file;
+  before, the file kept the old one. A cancelled export leaves the older file
+  as it was. Files written under Gmsh formats go to a folder of yours;
+  before, they could be deleted when the project closed.
+- **Files in use.** A mesh, a save or an export is replaced whole or not at
+  all. When another program holds a file, FoamMesh waits, then says so.
+
+**What works differently**
+
+- **Mesh check in plain levels.** A finished mesh is called Good, Fair, Poor
+  or Cannot be used, with one sentence, and the same words appear everywhere.
+  Good, Fair and Poor meshes can be exported. Concave cells and thin
+  boundary-layer cells no longer count against a mesh. A mesh that lacks a
+  region, zone or boundary you asked for is not Good, and what is missing is
+  named.
+- **Checks after Run to end.** The mesh checks go on by themselves when a whole
+  run ends, and Export opens after them. You need not wait: Undo, an unlock or
+  the next run stops them. Export then waits for Check & Proceed.
+- **Changed defaults.** In a new project *Merge layer faces on one cell* is
+  Off, and Gmsh makes one Netgen pass after the volume mesh instead of three.
+  The default layer group holds all walls and only walls. The layers proposed
+  for Gmsh are thinner where walls meet at a corner. In an older project,
+  set *Merge layer faces on one cell* to Off yourself and run Layers again.
+- **Threads on Gmsh** starts at 0, which follows the number of cores at the top
+  of the window. A 1 now means one thread; before, it meant the same as 0. In
+  an older project that shows 1, set 0 to use all the cores you chose.
+- **Typed numbers.** A comma is a decimal point, whatever the language of the
+  PC. 1,000.5 is still read as 1000.5. In a box for decimals 1,500 can mean
+  two things and is not taken: write 1.5 or 1500. What is not a number is not
+  taken either; the box keeps its value and says why.
+- **Physics preset.** A preset chosen for a new project fills in its settings
+  at once. To use another one later, press Apply preset as before. It also
+  works past a step that is finished, and it sets the mesher in use: after a
+  change of mesher, press it again.
+- **Project unit.** Lengths, areas and volumes are shown and typed in the unit
+  of the project on every page. A project opens in the unit it was left in.
+  Gmsh scripts stay in metres, and the window says so.
+- **Surfaces scale with the geometry.** A scale factor for the surfaces alone
+  is refused; use Scale on the geometry.
+- **Exclude points.** With a region point set, the region point alone decides
+  which space is meshed.
+- **Older versions.** A project saved by 1.1.19 should not be saved again in
+  1.1.18: that version drops the stages kept in it.
+
+**New**
+
+- **Save on the Export page** saves the project with its mesh in one FoamMesh
+  file.
+- **Open in SU2Flow and Open in FoamFlow.** FoamMesh finds SU2Flow by itself,
+  and the purposes you set on surfaces (inlet, outlet, wall and others) reach
+  it. Inside Erevnaa.AI both open in their own tab.
+- **Exports.** A mesh with a baffle, a fan or a porous sheet exports to SU2,
+  and an SU2 mesh made in 2D exports as VTU. A Gmsh mesh in any format can be
+  loaded, with its unit.
+- **Layers up to a fan or baffle.** In Gmsh, boundary layers grow up to a flat
+  fan or baffle that stands on layered walls.
+- **Show each step.** When a connected program works in FoamMesh, the window
+  can show and hold each change for a time you choose (Preferences).
+
+- **pro-STAR 4 files** can be imported, with their solids. They are read in
+  metres; use *Mesh → Scale* for a file in millimetres.
+
+**Meshing**
+
+- **A size far too large, on Gmsh.** A mesh made with cells larger than the
+  model was called Good. It is now Poor, and the size to set is named.
+- **Solids that touch, on snappyHexMesh.** A rotating or porous zone in one of
+  several regions no longer stops the export. An interface between two solids
+  needs a region on each side: this is said before the run, with the way to
+  get them, and no longer only when the export is refused.
+- **Refinement by span on several cores** (snappyHexMesh) stopped the run. It
+  gives the same mesh as on one core now.
+- **Cells and memory** shown before a run count the regions you refine and
+  the gaps refined by span, so the numbers are higher and nearer to the mesh.
+  A long thin body is no longer refused for lack of memory.
+- **Structured and 2D meshes on Gmsh.** Hexahedral on a 2D section gives
+  quadrangles, a wedge of quadrangles may touch its axis, and a flat face can
+  be built into a solid. Layers, Automatic sizing and Build solid say what a
+  2D section cannot have.
+- **Thin layers.** Layers less than half as thick as you asked for are shown
+  as partial.
+- **Layers in slim parts, on Gmsh.** The automatic first layer leaves room in
+  the middle of a pipe or a narrow duct. At the automatic settings a bent pipe
+  now gets a sound mesh; before, it could get none. A height you type is used
+  as typed.
+- **Layers on STL parts, on Gmsh.** Half pipes and similar parts from an STL
+  file, with flat faces beside curved walls, are meshed with layers.
+- **Packing of parallelograms.** This Gmsh algorithm no longer ends the run.
+- **Corners and edges.** The corners of a thin sheet in an STL file stay
+  corners on Gmsh. The edges and corners of the outer box are kept on
+  snappyHexMesh.
+
+**The window**
+
+- **Large models.** Importing, moving, checking, copying and saving a large
+  geometry or mesh runs beside the window, and long work can be cancelled.
+  Binding hundreds of CAD faces at once no longer holds the window for
+  minutes, and labels on a large mesh no longer use up the memory.
+- **Sections and pictures.** A section cuts and fills every body, also those
+  made with Build solid. PNG, SVG, PDF and EPS pictures show what the window
+  shows: see-through parts, colours, labels, axes and measured lines.
+- **Labels and picks.** Labels give the number the mesh file has. A click
+  picks only what is on screen, also with a section on.
+- **Building and stepping in Gmsh.** A model made only with Build solid can be
+  sized, layered, meshed, checked and exported like an imported one. After a
+  pass that failed, the next one works again. Step by step gives the mesh a
+  full run gives.
+- **Bodies that touch.** Touching bodies, in one STL file or in several, are
+  told apart and joined over their whole common wall. Bodies that cut into
+  each other are refused before the run, with their names.
+- **Typed values** stay when you leave a page, and are shown as typed.
+- **Names of regions** can be read in full in the lists, and a name typed for
+  an interface found by itself is kept.
+- **Import of several files.** The message names the file that failed and those
+  not imported with it, wherever they stand in the list.
+- **Remesh surface** (Gmsh tools) works on flat faces, names its units and uses
+  the newest mesh. It stops when the case or FoamMesh is closed.
+- **Out of date.** When a setting is changed after the mesh was made, the line
+  above the view and the quality bar say so at once.
+- **Moving between steps** of a finished case no longer asks you to save.
+- **View → Standard layout** no longer holds the window for two seconds.
+- **Fluent export** of a mesh of a million cells takes seconds, not a quarter of
+  an hour, and works for a folder with a space in its name. The page says when
+  the file is written and when the project file is being updated.
+- **Help on a locked step.** A click on a setting shows its help there too.
+- **Mesh check on several cores.** The problem cells can be shown at once,
+  without a second check.
+- **Messages** say what is wrong and what to do, and name the steps and
+  buttons as the window does.
+- **Crashes.** Several causes of a sudden end are mended: opening a second
+  case, changing the mesher, closing a form, and some Gmsh passes.
+
+**Known limits**
+
+- In Gmsh, boundary layers cannot grow where a curved fan or baffle touches
+  layered walls. Switch boundary layers off for such a mesh.
+- In SVG, PDF and EPS drawings, colour just behind a slanted surface can show
+  faintly along it. PNG pictures and the window are right.
+- In a very flat gap, a few millimetres high over a metre, the automatic
+  settings of Gmsh still give a poor mesh. Type a smaller target size.
+- A surface merged in an earlier version and split now cannot give each piece
+  its old settings back; set them again.
+- A project file (.foammesh) with a very large surface still holds it several
+  times, so it can be several times larger than the surface itself.
+- With the view zoomed inside a model, short ends of hidden edges can show
+  at corners.
+
 ## 1.1.18 — 2026-12-19
 
 - **Faster exports.** Updating the FoamMesh file no longer repeats work.
